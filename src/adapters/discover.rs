@@ -1,3 +1,5 @@
+use crate::error::{OsMiniError, Result};
+use crate::mounts::RoMount;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10,6 +12,10 @@ pub struct AdapterFileConfig {
     pub custom: Vec<CustomAdapterConfig>,
     #[serde(default)]
     pub extra_paths: Vec<String>,
+    #[serde(default)]
+    pub timeouts: HashMap<String, u64>,
+    #[serde(default)]
+    pub mounts_ro: Vec<RoMount>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,20 +55,82 @@ impl Default for AdapterPolicy {
     }
 }
 
-pub fn load_adapter_config(home: &Path) -> AdapterFileConfig {
+pub fn adapter_config_search_paths(home: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Ok(explicit) = std::env::var("OSMINIAI_ADAPTERS") {
         paths.push(PathBuf::from(explicit));
     }
-    paths.push(home.join("adapters.json"));
+    let home_cfg = home.join("adapters.json");
+    paths.push(home_cfg.clone());
+    if !home_cfg.exists() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let beside = dir.join("adapters.json");
+                if beside != home_cfg {
+                    paths.push(beside);
+                }
+            }
+        }
+    }
+    paths
+}
+
+pub fn load_adapter_config(home: &Path) -> AdapterFileConfig {
+    load_adapter_config_from_paths(&adapter_config_search_paths(home))
+}
+
+pub fn load_adapter_config_from_paths(paths: &[PathBuf]) -> AdapterFileConfig {
     for path in paths {
-        if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(bytes) = std::fs::read(path) {
             if let Ok(cfg) = serde_json::from_slice::<AdapterFileConfig>(&bytes) {
                 return cfg;
             }
         }
     }
     AdapterFileConfig::default()
+}
+
+pub fn save_adapter_config(home: &Path, cfg: &AdapterFileConfig) -> Result<()> {
+    std::fs::create_dir_all(home)?;
+    std::fs::write(
+        home.join("adapters.json"),
+        serde_json::to_vec_pretty(cfg)?,
+    )?;
+    Ok(())
+}
+
+pub fn set_adapter_override(home: &Path, name: &str, binary: &Path) -> Result<AdapterFileConfig> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(OsMiniError::Invalid("adapter name is required".into()));
+    }
+    if !is_executable(binary) && !binary.is_file() {
+        return Err(OsMiniError::NotFound(format!(
+            "adapter binary {}",
+            binary.display()
+        )));
+    }
+    let mut cfg = load_adapter_config(home);
+    let stored = if binary.exists() {
+        std::fs::canonicalize(binary)
+            .unwrap_or_else(|_| binary.to_path_buf())
+            .display()
+            .to_string()
+    } else {
+        binary.display().to_string()
+    };
+    cfg.overrides.insert(name.to_string(), stored);
+    save_adapter_config(home, &cfg)?;
+    Ok(cfg)
+}
+
+pub fn unset_adapter_override(home: &Path, name: &str) -> Result<AdapterFileConfig> {
+    let mut cfg = load_adapter_config(home);
+    if cfg.overrides.remove(name).is_none() {
+        return Err(OsMiniError::NotFound(format!("adapter override {name}")));
+    }
+    save_adapter_config(home, &cfg)?;
+    Ok(cfg)
 }
 
 pub fn find_binary(
@@ -276,5 +344,56 @@ mod tests {
         let found =
             find_binary(&["google-chrome"], None, &[dir.path().to_path_buf()], &[]).unwrap();
         assert_eq!(found, stub);
+    }
+
+    #[test]
+    fn search_paths_include_home_and_optional_exe_dir() {
+        let dir = tempdir().unwrap();
+        let paths = adapter_config_search_paths(dir.path());
+        assert!(paths.iter().any(|p| p.ends_with("adapters.json")));
+        assert_eq!(paths[0], dir.path().join("adapters.json"));
+    }
+
+    #[test]
+    fn loads_exe_adjacent_config_when_home_missing() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let beside = dir.path().join("adapters.json");
+        fs::write(
+            &beside,
+            br#"{"overrides":{"blender":"/opt/blender"},"extra_paths":[],"custom":[]}"#,
+        )
+        .unwrap();
+        let cfg = load_adapter_config_from_paths(&[home.join("adapters.json"), beside]);
+        assert_eq!(
+            cfg.overrides.get("blender").map(String::as_str),
+            Some("/opt/blender")
+        );
+    }
+
+    #[test]
+    fn set_and_unset_override_writes_home_config() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let stub = dir.path().join(if cfg!(windows) {
+            "blender.exe"
+        } else {
+            "blender"
+        });
+        fs::write(&stub, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&stub, perms).unwrap();
+        }
+        let cfg = set_adapter_override(&home, "blender", &stub).unwrap();
+        assert!(cfg.overrides.contains_key("blender"));
+        assert!(home.join("adapters.json").exists());
+        let cfg = unset_adapter_override(&home, "blender").unwrap();
+        assert!(!cfg.overrides.contains_key("blender"));
     }
 }

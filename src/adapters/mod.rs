@@ -1,10 +1,12 @@
 pub mod blender;
 pub mod browser;
+pub mod cdp;
 pub mod custom;
 pub mod discover;
 pub mod stage;
 
 use crate::error::{OsMiniError, Result};
+use crate::mounts::MountTable;
 use crate::vfs::Vfs;
 use discover::{
     blender_binary_names, blender_standard_locations, browser_binary_names,
@@ -73,6 +75,7 @@ impl HeadlessAdapter for BrowserAdapter {
             "headless_browser_dump_dom".into(),
             "headless_browser_screenshot".into(),
             "headless_browser_pdf".into(),
+            "headless_browser_interact".into(),
         ]
     }
     fn discover(&self, cfg: &AdapterFileConfig) -> AdapterInfo {
@@ -193,15 +196,19 @@ impl AdapterRegistry {
         tool: &str,
         args: &Value,
         snapshot: bool,
+        mounts: &MountTable,
     ) -> Result<AdapterRunResult> {
         match tool {
             "headless_browser_dump_dom"
             | "headless_browser_screenshot"
-            | "headless_browser_pdf" => self.run_browser(vfs, tool, args, snapshot).await,
-            "headless_blender_render" | "headless_blender_python" => {
-                self.run_blender(vfs, tool, args, snapshot).await
+            | "headless_browser_pdf" => self.run_browser(vfs, tool, args, snapshot, mounts).await,
+            "headless_browser_interact" => {
+                self.run_browser_interact(vfs, args, snapshot, mounts).await
             }
-            "headless_custom_run" => self.run_custom(vfs, args, snapshot).await,
+            "headless_blender_render" | "headless_blender_python" => {
+                self.run_blender(vfs, tool, args, snapshot, mounts).await
+            }
+            "headless_custom_run" => self.run_custom(vfs, args, snapshot, mounts).await,
             other => Err(OsMiniError::NotFound(format!("adapter tool {other}"))),
         }
     }
@@ -212,6 +219,7 @@ impl AdapterRegistry {
         tool: &str,
         args: &Value,
         snapshot: bool,
+        mounts: &MountTable,
     ) -> Result<AdapterRunResult> {
         if !self.policy.allow_browser {
             return Err(OsMiniError::Policy("browser adapter is disabled".into()));
@@ -224,14 +232,17 @@ impl AdapterRegistry {
         let stage = StageDir::create_short()?;
         let profile = stage.path.join("p");
         std::fs::create_dir_all(&profile)?;
-        let target = resolve_browser_target(vfs, &stage, args)?;
-        let timeout_ms = arg_u64(args, "timeout_ms").unwrap_or(self.policy.timeout_ms);
+        link_mounts_into_stage(&stage, mounts)?;
+        let target = resolve_browser_target(vfs, mounts, &stage, args)?;
+        let timeout_ms = self.adapter_timeout(args, "browser");
+        let launch = cdp::launch_opts_from_args(args)?;
         let output = arg_str(args, "output");
 
         let (cmd_args, capture_stdout_to) = match tool {
-            "headless_browser_dump_dom" => {
-                (browser::dump_dom_args(&profile, &target), output.clone())
-            }
+            "headless_browser_dump_dom" => (
+                browser::dump_dom_args_with(&profile, &target, launch),
+                output.clone(),
+            ),
             "headless_browser_screenshot" => {
                 let output = output.clone().unwrap_or_else(|| "screenshot.png".into());
                 let width = arg_u64(args, "width").unwrap_or(1280) as u32;
@@ -241,7 +252,9 @@ impl AdapterRegistry {
                     std::fs::create_dir_all(parent)?;
                 }
                 (
-                    browser::screenshot_args(&profile, &target, &staged_out, width, height),
+                    browser::screenshot_args_with(
+                        &profile, &target, &staged_out, width, height, launch,
+                    ),
                     Some(output),
                 )
             }
@@ -252,7 +265,7 @@ impl AdapterRegistry {
                     std::fs::create_dir_all(parent)?;
                 }
                 (
-                    browser::pdf_args(&profile, &target, &staged_out),
+                    browser::pdf_args_with(&profile, &target, &staged_out, launch),
                     Some(output),
                 )
             }
@@ -330,12 +343,72 @@ impl AdapterRegistry {
         })
     }
 
+    async fn run_browser_interact(
+        &self,
+        vfs: &Vfs,
+        args: &Value,
+        snapshot: bool,
+        mounts: &MountTable,
+    ) -> Result<AdapterRunResult> {
+        if !self.policy.allow_browser {
+            return Err(OsMiniError::Policy("browser adapter is disabled".into()));
+        }
+        let binary = discover_browser(&self.file_config).ok_or_else(|| {
+            OsMiniError::NotFound("no Chromium/Chrome/Edge binary discovered".into())
+        })?;
+        let steps = cdp::parse_steps(args)?;
+        let launch = cdp::launch_opts_from_args(args)?;
+        let timeout_ms = self.adapter_timeout(args, "browser");
+        let stage = StageDir::create_short()?;
+        let profile = stage.path.join("p");
+        std::fs::create_dir_all(&profile)?;
+        link_mounts_into_stage(&stage, mounts)?;
+        let cmd_args = browser::interactive_args(&profile, launch);
+        let started = std::time::Instant::now();
+        let mut child = spawn_browser_daemon(&binary, &cmd_args, &stage.path)?;
+        let outcome = async {
+            let port = cdp::wait_for_debug_port(&profile, timeout_ms.min(15_000)).await?;
+            let ws_url = cdp::discover_page_ws(port).await?;
+            let mut client = cdp::CdpClient::connect(&ws_url).await?;
+            let resolve_html = |path: &str| resolve_input_file(vfs, mounts, &stage, path);
+            let ctx = cdp::InteractContext {
+                vfs,
+                resolve_html: &resolve_html,
+            };
+            let run = cdp::run_steps(&mut client, &ctx, &steps, launch.wait_ms);
+            tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), run)
+                .await
+                .map_err(|_| OsMiniError::Timeout(timeout_ms))?
+        }
+        .await;
+        kill_process_tree(&mut child).await;
+        let _ = child.wait().await;
+        let (step_results, outputs, last_dom) = outcome?;
+        let snapshot_id = maybe_snapshot(vfs, snapshot)?;
+        Ok(AdapterRunResult {
+            adapter: "browser".into(),
+            tool: "headless_browser_interact".into(),
+            binary: binary.display().to_string(),
+            args: cmd_args,
+            status: 0,
+            stdout: serde_json::to_string_pretty(&json!({
+                "steps": step_results,
+                "dom": last_dom,
+            }))?,
+            stderr: String::new(),
+            outputs,
+            snapshot_id,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
     async fn run_blender(
         &self,
         vfs: &Vfs,
         tool: &str,
         args: &Value,
         snapshot: bool,
+        mounts: &MountTable,
     ) -> Result<AdapterRunResult> {
         if !self.policy.allow_blender {
             return Err(OsMiniError::Policy("blender adapter is disabled".into()));
@@ -343,25 +416,33 @@ impl AdapterRegistry {
         let binary = discover_blender(&self.file_config)
             .ok_or_else(|| OsMiniError::NotFound("no Blender binary discovered".into()))?;
         let stage = StageDir::create(&self.runs_root())?;
-        let timeout_ms = arg_u64(args, "timeout_ms").unwrap_or(self.policy.timeout_ms);
+        link_mounts_into_stage(&stage, mounts)?;
+        let timeout_ms = self.adapter_timeout(args, "blender");
         let output = arg_str(args, "output").unwrap_or_else(|| "render.png".into());
 
         let cmd_args = if tool == "headless_blender_render" {
             let scene = arg_str(args, "scene")
                 .ok_or_else(|| OsMiniError::Invalid("missing scene".into()))?;
-            let staged_scene = stage.stage_file(vfs, &scene)?;
+            let staged_scene = resolve_input_file(vfs, mounts, &stage, &scene)?;
             let staged_out = stage.path.join(&output);
             if let Some(parent) = staged_out.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let frame = args.get("frame").and_then(|v| v.as_i64()).map(|n| n as i32);
-            blender::render_args(&staged_scene, &staged_out, frame)
+            let opts = blender::BlenderRenderOpts::from_args(args)?;
+            let bootstrap = if opts.needs_bootstrap() {
+                let path = stage.path.join("osminiai_blender_bootstrap.py");
+                std::fs::write(&path, blender::bootstrap_script(&opts))?;
+                Some(path)
+            } else {
+                None
+            };
+            blender::render_args_with(&staged_scene, &staged_out, &opts, bootstrap.as_deref())
         } else {
             let script = arg_str(args, "script")
                 .ok_or_else(|| OsMiniError::Invalid("missing script".into()))?;
-            let staged_script = stage.stage_file(vfs, &script)?;
+            let staged_script = resolve_input_file(vfs, mounts, &stage, &script)?;
             let staged_scene = if let Some(scene) = arg_str(args, "scene") {
-                Some(stage.stage_file(vfs, &scene)?)
+                Some(resolve_input_file(vfs, mounts, &stage, &scene)?)
             } else {
                 None
             };
@@ -387,9 +468,17 @@ impl AdapterRegistry {
             outputs.push(output.clone());
         } else {
             // Blender often appends frame numbers: render.png0001.png
-            if let Some(found) = find_prefixed_output(&stage.path, &output) {
-                stage.import_file(vfs, &found, &output, self.policy.max_output_bytes)?;
-                outputs.push(output);
+            let found = find_prefixed_outputs(&stage.path, &output);
+            if found.len() == 1 {
+                stage.import_file(vfs, &found[0], &output, self.policy.max_output_bytes)?;
+                outputs.push(output.clone());
+            } else {
+                for path in found {
+                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        stage.import_file(vfs, &path, name, self.policy.max_output_bytes)?;
+                        outputs.push(name.to_string());
+                    }
+                }
             }
         }
         for extra in string_array(args, "outputs") {
@@ -417,6 +506,7 @@ impl AdapterRegistry {
         vfs: &Vfs,
         args: &Value,
         snapshot: bool,
+        mounts: &MountTable,
     ) -> Result<AdapterRunResult> {
         if !self.policy.allow_custom {
             return Err(OsMiniError::Policy("custom adapters are disabled".into()));
@@ -436,15 +526,31 @@ impl AdapterRegistry {
         custom::check_custom_args(&cfg, &cmd_args)?;
 
         let stage = StageDir::create(&self.runs_root())?;
+        link_mounts_into_stage(&stage, mounts)?;
         if args.get("stage_workspace").and_then(|v| v.as_bool()) == Some(true) {
             stage.stage_workspace(vfs)?;
         }
         for input in string_array(args, "inputs") {
-            stage.stage_file(vfs, &input)?;
+            if MountTable::is_mount_path(&input) {
+                let host = mounts.resolve_existing(&input)?;
+                let dest = stage.path.join(input.replace('\\', "/"));
+                if host.is_dir() {
+                    crate::mounts::link_dir(&host, &dest)?;
+                } else {
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    crate::mounts::link_file(&host, &dest)?;
+                }
+            } else {
+                stage.stage_file(vfs, &input)?;
+            }
         }
 
         let timeout_ms = arg_u64(args, "timeout_ms")
             .or(cfg.timeout_ms)
+            .or_else(|| self.file_config.timeouts.get("custom").copied())
+            .or_else(|| self.file_config.timeouts.get(&name).copied())
             .unwrap_or(self.policy.timeout_ms);
         let started = std::time::Instant::now();
         let exec = spawn_headless(
@@ -493,6 +599,16 @@ impl AdapterRegistry {
     fn runs_root(&self) -> PathBuf {
         self.home.join("adapter-runs")
     }
+
+    fn adapter_timeout(&self, args: &Value, adapter: &str) -> u64 {
+        arg_u64(args, "timeout_ms")
+            .or_else(|| self.file_config.timeouts.get(adapter).copied())
+            .unwrap_or(self.policy.timeout_ms)
+    }
+
+    pub fn file_config(&self) -> &AdapterFileConfig {
+        &self.file_config
+    }
 }
 
 fn discover_browser(cfg: &AdapterFileConfig) -> Option<PathBuf> {
@@ -538,7 +654,12 @@ fn discover_custom(cfg: &AdapterFileConfig, custom: &CustomAdapterConfig) -> Opt
     find_binary(&names, override_ref, &extra, &[])
 }
 
-fn resolve_browser_target(vfs: &Vfs, stage: &StageDir, args: &Value) -> Result<String> {
+fn resolve_browser_target(
+    vfs: &Vfs,
+    mounts: &MountTable,
+    stage: &StageDir,
+    args: &Value,
+) -> Result<String> {
     if let Some(url) = arg_str(args, "url") {
         if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file:") {
             return Ok(url);
@@ -548,12 +669,32 @@ fn resolve_browser_target(vfs: &Vfs, stage: &StageDir, args: &Value) -> Result<S
         ));
     }
     if let Some(path) = arg_str(args, "html_path") {
-        let staged = stage.stage_file(vfs, &path)?;
+        let staged = resolve_input_file(vfs, mounts, stage, &path)?;
         return Ok(browser::file_url(&staged));
     }
     Err(OsMiniError::Invalid(
         "browser tools require url or html_path".into(),
     ))
+}
+
+fn resolve_input_file(
+    vfs: &Vfs,
+    mounts: &MountTable,
+    stage: &StageDir,
+    path: &str,
+) -> Result<PathBuf> {
+    if let Some(host) = mounts.host_path_for(path)? {
+        return Ok(host);
+    }
+    stage.stage_file(vfs, path)
+}
+
+fn link_mounts_into_stage(stage: &StageDir, mounts: &MountTable) -> Result<()> {
+    for mount in mounts.list() {
+        let dest = stage.path.join("mounts").join(&mount.alias);
+        crate::mounts::link_dir(Path::new(&mount.host_path), &dest)?;
+    }
+    Ok(())
 }
 
 fn maybe_snapshot(vfs: &Vfs, snapshot: bool) -> Result<Option<String>> {
@@ -564,19 +705,23 @@ fn maybe_snapshot(vfs: &Vfs, snapshot: bool) -> Result<Option<String>> {
     }
 }
 
-fn find_prefixed_output(dir: &Path, output: &str) -> Option<PathBuf> {
+fn find_prefixed_outputs(dir: &Path, output: &str) -> Vec<PathBuf> {
     let stem = Path::new(output)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(output);
-    let entries = std::fs::read_dir(dir).ok()?;
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return found;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with(stem) && entry.path().is_file() {
-            return Some(entry.path());
+            found.push(entry.path());
         }
     }
-    None
+    found.sort();
+    found
 }
 
 struct ExecOut {
@@ -608,6 +753,24 @@ async fn spawn_headless(
         None,
     )
     .await
+}
+
+fn spawn_browser_daemon(program: &Path, args: &[String], cwd: &Path) -> Result<Child> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear()
+        .kill_on_drop(true);
+    apply_adapter_env(&mut cmd, cwd);
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    cmd.spawn()
+        .map_err(|e| OsMiniError::Other(format!("failed to spawn '{}': {e}", program.display())))
 }
 
 async fn spawn_browser(
@@ -894,7 +1057,8 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
             "description": "Render a URL or VFS HTML file in headless Chromium and return the DOM",
             "inputSchema": {"type":"object","properties":{
                 "session": session, "url":{"type":"string"}, "html_path":{"type":"string"},
-                "output":{"type":"string"}, "snapshot":{"type":"boolean"}, "timeout_ms":{"type":"integer"}
+                "output":{"type":"string"}, "snapshot":{"type":"boolean"}, "timeout_ms":{"type":"integer"},
+                "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"}
             }}
         }),
         json!({
@@ -903,7 +1067,8 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
             "inputSchema": {"type":"object","properties":{
                 "session": session, "url":{"type":"string"}, "html_path":{"type":"string"},
                 "output":{"type":"string"}, "width":{"type":"integer"}, "height":{"type":"integer"},
-                "snapshot":{"type":"boolean"}
+                "snapshot":{"type":"boolean"}, "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"},
+                "timeout_ms":{"type":"integer"}
             }}
         }),
         json!({
@@ -911,15 +1076,26 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
             "description": "Export a page to PDF in the session VFS",
             "inputSchema": {"type":"object","properties":{
                 "session": session, "url":{"type":"string"}, "html_path":{"type":"string"},
-                "output":{"type":"string"}, "snapshot":{"type":"boolean"}
+                "output":{"type":"string"}, "snapshot":{"type":"boolean"},
+                "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"}, "timeout_ms":{"type":"integer"}
             }}
+        }),
+        json!({
+            "name": "headless_browser_interact",
+            "description": "Drive headless Chrome over the DevTools Protocol with a JSON list of steps",
+            "inputSchema": {"type":"object","properties":{
+                "session": session, "steps":{"type":"array"}, "gpu":{"type":"boolean"},
+                "wait_ms":{"type":"integer"}, "timeout_ms":{"type":"integer"}, "snapshot":{"type":"boolean"}
+            }, "required":["steps"]}
         }),
         json!({
             "name": "headless_blender_render",
             "description": "Render a .blend scene headlessly into the VFS",
             "inputSchema": {"type":"object","properties":{
                 "session": session, "scene":{"type":"string"}, "output":{"type":"string"},
-                "frame":{"type":"integer"}, "snapshot":{"type":"boolean"}
+                "frame":{"type":"integer"}, "frame_start":{"type":"integer"}, "frame_end":{"type":"integer"},
+                "animation":{"type":"boolean"}, "engine":{"type":"string"}, "device":{"type":"string"},
+                "snapshot":{"type":"boolean"}, "timeout_ms":{"type":"integer"}
             }, "required":["scene"]}
         }),
         json!({

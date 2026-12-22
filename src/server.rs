@@ -215,7 +215,11 @@ async fn info(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn adapters(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({ "adapters": state.kernel.adapters_list() }))
+    Json(json!({
+        "adapters": state.kernel.adapters_list(),
+        "mounts": state.kernel.mounts_list(),
+        "timeouts": state.kernel.adapter_timeouts(),
+    }))
 }
 
 async fn mcp_endpoint(

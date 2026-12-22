@@ -1,6 +1,10 @@
 {
   "overrides": {},
   "extra_paths": [],
+  "timeouts": {
+    "browser": 30000,
+    "blender": 120000
+  },
   "custom": [
     {
       "name": "ffmpeg",

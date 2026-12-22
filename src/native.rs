@@ -228,8 +228,10 @@ mod tests {
     #[tokio::test]
     async fn timeout_is_enforced() {
         let dir = tempdir().unwrap();
-        let mut policy = NativePolicy::default();
-        policy.timeout_ms = 200;
+        let policy = NativePolicy {
+            timeout_ms: 200,
+            ..NativePolicy::default()
+        };
         #[cfg(unix)]
         let (program, args) = ("sleep", vec!["5".to_string()]);
         #[cfg(windows)]

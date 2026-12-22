@@ -339,7 +339,7 @@ impl Vfs {
                 out.push(manifest.meta.clone());
             }
         }
-        out.sort_by(|a, b| a.created_ms.cmp(&b.created_ms));
+        out.sort_by_key(|s| s.created_ms);
         Ok(out)
     }
 

@@ -172,7 +172,7 @@ async fn dashboard_api_covers_sessions_vfs_snapshots_activity_demo_adapters() {
     let (status, _, body) = get(&format!("{base}/v1/activity?session=default")).await;
     assert_eq!(status, 200);
     let activity: Value = serde_json::from_str(&body).unwrap();
-    assert!(activity["events"].as_array().unwrap().len() >= 1);
+    assert!(!activity["events"].as_array().unwrap().is_empty());
 
     let (status, demo) = post_json(
         &format!("{base}/v1/demo"),
@@ -187,7 +187,7 @@ async fn dashboard_api_covers_sessions_vfs_snapshots_activity_demo_adapters() {
     let (status, _, body) = get(&format!("{base}/v1/adapters")).await;
     assert_eq!(status, 200);
     let adapters: Value = serde_json::from_str(&body).unwrap();
-    assert!(adapters["adapters"].as_array().unwrap().len() >= 1);
+    assert!(!adapters["adapters"].as_array().unwrap().is_empty());
 
     let (status, _, body) = get(&format!("{base}/v1/connect")).await;
     assert_eq!(status, 200);

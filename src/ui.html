@@ -188,12 +188,20 @@
 
       <section id="adapters" class="panel">
         <h1>Adapters &amp; connect your AI apps</h1>
-        <p class="lead">OSminiAI can use Chrome, Blender, or other tools already installed on this computer. Copy a snippet below to connect Cursor or Claude Desktop.</p>
+        <p class="lead">OSminiAI can use Chrome, Blender, or other tools already installed on this computer. Copy a snippet below to connect Cursor or Claude Desktop. Read-only mounts let large asset folders stay on disk instead of being copied into a workspace.</p>
         <div class="card table-wrap" style="margin-bottom:14px">
           <h2>Detected tools</h2>
           <table>
             <thead><tr><th>Tool</th><th>Status</th><th>Program</th></tr></thead>
             <tbody id="adapter-rows"></tbody>
+          </table>
+        </div>
+        <div class="card table-wrap" style="margin-bottom:14px">
+          <h2>Read-only host folders</h2>
+          <p class="muted">These folders can be read as <code>mounts/&lt;name&gt;/...</code>. Writes still stay inside the session workspace.</p>
+          <table>
+            <thead><tr><th>Name</th><th>Folder on this computer</th></tr></thead>
+            <tbody id="mount-rows"></tbody>
           </table>
         </div>
         <div class="split">
@@ -296,7 +304,8 @@
         ["Snapshots", counts.snapshots ?? 0],
         ["Tasks", counts.tasks ?? 0],
         ["Memory keys", counts.memory_keys ?? 0],
-        ["Adapters found", (counts.adapters_detected ?? 0) + " / " + (counts.adapters_total ?? 0)]
+        ["Adapters found", (counts.adapters_detected ?? 0) + " / " + (counts.adapters_total ?? 0)],
+        ["Read-only mounts", (data.mounts || []).length]
       ];
       const root = $("stats");
       root.replaceChildren();
@@ -441,6 +450,20 @@
       });
       $("cursor-snippet").textContent = connect.cursor || "";
       $("claude-snippet").textContent = connect.claude_desktop || "";
+      const mounts = $("mount-rows");
+      mounts.replaceChildren();
+      (adapters.mounts || []).forEach((mount) => {
+        const tr = document.createElement("tr");
+        tr.innerHTML =
+          "<td>" + escapeHtml(mount.alias) + "</td>" +
+          "<td>" + escapeHtml(mount.host_path || "") + "</td>";
+        mounts.appendChild(tr);
+      });
+      if (!(adapters.mounts || []).length) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = "<td colspan='2' class='muted'>No read-only folders are mounted yet.</td>";
+        mounts.appendChild(tr);
+      }
     }
 
     async function refreshAll() {

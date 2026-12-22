@@ -91,7 +91,7 @@ fn cli_bench_quick_json() {
         .as_str()
         .unwrap()
         .contains("Methodology notes"));
-    assert!(report["density"].as_array().unwrap().len() >= 1);
+    assert!(!report["density"].as_array().unwrap().is_empty());
     let docker = report["measurements"]
         .as_array()
         .unwrap()

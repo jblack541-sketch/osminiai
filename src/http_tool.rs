@@ -156,9 +156,11 @@ mod tests {
 
     #[test]
     fn policy_allows_and_blocks() {
-        let mut policy = HttpPolicy::default();
-        policy.allow_domains = vec!["example.com".into(), "127.0.0.1".into()];
-        policy.block_domains = vec!["evil.test".into()];
+        let mut policy = HttpPolicy {
+            allow_domains: vec!["example.com".into(), "127.0.0.1".into()],
+            block_domains: vec!["evil.test".into()],
+            ..HttpPolicy::default()
+        };
         assert!(check_url_policy(&policy, "https://example.com/x").is_ok());
         assert!(check_url_policy(&policy, "http://127.0.0.1:9/").is_ok());
         assert!(check_url_policy(&policy, "https://other.com").is_err());

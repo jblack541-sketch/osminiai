@@ -70,6 +70,7 @@ impl WasmEngine {
         Ok(module)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn run(
         &self,
         wasm: &[u8],
@@ -404,9 +405,11 @@ mod tests {
     fn fuel_limit_stops_infinite_loop() {
         let engine = WasmEngine::new().unwrap();
         let dir = tempdir().unwrap();
-        let mut limits = WasmLimits::default();
-        limits.fuel = 20_000;
-        limits.timeout_ms = 2_000;
+        let limits = WasmLimits {
+            fuel: 20_000,
+            timeout_ms: 2_000,
+            ..WasmLimits::default()
+        };
         let err = engine
             .run(
                 infinite_loop_wat().as_bytes(),
@@ -461,9 +464,11 @@ mod tests {
     fn timeout_stops_infinite_loop() {
         let engine = WasmEngine::new().unwrap();
         let dir = tempdir().unwrap();
-        let mut limits = WasmLimits::default();
-        limits.fuel = 5_000_000_000;
-        limits.timeout_ms = 50;
+        let limits = WasmLimits {
+            fuel: 5_000_000_000,
+            timeout_ms: 50,
+            ..WasmLimits::default()
+        };
         let err = engine
             .run(
                 infinite_loop_wat().as_bytes(),

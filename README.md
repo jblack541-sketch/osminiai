@@ -11,7 +11,7 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.1.0:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.1.0/osminiai-v1.1.0-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.1.0/osminiai-v1.1.0-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.1.0/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.2.0:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.2.0/osminiai-v1.2.0-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.2.0/osminiai-v1.2.0-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.2.0/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
 ## Key features
 
@@ -24,7 +24,7 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 ## Quick start
 
-1. Download the v1.1.0 build for your computer from the links above and unpack it.
+1. Download the v1.2.0 build for your computer from the links above and unpack it.
 2. Open a terminal in that folder and run:
 
 ```bash
@@ -40,7 +40,7 @@ On Windows PowerShell:
 3. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below).
 4. To watch OSminiAI in a browser, run `osminiai ui` (see [Visual dashboard](#visual-dashboard) below).
 
-The v1.1.0 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.2.0 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Visual dashboard
 
@@ -133,7 +133,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.1.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.1.0-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, and a sample `adapters.json`. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
+The Linux script writes `dist/releases/osminiai-v1.2.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.2.0-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, and a sample `adapters.json`. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
 
 ## CLI
 
@@ -146,6 +146,7 @@ osminiai ui
 osminiai ui --port 7777 --no-open
 
 osminiai vfs write notes.txt "hello"
+osminiai vfs write script.py --from-file ./script.py
 osminiai vfs read notes.txt
 osminiai snapshot create before-edit
 osminiai snapshot rollback <id>
@@ -154,10 +155,15 @@ osminiai run --wat add.wat --func add
 osminiai run -- hostname
 
 osminiai adapters list
+osminiai adapters set blender "C:\AI\box_jobs\blender\blender.exe"
 osminiai adapters run headless_browser_dump_dom --html-path page.html --output dom.html
-osminiai adapters run headless_browser_screenshot --url https://example.com --output shot.png
-osminiai adapters run headless_blender_render --scene scene.blend --output frame.png
+osminiai adapters run headless_browser_screenshot --url https://example.com --output shot.png --gpu --wait-ms 8000
+osminiai adapters run headless_browser_interact --steps "[{\"action\":\"navigate\",\"url\":\"https://example.com\"},{\"action\":\"screenshot\",\"output\":\"shot.png\"}]"
+osminiai adapters run headless_blender_render --scene scene.blend --output frame.png --engine CYCLES --device OPTIX
+osminiai adapters run headless_blender_render --scene scene.blend --output frame.png --frame-start 1 --frame-end 24 --animation
 osminiai adapters run headless_custom_run --name ffmpeg -- -y -i in.mp4 out.mp4
+osminiai mounts add "D:\GameAssets" assets
+osminiai mounts list
 
 osminiai bench
 osminiai bench --json
@@ -210,9 +216,24 @@ The `adapters` module lets agents drive heavy host tools with no GUI or window o
 On startup the registry searches:
 
 1. Config overrides in `$OSMINIAI_ADAPTERS` or `<home>/adapters.json`
-2. Extra search paths from that config
-3. `PATH`
-4. Standard install locations for the current OS
+2. If `<home>/adapters.json` is missing, `adapters.json` next to the `osminiai` executable (handy for portable Windows zips)
+3. Extra search paths from that config
+4. `PATH`
+5. Standard install locations for the current OS
+
+Register a portable tool without editing JSON by hand:
+
+```bash
+osminiai adapters set blender /opt/blender/blender
+```
+
+On Windows PowerShell:
+
+```powershell
+.\osminiai.exe adapters set blender "C:\AI\box_jobs\blender\blender.exe"
+.\osminiai.exe vfs write scene.py --from-file .\scene.py
+Get-Content .\page.html -Raw | .\osminiai.exe vfs write page.html --stdin
+```
 
 `adapters_list` (MCP), `GET /v1/adapters`, and `osminiai adapters list` report which tools are available on the current host.
 
@@ -231,22 +252,39 @@ Browser runs use a short temp directory because Chromium process-singleton socke
 
 ### Built-in adapters
 
-**Browser (`browser`)** drives Chromium, Google Chrome, or Edge with `--headless=new --disable-gpu` and `--no-sandbox` on Unix:
+**Browser (`browser`)** drives Chromium, Google Chrome, or Edge with `--headless=new` and `--no-sandbox` on Unix. `--disable-gpu` stays on by default. Pass `gpu: true` or `--gpu` to keep hardware acceleration, including ANGLE/D3D11 on Windows for WebGL and Three.js pages. `wait_ms` / `--wait-ms` sets the page wait budget (default `3000`, maximum `120000`).
 
 | Tool | Result |
 | --- | --- |
 | `headless_browser_dump_dom` | Rendered HTML after JavaScript, optionally saved into the VFS |
 | `headless_browser_screenshot` | PNG screenshot written into the VFS |
 | `headless_browser_pdf` | PDF export written into the VFS |
+| `headless_browser_interact` | Runs a JSON list of Chrome DevTools steps and saves screenshots or HTML into the VFS |
 
-Pass `url` (`http://`, `https://`, or `file://`) or `html_path` (a VFS file). Optional fields: `output`, `width`, `height`, `snapshot`, `timeout_ms`.
+Pass `url` (`http://`, `https://`, or `file://`) or `html_path` (a VFS file). Optional fields: `output`, `width`, `height`, `snapshot`, `timeout_ms`, `gpu`, `wait_ms`.
+
+Interactive steps: `navigate`, `wait_ms`, `wait_for_selector`, `click`, `type`, `eval_js`, `screenshot`, `dump_dom`. Chrome listens only on `127.0.0.1` and is stopped when the steps finish or time out.
 
 **Blender (`blender`)** drives `blender -b`:
 
 | Tool | Result |
 | --- | --- |
-| `headless_blender_render` | Renders a staged `.blend` scene or frame into the VFS |
+| `headless_blender_render` | Renders a staged `.blend` scene, one frame, or a frame range into the VFS |
 | `headless_blender_python` | Runs a staged Python script in background Blender |
+
+Render options: `frame` (or `--frame` / `-f`), `frame_start`, `frame_end`, `animation` (`-a`), `engine` (`EEVEE`, `CYCLES`, `WORKBENCH`), and `device` (`OPTIX`, `CUDA`, `HIP`, `METAL`, `CPU`). Engine and device presets also write a tiny bootstrap script so Blender 4.x and 5.x can pick the matching Eevee name and Cycles device.
+
+### Read-only host mounts
+
+Large texture or game-asset folders can stay on disk. Register them once, then read them as `mounts/<alias>/...`. Writes still go only into the session workspace, and paths or symlinks that escape a mounted folder are rejected.
+
+```bash
+osminiai mounts add /data/game-assets assets
+osminiai vfs read mounts/assets/hero/readme.txt
+osminiai adapters run headless_blender_render --scene mounts/assets/hero.blend --output hero.png
+```
+
+You can also pass `--mount-ro /data/game-assets:assets` for one run, or add `mounts_ro` entries to `adapters.json`.
 
 **Custom CLI (`custom`)** registers any other headless tool (`ffmpeg`, `python`, `soffice --headless`, …) with allowed flags and VFS input/output mapping.
 
@@ -259,6 +297,13 @@ Example `<home>/adapters.json`:
     "blender": "/usr/bin/blender"
   },
   "extra_paths": ["/opt/tools/bin"],
+  "timeouts": {
+    "browser": 30000,
+    "blender": 120000
+  },
+  "mounts_ro": [
+    {"alias": "assets", "host_path": "/data/game-assets"}
+  ],
   "custom": [
     {
       "name": "ffmpeg",
@@ -280,7 +325,7 @@ cargo test
 cargo build --release
 ```
 
-Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, policy and capability checks, VFS staging and output import, timeouts, hanging browser processes, and MCP tool registration.
+Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, Chrome GPU and wait flags, the DevTools step runner, read-only mount path checks, Blender frame-range and device args, `vfs write --from-file` / `--stdin`, portable `adapters.json` lookup, `adapters set`, policy and capability checks, VFS staging and output import, timeouts, hanging browser processes, and MCP tool registration.
 
 ## Benchmarks
 
