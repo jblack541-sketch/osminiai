@@ -1,6 +1,8 @@
+pub mod activity;
 pub mod adapters;
 pub mod bench;
 pub mod config;
+pub mod dashboard;
 pub mod demo;
 pub mod error;
 pub mod http_tool;

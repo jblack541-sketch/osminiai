@@ -1,0 +1,398 @@
+use crate::demo::run_dashboard_demo;
+use crate::error::OsMiniError;
+use crate::kernel::Kernel;
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Response};
+use axum::Json;
+use futures_util::stream::{self, Stream};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::time::Duration;
+use tokio::sync::broadcast;
+
+const DASHBOARD_HTML: &str = include_str!("ui.html");
+
+#[derive(Clone)]
+pub struct DashboardState {
+    pub kernel: Kernel,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SessionQuery {
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VfsQuery {
+    pub session: Option<String>,
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SnapshotDiffQuery {
+    pub session: Option<String>,
+    pub id: String,
+    pub right: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ActivityQuery {
+    pub session: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VfsWriteBody {
+    pub session: Option<String>,
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SnapshotCreateBody {
+    pub session: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SnapshotRollbackBody {
+    pub session: Option<String>,
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DemoBody {
+    pub session: Option<String>,
+    pub pace_ms: Option<u64>,
+}
+
+pub async fn ui_page() -> Response {
+    let mut response = Html(DASHBOARD_HTML).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'",
+        ),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+pub async fn status(
+    State(state): State<DashboardState>,
+    Query(query): Query<SessionQuery>,
+) -> Response {
+    match status_value(&state.kernel, query.session.as_deref()) {
+        Ok(value) => Json(value).into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn sessions(State(state): State<DashboardState>) -> Json<Value> {
+    Json(json!({
+        "default_session": state.kernel.default_session(),
+        "sessions": state.kernel.list_sessions(),
+    }))
+}
+
+pub async fn vfs_list(
+    State(state): State<DashboardState>,
+    Query(query): Query<VfsQuery>,
+) -> Response {
+    let session = session_id(&state.kernel, query.session.as_deref());
+    let path = query.path.as_deref().unwrap_or(".");
+    match state.kernel.vfs_list(&session, path) {
+        Ok(entries) => {
+            Json(json!({ "session": session, "path": path, "entries": entries })).into_response()
+        }
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn vfs_tree(
+    State(state): State<DashboardState>,
+    Query(query): Query<SessionQuery>,
+) -> Response {
+    let session = session_id(&state.kernel, query.session.as_deref());
+    match tree_entries(&state.kernel, &session) {
+        Ok(entries) => Json(json!({ "session": session, "entries": entries })).into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn vfs_read(
+    State(state): State<DashboardState>,
+    Query(query): Query<VfsQuery>,
+) -> Response {
+    let session = session_id(&state.kernel, query.session.as_deref());
+    let Some(path) = query.path.as_deref() else {
+        return api_error(OsMiniError::Invalid("missing path".into()));
+    };
+    match state.kernel.vfs_read(&session, path) {
+        Ok(bytes) => {
+            let (content, encoding) = match String::from_utf8(bytes.clone()) {
+                Ok(text) => (text, "utf8"),
+                Err(_) => (hex::encode(&bytes), "hex"),
+            };
+            Json(json!({
+                "session": session,
+                "path": path,
+                "content": content,
+                "encoding": encoding,
+                "bytes": bytes.len(),
+            }))
+            .into_response()
+        }
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn vfs_write(
+    State(state): State<DashboardState>,
+    Json(body): Json<VfsWriteBody>,
+) -> Response {
+    let session = session_id(&state.kernel, body.session.as_deref());
+    match state
+        .kernel
+        .vfs_write(&session, &body.path, body.content.as_bytes())
+    {
+        Ok(()) => {
+            Json(json!({ "ok": true, "session": session, "path": body.path })).into_response()
+        }
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn vfs_delete(
+    State(state): State<DashboardState>,
+    Query(query): Query<VfsQuery>,
+) -> Response {
+    let session = session_id(&state.kernel, query.session.as_deref());
+    let Some(path) = query.path.as_deref() else {
+        return api_error(OsMiniError::Invalid("missing path".into()));
+    };
+    match state.kernel.vfs_delete(&session, path) {
+        Ok(()) => Json(json!({ "ok": true, "session": session, "path": path })).into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn snapshots_list(
+    State(state): State<DashboardState>,
+    Query(query): Query<SessionQuery>,
+) -> Response {
+    let session = session_id(&state.kernel, query.session.as_deref());
+    match state.kernel.snapshot_list(&session) {
+        Ok(snapshots) => {
+            Json(json!({ "session": session, "snapshots": snapshots })).into_response()
+        }
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn snapshots_create(
+    State(state): State<DashboardState>,
+    Json(body): Json<SnapshotCreateBody>,
+) -> Response {
+    let session = session_id(&state.kernel, body.session.as_deref());
+    match state.kernel.snapshot_create(&session, body.name.as_deref()) {
+        Ok(meta) => {
+            Json(json!({ "ok": true, "session": session, "snapshot": meta })).into_response()
+        }
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn snapshots_diff(
+    State(state): State<DashboardState>,
+    Query(query): Query<SnapshotDiffQuery>,
+) -> Response {
+    let session = session_id(&state.kernel, query.session.as_deref());
+    let right = query.right.as_deref().unwrap_or("WORKSPACE");
+    match state.kernel.snapshot_diff(&session, &query.id, right) {
+        Ok(diff) => Json(json!({
+            "session": session,
+            "left": query.id,
+            "right": right,
+            "diff": diff,
+        }))
+        .into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn snapshots_rollback(
+    State(state): State<DashboardState>,
+    Json(body): Json<SnapshotRollbackBody>,
+) -> Response {
+    let session = session_id(&state.kernel, body.session.as_deref());
+    match state.kernel.snapshot_rollback(&session, &body.id) {
+        Ok(meta) => {
+            Json(json!({ "ok": true, "session": session, "snapshot": meta })).into_response()
+        }
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn activity(
+    State(state): State<DashboardState>,
+    Query(query): Query<ActivityQuery>,
+) -> Response {
+    let session = session_id(&state.kernel, query.session.as_deref());
+    let limit = query.limit.unwrap_or(80).clamp(1, 500);
+    let events = state.kernel.activity_recent(limit);
+    let tasks = state.kernel.task_list(Some(&session));
+    match state.kernel.memory_search(&session, None, None, None) {
+        Ok(memory) => Json(json!({
+            "session": session,
+            "events": events,
+            "tasks": tasks,
+            "memory": memory,
+        }))
+        .into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn events_sse(
+    State(state): State<DashboardState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let history = state.kernel.activity_recent(50);
+    let rx = state.kernel.subscribe_activity();
+    let stream = stream::unfold((history, rx, 0usize), |(history, mut rx, idx)| async move {
+        if idx < history.len() {
+            let event = sse_event(&history[idx]);
+            return Some((Ok(event), (history, rx, idx + 1)));
+        }
+        loop {
+            match rx.recv().await {
+                Ok(item) => return Some((Ok(sse_event(&item)), (history, rx, idx))),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+pub async fn demo(State(state): State<DashboardState>, Json(body): Json<DemoBody>) -> Response {
+    let session = session_id(&state.kernel, body.session.as_deref());
+    let pace_ms = body.pace_ms.unwrap_or(180).min(2_000);
+    match run_dashboard_demo(&state.kernel, &session, pace_ms).await {
+        Ok(report) => Json(json!({ "ok": true, "report": report })).into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn connect(State(_state): State<DashboardState>) -> Json<Value> {
+    let binary = std::env::current_exe()
+        .ok()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "osminiai".into());
+    let snippet = json!({
+        "mcpServers": {
+            "osminiai": {
+                "command": binary,
+                "args": ["mcp"]
+            }
+        }
+    });
+    let pretty = serde_json::to_string_pretty(&snippet).unwrap_or_else(|_| snippet.to_string());
+    Json(json!({
+        "binary": binary,
+        "cursor": pretty,
+        "claude_desktop": pretty,
+        "stdio": "osminiai mcp",
+        "http": "osminiai serve --bind 127.0.0.1:7420",
+    }))
+}
+
+fn status_value(kernel: &Kernel, session: Option<&str>) -> crate::error::Result<Value> {
+    let session = session_id(kernel, session);
+    kernel.session(&session)?;
+    let files = kernel.workspace_file_count(&session).unwrap_or(0);
+    let snapshots = kernel.snapshot_list(&session).map(|s| s.len()).unwrap_or(0);
+    let tasks = kernel.task_list(Some(&session)).len();
+    let memory_keys = kernel
+        .memory_search(&session, None, None, None)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let adapters = kernel.adapters_list();
+    let detected = adapters.iter().filter(|a| a.available).count();
+    Ok(json!({
+        "ok": true,
+        "name": "OSminiAI",
+        "version": env!("CARGO_PKG_VERSION"),
+        "boot_ms": kernel.boot_ms(),
+        "boot_us": kernel.boot_us(),
+        "uptime_ms": kernel.uptime_ms(),
+        "default_session": kernel.default_session(),
+        "session": session,
+        "sessions": kernel.list_sessions(),
+        "counts": {
+            "files": files,
+            "snapshots": snapshots,
+            "tasks": tasks,
+            "memory_keys": memory_keys,
+            "adapters_detected": detected,
+            "adapters_total": adapters.len(),
+        },
+        "adapters": adapters,
+    }))
+}
+
+fn tree_entries(kernel: &Kernel, session: &str) -> crate::error::Result<Vec<crate::vfs::FileStat>> {
+    let mut entries = Vec::new();
+    for path in kernel.vfs_glob(session, "**")? {
+        entries.push(kernel.vfs_stat(session, &path)?);
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(entries)
+}
+
+fn session_id(kernel: &Kernel, session: Option<&str>) -> String {
+    session
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| kernel.default_session())
+        .to_string()
+}
+
+fn sse_event(event: &crate::activity::ActivityEvent) -> Event {
+    Event::default()
+        .id(event.id.to_string())
+        .event("activity")
+        .json_data(event)
+        .unwrap_or_else(|_| Event::default().data("{}"))
+}
+
+fn api_error(err: OsMiniError) -> Response {
+    let status = match &err {
+        OsMiniError::NotFound(_) => StatusCode::NOT_FOUND,
+        OsMiniError::Permission(_) | OsMiniError::PathEscape(_) | OsMiniError::Policy(_) => {
+            StatusCode::FORBIDDEN
+        }
+        OsMiniError::Invalid(_) => StatusCode::BAD_REQUEST,
+        OsMiniError::Conflict(_) => StatusCode::CONFLICT,
+        OsMiniError::Timeout(_) | OsMiniError::Limit(_) | OsMiniError::OutOfFuel => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        Json(json!({ "ok": false, "error": err.to_string() })),
+    )
+        .into_response()
+}

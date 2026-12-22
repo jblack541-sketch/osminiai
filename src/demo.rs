@@ -2,6 +2,7 @@ use crate::config::{Capabilities, KernelConfig};
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::wasm::{demo_add_wat, demo_hello_wat};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{self, Write};
 use std::time::Instant;
@@ -193,4 +194,128 @@ pub fn demo_config(home: std::path::PathBuf) -> KernelConfig {
     cfg.memory_only = true;
     cfg.workers = 4;
     cfg
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardDemoReport {
+    pub session: String,
+    pub snapshot_id: String,
+    pub snapshot_name: String,
+    pub restored: String,
+    pub wasm_result: Option<String>,
+    pub task_id: String,
+    pub steps: Vec<String>,
+}
+
+/// Watchable demo used by the local dashboard. Creates files, snapshots,
+/// mutates, rolls back, and runs a sandboxed Wasm task in `session`.
+pub async fn run_dashboard_demo(
+    kernel: &Kernel,
+    session: &str,
+    pace_ms: u64,
+) -> Result<DashboardDemoReport> {
+    kernel.ensure_session(session, Capabilities::all())?;
+    let mut steps = Vec::new();
+    let pace = |label: &str, steps: &mut Vec<String>| {
+        steps.push(label.to_string());
+        kernel.record(
+            "demo",
+            Some(session),
+            label.to_string(),
+            json!({ "step": label }),
+        );
+    };
+
+    pace("Creating starter files in the workspace", &mut steps);
+    kernel.vfs_write(session, "welcome.txt", b"Hello from OSminiAI")?;
+    kernel.vfs_write(
+        session,
+        "notes/todo.txt",
+        b"1. Watch the live activity feed\n2. Try rollback\n",
+    )?;
+    pause(pace_ms).await;
+
+    pace("Saving a snapshot named before-edit", &mut steps);
+    let snap = kernel.snapshot_create(session, Some("before-edit"))?;
+    pause(pace_ms).await;
+
+    pace(
+        "Making a messy edit so undo has something to restore",
+        &mut steps,
+    );
+    kernel.vfs_write(session, "welcome.txt", b"this edit should disappear")?;
+    kernel.vfs_write(session, "scratch.txt", b"temporary")?;
+    pause(pace_ms).await;
+
+    let diff = kernel.snapshot_diff(session, &snap.id, "WORKSPACE")?;
+    pace(
+        &format!(
+            "Snapshot differs from the workspace in {} place(s)",
+            diff.len()
+        ),
+        &mut steps,
+    );
+    pause(pace_ms).await;
+
+    pace("Rolling the workspace back to before-edit", &mut steps);
+    kernel.snapshot_rollback(session, &snap.id)?;
+    let restored = String::from_utf8_lossy(&kernel.vfs_read(session, "welcome.txt")?).into_owned();
+    pause(pace_ms).await;
+
+    pace("Running a sandboxed Wasm add(19, 23) task", &mut steps);
+    let add = kernel.wasm_run(
+        session,
+        demo_add_wat().as_bytes(),
+        &[],
+        &[],
+        Some("add"),
+        &[19, 23],
+        Some(1_000_000),
+        Some(1_000),
+    )?;
+    pause(pace_ms).await;
+
+    pace(
+        "Sharing a short status note with other assistants",
+        &mut steps,
+    );
+    kernel.memory_set(
+        session,
+        "dashboard",
+        "demo",
+        json!({"ready": true, "wasm": add.result}),
+        vec!["demo".into()],
+        None,
+    )?;
+    kernel.publish(
+        session,
+        "dashboard.demo",
+        json!({"ok": true, "session": session}),
+    )?;
+
+    let task = kernel.task_submit(
+        session,
+        "demo-echo",
+        5,
+        vec![],
+        json!({"kind": "echo", "msg": "dashboard demo"}),
+    )?;
+    kernel.wait_task(&task.id, 3_000).await?;
+    pace("Quick demo finished", &mut steps);
+
+    Ok(DashboardDemoReport {
+        session: session.to_string(),
+        snapshot_id: snap.id,
+        snapshot_name: snap.name,
+        restored,
+        wasm_result: add.result,
+        task_id: task.id,
+        steps,
+    })
+}
+
+async fn pause(pace_ms: u64) {
+    if pace_ms > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(pace_ms)).await;
+    }
 }
