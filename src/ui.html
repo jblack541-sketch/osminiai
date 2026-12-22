@@ -190,6 +190,22 @@
       <section id="skills" class="panel">
         <h1>Skills</h1>
         <p class="lead">A skill is a saved recipe of steps, such as “take a screenshot, then write a note.” OSminiAI can save a restore point before it runs, and it can undo the work if a step fails. Skills stay inside the same safety rules as the rest of the workspace.</p>
+        <div class="card" style="margin-bottom:14px">
+          <h2>Import Workflow / Pipeline</h2>
+          <p class="muted">Choose a JSON file or paste a skill, a bundle, or a list of skills. Imported recipes still follow the same safety rules as the rest of OSminiAI.</p>
+          <div class="row" style="margin-bottom:10px">
+            <label class="muted" for="skill-file">Choose JSON file</label>
+            <input id="skill-file" type="file" accept=".json,application/json">
+            <label class="muted"><input id="skill-overwrite" type="checkbox"> Overwrite existing skills</label>
+          </div>
+          <textarea id="skill-paste" placeholder="Paste JSON / bundle here"></textarea>
+          <div class="row" style="margin-top:10px">
+            <button class="primary" id="import-skills">Import</button>
+            <button class="ghost" id="export-skills">Export</button>
+            <span id="import-status" class="muted"></span>
+          </div>
+          <pre id="import-output">Import or export a workflow to see the result here.</pre>
+        </div>
         <div class="split">
           <div class="card file-list" id="skill-list"></div>
           <div class="card">
@@ -675,6 +691,71 @@
       if (state.panel === "files") loadFiles().catch(() => {});
       if (state.panel === "snapshots") loadSnapshots().catch(() => {});
     }, 900);
+
+    $("skill-file").addEventListener("change", async (ev) => {
+      const file = ev.target.files && ev.target.files[0];
+      if (!file) return;
+      $("skill-paste").value = await file.text();
+    });
+    $("import-skills").addEventListener("click", async () => {
+      const raw = $("skill-paste").value.trim();
+      if (!raw) {
+        $("import-status").textContent = "Choose a JSON file or paste a workflow first.";
+        return;
+      }
+      let payload;
+      try {
+        payload = JSON.parse(raw);
+      } catch (err) {
+        $("import-status").textContent = "That text is not valid JSON.";
+        $("import-output").textContent = String(err);
+        return;
+      }
+      $("import-status").textContent = "Importing…";
+      try {
+        const data = await api("/v1/skills/import", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            overwrite: $("skill-overwrite").checked,
+            payload
+          })
+        });
+        const imported = (data.imported || []).length;
+        const skipped = (data.skipped || []).length;
+        const errors = (data.errors || []).length;
+        $("import-status").textContent = "Imported " + imported + ", skipped " + skipped + ", errors " + errors;
+        $("import-output").textContent = JSON.stringify(data, null, 2);
+        toast(errors ? "Import finished with errors" : "Workflow imported");
+        await Promise.all([loadSkills(), loadStatus()]);
+      } catch (err) {
+        $("import-status").textContent = err.message;
+        $("import-output").textContent = err.message;
+      }
+    });
+    $("export-skills").addEventListener("click", async () => {
+      const query = state.skill ? ("?name=" + encodeURIComponent(state.skill)) : "";
+      try {
+        const res = await fetch("/v1/skills/export" + query);
+        if (!res.ok) {
+          const text = await res.text();
+          throw new Error(text || ("Export failed: " + res.status));
+        }
+        const text = await res.text();
+        $("import-output").textContent = text;
+        $("import-status").textContent = state.skill ? ("Exported " + state.skill) : "Exported all skills";
+        const blob = new Blob([text], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = state.skill ? (state.skill + ".json") : "osminiai-skills.json";
+        link.click();
+        URL.revokeObjectURL(url);
+      } catch (err) {
+        $("import-status").textContent = err.message;
+        $("import-output").textContent = err.message;
+      }
+    });
 
     $("run-skill").addEventListener("click", async () => {
       if (!state.skill) return;

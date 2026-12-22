@@ -359,6 +359,34 @@ impl McpServer {
                         .await?,
                 )?)
             }
+            "skills_import" => {
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let dry_run = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let payload = if let Some(raw) = arg_str(&args, "json") {
+                    serde_json::from_str(&raw)?
+                } else if let Some(bundle) = args.get("bundle").cloned() {
+                    bundle
+                } else if let Some(skill) = args.get("skill").cloned() {
+                    skill
+                } else if let Some(skills) = args.get("skills").cloned() {
+                    json!({ "skills": skills })
+                } else {
+                    args.clone()
+                };
+                Ok(serde_json::to_value(self.kernel.skills_import_value(
+                    payload, overwrite, dry_run,
+                ))?)
+            }
+            "skills_export" => {
+                let name = arg_str(&args, "name");
+                self.kernel.skills_export(name.as_deref())
+            }
             "headless_browser_dump_dom"
             | "headless_browser_screenshot"
             | "headless_browser_pdf"
@@ -504,6 +532,8 @@ fn tool_catalog() -> Vec<Value> {
         tool("skills_get", "Show a skill's inputs and steps", json!({"name":{"type":"string"}}), &["name"]),
         tool("skills_save", "Validate and save a skill recipe into this OSminiAI home", json!({"skill":{"type":"object"},"json":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"inputs":{},"steps":{"type":"array"},"snapshot_before":{"type":"boolean"},"rollback_on_error":{"type":"boolean"}}), &[]),
         tool("skills_run", "Run a saved skill in one call, with optional inputs and dry-run preview", json!({"session": session, "name":{"type":"string"},"vars":{"type":"object"},"dry_run":{"type":"boolean"}}), &["name"]),
+        tool("skills_import", "Import a skill, skill bundle, or JSON array of skills", json!({"skill":{"type":"object"},"skills":{"type":"array"},"bundle":{},"json":{"type":"string"},"overwrite":{"type":"boolean"},"dry_run":{"type":"boolean"}}), &[]),
+        tool("skills_export", "Export one skill or every skill as a shareable JSON bundle", json!({"name":{"type":"string"}}), &[]),
     ]
     .into_iter()
     .chain(crate::adapters::adapter_tool_schemas())

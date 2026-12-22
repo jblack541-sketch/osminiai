@@ -150,6 +150,31 @@ enum SkillCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Import a skill, bundle, or folder of skills
+    Import {
+        /// Skill JSON file, bundle JSON file, or directory
+        path: Option<PathBuf>,
+        /// Read skill or bundle JSON from standard input
+        #[arg(long)]
+        stdin: bool,
+        /// Replace skills that are already installed
+        #[arg(long)]
+        overwrite: bool,
+        /// Preview the import without writing files
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Export one skill or every installed skill as shareable JSON
+    Export {
+        /// Skill name to export
+        name: Option<String>,
+        /// Export every available skill as a bundle
+        #[arg(long)]
+        all: bool,
+        /// Write the JSON to this file instead of stdout
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -691,6 +716,55 @@ async fn handle_skills(kernel: &Kernel, session: &str, action: SkillCmd) -> osmi
                         .error
                         .unwrap_or_else(|| format!("skill {name} failed")),
                 ));
+            }
+        }
+        SkillCmd::Import {
+            path,
+            stdin,
+            overwrite,
+            dry_run,
+        } => {
+            let result = if stdin {
+                if path.is_some() {
+                    return Err(osminiai::OsMiniError::Invalid(
+                        "skills import needs a path or --stdin, not both".into(),
+                    ));
+                }
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                kernel.skills_import_json(&buf, overwrite, dry_run)
+            } else if let Some(path) = path {
+                kernel.skills_import_path(&path, overwrite, dry_run)?
+            } else {
+                return Err(osminiai::OsMiniError::Invalid(
+                    "skills import needs a path or --stdin".into(),
+                ));
+            };
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            if !result.errors.is_empty() && result.imported.is_empty() {
+                return Err(osminiai::OsMiniError::Invalid(
+                    "skill import failed".into(),
+                ));
+            }
+        }
+        SkillCmd::Export { name, all, out } => {
+            if all && name.is_some() {
+                return Err(osminiai::OsMiniError::Invalid(
+                    "skills export needs a name or --all, not both".into(),
+                ));
+            }
+            if !all && name.is_none() {
+                return Err(osminiai::OsMiniError::Invalid(
+                    "skills export needs a skill name or --all".into(),
+                ));
+            }
+            let exported = kernel.skills_export(if all { None } else { name.as_deref() })?;
+            let pretty = serde_json::to_string_pretty(&exported)?;
+            if let Some(path) = out {
+                std::fs::write(path, pretty + "\n")?;
+            } else {
+                println!("{pretty}");
             }
         }
     }

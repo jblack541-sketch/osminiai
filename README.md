@@ -172,6 +172,8 @@ osminiai skills show page-snapshot
 osminiai skills add ./skills/page-snapshot.json
 osminiai skills run page-snapshot --var url=https://example.com --dry-run
 osminiai skills run blender-preview --var script=scene.py
+osminiai skills import ./skills --dry-run
+osminiai skills export --all --out pipeline-pack.json
 osminiai skills remove page-snapshot
 
 osminiai bench
@@ -203,7 +205,7 @@ osminiai serve --bind 127.0.0.1:7420
 
 - `POST /mcp` and `POST /rpc` accept JSON-RPC 2.0
 - `GET /health`, `GET /v1/info`, `GET /v1/adapters`
-- Skills JSON: `GET /v1/skills`, `GET /v1/skills/:name`, `POST /v1/skills`, `DELETE /v1/skills/:name`, `POST /v1/skills/:name/run`
+- Skills JSON: `GET /v1/skills`, `GET /v1/skills/:name`, `POST /v1/skills`, `DELETE /v1/skills/:name`, `POST /v1/skills/:name/run`, `POST /v1/skills/import`, `GET /v1/skills/export`
 - `GET /ui` serves the local visual dashboard
 - Dashboard JSON: `/v1/status`, `/v1/sessions`, `/v1/vfs`, `/v1/vfs/tree`, `/v1/vfs/file`, `/v1/snapshots`, `/v1/activity`, `/v1/events`, `/v1/demo`, `/v1/connect`
 
@@ -334,7 +336,9 @@ A skill is a small JSON recipe that regular people and AI assistants can save, s
 
 A skill has a kebab-case `name`, a plain-English `description`, optional `inputs`, and an ordered list of `steps`. By default OSminiAI saves a snapshot before the first step (`snapshot_before: true`). Set `rollback_on_error: true` if a failed step should restore that snapshot automatically.
 
-Steps call OSminiAI's own tools: `vfs_read`, `vfs_write`, `snapshot`, `http_fetch`, `wasm_run`, or `adapter` with a tool such as `headless_browser_screenshot`, `headless_browser_interact`, `headless_blender_python`, `headless_blender_render`, or `custom`. Use `{{input_name}}` for inputs and `{{steps.<id>.stdout}}` for a previous step's output. Skills never skip session permissions, read-only mounts, or custom adapter flag allowlists.
+Steps call OSminiAI's own tools: `vfs_read`, `vfs_write`, `snapshot`, `http_fetch`, `wasm_run`, `run_skill`, or `adapter` with a tool such as `headless_browser_screenshot`, `headless_browser_interact`, `headless_blender_python`, `headless_blender_render`, or `custom`. Use `{{input_name}}` for inputs and `{{steps.<id>.stdout}}` for a previous step's output. A skill can list `depends_on` names, and `run_skill` can call another skill as a step. OSminiAI rejects dependency cycles. Skills never skip session permissions, read-only mounts, or custom adapter flag allowlists.
+
+You can import one skill JSON file, a bundle (`{ "version": 1, "skills": [ ... ] }` or a top-level array), or a folder of JSON files. Existing skills are skipped unless you pass `--overwrite`. `--dry-run` previews the import without writing files.
 
 Two example recipes ship in `skills/`:
 
@@ -356,9 +360,12 @@ On Windows PowerShell:
 .\osminiai.exe skills run page-snapshot --var url=https://example.com --dry-run
 .\osminiai.exe skills run blender-preview --var script=scene.py --session default
 Get-Content .\skills\page-snapshot.json -Raw | .\osminiai.exe skills add --stdin
+.\osminiai.exe skills import .\skills --overwrite
+.\osminiai.exe skills export --all --out .\pipeline-pack.json
+Get-Content .\pipeline-pack.json -Raw | .\osminiai.exe skills import --stdin
 ```
 
-From an AI app, call MCP tools `skills_list`, `skills_get`, `skills_save`, and `skills_run`. From a browser, open `/ui` and use the **Skills** tab.
+From an AI app, call MCP tools `skills_list`, `skills_get`, `skills_save`, `skills_run`, `skills_import`, and `skills_export`. From a browser, open `/ui` and use the **Skills** tab to import or export a workflow.
 
 ## Tests
 

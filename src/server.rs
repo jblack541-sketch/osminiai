@@ -72,6 +72,8 @@ pub fn router(kernel: Kernel) -> Router {
             "/v1/skills",
             get(dashboard::skills_list).post(dashboard::skills_save),
         )
+        .route("/v1/skills/import", post(dashboard::skills_import))
+        .route("/v1/skills/export", get(dashboard::skills_export))
         .route(
             "/v1/skills/{name}",
             get(dashboard::skills_get).delete(dashboard::skills_remove),

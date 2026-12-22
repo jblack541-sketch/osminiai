@@ -393,6 +393,8 @@ async fn http_skills_endpoints_and_ui_render() {
     assert!(html.contains("OSminiAI"));
     assert!(html.contains("Skills"));
     assert!(html.contains("Run Skill"));
+    assert!(html.contains("Import Workflow / Pipeline"));
+    assert!(html.contains("Paste JSON / bundle"));
 
     let save = client
         .post(format!("{base}/v1/skills"))
@@ -479,7 +481,14 @@ async fn mcp_skills_tools_list_save_and_run() {
         .await
         .unwrap();
     let tools = listed["result"]["tools"].as_array().unwrap();
-    for name in ["skills_list", "skills_get", "skills_save", "skills_run"] {
+    for name in [
+        "skills_list",
+        "skills_get",
+        "skills_save",
+        "skills_run",
+        "skills_import",
+        "skills_export",
+    ] {
         assert!(tools.iter().any(|t| t["name"] == name), "{name}");
     }
 
@@ -503,4 +512,340 @@ async fn mcp_skills_tools_list_save_and_run() {
     assert_eq!(run["result"]["isError"], false);
     let text = run["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("mcp-note.txt") || text.contains("\"ok\": true"));
+}
+
+fn second_skill() -> &'static str {
+    r#"{
+      "name": "read-note",
+      "description": "Read a note from the workspace",
+      "inputs": {
+        "title": {"description": "File name without extension", "required": true}
+      },
+      "snapshot_before": false,
+      "steps": [
+        {"id": "read", "action": "vfs_read", "path": "{{title}}.txt"}
+      ]
+    }"#
+}
+
+fn pipeline_skill() -> &'static str {
+    r#"{
+      "name": "note-pipeline",
+      "description": "Write a note, then run the read-note skill",
+      "depends_on": ["write-note", "read-note"],
+      "inputs": {
+        "title": {"description": "File name without extension", "required": true, "default": "pipe"}
+      },
+      "snapshot_before": true,
+      "steps": [
+        {"id": "write", "action": "run_skill", "name": "write-note", "vars": {"title": "{{title}}", "body": "from-pipeline"}},
+        {"id": "read", "action": "run_skill", "name": "read-note", "vars": {"title": "{{title}}"}}
+      ]
+    }"#
+}
+
+#[tokio::test]
+async fn import_single_bundle_overwrite_skip_and_reject_unsafe() {
+    let (_dir, kernel) = boot().await;
+    let single = kernel.skills_import_json(write_note_skill(), false, false);
+    assert_eq!(single.imported, vec!["write-note".to_string()]);
+    assert!(single.errors.is_empty());
+
+    let skipped = kernel.skills_import_json(write_note_skill(), false, false);
+    assert_eq!(skipped.skipped, vec!["write-note".to_string()]);
+    assert!(skipped.imported.is_empty());
+
+    let overwritten = kernel.skills_import_json(write_note_skill(), true, false);
+    assert_eq!(overwritten.imported, vec!["write-note".to_string()]);
+
+    let bundle = json!({
+        "version": 1,
+        "skills": [
+            serde_json::from_str::<Value>(second_skill()).unwrap(),
+            {"name": "../escape", "steps": [{"id": "a", "action": "vfs_read", "path": "x"}]}
+        ]
+    });
+    let imported = kernel.skills_import_value(bundle, false, false);
+    assert_eq!(imported.imported, vec!["read-note".to_string()]);
+    assert!(!imported.errors.is_empty());
+
+    let array_bundle = json!([serde_json::from_str::<Value>(pipeline_skill()).unwrap()]);
+    let dry = kernel.skills_import_value(array_bundle, false, true);
+    assert_eq!(dry.imported, vec!["note-pipeline".to_string()]);
+    assert!(dry.dry_run);
+    assert!(kernel.skills_get("note-pipeline").is_err());
+}
+
+#[tokio::test]
+async fn directory_import_and_export_round_trip() {
+    let (dir, kernel) = boot().await;
+    let pack = dir.path().join("pack");
+    fs::create_dir_all(&pack).unwrap();
+    fs::write(pack.join("write-note.json"), write_note_skill()).unwrap();
+    fs::write(pack.join("read-note.json"), second_skill()).unwrap();
+    fs::write(pack.join("notes.txt"), b"ignore me").unwrap();
+
+    let imported = kernel
+        .skills_import_path(&pack, false, false)
+        .unwrap();
+    assert!(imported.imported.contains(&"write-note".to_string()));
+    assert!(imported.imported.contains(&"read-note".to_string()));
+
+    let exported = kernel.skills_export(None).unwrap();
+    assert_eq!(exported["version"], 1);
+    let names: Vec<_> = exported["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str().map(|n| n.to_string()))
+        .collect();
+    assert!(names.contains(&"write-note".to_string()));
+    assert!(names.contains(&"read-note".to_string()));
+
+    let (_dir2, other) = boot().await;
+    let round = other.skills_import_value(exported, false, false);
+    assert!(round.errors.is_empty(), "{round:?}");
+    assert!(round.imported.contains(&"write-note".to_string()));
+    other
+        .skills_run(
+            "default",
+            "write-note",
+            BTreeMap::from([
+                ("title".into(), json!("round")),
+                ("body".into(), json!("trip")),
+            ]),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(other.vfs_read("default", "round.txt").unwrap(), b"trip");
+}
+
+#[tokio::test]
+async fn run_skill_pipeline_and_cycle_detection() {
+    let (_dir, kernel) = boot().await;
+    kernel.skills_import_json(write_note_skill(), false, false);
+    kernel.skills_import_json(second_skill(), false, false);
+    kernel.skills_import_json(pipeline_skill(), false, false);
+    let result = kernel
+        .skills_run(
+            "default",
+            "note-pipeline",
+            BTreeMap::from([("title".into(), json!("pipe"))]),
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(result.ok, "{result:?}");
+    assert_eq!(
+        kernel.vfs_read("default", "pipe.txt").unwrap(),
+        b"from-pipeline"
+    );
+
+    let cycle_a = r#"{
+      "name": "cycle-a",
+      "description": "Calls cycle-b",
+      "snapshot_before": false,
+      "steps": [{"id": "next", "action": "run_skill", "name": "cycle-b"}]
+    }"#;
+    let cycle_b = r#"{
+      "name": "cycle-b",
+      "description": "Calls cycle-a",
+      "snapshot_before": false,
+      "steps": [{"id": "next", "action": "run_skill", "name": "cycle-a"}]
+    }"#;
+    let cyclic = kernel.skills_import_value(
+        json!([
+            serde_json::from_str::<Value>(cycle_a).unwrap(),
+            serde_json::from_str::<Value>(cycle_b).unwrap()
+        ]),
+        false,
+        false,
+    );
+    assert!(cyclic.imported.is_empty(), "{cyclic:?}");
+    assert_eq!(cyclic.errors.len(), 2);
+    assert!(kernel.skills_get("cycle-a").is_err());
+}
+
+#[test]
+fn cli_skills_import_export_directory_and_stdin() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let pack = dir.path().join("pack");
+    fs::create_dir_all(&pack).unwrap();
+    fs::write(pack.join("write-note.json"), write_note_skill()).unwrap();
+    fs::write(pack.join("read-note.json"), second_skill()).unwrap();
+
+    let dry = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "skills",
+            "import",
+            pack.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(!home.join("skills").join("write-note.json").is_file());
+
+    let imported = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "skills",
+            "import",
+            pack.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    assert!(home.join("skills").join("write-note.json").is_file());
+
+    let skipped = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "skills",
+            "import",
+            pack.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(skipped.status.success());
+    assert!(String::from_utf8_lossy(&skipped.stdout).contains("skipped"));
+
+    let out = dir.path().join("bundle.json");
+    let exported = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "skills",
+            "export",
+            "--all",
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    let bundle = fs::read_to_string(&out).unwrap();
+    assert!(bundle.contains("write-note"));
+    assert!(bundle.contains("\"version\": 1"));
+
+    let home2 = dir.path().join("home2");
+    fs::create_dir_all(&home2).unwrap();
+    let mut child = Command::new(bin())
+        .args([
+            "--home",
+            home2.to_str().unwrap(),
+            "skills",
+            "import",
+            "--stdin",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(bundle.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(home2.join("skills").join("read-note.json").is_file());
+}
+
+#[tokio::test]
+async fn http_and_mcp_skills_import_export() {
+    let (_dir, kernel) = boot().await;
+    let base = spawn_server(kernel.clone()).await;
+    let client = reqwest::Client::new();
+
+    let imported: Value = client
+        .post(format!("{base}/v1/skills/import"))
+        .json(&json!({
+            "overwrite": false,
+            "payload": serde_json::from_str::<Value>(write_note_skill()).unwrap()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(imported["imported"][0], "write-note");
+
+    let skipped: Value = client
+        .post(format!("{base}/v1/skills/import"))
+        .json(&json!({
+            "skills": [serde_json::from_str::<Value>(write_note_skill()).unwrap()]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(skipped["skipped"][0], "write-note");
+
+    let export = client
+        .get(format!("{base}/v1/skills/export?name=write-note"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(export.status().as_u16(), 200);
+    let disposition = export
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(disposition.contains("write-note.json"), "{disposition}");
+    let exported: Value = export.json().await.unwrap();
+    assert_eq!(exported["name"], "write-note");
+
+    let mcp = McpServer::new(kernel);
+    let skill: Value = serde_json::from_str(second_skill()).unwrap();
+    let imported = mcp
+        .handle_value(json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"skills_import","arguments":{"skill": skill}}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(imported["result"]["isError"], false);
+    let text = imported["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("read-note"));
+
+    let exported = mcp
+        .handle_value(json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"skills_export","arguments":{"name":"read-note"}}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(exported["result"]["isError"], false);
 }

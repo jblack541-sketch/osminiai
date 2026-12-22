@@ -79,6 +79,11 @@ pub struct SkillRunBody {
     pub dry_run: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SkillExportQuery {
+    pub name: Option<String>,
+}
+
 pub async fn ui_page() -> Response {
     let mut response = Html(DASHBOARD_HTML).into_response();
     let headers = response.headers_mut();
@@ -346,6 +351,59 @@ pub async fn skills_remove(
 ) -> Response {
     match state.kernel.skills_remove(&name) {
         Ok(skill) => Json(json!({ "ok": true, "skill": skill })).into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn skills_import(
+    State(state): State<DashboardState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let overwrite = body
+        .get("overwrite")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let dry_run = body
+        .get("dry_run")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let result = state.kernel.skills_import_value(body, overwrite, dry_run);
+    Json(json!({
+        "ok": result.errors.is_empty(),
+        "imported": result.imported,
+        "skipped": result.skipped,
+        "errors": result.errors,
+        "dry_run": result.dry_run,
+        "overwrite": result.overwrite,
+    }))
+    .into_response()
+}
+
+pub async fn skills_export(
+    State(state): State<DashboardState>,
+    Query(query): Query<SkillExportQuery>,
+) -> Response {
+    match state.kernel.skills_export(query.name.as_deref()) {
+        Ok(bundle) => {
+            let filename = query
+                .name
+                .as_deref()
+                .map(|name| format!("{name}.json"))
+                .unwrap_or_else(|| "osminiai-skills.json".into());
+            let body = serde_json::to_vec_pretty(&bundle).unwrap_or_else(|_| b"{}".to_vec());
+            let mut response = Response::new(body.into());
+            let headers = response.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            headers.insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+                    .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+            );
+            response
+        }
         Err(err) => api_error(err),
     }
 }

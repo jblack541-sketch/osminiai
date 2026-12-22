@@ -3,15 +3,19 @@ use crate::http_tool::HttpRequest;
 use crate::kernel::Kernel;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const MAX_SKILL_BYTES: u64 = 256 * 1024;
+const MAX_BUNDLE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_IMPORT_SKILLS: usize = 128;
 const MAX_STEPS: usize = 64;
 const MAX_NAME_LEN: usize = 64;
 const MAX_TEMPLATE_CHARS: usize = 256 * 1024;
+const MAX_SKILL_DEPTH: usize = 16;
+const RESERVED_SKILL_NAMES: &[&str] = &["import", "export"];
 
 const ADAPTER_TOOLS: &[&str] = &[
     "headless_browser_dump_dom",
@@ -56,7 +60,31 @@ pub struct Skill {
     pub snapshot_before: bool,
     #[serde(default)]
     pub rollback_on_error: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
     pub steps: Vec<SkillStep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillImportError {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillImportResult {
+    pub imported: Vec<String>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<SkillImportError>,
+    pub dry_run: bool,
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillBundle {
+    pub version: u32,
+    pub skills: Vec<Skill>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,6 +197,11 @@ pub fn validate_skill_name(name: &str) -> Result<()> {
             "skill name '{name}' must be kebab-case"
         )));
     }
+    if RESERVED_SKILL_NAMES.contains(&name) {
+        return Err(OsMiniError::Invalid(format!(
+            "skill name '{name}' is reserved"
+        )));
+    }
     Ok(())
 }
 
@@ -211,6 +244,7 @@ pub fn parse_skill_value(value: Value) -> Result<Skill> {
         .get("rollback_on_error")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let depends_on = parse_depends_on(obj.get("depends_on"))?;
     let steps_val = obj
         .get("steps")
         .ok_or_else(|| OsMiniError::Invalid("skill is missing steps".into()))?;
@@ -225,14 +259,43 @@ pub fn parse_skill_value(value: Value) -> Result<Skill> {
             "skill has more than {MAX_STEPS} steps"
         )));
     }
-    Ok(Skill {
+    let skill = Skill {
         name,
         description,
         inputs,
         snapshot_before,
         rollback_on_error,
+        depends_on,
         steps,
-    })
+    };
+    if skill_refs(&skill).iter().any(|dep| dep == &skill.name) {
+        return Err(OsMiniError::Invalid(format!(
+            "skill '{}' cannot depend on or run itself",
+            skill.name
+        )));
+    }
+    Ok(skill)
+}
+
+fn parse_depends_on(value: Option<&Value>) -> Result<Vec<String>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let items = value.as_array().ok_or_else(|| {
+        OsMiniError::Invalid("depends_on must be an array of skill names".into())
+    })?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for item in items {
+        let name = item.as_str().ok_or_else(|| {
+            OsMiniError::Invalid("depends_on entries must be skill names".into())
+        })?;
+        validate_skill_name(name)?;
+        if seen.insert(name.to_string()) {
+            out.push(name.to_string());
+        }
+    }
+    Ok(out)
 }
 
 fn parse_inputs(value: Option<&Value>) -> Result<BTreeMap<String, SkillInput>> {
@@ -421,6 +484,10 @@ fn validate_step_id(id: &str) -> Result<()> {
 fn validate_step_action(step: &SkillStep) -> Result<()> {
     match step.action.as_str() {
         "vfs_read" | "vfs_write" | "snapshot" | "http_fetch" | "wasm_run" => Ok(()),
+        "run_skill" => {
+            let target = run_skill_target(step)?;
+            validate_skill_name(&target)
+        }
         "adapter" | "custom" => {
             let tool = resolved_adapter_tool(step)?;
             if ADAPTER_TOOLS.contains(&tool.as_str()) {
@@ -438,6 +505,38 @@ fn validate_step_action(step: &SkillStep) -> Result<()> {
             step.id
         ))),
     }
+}
+
+fn run_skill_target(step: &SkillStep) -> Result<String> {
+    if let Some(name) = step
+        .args
+        .get("name")
+        .or_else(|| step.args.get("skill"))
+        .and_then(|v| v.as_str())
+    {
+        return Ok(name.to_string());
+    }
+    if let Some(name) = &step.tool {
+        return Ok(name.clone());
+    }
+    Err(OsMiniError::Invalid(format!(
+        "step '{}' needs a skill name",
+        step.id
+    )))
+}
+
+fn skill_refs(skill: &Skill) -> Vec<String> {
+    let mut refs = skill.depends_on.clone();
+    for step in &skill.steps {
+        if step.action == "run_skill" {
+            if let Ok(name) = run_skill_target(step) {
+                refs.push(name);
+            }
+        }
+    }
+    refs.sort();
+    refs.dedup();
+    refs
 }
 
 fn resolved_adapter_tool(step: &SkillStep) -> Result<String> {
@@ -604,6 +703,346 @@ fn skill_home_path(home: &Path, name: &str) -> Result<PathBuf> {
         ));
     }
     Ok(path)
+}
+
+pub fn parse_import_payload(value: Value) -> (Vec<Skill>, Vec<SkillImportError>) {
+    let mut skills = Vec::new();
+    let mut errors = Vec::new();
+    match value {
+        Value::Array(items) => collect_skill_values(items, &mut skills, &mut errors),
+        Value::Object(map) => {
+            if let Some(raw) = map.get("json").and_then(|v| v.as_str()) {
+                return match serde_json::from_str::<Value>(raw) {
+                    Ok(parsed) => parse_import_payload(parsed),
+                    Err(err) => (
+                        Vec::new(),
+                        vec![SkillImportError {
+                            name: None,
+                            error: format!("invalid JSON: {err}"),
+                        }],
+                    ),
+                };
+            }
+            if let Some(payload) = map.get("payload").cloned() {
+                return parse_import_payload(payload);
+            }
+            if let Some(skill) = map.get("skill").cloned() {
+                match parse_skill_value(skill) {
+                    Ok(parsed) => skills.push(parsed),
+                    Err(err) => errors.push(SkillImportError {
+                        name: None,
+                        error: err.to_string(),
+                    }),
+                }
+                return (skills, errors);
+            }
+            if let Some(Value::Array(items)) = map.get("skills") {
+                collect_skill_values(items.clone(), &mut skills, &mut errors);
+                return (skills, errors);
+            }
+            match parse_skill_value(Value::Object(map)) {
+                Ok(parsed) => skills.push(parsed),
+                Err(err) => errors.push(SkillImportError {
+                    name: None,
+                    error: err.to_string(),
+                }),
+            }
+        }
+        Value::String(raw) => return parse_import_payload_json(&raw),
+        other => errors.push(SkillImportError {
+            name: None,
+            error: format!("import payload must be a skill, bundle, or array, got {other}"),
+        }),
+    }
+    (skills, errors)
+}
+
+pub fn parse_import_payload_json(raw: &str) -> (Vec<Skill>, Vec<SkillImportError>) {
+    if raw.len() as u64 > MAX_BUNDLE_BYTES {
+        return (
+            Vec::new(),
+            vec![SkillImportError {
+                name: None,
+                error: format!("import payload is larger than {MAX_BUNDLE_BYTES} bytes"),
+            }],
+        );
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) => parse_import_payload(value),
+        Err(err) => (
+            Vec::new(),
+            vec![SkillImportError {
+                name: None,
+                error: format!("invalid JSON: {err}"),
+            }],
+        ),
+    }
+}
+
+fn collect_skill_values(
+    items: Vec<Value>,
+    skills: &mut Vec<Skill>,
+    errors: &mut Vec<SkillImportError>,
+) {
+    if items.len() > MAX_IMPORT_SKILLS {
+        errors.push(SkillImportError {
+            name: None,
+            error: format!("bundle has more than {MAX_IMPORT_SKILLS} skills"),
+        });
+        return;
+    }
+    for item in items {
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        match parse_skill_value(item) {
+            Ok(skill) => skills.push(skill),
+            Err(err) => errors.push(SkillImportError {
+                name,
+                error: err.to_string(),
+            }),
+        }
+    }
+}
+
+pub fn import_skills_from_path(
+    home: &Path,
+    path: &Path,
+    overwrite: bool,
+    dry_run: bool,
+) -> Result<SkillImportResult> {
+    if path.is_dir() {
+        let mut skills = Vec::new();
+        let mut errors = Vec::new();
+        collect_dir_skills(path, path, &mut skills, &mut errors)?;
+        return Ok(import_parsed_skills(
+            home, skills, errors, overwrite, dry_run,
+        ));
+    }
+    if !path.is_file() {
+        return Err(OsMiniError::NotFound(format!(
+            "import path {}",
+            path.display()
+        )));
+    }
+    let raw = fs::read_to_string(path)?;
+    let (skills, errors) = parse_import_payload_json(&raw);
+    Ok(import_parsed_skills(
+        home, skills, errors, overwrite, dry_run,
+    ))
+}
+
+fn collect_dir_skills(
+    root: &Path,
+    dir: &Path,
+    skills: &mut Vec<Skill>,
+    errors: &mut Vec<SkillImportError>,
+) -> Result<()> {
+    let entries = fs::read_dir(dir)?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_dir_skills(root, &path, skills, errors)?;
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if skills.len() >= MAX_IMPORT_SKILLS {
+            errors.push(SkillImportError {
+                name: None,
+                error: format!("directory has more than {MAX_IMPORT_SKILLS} skill files"),
+            });
+            break;
+        }
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                errors.push(SkillImportError {
+                    name: path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_string()),
+                    error: format!("{}: {err}", path.display()),
+                });
+                continue;
+            }
+        };
+        let (parsed, mut file_errors) = parse_import_payload_json(&raw);
+        if parsed.is_empty() && file_errors.is_empty() {
+            errors.push(SkillImportError {
+                name: path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string()),
+                error: format!("{} did not contain a skill", path.display()),
+            });
+        }
+        skills.extend(parsed);
+        errors.append(&mut file_errors);
+        let _ = root;
+    }
+    Ok(())
+}
+
+pub fn import_parsed_skills(
+    home: &Path,
+    skills: Vec<Skill>,
+    mut errors: Vec<SkillImportError>,
+    overwrite: bool,
+    dry_run: bool,
+) -> SkillImportResult {
+    let mut imported = Vec::new();
+    let mut skipped = Vec::new();
+    if skills.len() > MAX_IMPORT_SKILLS {
+        errors.push(SkillImportError {
+            name: None,
+            error: format!("import has more than {MAX_IMPORT_SKILLS} skills"),
+        });
+        return SkillImportResult {
+            imported,
+            skipped,
+            errors,
+            dry_run,
+            overwrite,
+        };
+    }
+
+    let mut graph = existing_skill_graph(home);
+    let mut accepted = Vec::new();
+    let mut seen = HashSet::new();
+    for skill in skills {
+        if !seen.insert(skill.name.clone()) {
+            errors.push(SkillImportError {
+                name: Some(skill.name.clone()),
+                error: format!("duplicate skill '{}' in import", skill.name),
+            });
+            continue;
+        }
+        graph.insert(skill.name.clone(), skill_refs(&skill));
+        accepted.push(skill);
+    }
+
+    let cyclic = cyclic_skills(&graph);
+    let mut ready = Vec::new();
+    for skill in accepted {
+        if cyclic.contains(&skill.name) {
+            errors.push(SkillImportError {
+                name: Some(skill.name.clone()),
+                error: format!(
+                    "skill '{}' is part of a dependency cycle",
+                    skill.name
+                ),
+            });
+            continue;
+        }
+        ready.push(skill);
+    }
+
+    for skill in ready {
+        let home_path = match skill_home_path(home, &skill.name) {
+            Ok(path) => path,
+            Err(err) => {
+                errors.push(SkillImportError {
+                    name: Some(skill.name.clone()),
+                    error: err.to_string(),
+                });
+                continue;
+            }
+        };
+        if home_path.is_file() && !overwrite {
+            skipped.push(skill.name);
+            continue;
+        }
+        if dry_run {
+            imported.push(skill.name);
+            continue;
+        }
+        match save_skill(home, skill) {
+            Ok(record) => imported.push(record.skill.name),
+            Err(err) => errors.push(SkillImportError {
+                name: None,
+                error: err.to_string(),
+            }),
+        }
+    }
+
+    imported.sort();
+    skipped.sort();
+    SkillImportResult {
+        imported,
+        skipped,
+        errors,
+        dry_run,
+        overwrite,
+    }
+}
+
+fn existing_skill_graph(home: &Path) -> BTreeMap<String, Vec<String>> {
+    let mut graph = BTreeMap::new();
+    if let Ok(loaded) = load_all(home) {
+        for (name, item) in loaded {
+            graph.insert(name, skill_refs(&item.skill));
+        }
+    }
+    graph
+}
+
+fn cyclic_skills(graph: &BTreeMap<String, Vec<String>>) -> BTreeSet<String> {
+    let mut cyclic = BTreeSet::new();
+    for start in graph.keys() {
+        let mut stack = Vec::new();
+        let mut visiting = HashSet::new();
+        if dfs_cycle(start, graph, &mut visiting, &mut stack) {
+            cyclic.extend(stack);
+        }
+    }
+    cyclic
+}
+
+fn dfs_cycle(
+    node: &str,
+    graph: &BTreeMap<String, Vec<String>>,
+    visiting: &mut HashSet<String>,
+    stack: &mut Vec<String>,
+) -> bool {
+    if stack.iter().any(|item| item == node) {
+        stack.push(node.to_string());
+        return true;
+    }
+    if !visiting.insert(node.to_string()) {
+        return false;
+    }
+    stack.push(node.to_string());
+    if let Some(nexts) = graph.get(node) {
+        for next in nexts {
+            if graph.contains_key(next) && dfs_cycle(next, graph, visiting, stack) {
+                return true;
+            }
+        }
+    }
+    stack.pop();
+    false
+}
+
+pub fn export_skills(home: &Path, name: Option<&str>) -> Result<Value> {
+    if let Some(name) = name {
+        let record = get_skill(home, name)?;
+        return Ok(serde_json::to_value(record.skill)?);
+    }
+    let mut skills = Vec::new();
+    for summary in list_skills(home)? {
+        skills.push(get_skill(home, &summary.name)?.skill);
+    }
+    Ok(serde_json::to_value(SkillBundle {
+        version: 1,
+        skills,
+    })?)
 }
 
 pub fn resolve_inputs(
@@ -888,6 +1327,68 @@ impl Kernel {
         Ok(record)
     }
 
+    pub fn skills_import_value(
+        &self,
+        payload: Value,
+        overwrite: bool,
+        dry_run: bool,
+    ) -> SkillImportResult {
+        let (skills, errors) = parse_import_payload(payload);
+        let result = import_parsed_skills(
+            &self.config().home,
+            skills,
+            errors,
+            overwrite,
+            dry_run,
+        );
+        self.record(
+            "skill",
+            None,
+            format!(
+                "Imported {} skill(s)",
+                result.imported.len()
+            ),
+            json!({
+                "op": "import",
+                "imported": result.imported,
+                "skipped": result.skipped,
+                "errors": result.errors.len(),
+                "dry_run": dry_run
+            }),
+        );
+        result
+    }
+
+    pub fn skills_import_json(
+        &self,
+        raw: &str,
+        overwrite: bool,
+        dry_run: bool,
+    ) -> SkillImportResult {
+        let (skills, errors) = parse_import_payload_json(raw);
+        import_parsed_skills(&self.config().home, skills, errors, overwrite, dry_run)
+    }
+
+    pub fn skills_import_path(
+        &self,
+        path: &Path,
+        overwrite: bool,
+        dry_run: bool,
+    ) -> Result<SkillImportResult> {
+        let result = import_skills_from_path(&self.config().home, path, overwrite, dry_run)?;
+        self.record(
+            "skill",
+            None,
+            format!("Imported {} skill(s) from {}", result.imported.len(), path.display()),
+            json!({"op": "import", "path": path.display().to_string(), "imported": result.imported}),
+        );
+        Ok(result)
+    }
+
+    pub fn skills_export(&self, name: Option<&str>) -> Result<Value> {
+        export_skills(&self.config().home, name)
+    }
+
     pub async fn skills_run(
         &self,
         session_id: &str,
@@ -895,9 +1396,64 @@ impl Kernel {
         vars: BTreeMap<String, Value>,
         dry_run: bool,
     ) -> Result<SkillRunResult> {
+        self.skills_run_inner(session_id, name, vars, dry_run, &mut Vec::new())
+            .await
+    }
+
+    fn skills_run_inner<'a>(
+        &'a self,
+        session_id: &'a str,
+        name: &'a str,
+        vars: BTreeMap<String, Value>,
+        dry_run: bool,
+        stack: &'a mut Vec<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SkillRunResult>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            self.skills_run_inner_body(session_id, name, vars, dry_run, stack)
+                .await
+        })
+    }
+
+    async fn skills_run_inner_body(
+        &self,
+        session_id: &str,
+        name: &str,
+        vars: BTreeMap<String, Value>,
+        dry_run: bool,
+        stack: &mut Vec<String>,
+    ) -> Result<SkillRunResult> {
+        if stack.iter().any(|item| item == name) {
+            return Err(OsMiniError::Invalid(format!(
+                "skill cycle detected: {} -> {name}",
+                stack.join(" -> ")
+            )));
+        }
+        if stack.len() >= MAX_SKILL_DEPTH {
+            return Err(OsMiniError::Limit(format!(
+                "skill call depth exceeded {MAX_SKILL_DEPTH}"
+            )));
+        }
+        stack.push(name.to_string());
+        let result = self
+            .skills_run_body(session_id, name, vars, dry_run, stack)
+            .await;
+        stack.pop();
+        result
+    }
+
+    async fn skills_run_body(
+        &self,
+        session_id: &str,
+        name: &str,
+        vars: BTreeMap<String, Value>,
+        dry_run: bool,
+        stack: &mut Vec<String>,
+    ) -> Result<SkillRunResult> {
         let started = Instant::now();
         let record = self.skills_get(name)?;
         let skill = record.skill;
+        self.ensure_skill_dependencies(&skill, stack)?;
         let inputs = resolve_inputs(&skill, &vars)?;
         self.session(session_id)?;
 
@@ -1024,7 +1580,13 @@ impl Kernel {
                 }
             }
 
-            match self.run_skill_step(session_id, &resolved_step).await {
+            let step_outcome = if resolved_step.action == "run_skill" {
+                self.run_nested_skill(session_id, &resolved_step, dry_run, stack)
+                    .await
+            } else {
+                self.run_skill_step(session_id, &resolved_step).await
+            };
+            match step_outcome {
                 Ok(output) => {
                     collect_artifacts(&resolved_step, &output, &mut artifacts);
                     step_outputs.insert(step.id.clone(), output.clone());
@@ -1113,6 +1675,62 @@ impl Kernel {
             json!({"op": "finish", "name": skill.name, "ok": ok, "rolled_back": rolled_back}),
         );
         Ok(result)
+    }
+
+    fn ensure_skill_dependencies(&self, skill: &Skill, stack: &[String]) -> Result<()> {
+        let mut visiting = HashSet::new();
+        visiting.insert(skill.name.clone());
+        for dep in skill_refs(skill) {
+            self.walk_skill_dep(&skill.name, &dep, stack, &mut visiting)?;
+        }
+        Ok(())
+    }
+
+    fn walk_skill_dep(
+        &self,
+        from: &str,
+        dep: &str,
+        stack: &[String],
+        visiting: &mut HashSet<String>,
+    ) -> Result<()> {
+        if stack.iter().any(|item| item == dep) || visiting.contains(dep) {
+            return Err(OsMiniError::Invalid(format!(
+                "skill cycle detected: {from} -> {dep}"
+            )));
+        }
+        visiting.insert(dep.to_string());
+        let record = self.skills_get(dep).map_err(|_| {
+            OsMiniError::NotFound(format!("skill '{from}' depends on missing skill '{dep}'"))
+        })?;
+        for next in skill_refs(&record.skill) {
+            self.walk_skill_dep(dep, &next, stack, visiting)?;
+        }
+        visiting.remove(dep);
+        Ok(())
+    }
+
+    async fn run_nested_skill(
+        &self,
+        session_id: &str,
+        step: &SkillStep,
+        dry_run: bool,
+        stack: &mut Vec<String>,
+    ) -> Result<Value> {
+        let target = run_skill_target(step)?;
+        validate_skill_name(&target)?;
+        let vars = match step.args.get("vars") {
+            Some(value) => vars_from_json(value)?,
+            None => BTreeMap::new(),
+        };
+        let result = self
+            .skills_run_inner(session_id, &target, vars, dry_run, stack)
+            .await?;
+        if !result.ok {
+            return Err(OsMiniError::Other(result.error.unwrap_or_else(|| {
+                format!("nested skill {target} failed")
+            })));
+        }
+        Ok(serde_json::to_value(result)?)
     }
 
     async fn run_skill_step(&self, session_id: &str, step: &SkillStep) -> Result<Value> {
@@ -1219,6 +1837,13 @@ fn collect_artifacts(step: &SkillStep, output: &Value, artifacts: &mut Vec<Strin
         artifacts.push(path.to_string());
     }
     if let Some(outputs) = output.get("outputs").and_then(|v| v.as_array()) {
+        for item in outputs {
+            if let Some(path) = item.as_str() {
+                artifacts.push(path.to_string());
+            }
+        }
+    }
+    if let Some(outputs) = output.get("artifacts").and_then(|v| v.as_array()) {
         for item in outputs {
             if let Some(path) = item.as_str() {
                 artifacts.push(path.to_string());
