@@ -79,6 +79,10 @@ pub fn router(kernel: Kernel) -> Router {
             get(dashboard::skills_get).delete(dashboard::skills_remove),
         )
         .route("/v1/skills/{name}/run", post(dashboard::skills_run))
+        .route("/v1/tools/catalog", get(dashboard::tools_catalog))
+        .route("/v1/tools", get(dashboard::tools_list))
+        .route("/v1/tools/install", post(dashboard::tools_install))
+        .route("/v1/tools/{name}", axum::routing::delete(dashboard::tools_remove))
         .with_state(dashboard_state);
 
     Router::new()

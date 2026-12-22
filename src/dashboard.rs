@@ -428,6 +428,63 @@ pub async fn skills_run(
     }
 }
 
+pub async fn tools_catalog(State(state): State<DashboardState>) -> Json<Value> {
+    Json(json!({ "ok": true, "tools": state.kernel.tools_catalog() }))
+}
+
+pub async fn tools_list(State(state): State<DashboardState>) -> Json<Value> {
+    Json(json!({ "ok": true, "tools": state.kernel.tools_list() }))
+}
+
+pub async fn tools_install(
+    State(state): State<DashboardState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let req = crate::tools::InstallRequest {
+        name: body
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        url: body
+            .get("url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        sha256: body
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        bin: body
+            .get("bin")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        system: body.get("system").and_then(|v| v.as_bool()).unwrap_or(false),
+        dry_run: body
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        allow_http: body
+            .get("allow_http")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        cli_system_flag: false,
+    };
+    match state.kernel.tools_install(req).await {
+        Ok(result) => Json(json!({ "ok": result.ok, "result": result })).into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn tools_remove(
+    State(state): State<DashboardState>,
+    Path(name): Path<String>,
+) -> Response {
+    match state.kernel.tools_remove(&name) {
+        Ok(tool) => Json(json!({ "ok": true, "tool": tool })).into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
 pub async fn connect(State(_state): State<DashboardState>) -> Json<Value> {
     let binary = std::env::current_exe()
         .ok()

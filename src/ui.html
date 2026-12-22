@@ -108,6 +108,7 @@
       <button data-panel="snapshots">Undo &amp; snapshots</button>
       <button data-panel="activity">Live activity</button>
       <button data-panel="skills">Skills</button>
+      <button data-panel="tools">Tools</button>
       <button data-panel="adapters">Adapters &amp; AI apps</button>
     </nav>
     <main>
@@ -216,11 +217,48 @@
               <button class="primary" id="run-skill" disabled>Run Skill</button>
               <span id="skill-status" class="muted"></span>
             </div>
+            <p class="muted" id="skill-tool-note"></p>
             <h2>Steps</h2>
             <pre id="skill-steps">No skill selected.</pre>
             <h2>Output</h2>
             <pre id="skill-output">Run a skill to see the result here.</pre>
           </div>
+        </div>
+      </section>
+
+      <section id="tools" class="panel">
+        <h1>Tools</h1>
+        <p class="lead">Install portable tools into this OSminiAI home. Nothing is written to system folders unless you later opt in to a package manager. After a portable install, OSminiAI registers the tool so adapters and skills can use it.</p>
+        <div class="card table-wrap" style="margin-bottom:14px">
+          <h2>Installed portable tools</h2>
+          <table>
+            <thead><tr><th>Name</th><th>Program</th><th></th></tr></thead>
+            <tbody id="installed-tool-rows"></tbody>
+          </table>
+        </div>
+        <div class="card table-wrap" style="margin-bottom:14px">
+          <h2>Catalog</h2>
+          <table>
+            <thead><tr><th>Tool</th><th>Status</th><th></th></tr></thead>
+            <tbody id="catalog-tool-rows"></tbody>
+          </table>
+        </div>
+        <div class="card">
+          <h2>Custom portable install</h2>
+          <p class="muted">Paste an HTTPS link to a .zip, .tar.gz, or single binary. SHA-256 is optional but recommended.</p>
+          <div class="row" style="margin-bottom:8px">
+            <input id="custom-tool-name" placeholder="tool-name">
+            <input id="custom-tool-url" placeholder="https://example.com/tool.tar.gz" style="min-width:280px">
+          </div>
+          <div class="row" style="margin-bottom:8px">
+            <input id="custom-tool-sha" placeholder="Optional SHA-256">
+            <input id="custom-tool-bin" placeholder="Optional binary path, e.g. bin/ffmpeg">
+          </div>
+          <div class="row">
+            <button class="primary" id="install-custom-tool">Install custom tool</button>
+            <span id="tool-status" class="muted"></span>
+          </div>
+          <pre id="tool-output">Install or preview a tool to see the result here.</pre>
         </div>
       </section>
 
@@ -534,7 +572,45 @@
         return (idx + 1) + ". " + (step.id || "step") + " · " + (step.action || "") + tool;
       });
       $("skill-steps").textContent = steps.length ? steps.join("\n") : "This skill has no steps.";
+      await showSkillToolNote(skill);
       await loadSkillsListOnly();
+    }
+
+    function skillAdapterNeeds(skill) {
+      const needed = [];
+      (skill.steps || []).forEach((step) => {
+        const action = step.action || "";
+        const tool = step.tool || "";
+        const label = tool || action;
+        if (label.indexOf("headless_browser") === 0 || label === "browser") needed.push("browser");
+        if (label.indexOf("headless_blender") === 0 || label === "blender") needed.push("blender");
+        if (action === "custom" || label === "headless_custom_run") {
+          const customName = (step.args && step.args.name) || step.name;
+          if (customName) needed.push(customName);
+        }
+      });
+      return [...new Set(needed)];
+    }
+
+    async function showSkillToolNote(skill) {
+      const note = $("skill-tool-note");
+      note.textContent = "";
+      const needed = skillAdapterNeeds(skill);
+      if (!needed.length) return;
+      try {
+        const adapters = await api("/v1/adapters");
+        const missing = needed.filter((name) => {
+          if (name === "browser" || name === "blender") {
+            return !(adapters.adapters || []).some((item) => item.id === name && item.available);
+          }
+          return !(adapters.adapters || []).some((item) => (item.id === name || item.name === name) && item.available);
+        });
+        if (missing.length) {
+          note.textContent = "This skill needs " + missing.join(", ") + ". Open the Tools tab to install a portable copy.";
+        }
+      } catch (err) {
+        note.textContent = "";
+      }
     }
 
     async function loadSkillsListOnly() {
@@ -542,6 +618,76 @@
       [...list.querySelectorAll("button")].forEach((btn) => {
         btn.classList.toggle("active", btn.textContent === state.skill);
       });
+    }
+
+    async function loadTools() {
+      const [catalog, installed] = await Promise.all([api("/v1/tools/catalog"), api("/v1/tools")]);
+      const installedBody = $("installed-tool-rows");
+      installedBody.replaceChildren();
+      (installed.tools || []).forEach((tool) => {
+        const tr = document.createElement("tr");
+        tr.innerHTML = "<td>" + escapeHtml(tool.name) + "</td><td>" + escapeHtml(tool.binary || "") + "</td><td></td>";
+        const btn = document.createElement("button");
+        btn.className = "danger";
+        btn.textContent = "Remove";
+        btn.addEventListener("click", () => removeTool(tool.name));
+        tr.lastChild.appendChild(btn);
+        installedBody.appendChild(tr);
+      });
+      if (!(installed.tools || []).length) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = "<td colspan='3' class='muted'>No portable tools are installed yet.</td>";
+        installedBody.appendChild(tr);
+      }
+      const catalogBody = $("catalog-tool-rows");
+      catalogBody.replaceChildren();
+      (catalog.tools || []).forEach((tool) => {
+        const tr = document.createElement("tr");
+        const status = tool.installed ? "<span class='pill'>Installed</span>" : "<span class='pill off'>Not installed</span>";
+        tr.innerHTML = "<td>" + escapeHtml(tool.name) + "<div class='muted'>" + escapeHtml(tool.description || "") + "</div></td><td>" + status + "</td><td></td>";
+        const actions = tr.lastChild;
+        const preview = document.createElement("button");
+        preview.className = "ghost";
+        preview.textContent = "Dry Run";
+        preview.addEventListener("click", () => installCatalogTool(tool.name, true));
+        const install = document.createElement("button");
+        install.className = "primary";
+        install.textContent = tool.installed ? "Reinstall" : "Install";
+        install.addEventListener("click", () => installCatalogTool(tool.name, false));
+        actions.append(preview, install);
+        if (tool.installed) {
+          const remove = document.createElement("button");
+          remove.className = "danger";
+          remove.textContent = "Remove";
+          remove.addEventListener("click", () => removeTool(tool.name));
+          actions.appendChild(remove);
+        }
+        catalogBody.appendChild(tr);
+      });
+    }
+
+    async function installCatalogTool(name, dryRun) {
+      $("tool-status").textContent = dryRun ? "Resolving…" : "Installing…";
+      try {
+        const data = await api("/v1/tools/install", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name, dry_run: dryRun })
+        });
+        $("tool-output").textContent = JSON.stringify(data.result || data, null, 2);
+        $("tool-status").textContent = dryRun ? "Dry run ready" : "Installed " + name;
+        if (!dryRun) await Promise.all([loadTools(), loadAdapters()]);
+      } catch (err) {
+        $("tool-status").textContent = err.message;
+        $("tool-output").textContent = err.message;
+      }
+    }
+
+    async function removeTool(name) {
+      if (!confirm("Remove portable tool '" + name + "'?")) return;
+      await api("/v1/tools/" + encodeURIComponent(name), { method: "DELETE" });
+      toast("Removed " + name);
+      await Promise.all([loadTools(), loadAdapters()]);
     }
 
     async function loadAdapters() {
@@ -578,7 +724,7 @@
     async function refreshAll() {
       try {
         await loadSessions();
-        await Promise.all([loadStatus(), loadFiles(), loadSnapshots(), loadActivity(), loadSkills(), loadAdapters()]);
+        await Promise.all([loadStatus(), loadFiles(), loadSnapshots(), loadActivity(), loadSkills(), loadTools(), loadAdapters()]);
       } catch (err) {
         $("live").textContent = "Offline";
         $("live").className = "pill off";
@@ -594,6 +740,7 @@
         $(btn.dataset.panel).classList.add("active");
         state.panel = btn.dataset.panel;
         if (state.panel === "skills") loadSkills().catch((err) => toast(err.message));
+        if (state.panel === "tools") loadTools().catch((err) => toast(err.message));
       });
     });
 
@@ -691,6 +838,34 @@
       if (state.panel === "files") loadFiles().catch(() => {});
       if (state.panel === "snapshots") loadSnapshots().catch(() => {});
     }, 900);
+
+    $("install-custom-tool").addEventListener("click", async () => {
+      const name = $("custom-tool-name").value.trim();
+      const url = $("custom-tool-url").value.trim();
+      if (!name || !url) {
+        $("tool-status").textContent = "Enter a tool name and download URL.";
+        return;
+      }
+      $("tool-status").textContent = "Installing…";
+      try {
+        const data = await api("/v1/tools/install", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            name,
+            url,
+            sha256: $("custom-tool-sha").value.trim() || null,
+            bin: $("custom-tool-bin").value.trim() || null
+          })
+        });
+        $("tool-output").textContent = JSON.stringify(data.result || data, null, 2);
+        $("tool-status").textContent = "Installed " + name;
+        await Promise.all([loadTools(), loadAdapters()]);
+      } catch (err) {
+        $("tool-status").textContent = err.message;
+        $("tool-output").textContent = err.message;
+      }
+    });
 
     $("skill-file").addEventListener("change", async (ev) => {
       const file = ev.target.files && ev.target.files[0];

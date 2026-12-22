@@ -39,6 +39,9 @@ wasmi = "2.0.6"
 wasmi_wasi = "2.0.6"
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
 base64 = "0.22"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+tar = "0.4"
+flate2 = "1"
 
 [dev-dependencies]
 tempfile = "3"

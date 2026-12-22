@@ -74,6 +74,8 @@ async fn ui_serves_html_dashboard() {
     assert!(body.contains("Run Skill"));
     assert!(body.contains("Import Workflow / Pipeline"));
     assert!(body.contains("Choose JSON file"));
+    assert!(body.contains("Install custom tool"));
+    assert!(body.contains(">Tools<"));
     assert!(body.contains("escapeHtml"));
 }
 

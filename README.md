@@ -176,6 +176,12 @@ osminiai skills import ./skills --dry-run
 osminiai skills export --all --out pipeline-pack.json
 osminiai skills remove page-snapshot
 
+osminiai tools catalog
+osminiai tools install ffmpeg --dry-run
+osminiai tools install my-tool --url https://example.com/tool.tar.gz --sha256 <hex> --bin bin/tool
+osminiai tools list
+osminiai tools remove ffmpeg
+
 osminiai bench
 osminiai bench --json
 ```
@@ -206,6 +212,7 @@ osminiai serve --bind 127.0.0.1:7420
 - `POST /mcp` and `POST /rpc` accept JSON-RPC 2.0
 - `GET /health`, `GET /v1/info`, `GET /v1/adapters`
 - Skills JSON: `GET /v1/skills`, `GET /v1/skills/:name`, `POST /v1/skills`, `DELETE /v1/skills/:name`, `POST /v1/skills/:name/run`, `POST /v1/skills/import`, `GET /v1/skills/export`
+- Tools JSON: `GET /v1/tools/catalog`, `GET /v1/tools`, `POST /v1/tools/install`, `DELETE /v1/tools/:name`
 - `GET /ui` serves the local visual dashboard
 - Dashboard JSON: `/v1/status`, `/v1/sessions`, `/v1/vfs`, `/v1/vfs/tree`, `/v1/vfs/file`, `/v1/snapshots`, `/v1/activity`, `/v1/events`, `/v1/demo`, `/v1/connect`
 
@@ -366,6 +373,31 @@ Get-Content .\pipeline-pack.json -Raw | .\osminiai.exe skills import --stdin
 ```
 
 From an AI app, call MCP tools `skills_list`, `skills_get`, `skills_save`, `skills_run`, `skills_import`, and `skills_export`. From a browser, open `/ui` and use the **Skills** tab to import or export a workflow.
+
+## Tools
+
+OSminiAI can install portable copies of common tools into `<home>/tools/<name>/` without changing system folders. The curated catalog includes `ffmpeg`, `uv`, `node`, `jq`, `ripgrep`, `yt-dlp`, `imagemagick`, and `blender`. At install time OSminiAI asks GitHub for the latest release and picks the matching asset, so download links do not have to be hardcoded. You can override or add catalog entries in `<home>/tools-catalog.json`.
+
+Portable installs are the default. Downloads must use HTTPS unless you pass `--allow-http` for a local test server. SHA-256 is checked when you provide it or the release publishes a checksum file. Archives cannot escape the tool folder. After install, OSminiAI writes the binary path into `<home>/adapters.json`.
+
+System package managers (`winget`, `scoop`, `brew`, `apt-get`) stay off unless `allow_system_install` is true in `<home>/tools-policy.json` or you pass `--system`, and the package is on the catalog or `allowed_system_packages` allowlist. `--dry-run` shows the resolved URL or command first.
+
+```bash
+osminiai tools catalog
+osminiai tools install jq --dry-run
+osminiai tools install jq
+```
+
+On Windows PowerShell:
+
+```powershell
+.\osminiai.exe tools catalog
+.\osminiai.exe tools install ffmpeg --dry-run
+.\osminiai.exe tools install my-tool --url https://example.com/tool.zip --bin tool.exe
+.\osminiai.exe tools remove my-tool
+```
+
+From an AI app, call MCP tools `tools_catalog`, `tools_list`, `tools_install`, and `tools_remove`. From a browser, open `/ui` and use the **Tools** tab.
 
 ## Tests
 

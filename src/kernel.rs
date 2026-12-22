@@ -189,6 +189,10 @@ impl Kernel {
         self.inner.adapters.read().list()
     }
 
+    pub fn adapter_policy_snapshot(&self) -> AdapterPolicy {
+        self.inner.adapters.read().policy().clone()
+    }
+
     pub fn adapter_timeouts(&self) -> std::collections::HashMap<String, u64> {
         self.inner.adapters.read().file_config().timeouts.clone()
     }

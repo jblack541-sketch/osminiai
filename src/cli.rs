@@ -112,6 +112,47 @@ enum Commands {
         #[command(subcommand)]
         action: SkillCmd,
     },
+    /// Install or list portable tools
+    Tools {
+        #[command(subcommand)]
+        action: ToolCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ToolCmd {
+    /// List the curated tool catalog for this computer
+    Catalog,
+    /// List portable tools installed under <home>/tools
+    List,
+    /// Install a catalog or custom portable tool
+    Install {
+        /// Tool name, e.g. ffmpeg or a custom slug
+        name: String,
+        /// Custom portable download URL
+        #[arg(long)]
+        url: Option<String>,
+        /// Expected SHA-256 hex digest
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Relative path to the binary inside the archive
+        #[arg(long)]
+        bin: Option<String>,
+        /// Use a system package manager if policy allows
+        #[arg(long)]
+        system: bool,
+        /// Preview the download URL or package-manager command
+        #[arg(long)]
+        dry_run: bool,
+        /// Allow HTTP downloads for local test servers
+        #[arg(long)]
+        allow_http: bool,
+    },
+    /// Remove a portable tool and its adapter registration
+    Remove {
+        /// Tool name
+        name: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -447,6 +488,10 @@ pub async fn run() -> osminiai::Result<()> {
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             handle_skills(&kernel, &cli.session, action).await
         }
+        Commands::Tools { action } => {
+            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
+            handle_tools(&kernel, action).await
+        }
         Commands::Demo { interactive } => {
             let demo_home = if home.ends_with(".osminiai") {
                 home.join("demo")
@@ -672,6 +717,45 @@ fn read_write_payload(
     let mut buf = Vec::new();
     std::io::stdin().read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+async fn handle_tools(kernel: &Kernel, action: ToolCmd) -> osminiai::Result<()> {
+    match action {
+        ToolCmd::Catalog => {
+            println!("{}", serde_json::to_string_pretty(&kernel.tools_catalog())?);
+        }
+        ToolCmd::List => {
+            println!("{}", serde_json::to_string_pretty(&kernel.tools_list())?);
+        }
+        ToolCmd::Install {
+            name,
+            url,
+            sha256,
+            bin,
+            system,
+            dry_run,
+            allow_http,
+        } => {
+            let result = kernel
+                .tools_install(osminiai::tools::InstallRequest {
+                    name,
+                    url,
+                    sha256,
+                    bin,
+                    system,
+                    dry_run,
+                    allow_http,
+                    cli_system_flag: system,
+                })
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        ToolCmd::Remove { name } => {
+            let tool = kernel.tools_remove(&name)?;
+            println!("{}", serde_json::to_string_pretty(&tool)?);
+        }
+    }
+    Ok(())
 }
 
 async fn handle_skills(kernel: &Kernel, session: &str, action: SkillCmd) -> osminiai::Result<()> {

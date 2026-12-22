@@ -387,6 +387,31 @@ impl McpServer {
                 let name = arg_str(&args, "name");
                 self.kernel.skills_export(name.as_deref())
             }
+            "tools_catalog" => Ok(json!({ "tools": self.kernel.tools_catalog() })),
+            "tools_list" => Ok(serde_json::to_value(self.kernel.tools_list())?),
+            "tools_install" => {
+                let req = crate::tools::InstallRequest {
+                    name: require(&args, "name")?,
+                    url: arg_str(&args, "url"),
+                    sha256: arg_str(&args, "sha256"),
+                    bin: arg_str(&args, "bin"),
+                    system: args.get("system").and_then(|v| v.as_bool()).unwrap_or(false),
+                    dry_run: args
+                        .get("dry_run")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    allow_http: args
+                        .get("allow_http")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    cli_system_flag: false,
+                };
+                Ok(serde_json::to_value(self.kernel.tools_install(req).await?)?)
+            }
+            "tools_remove" => {
+                let name = require(&args, "name")?;
+                Ok(serde_json::to_value(self.kernel.tools_remove(&name)?)?)
+            }
             "headless_browser_dump_dom"
             | "headless_browser_screenshot"
             | "headless_browser_pdf"
@@ -534,6 +559,10 @@ fn tool_catalog() -> Vec<Value> {
         tool("skills_run", "Run a saved skill in one call, with optional inputs and dry-run preview", json!({"session": session, "name":{"type":"string"},"vars":{"type":"object"},"dry_run":{"type":"boolean"}}), &["name"]),
         tool("skills_import", "Import a skill, skill bundle, or JSON array of skills", json!({"skill":{"type":"object"},"skills":{"type":"array"},"bundle":{},"json":{"type":"string"},"overwrite":{"type":"boolean"},"dry_run":{"type":"boolean"}}), &[]),
         tool("skills_export", "Export one skill or every skill as a shareable JSON bundle", json!({"name":{"type":"string"}}), &[]),
+        tool("tools_catalog", "List curated portable tools and package-manager IDs", json!({}), &[]),
+        tool("tools_list", "List portable tools installed under this OSminiAI home", json!({}), &[]),
+        tool("tools_install", "Install a catalog or custom portable tool. System installs stay policy-gated.", json!({"name":{"type":"string"},"url":{"type":"string"},"sha256":{"type":"string"},"bin":{"type":"string"},"system":{"type":"boolean"},"dry_run":{"type":"boolean"},"allow_http":{"type":"boolean"}}), &["name"]),
+        tool("tools_remove", "Remove a portable tool and its adapter registration", json!({"name":{"type":"string"}}), &["name"]),
     ]
     .into_iter()
     .chain(crate::adapters::adapter_tool_schemas())
