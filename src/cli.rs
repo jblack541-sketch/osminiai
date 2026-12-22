@@ -4,7 +4,7 @@ use osminiai::config::{default_home, Capabilities, KernelConfig};
 use osminiai::demo::{demo_config, run_demo};
 use osminiai::kernel::Kernel;
 use osminiai::mcp::McpServer;
-use osminiai::server::serve;
+use osminiai::server::{serve_with, ui_bind, ServeOptions};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -38,6 +38,21 @@ enum Commands {
     Serve {
         #[arg(long, default_value = "127.0.0.1:7420")]
         bind: String,
+        /// Open the local dashboard in the default browser
+        #[arg(long)]
+        open: bool,
+    },
+    /// Open the local visual dashboard in a browser
+    Ui {
+        /// Port for the dashboard server (falls back if busy)
+        #[arg(long, default_value_t = 7777)]
+        port: u16,
+        /// Address to bind (default: 127.0.0.1). Use a non-loopback address only if you intend to.
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        /// Do not open a browser window automatically
+        #[arg(long)]
+        no_open: bool,
     },
     /// Inspect or mutate a session workspace
     Vfs {
@@ -168,9 +183,36 @@ pub async fn run() -> osminiai::Result<()> {
             let kernel = boot(&home, cli.memory_only, &cli.session).await?;
             McpServer::new(kernel).serve_stdio().await
         }
-        Commands::Serve { bind } => {
+        Commands::Serve { bind, open } => {
             let kernel = boot(&home, cli.memory_only, &cli.session).await?;
-            serve(kernel, &bind).await
+            serve_with(
+                kernel,
+                ServeOptions {
+                    bind,
+                    open_browser: open,
+                    fallback_ports: false,
+                    dashboard_banner: open,
+                },
+            )
+            .await
+        }
+        Commands::Ui {
+            port,
+            bind,
+            no_open,
+        } => {
+            let kernel = boot(&home, cli.memory_only, &cli.session).await?;
+            let bind = ui_bind(&bind, port)?;
+            serve_with(
+                kernel,
+                ServeOptions {
+                    bind,
+                    open_browser: !no_open,
+                    fallback_ports: true,
+                    dashboard_banner: true,
+                },
+            )
+            .await
         }
         Commands::Vfs { action } => {
             let kernel = boot(&home, cli.memory_only, &cli.session).await?;

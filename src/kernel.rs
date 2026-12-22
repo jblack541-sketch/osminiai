@@ -1,3 +1,4 @@
+use crate::activity::{ActivityEvent, ActivityLog};
 use crate::adapters::discover::{AdapterFileConfig, AdapterPolicy};
 use crate::adapters::{AdapterInfo, AdapterRegistry, AdapterRunResult};
 use crate::config::{Capabilities, HttpPolicy, KernelConfig, NativePolicy};
@@ -42,6 +43,8 @@ struct KernelInner {
     adapters: RwLock<AdapterRegistry>,
     boot_ms: RwLock<u64>,
     boot_us: RwLock<u64>,
+    activity: ActivityLog,
+    started: Instant,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +81,8 @@ impl Kernel {
                 )),
                 boot_ms: RwLock::new(0),
                 boot_us: RwLock::new(0),
+                activity: ActivityLog::new(),
+                started: Instant::now(),
                 config,
             }),
         };
@@ -88,7 +93,52 @@ impl Kernel {
         kernel.start_workers();
         *kernel.inner.boot_ms.write() = started.elapsed().as_millis() as u64;
         *kernel.inner.boot_us.write() = started.elapsed().as_micros() as u64;
+        kernel.record(
+            "kernel",
+            None,
+            "OSminiAI is ready",
+            json!({"boot_us": kernel.boot_us()}),
+        );
         Ok(kernel)
+    }
+
+    pub fn uptime_ms(&self) -> u64 {
+        self.inner.started.elapsed().as_millis() as u64
+    }
+
+    pub fn default_session(&self) -> &str {
+        &self.inner.config.default_session
+    }
+
+    pub fn record(
+        &self,
+        kind: &str,
+        session: Option<&str>,
+        message: impl Into<String>,
+        detail: Value,
+    ) -> ActivityEvent {
+        self.inner
+            .activity
+            .record(kind, session.map(|s| s.to_string()), message, detail)
+    }
+
+    pub fn activity_recent(&self, limit: usize) -> Vec<ActivityEvent> {
+        self.inner.activity.recent(limit)
+    }
+
+    pub fn subscribe_activity(&self) -> broadcast::Receiver<ActivityEvent> {
+        self.inner.activity.subscribe()
+    }
+
+    pub fn workspace_file_count(&self, session_id: &str) -> Result<usize> {
+        let paths = self.vfs_glob(session_id, "**")?;
+        let mut count = 0usize;
+        for path in paths {
+            if self.vfs_stat(session_id, &path)?.is_file {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     pub fn boot_ms(&self) -> u64 {
@@ -157,7 +207,14 @@ impl Kernel {
             Self::require(&session, session.caps.allow_snapshot, "allow_snapshot")?;
         }
         let registry = self.inner.adapters.read().clone();
-        registry.run(&session.vfs, tool, &args, snapshot).await
+        let result = registry.run(&session.vfs, tool, &args, snapshot).await?;
+        self.record(
+            "adapter",
+            Some(session_id),
+            format!("Ran adapter tool {tool}"),
+            json!({"tool": tool, "status": result.status, "outputs": result.outputs}),
+        );
+        Ok(result)
     }
 
     fn start_workers(&self) {
@@ -182,14 +239,28 @@ impl Kernel {
             Ok(value) => {
                 self.inner
                     .scheduler
-                    .finish(&task.id, TaskStatus::Succeeded, Some(value), None)
+                    .finish(&task.id, TaskStatus::Succeeded, Some(value), None);
+                self.record(
+                    "task",
+                    Some(&task.session_id),
+                    format!("Task '{}' finished", task.name),
+                    json!({"id": task.id, "status": "succeeded"}),
+                );
             }
-            Err(err) => self.inner.scheduler.finish(
-                &task.id,
-                TaskStatus::Failed,
-                None,
-                Some(err.to_string()),
-            ),
+            Err(err) => {
+                self.inner.scheduler.finish(
+                    &task.id,
+                    TaskStatus::Failed,
+                    None,
+                    Some(err.to_string()),
+                );
+                self.record(
+                    "task",
+                    Some(&task.session_id),
+                    format!("Task '{}' failed", task.name),
+                    json!({"id": task.id, "status": "failed", "error": err.to_string()}),
+                );
+            }
         }
     }
 
@@ -257,7 +328,13 @@ impl Kernel {
             vfs,
         };
         let info = session_info(&session);
-        self.inner.sessions.write().insert(id, session);
+        self.inner.sessions.write().insert(id.clone(), session);
+        self.record(
+            "session",
+            Some(&id),
+            format!("Opened workspace '{id}'"),
+            json!({"name": name}),
+        );
         Ok(info)
     }
 
@@ -310,19 +387,40 @@ impl Kernel {
     pub fn vfs_write(&self, session_id: &str, path: &str, data: &[u8]) -> Result<()> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_write, "vfs_write")?;
-        session.vfs.write(path, data)
+        session.vfs.write(path, data)?;
+        self.record(
+            "vfs",
+            Some(session_id),
+            format!("Wrote {path}"),
+            json!({"op": "write", "path": path, "bytes": data.len()}),
+        );
+        Ok(())
     }
 
     pub fn vfs_append(&self, session_id: &str, path: &str, data: &[u8]) -> Result<()> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_write, "vfs_write")?;
-        session.vfs.append(path, data)
+        session.vfs.append(path, data)?;
+        self.record(
+            "vfs",
+            Some(session_id),
+            format!("Updated {path}"),
+            json!({"op": "append", "path": path, "bytes": data.len()}),
+        );
+        Ok(())
     }
 
     pub fn vfs_delete(&self, session_id: &str, path: &str) -> Result<()> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_write, "vfs_write")?;
-        session.vfs.delete(path)
+        session.vfs.delete(path)?;
+        self.record(
+            "vfs",
+            Some(session_id),
+            format!("Deleted {path}"),
+            json!({"op": "delete", "path": path}),
+        );
+        Ok(())
     }
 
     pub fn vfs_list(&self, session_id: &str, path: &str) -> Result<Vec<FileStat>> {
@@ -363,7 +461,14 @@ impl Kernel {
     pub fn snapshot_create(&self, session_id: &str, name: Option<&str>) -> Result<SnapshotMeta> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.allow_snapshot, "allow_snapshot")?;
-        session.vfs.snapshot_create(name)
+        let meta = session.vfs.snapshot_create(name)?;
+        self.record(
+            "snapshot",
+            Some(session_id),
+            format!("Saved snapshot '{}'", meta.name),
+            json!({"op": "create", "id": meta.id, "files": meta.file_count}),
+        );
+        Ok(meta)
     }
 
     pub fn snapshot_list(&self, session_id: &str) -> Result<Vec<SnapshotMeta>> {
@@ -387,7 +492,14 @@ impl Kernel {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.allow_snapshot, "allow_snapshot")?;
         Self::require(&session, session.caps.vfs_write, "vfs_write")?;
-        session.vfs.snapshot_rollback(id)
+        let meta = session.vfs.snapshot_rollback(id)?;
+        self.record(
+            "snapshot",
+            Some(session_id),
+            format!("Restored snapshot '{}'", meta.name),
+            json!({"op": "rollback", "id": meta.id}),
+        );
+        Ok(meta)
     }
 
     pub fn wasm_run(
@@ -410,7 +522,7 @@ impl Kernel {
         if let Some(timeout_ms) = timeout_ms {
             limits.timeout_ms = timeout_ms;
         }
-        self.inner.wasm.run(
+        let result = self.inner.wasm.run(
             wasm,
             session.vfs.workspace(),
             args,
@@ -418,7 +530,18 @@ impl Kernel {
             &limits,
             func,
             func_args,
-        )
+        )?;
+        self.record(
+            "wasm",
+            Some(session_id),
+            "Ran a sandboxed Wasm task".to_string(),
+            json!({
+                "func": func,
+                "result": result.result,
+                "duration_ms": result.duration_ms
+            }),
+        );
+        Ok(result)
     }
 
     pub fn wasm_clear_cache(&self) {
@@ -435,7 +558,7 @@ impl Kernel {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.allow_exec, "allow_exec")?;
         let policy = self.inner.native_policy.read().clone();
-        run_native(
+        let result = run_native(
             &policy,
             session.vfs.workspace(),
             program,
@@ -443,7 +566,14 @@ impl Kernel {
             &[],
             timeout_ms,
         )
-        .await
+        .await?;
+        self.record(
+            "native",
+            Some(session_id),
+            format!("Ran host command {program}"),
+            json!({"program": program, "status": result.status}),
+        );
+        Ok(result)
     }
 
     pub async fn http_fetch(&self, session_id: &str, req: HttpRequest) -> Result<HttpResponse> {
@@ -464,7 +594,14 @@ impl Kernel {
     ) -> Result<MemoryEntry> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.allow_memory, "allow_memory")?;
-        self.inner.memory.set(namespace, key, value, tags, ttl_ms)
+        let entry = self.inner.memory.set(namespace, key, value, tags, ttl_ms)?;
+        self.record(
+            "memory",
+            Some(session_id),
+            format!("Saved memory {namespace}/{key}"),
+            json!({"op": "set", "namespace": namespace, "key": key}),
+        );
+        Ok(entry)
     }
 
     pub fn memory_get(&self, session_id: &str, namespace: &str, key: &str) -> Result<MemoryEntry> {
@@ -476,7 +613,16 @@ impl Kernel {
     pub fn memory_delete(&self, session_id: &str, namespace: &str, key: &str) -> Result<bool> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.allow_memory, "allow_memory")?;
-        self.inner.memory.delete(namespace, key)
+        let removed = self.inner.memory.delete(namespace, key)?;
+        if removed {
+            self.record(
+                "memory",
+                Some(session_id),
+                format!("Deleted memory {namespace}/{key}"),
+                json!({"op": "delete", "namespace": namespace, "key": key}),
+            );
+        }
+        Ok(removed)
     }
 
     pub fn memory_search(
@@ -494,10 +640,17 @@ impl Kernel {
     pub fn publish(&self, session_id: &str, topic: &str, payload: Value) -> Result<BusEvent> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.allow_memory, "allow_memory")?;
-        Ok(self
+        let event = self
             .inner
             .memory
-            .publish(topic, payload, Some(session_id.to_string())))
+            .publish(topic, payload, Some(session_id.to_string()));
+        self.record(
+            "pubsub",
+            Some(session_id),
+            format!("Published {topic}"),
+            json!({"topic": topic, "payload": event.payload}),
+        );
+        Ok(event)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<BusEvent> {
@@ -513,9 +666,17 @@ impl Kernel {
         payload: Value,
     ) -> Result<Task> {
         let _ = self.session(session_id)?;
-        self.inner
+        let task = self
+            .inner
             .scheduler
-            .submit(session_id, name, priority, deps, payload)
+            .submit(session_id, name, priority, deps, payload)?;
+        self.record(
+            "task",
+            Some(session_id),
+            format!("Queued task '{}'", task.name),
+            json!({"id": task.id, "status": "pending"}),
+        );
+        Ok(task)
     }
 
     pub fn task_status(&self, id: &str) -> Result<Task> {

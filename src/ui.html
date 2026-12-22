@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OSminiAI dashboard</title>
+  <style>
+    :root {
+      --bg: #050608;
+      --surface: #0D1117;
+      --surface-2: #111827;
+      --line: #1f2937;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --emerald: #10B981;
+      --emerald-dim: rgba(16, 185, 129, 0.14);
+      --amber: #F59E0B;
+      --danger: #f87171;
+      --shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif; }
+    .brand { letter-spacing: 0; font-weight: 700; }
+    .brand span { letter-spacing: 0; }
+    header {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 16px 22px; border-bottom: 1px solid var(--line); background: rgba(13, 17, 23, 0.92);
+      position: sticky; top: 0; z-index: 5;
+    }
+    .logo { display: flex; align-items: center; gap: 10px; }
+    .mark { width: 12px; height: 12px; border-radius: 99px; background: var(--emerald); box-shadow: 0 0 16px var(--emerald); }
+    .muted { color: var(--muted); }
+    .layout { display: grid; grid-template-columns: 220px minmax(0, 1fr); min-height: calc(100vh - 65px); }
+    nav { border-right: 1px solid var(--line); padding: 16px 12px; background: #080b10; min-width: 0; }
+    nav button {
+      width: 100%; text-align: left; margin: 0 0 6px; padding: 10px 12px; border: 0; border-radius: 10px;
+      background: transparent; color: var(--text); cursor: pointer;
+    }
+    nav button.active, nav button:hover { background: var(--emerald-dim); color: #d1fae5; }
+    main { padding: 22px; min-width: 0; }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    h1, h2 { margin: 0 0 8px; font-weight: 650; }
+    h1 { font-size: 26px; }
+    h2 { font-size: 18px; }
+    .lead { color: var(--muted); margin: 0 0 18px; max-width: 70ch; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px; box-shadow: var(--shadow); min-width: 0; }
+    .stat { font-size: 26px; font-weight: 700; color: var(--emerald); }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    button.primary, button.ghost, button.warn, button.danger {
+      border-radius: 10px; padding: 9px 13px; cursor: pointer; border: 1px solid transparent; font-weight: 600;
+    }
+    button.primary { background: var(--emerald); color: #042f23; }
+    button.ghost { background: transparent; color: var(--text); border-color: var(--line); }
+    button.warn { background: rgba(245, 158, 11, 0.16); color: var(--amber); border-color: rgba(245, 158, 11, 0.35); }
+    button.danger { background: rgba(248, 113, 113, 0.12); color: var(--danger); border-color: rgba(248, 113, 113, 0.3); }
+    select, input, textarea {
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px;
+    }
+    textarea { width: 100%; min-height: 220px; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 520px; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .split { display: grid; grid-template-columns: 280px 1fr; gap: 14px; }
+    .file-list { max-height: 62vh; overflow: auto; }
+    .file-list button { display: block; width: 100%; text-align: left; background: transparent; color: var(--text); border: 0; padding: 7px 8px; border-radius: 8px; cursor: pointer; }
+    .file-list button:hover, .file-list button.active { background: var(--emerald-dim); }
+    .feed { max-height: 280px; overflow: auto; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+    .event { padding: 7px 0; border-bottom: 1px solid var(--line); }
+    .kind { color: var(--amber); margin-right: 8px; }
+    .ok { color: var(--emerald); }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; background: var(--emerald-dim); color: #a7f3d0; font-size: 12px; }
+    .pill.off { background: rgba(156, 163, 175, 0.12); color: var(--muted); }
+    pre { white-space: pre-wrap; word-break: break-word; overflow-x: auto; background: #080b10; border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+    .toast { position: fixed; right: 18px; bottom: 18px; background: var(--surface); border: 1px solid var(--emerald); padding: 10px 14px; border-radius: 10px; display: none; }
+    @media (max-width: 860px) {
+      .layout, .split { grid-template-columns: minmax(0, 1fr); }
+      nav { display: flex; gap: 6px; overflow: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+      nav button { width: auto; white-space: nowrap; }
+      header { flex-wrap: wrap; }
+      main { padding: 16px; }
+      table { min-width: 0; }
+      .table-wrap table { min-width: 520px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="logo">
+      <div class="mark" aria-hidden="true"></div>
+      <div>
+        <div class="brand">OSminiAI</div>
+        <div class="muted">Local dashboard · stays on this computer</div>
+      </div>
+    </div>
+    <div class="row">
+      <label class="muted" for="session">Workspace</label>
+      <select id="session"></select>
+      <span id="live" class="pill">Connecting…</span>
+    </div>
+  </header>
+  <div class="layout">
+    <nav>
+      <button data-panel="overview" class="active">Overview</button>
+      <button data-panel="files">Workspace files</button>
+      <button data-panel="snapshots">Undo &amp; snapshots</button>
+      <button data-panel="activity">Live activity</button>
+      <button data-panel="adapters">Adapters &amp; AI apps</button>
+    </nav>
+    <main>
+      <section id="overview" class="panel active">
+        <h1>See what OSminiAI is doing</h1>
+        <p class="lead">This page talks only to the OSminiAI program running on your computer. You can browse files, save restore points, and watch assistant activity as it happens.</p>
+        <div class="grid" id="stats"></div>
+        <div class="card">
+          <h2>First time here?</h2>
+          <p class="muted">Run a short demo. OSminiAI will create files, save a snapshot, make a messy edit, undo it, and run a small sandboxed task. Watch the other tabs while it runs.</p>
+          <div class="row">
+            <button class="primary" id="run-demo">Run Quick Demo</button>
+            <span id="demo-status" class="muted"></span>
+          </div>
+        </div>
+      </section>
+
+      <section id="files" class="panel">
+        <h1>Workspace files</h1>
+        <p class="lead">Each assistant session has a private folder. Click a file to read it, or create a new one.</p>
+        <div class="row" style="margin-bottom:12px">
+          <button class="ghost" id="refresh-files">Refresh</button>
+          <input id="new-path" placeholder="notes/hello.txt">
+          <button class="primary" id="new-file">Create or open</button>
+        </div>
+        <div class="split">
+          <div class="card file-list" id="file-list"></div>
+          <div class="card">
+            <div class="row" style="justify-content:space-between;margin-bottom:8px">
+              <strong id="current-file">No file selected</strong>
+              <div class="row">
+                <button class="primary" id="save-file">Save</button>
+                <button class="danger" id="delete-file">Delete</button>
+              </div>
+            </div>
+            <textarea id="file-body" placeholder="File contents appear here"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <section id="snapshots" class="panel">
+        <h1>Undo &amp; snapshots</h1>
+        <p class="lead">A snapshot is a restore point. Save one before a risky change, then roll back if you need to.</p>
+        <div class="row" style="margin-bottom:12px">
+          <input id="snap-name" placeholder="Optional name, e.g. before-edit">
+          <button class="primary" id="take-snap">Take snapshot</button>
+          <button class="ghost" id="refresh-snaps">Refresh</button>
+        </div>
+        <div class="card table-wrap">
+          <table>
+            <thead><tr><th>Name</th><th>Saved</th><th>Files</th><th></th></tr></thead>
+            <tbody id="snap-rows"></tbody>
+          </table>
+        </div>
+        <div class="card" style="margin-top:14px">
+          <h2>Changes vs current workspace</h2>
+          <pre id="snap-diff">Choose Diff on a snapshot to compare it with the files as they are now.</pre>
+        </div>
+      </section>
+
+      <section id="activity" class="panel">
+        <h1>Live activity</h1>
+        <p class="lead">Recent events, assistant messages, scheduled tasks, and shared memory update automatically.</p>
+        <div class="card">
+          <h2>Events</h2>
+          <div class="feed" id="event-feed"></div>
+        </div>
+        <div class="split" style="margin-top:14px">
+          <div class="card">
+            <h2>Tasks</h2>
+            <div id="task-list" class="feed"></div>
+          </div>
+          <div class="card">
+            <h2>Shared memory</h2>
+            <div id="memory-list" class="feed"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="adapters" class="panel">
+        <h1>Adapters &amp; connect your AI apps</h1>
+        <p class="lead">OSminiAI can use Chrome, Blender, or other tools already installed on this computer. Copy a snippet below to connect Cursor or Claude Desktop.</p>
+        <div class="card table-wrap" style="margin-bottom:14px">
+          <h2>Detected tools</h2>
+          <table>
+            <thead><tr><th>Tool</th><th>Status</th><th>Program</th></tr></thead>
+            <tbody id="adapter-rows"></tbody>
+          </table>
+        </div>
+        <div class="split">
+          <div class="card">
+            <h2>Cursor</h2>
+            <p class="muted">Add this to your MCP settings.</p>
+            <pre id="cursor-snippet"></pre>
+            <button class="ghost" data-copy="cursor-snippet">Copy Cursor snippet</button>
+          </div>
+          <div class="card">
+            <h2>Claude Desktop</h2>
+            <p class="muted">Add this to Claude Desktop’s MCP config.</p>
+            <pre id="claude-snippet"></pre>
+            <button class="ghost" data-copy="claude-snippet">Copy Claude snippet</button>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <div class="toast" id="toast"></div>
+  <script>
+    const state = {
+      session: "default",
+      file: null,
+      panel: "overview"
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function escapeHtml(value) {
+      return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[ch]));
+    }
+
+    function toast(message) {
+      const el = $("toast");
+      el.textContent = message;
+      el.style.display = "block";
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => { el.style.display = "none"; }, 2400);
+    }
+
+    async function api(path, options) {
+      const res = await fetch(path, options);
+      const text = await res.text();
+      let data = {};
+      try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text }; }
+      if (!res.ok) throw new Error(data.error || ("Request failed: " + res.status));
+      return data;
+    }
+
+    function sessionParam() {
+      return "session=" + encodeURIComponent(state.session);
+    }
+
+    function fmtTime(ms) {
+      if (!ms) return "—";
+      return new Date(ms).toLocaleString();
+    }
+
+    function fmtUptime(ms) {
+      const s = Math.floor((ms || 0) / 1000);
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const sec = s % 60;
+      if (h) return h + "h " + m + "m";
+      if (m) return m + "m " + sec + "s";
+      return sec + "s";
+    }
+
+    async function loadSessions() {
+      const data = await api("/v1/sessions");
+      const select = $("session");
+      const current = state.session || data.default_session || "default";
+      select.replaceChildren();
+      (data.sessions || []).forEach((item) => {
+        const opt = document.createElement("option");
+        opt.value = item.id;
+        opt.textContent = item.name || item.id;
+        select.appendChild(opt);
+      });
+      if (![...select.options].some((o) => o.value === current) && select.options.length) {
+        state.session = select.options[0].value;
+      } else {
+        state.session = current;
+      }
+      select.value = state.session;
+    }
+
+    async function loadStatus() {
+      const data = await api("/v1/status?" + sessionParam());
+      $("live").textContent = "Online · " + fmtUptime(data.uptime_ms);
+      $("live").className = "pill";
+      const counts = data.counts || {};
+      const stats = [
+        ["Status", "Running"],
+        ["Uptime", fmtUptime(data.uptime_ms)],
+        ["Files", counts.files ?? 0],
+        ["Snapshots", counts.snapshots ?? 0],
+        ["Tasks", counts.tasks ?? 0],
+        ["Memory keys", counts.memory_keys ?? 0],
+        ["Adapters found", (counts.adapters_detected ?? 0) + " / " + (counts.adapters_total ?? 0)]
+      ];
+      const root = $("stats");
+      root.replaceChildren();
+      stats.forEach(([label, value]) => {
+        const card = document.createElement("div");
+        card.className = "card";
+        const l = document.createElement("div");
+        l.className = "muted";
+        l.textContent = label;
+        const v = document.createElement("div");
+        v.className = "stat";
+        v.textContent = value;
+        card.append(l, v);
+        root.appendChild(card);
+      });
+    }
+
+    async function loadFiles() {
+      const data = await api("/v1/vfs/tree?" + sessionParam());
+      const list = $("file-list");
+      list.replaceChildren();
+      const entries = data.entries || [];
+      if (!entries.length) {
+        const empty = document.createElement("div");
+        empty.className = "muted";
+        empty.textContent = "This workspace is empty.";
+        list.appendChild(empty);
+        return;
+      }
+      entries.forEach((entry) => {
+        const btn = document.createElement("button");
+        btn.textContent = (entry.is_dir ? "▸ " : "") + entry.path;
+        if (state.file === entry.path) btn.classList.add("active");
+        btn.addEventListener("click", () => {
+          if (entry.is_dir) return;
+          openFile(entry.path);
+        });
+        list.appendChild(btn);
+      });
+    }
+
+    async function openFile(path) {
+      const data = await api("/v1/vfs/file?" + sessionParam() + "&path=" + encodeURIComponent(path));
+      state.file = path;
+      $("current-file").textContent = path;
+      $("file-body").value = data.encoding === "utf8" ? data.content : "[binary file, hex]\n" + data.content;
+      await loadFiles();
+    }
+
+    async function loadSnapshots() {
+      const data = await api("/v1/snapshots?" + sessionParam());
+      const body = $("snap-rows");
+      body.replaceChildren();
+      (data.snapshots || []).forEach((snap) => {
+        const tr = document.createElement("tr");
+        tr.innerHTML =
+          "<td>" + escapeHtml(snap.name) + "<div class='muted'>" + escapeHtml(snap.id) + "</div></td>" +
+          "<td>" + escapeHtml(fmtTime(snap.created_ms)) + "</td>" +
+          "<td>" + escapeHtml(snap.file_count) + "</td>" +
+          "<td class='row'></td>";
+        const actions = tr.lastChild;
+        const diffBtn = document.createElement("button");
+        diffBtn.className = "ghost";
+        diffBtn.textContent = "Diff";
+        diffBtn.addEventListener("click", () => showDiff(snap.id));
+        const rollBtn = document.createElement("button");
+        rollBtn.className = "warn";
+        rollBtn.textContent = "Rollback";
+        rollBtn.addEventListener("click", () => rollback(snap.id, snap.name));
+        actions.append(diffBtn, rollBtn);
+        body.appendChild(tr);
+      });
+    }
+
+    async function showDiff(id) {
+      const data = await api("/v1/snapshots/diff?" + sessionParam() + "&id=" + encodeURIComponent(id));
+      const lines = (data.diff || []).map((d) => d.kind + "  " + d.path + (d.detail ? "  " + d.detail : ""));
+      $("snap-diff").textContent = lines.length ? lines.join("\n") : "No differences. The workspace matches this snapshot.";
+    }
+
+    async function rollback(id, name) {
+      if (!confirm("Restore snapshot '" + name + "'? Current files will go back to that restore point.")) return;
+      await api("/v1/snapshots/rollback", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session: state.session, id })
+      });
+      toast("Workspace restored");
+      await Promise.all([loadSnapshots(), loadFiles(), loadStatus()]);
+    }
+
+    async function loadActivity() {
+      const data = await api("/v1/activity?" + sessionParam() + "&limit=80");
+      const feed = $("event-feed");
+      feed.replaceChildren();
+      (data.events || []).slice().reverse().forEach((event) => {
+        const row = document.createElement("div");
+        row.className = "event";
+        const kind = document.createElement("span");
+        kind.className = "kind";
+        kind.textContent = event.kind;
+        const msg = document.createElement("span");
+        msg.textContent = event.message;
+        const when = document.createElement("div");
+        when.className = "muted";
+        when.textContent = fmtTime(event.timestamp_ms) + (event.session ? " · " + event.session : "");
+        row.append(kind, msg, when);
+        feed.appendChild(row);
+      });
+      const tasks = $("task-list");
+      tasks.replaceChildren();
+      (data.tasks || []).forEach((task) => {
+        const row = document.createElement("div");
+        row.className = "event";
+        row.textContent = task.name + " · " + task.status;
+        tasks.appendChild(row);
+      });
+      if (!(data.tasks || []).length) tasks.textContent = "No tasks yet.";
+      const memory = $("memory-list");
+      memory.replaceChildren();
+      (data.memory || []).forEach((entry) => {
+        const row = document.createElement("div");
+        row.className = "event";
+        row.textContent = entry.namespace + "/" + entry.key + " = " + JSON.stringify(entry.value);
+        memory.appendChild(row);
+      });
+      if (!(data.memory || []).length) memory.textContent = "No shared memory entries yet.";
+    }
+
+    async function loadAdapters() {
+      const [adapters, connect] = await Promise.all([api("/v1/adapters"), api("/v1/connect")]);
+      const body = $("adapter-rows");
+      body.replaceChildren();
+      (adapters.adapters || []).forEach((adapter) => {
+        const tr = document.createElement("tr");
+        const status = adapter.available ? "<span class='pill'>Available</span>" : "<span class='pill off'>Not found</span>";
+        tr.innerHTML =
+          "<td>" + escapeHtml(adapter.name) + "<div class='muted'>" + escapeHtml((adapter.tools || []).join(", ")) + "</div></td>" +
+          "<td>" + status + "</td>" +
+          "<td>" + escapeHtml(adapter.binary || "—") + "</td>";
+        body.appendChild(tr);
+      });
+      $("cursor-snippet").textContent = connect.cursor || "";
+      $("claude-snippet").textContent = connect.claude_desktop || "";
+    }
+
+    async function refreshAll() {
+      try {
+        await loadSessions();
+        await Promise.all([loadStatus(), loadFiles(), loadSnapshots(), loadActivity(), loadAdapters()]);
+      } catch (err) {
+        $("live").textContent = "Offline";
+        $("live").className = "pill off";
+        toast(err.message);
+      }
+    }
+
+    document.querySelectorAll("nav button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll("nav button").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        $(btn.dataset.panel).classList.add("active");
+        state.panel = btn.dataset.panel;
+      });
+    });
+
+    $("session").addEventListener("change", async (ev) => {
+      state.session = ev.target.value;
+      state.file = null;
+      $("current-file").textContent = "No file selected";
+      $("file-body").value = "";
+      await refreshAll();
+    });
+
+    $("run-demo").addEventListener("click", async () => {
+      $("demo-status").textContent = "Running demo… watch Live activity.";
+      $("run-demo").disabled = true;
+      try {
+        const data = await api("/v1/demo", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ session: state.session, pace_ms: 220 })
+        });
+        $("demo-status").textContent = "Demo finished. Restored file: " + (data.report && data.report.restored);
+        toast("Quick demo finished");
+        await refreshAll();
+      } catch (err) {
+        $("demo-status").textContent = err.message;
+      } finally {
+        $("run-demo").disabled = false;
+      }
+    });
+
+    $("refresh-files").addEventListener("click", loadFiles);
+    $("new-file").addEventListener("click", async () => {
+      const path = $("new-path").value.trim();
+      if (!path) return;
+      const tree = await api("/v1/vfs/tree?" + sessionParam());
+      const exists = (tree.entries || []).some((entry) => entry.path === path && entry.is_file);
+      if (!exists) {
+        await api("/v1/vfs/file", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ session: state.session, path, content: "" })
+        });
+      }
+      await openFile(path);
+    });
+    $("save-file").addEventListener("click", async () => {
+      const path = state.file || $("new-path").value.trim();
+      if (!path) return toast("Choose or name a file first");
+      await api("/v1/vfs/file", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session: state.session, path, content: $("file-body").value })
+      });
+      state.file = path;
+      toast("Saved " + path);
+      await Promise.all([loadFiles(), loadStatus()]);
+    });
+    $("delete-file").addEventListener("click", async () => {
+      if (!state.file) return;
+      if (!confirm("Delete " + state.file + "?")) return;
+      await api("/v1/vfs/file?" + sessionParam() + "&path=" + encodeURIComponent(state.file), { method: "DELETE" });
+      state.file = null;
+      $("current-file").textContent = "No file selected";
+      $("file-body").value = "";
+      toast("File deleted");
+      await Promise.all([loadFiles(), loadStatus()]);
+    });
+    $("take-snap").addEventListener("click", async () => {
+      await api("/v1/snapshots", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ session: state.session, name: $("snap-name").value.trim() || null })
+      });
+      $("snap-name").value = "";
+      toast("Snapshot saved");
+      await Promise.all([loadSnapshots(), loadStatus()]);
+    });
+    $("refresh-snaps").addEventListener("click", loadSnapshots);
+    document.querySelectorAll("[data-copy]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const text = $(btn.dataset.copy).textContent;
+        try {
+          await navigator.clipboard.writeText(text);
+          toast("Copied");
+        } catch {
+          toast("Copy failed — select the snippet and copy it yourself");
+        }
+      });
+    });
+
+    refreshAll();
+    setInterval(() => {
+      loadStatus().catch(() => {});
+      loadActivity().catch(() => {});
+      if (state.panel === "files") loadFiles().catch(() => {});
+      if (state.panel === "snapshots") loadSnapshots().catch(() => {});
+    }, 900);
+
+    if (window.EventSource) {
+      const source = new EventSource("/v1/events");
+      source.addEventListener("activity", () => { loadActivity().catch(() => {}); });
+      source.onerror = () => {};
+    }
+  </script>
+</body>
+</html>

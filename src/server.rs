@@ -1,3 +1,4 @@
+use crate::dashboard::{self, DashboardState};
 use crate::kernel::Kernel;
 use crate::mcp::McpServer;
 use axum::extract::State;
@@ -5,7 +6,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 
@@ -15,28 +16,189 @@ struct AppState {
     mcp: McpServer,
 }
 
-pub async fn serve(kernel: Kernel, bind: &str) -> crate::error::Result<()> {
+#[derive(Debug, Clone)]
+pub struct ServeOptions {
+    pub bind: String,
+    pub open_browser: bool,
+    pub fallback_ports: bool,
+    pub dashboard_banner: bool,
+}
+
+impl ServeOptions {
+    pub fn daemon(bind: impl Into<String>) -> Self {
+        Self {
+            bind: bind.into(),
+            open_browser: false,
+            fallback_ports: false,
+            dashboard_banner: false,
+        }
+    }
+}
+
+pub fn router(kernel: Kernel) -> Router {
     let mcp = McpServer::new(kernel.clone());
-    let state = AppState { kernel, mcp };
-    let app = Router::new()
+    let state = AppState {
+        kernel: kernel.clone(),
+        mcp,
+    };
+    let dashboard_state = DashboardState { kernel };
+    let dashboard = Router::new()
+        .route("/ui", get(dashboard::ui_page))
+        .route("/ui/", get(dashboard::ui_page))
+        .route("/v1/status", get(dashboard::status))
+        .route("/v1/sessions", get(dashboard::sessions))
+        .route("/v1/vfs", get(dashboard::vfs_list))
+        .route("/v1/vfs/tree", get(dashboard::vfs_tree))
+        .route(
+            "/v1/vfs/file",
+            get(dashboard::vfs_read)
+                .post(dashboard::vfs_write)
+                .delete(dashboard::vfs_delete),
+        )
+        .route(
+            "/v1/snapshots",
+            get(dashboard::snapshots_list).post(dashboard::snapshots_create),
+        )
+        .route("/v1/snapshots/diff", get(dashboard::snapshots_diff))
+        .route(
+            "/v1/snapshots/rollback",
+            post(dashboard::snapshots_rollback),
+        )
+        .route("/v1/activity", get(dashboard::activity))
+        .route("/v1/events", get(dashboard::events_sse))
+        .route("/v1/demo", post(dashboard::demo))
+        .route("/v1/connect", get(dashboard::connect))
+        .with_state(dashboard_state);
+
+    Router::new()
         .route("/health", get(health))
         .route("/mcp", post(mcp_endpoint))
         .route("/rpc", post(rpc_endpoint))
         .route("/v1/info", get(info))
         .route("/v1/adapters", get(adapters))
+        .merge(dashboard)
         .layer(RequestBodyLimitLayer::new(8 * 1024 * 1024))
         .layer(CorsLayer::permissive())
-        .with_state(state);
+        .with_state(state)
+}
 
-    let addr: SocketAddr = bind
-        .parse()
-        .map_err(|e| crate::error::OsMiniError::Invalid(format!("invalid bind address: {e}")))?;
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+pub async fn serve(kernel: Kernel, bind: &str) -> crate::error::Result<()> {
+    serve_with(kernel, ServeOptions::daemon(bind)).await
+}
+
+pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Result<()> {
+    let app = router(kernel);
+    let (listener, addr) = bind_listener(&opts.bind, opts.fallback_ports).await?;
+    if !is_loopback(addr.ip()) {
+        eprintln!(
+            "osminiai warning: bound to {addr}; the dashboard is reachable beyond this computer"
+        );
+    }
     eprintln!("osminiai serving on http://{addr}  (MCP POST /mcp, JSON-RPC POST /rpc)");
+    if opts.dashboard_banner || opts.open_browser {
+        let ui = dashboard_url(addr);
+        println!("OSminiAI dashboard: {ui}");
+        eprintln!("OSminiAI dashboard: {ui}");
+        if opts.open_browser {
+            open_browser(&ui);
+        }
+    }
     axum::serve(listener, app)
         .await
         .map_err(|e| crate::error::OsMiniError::Other(e.to_string()))?;
     Ok(())
+}
+
+pub fn ui_bind(host: &str, port: u16) -> crate::error::Result<String> {
+    if let Ok(addr) = host.parse::<SocketAddr>() {
+        return Ok(addr.to_string());
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(format!("127.0.0.1:{port}"));
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return Ok(format!("{host}:{port}"));
+    }
+    if host.contains(':') && !host.starts_with('[') {
+        return Ok(format!("[{host}]:{port}"));
+    }
+    Err(crate::error::OsMiniError::Invalid(format!(
+        "invalid bind address: {host}"
+    )))
+}
+
+async fn bind_listener(
+    bind: &str,
+    fallback_ports: bool,
+) -> crate::error::Result<(tokio::net::TcpListener, SocketAddr)> {
+    let addr: SocketAddr = bind
+        .parse()
+        .map_err(|e| crate::error::OsMiniError::Invalid(format!("invalid bind address: {e}")))?;
+    match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => {
+            let local = listener.local_addr()?;
+            Ok((listener, local))
+        }
+        Err(err) if fallback_ports && addr.port() != 0 => {
+            let start = addr.port();
+            for offset in 1..=100u16 {
+                let Some(port) = start.checked_add(offset) else {
+                    break;
+                };
+                let mut candidate = addr;
+                candidate.set_port(port);
+                if let Ok(listener) = tokio::net::TcpListener::bind(candidate).await {
+                    let local = listener.local_addr()?;
+                    eprintln!("osminiai: port {start} is busy, using {port} instead");
+                    return Ok((listener, local));
+                }
+            }
+            Err(err.into())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn dashboard_url(addr: SocketAddr) -> String {
+    let host = if addr.ip().is_unspecified() {
+        IpAddr::from([127, 0, 0, 1])
+    } else {
+        addr.ip()
+    };
+    format!("http://{host}:{}/ui", addr.port())
+}
+
+fn is_loopback(ip: IpAddr) -> bool {
+    ip.is_loopback()
+}
+
+fn open_browser(url: &str) {
+    let result = {
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "start", "", url])
+                .spawn()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open").arg(url).spawn()
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open").arg(url).spawn()
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "opening a browser is not supported on this platform",
+            ))
+        }
+    };
+    if let Err(err) = result {
+        eprintln!("osminiai: could not open a browser automatically ({err}). Open {url}");
+    }
 }
 
 async fn health() -> Json<Value> {

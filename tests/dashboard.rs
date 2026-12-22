@@ -1,0 +1,338 @@
+use osminiai::config::KernelConfig;
+use osminiai::server::{router, ui_bind};
+use osminiai::Kernel;
+use serde_json::{json, Value};
+use std::process::Stdio;
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio::net::TcpListener;
+use tokio::process::Command;
+
+async fn boot() -> (tempfile::TempDir, Kernel) {
+    let dir = tempdir().unwrap();
+    let mut cfg = KernelConfig::new(dir.path().to_path_buf());
+    cfg.memory_only = true;
+    cfg.workers = 2;
+    let kernel = Kernel::boot(cfg).await.unwrap();
+    (dir, kernel)
+}
+
+async fn spawn_server(kernel: Kernel) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(kernel);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+async fn get(url: &str) -> (u16, String, String) {
+    let response = reqwest::Client::new().get(url).send().await.unwrap();
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = response.text().await.unwrap();
+    (status, content_type, body)
+}
+
+async fn post_json(url: &str, body: Value) -> (u16, Value) {
+    let response = reqwest::Client::new()
+        .post(url)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let value = response.json::<Value>().await.unwrap_or(json!({}));
+    (status, value)
+}
+
+#[test]
+fn ui_bind_defaults_to_localhost_port() {
+    assert_eq!(ui_bind("127.0.0.1", 7777).unwrap(), "127.0.0.1:7777");
+    assert_eq!(ui_bind("localhost", 7777).unwrap(), "127.0.0.1:7777");
+    assert_eq!(ui_bind("127.0.0.1:8888", 7777).unwrap(), "127.0.0.1:8888");
+}
+
+#[tokio::test]
+async fn ui_serves_html_dashboard() {
+    let (_dir, kernel) = boot().await;
+    let base = spawn_server(kernel).await;
+    let (status, content_type, body) = get(&format!("{base}/ui")).await;
+    assert_eq!(status, 200);
+    assert!(
+        content_type.starts_with("text/html"),
+        "content-type was {content_type}"
+    );
+    assert!(body.contains("OSminiAI"));
+    assert!(body.contains("Run Quick Demo"));
+    assert!(body.contains("escapeHtml"));
+}
+
+#[tokio::test]
+async fn dashboard_api_covers_sessions_vfs_snapshots_activity_demo_adapters() {
+    let (_dir, kernel) = boot().await;
+    let base = spawn_server(kernel).await;
+
+    let (status, _, body) = get(&format!("{base}/v1/sessions")).await;
+    assert_eq!(status, 200);
+    let sessions: Value = serde_json::from_str(&body).unwrap();
+    assert!(sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == "default"));
+
+    let (status, created) = post_json(
+        &format!("{base}/v1/vfs/file"),
+        json!({"session":"default","path":"notes/hello.txt","content":"hello dashboard"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(created["ok"], true);
+
+    let (status, _, body) = get(&format!(
+        "{base}/v1/vfs/file?session=default&path=notes/hello.txt"
+    ))
+    .await;
+    assert_eq!(status, 200);
+    let file: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(file["content"], "hello dashboard");
+
+    let (status, _, body) = get(&format!("{base}/v1/vfs/tree?session=default")).await;
+    assert_eq!(status, 200);
+    let tree: Value = serde_json::from_str(&body).unwrap();
+    assert!(tree["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["path"] == "notes/hello.txt"));
+
+    let (status, snap) = post_json(
+        &format!("{base}/v1/snapshots"),
+        json!({"session":"default","name":"before-edit"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let snap_id = snap["snapshot"]["id"].as_str().unwrap().to_string();
+
+    let (status, _) = post_json(
+        &format!("{base}/v1/vfs/file"),
+        json!({"session":"default","path":"notes/hello.txt","content":"mutated"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let (status, _, body) = get(&format!(
+        "{base}/v1/snapshots/diff?session=default&id={snap_id}"
+    ))
+    .await;
+    assert_eq!(status, 200);
+    let diff: Value = serde_json::from_str(&body).unwrap();
+    assert!(!diff["diff"].as_array().unwrap().is_empty());
+
+    let (status, rolled) = post_json(
+        &format!("{base}/v1/snapshots/rollback"),
+        json!({"session":"default","id": snap_id}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(rolled["ok"], true);
+
+    let (status, _, body) = get(&format!(
+        "{base}/v1/vfs/file?session=default&path=notes/hello.txt"
+    ))
+    .await;
+    assert_eq!(status, 200);
+    let restored: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(restored["content"], "hello dashboard");
+
+    let client = reqwest::Client::new();
+    let deleted = client
+        .delete(format!(
+            "{base}/v1/vfs/file?session=default&path=notes/hello.txt"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status().as_u16(), 200);
+
+    let (status, _, body) = get(&format!("{base}/v1/status?session=default")).await;
+    assert_eq!(status, 200);
+    let status_json: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status_json["ok"], true);
+    assert_eq!(status_json["name"], "OSminiAI");
+    assert!(status_json["counts"]["adapters_total"].as_u64().unwrap() >= 1);
+
+    let (status, _, body) = get(&format!("{base}/v1/activity?session=default")).await;
+    assert_eq!(status, 200);
+    let activity: Value = serde_json::from_str(&body).unwrap();
+    assert!(activity["events"].as_array().unwrap().len() >= 1);
+
+    let (status, demo) = post_json(
+        &format!("{base}/v1/demo"),
+        json!({"session":"default","pace_ms": 0}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(demo["ok"], true);
+    assert_eq!(demo["report"]["restored"], "Hello from OSminiAI");
+    assert_eq!(demo["report"]["wasm_result"], "I32(42)");
+
+    let (status, _, body) = get(&format!("{base}/v1/adapters")).await;
+    assert_eq!(status, 200);
+    let adapters: Value = serde_json::from_str(&body).unwrap();
+    assert!(adapters["adapters"].as_array().unwrap().len() >= 1);
+
+    let (status, _, body) = get(&format!("{base}/v1/connect")).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("mcp"));
+    assert!(body.contains("Cursor") || body.contains("osminiai"));
+
+    let (status, _, body) = get(&format!("{base}/v1/snapshots?session=default")).await;
+    assert_eq!(status, 200);
+    let snaps: Value = serde_json::from_str(&body).unwrap();
+    assert!(!snaps["snapshots"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn events_endpoint_streams_activity() {
+    let (_dir, kernel) = boot().await;
+    kernel
+        .vfs_write("default", "live.txt", b"watch me")
+        .unwrap();
+    let base = spawn_server(kernel).await;
+    let mut response = reqwest::Client::new()
+        .get(format!("{base}/v1/events"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        content_type.contains("text/event-stream"),
+        "content-type was {content_type}"
+    );
+    let chunk = tokio::time::timeout(Duration::from_secs(2), response.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = String::from_utf8_lossy(&chunk);
+    assert!(text.contains("data:"), "sse chunk was {text}");
+}
+
+#[tokio::test]
+async fn cli_ui_help_and_dashboard_boot() {
+    let help = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .args(["ui", "--help"])
+        .output()
+        .await
+        .unwrap();
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.contains("--port"));
+    assert!(stdout.contains("--bind"));
+    assert!(stdout.contains("--no-open"));
+    assert!(stdout.contains("--memory-only") || stdout.contains("memory-only"));
+
+    let serve_help = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .args(["serve", "--help"])
+        .output()
+        .await
+        .unwrap();
+    assert!(serve_help.status.success());
+    let serve_out = String::from_utf8_lossy(&serve_help.stdout);
+    assert!(serve_out.contains("--open"));
+
+    let dir = tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .args([
+            "--home",
+            dir.path().to_str().unwrap(),
+            "--memory-only",
+            "--session",
+            "default",
+            "ui",
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+            "--no-open",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let url = format!("http://127.0.0.1:{port}/ui");
+    let mut last_err = String::new();
+    let mut ok = false;
+    for _ in 0..40 {
+        match reqwest::get(&url).await {
+            Ok(resp) if resp.status().as_u16() == 200 => {
+                let body = resp.text().await.unwrap();
+                assert!(body.contains("OSminiAI"));
+                ok = true;
+                break;
+            }
+            Ok(resp) => last_err = format!("status {}", resp.status()),
+            Err(err) => last_err = err.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = child.kill().await;
+    assert!(ok, "dashboard did not start: {last_err}");
+}
+
+#[tokio::test]
+async fn headless_serve_still_exposes_health() {
+    let dir = tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let bind = format!("127.0.0.1:{port}");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .args([
+            "--home",
+            dir.path().to_str().unwrap(),
+            "--memory-only",
+            "serve",
+            "--bind",
+            &bind,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let url = format!("http://{bind}/health");
+    let mut ok = false;
+    for _ in 0..40 {
+        if let Ok(resp) = reqwest::get(&url).await {
+            if resp.status().as_u16() == 200 {
+                ok = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = child.kill().await;
+    assert!(ok, "headless serve /health failed");
+}

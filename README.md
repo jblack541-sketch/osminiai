@@ -38,13 +38,35 @@ On Windows PowerShell:
 ```
 
 3. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below).
+4. To watch OSminiAI in a browser, run `osminiai ui` (see [Visual dashboard](#visual-dashboard) below).
 
 The v1.0.0 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+
+## Visual dashboard
+
+OSminiAI includes a local web dashboard inside the same program. No extra app, Electron window, or internet connection is required.
+
+```bash
+osminiai ui
+```
+
+That starts a small server on your computer (default `http://127.0.0.1:7777/ui`), prints the address, and opens the dashboard in your browser. Use `--no-open` if you want to open the page yourself. If port 7777 is busy, OSminiAI picks the next free port.
+
+On the dashboard you can:
+
+- See whether the server is running and how many files, snapshots, and tools it has
+- Click **Run Quick Demo** to watch files get created, saved, and undone
+- Browse, edit, and delete workspace files
+- Take a snapshot and roll back with one click
+- Watch live activity as assistants write files, run tasks, and share memory
+- See detected tools such as Chrome or Blender, and copy MCP setup snippets for Cursor and Claude Desktop
+
+The dashboard stays on `127.0.0.1` unless you explicitly pass another `--bind` address. `osminiai serve --open` starts the usual headless daemon and also opens `/ui`.
 
 ## Architecture
 
 ```
-                 CLI / MCP stdio / HTTP
+            CLI / MCP stdio / HTTP /ui dashboard
                            |
                      Kernel (sessions)
            +---------------+---------------+
@@ -119,6 +141,9 @@ The Linux script writes `dist/releases/osminiai-v1.0.0-linux-x86_64.tar.gz` and,
 osminiai demo
 osminiai mcp
 osminiai serve --bind 127.0.0.1:7420
+osminiai serve --bind 127.0.0.1:7420 --open
+osminiai ui
+osminiai ui --port 7777 --no-open
 
 osminiai vfs write notes.txt "hello"
 osminiai vfs read notes.txt
@@ -163,6 +188,8 @@ osminiai serve --bind 127.0.0.1:7420
 
 - `POST /mcp` and `POST /rpc` accept JSON-RPC 2.0
 - `GET /health`, `GET /v1/info`, `GET /v1/adapters`
+- `GET /ui` serves the local visual dashboard
+- Dashboard JSON: `/v1/status`, `/v1/sessions`, `/v1/vfs`, `/v1/vfs/tree`, `/v1/vfs/file`, `/v1/snapshots`, `/v1/activity`, `/v1/events`, `/v1/demo`, `/v1/connect`
 
 Example tool call:
 
