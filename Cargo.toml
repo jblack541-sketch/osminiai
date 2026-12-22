@@ -1,6 +1,6 @@
 [package]
 name = "osminiai"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.86"
 description = "OSminiAI: a lightweight headless micro-kernel OS for AI agents"
@@ -37,6 +37,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2"
 wasmi = "2.0.6"
 wasmi_wasi = "2.0.6"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
+base64 = "0.22"
 
 [dev-dependencies]
 tempfile = "3"

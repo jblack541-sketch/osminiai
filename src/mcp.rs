@@ -54,9 +54,7 @@ impl McpServer {
     }
 
     pub async fn handle_value(&self, value: Value) -> Option<Value> {
-        if value.get("method").is_none() {
-            return None;
-        }
+        value.get("method")?;
         let method = value.get("method").and_then(|m| m.as_str()).unwrap_or("");
         let id = value.get("id").cloned();
         let params = value.get("params").cloned().unwrap_or(json!({}));
@@ -330,9 +328,11 @@ impl McpServer {
                 "sessions": self.kernel.list_sessions(),
             })),
             "adapters_list" => Ok(serde_json::to_value(self.kernel.adapters_list())?),
+            "mounts_list" => Ok(serde_json::to_value(self.kernel.mounts_list())?),
             "headless_browser_dump_dom"
             | "headless_browser_screenshot"
             | "headless_browser_pdf"
+            | "headless_browser_interact"
             | "headless_blender_render"
             | "headless_blender_python"
             | "headless_custom_run" => Ok(serde_json::to_value(
@@ -469,6 +469,7 @@ fn tool_catalog() -> Vec<Value> {
         tool("memory_search", "Search shared memory", json!({"session": session, "namespace":{"type":"string"},"query":{"type":"string"},"tag":{"type":"string"}}), &[]),
         tool("memory_publish", "Publish a pub/sub event", json!({"session": session, "topic":{"type":"string"},"payload":{} }), &["topic"]),
         tool("kernel_info", "Return kernel boot info and sessions", json!({}), &[]),
+        tool("mounts_list", "List read-only host folders mounted for this OSminiAI home", json!({}), &[]),
     ]
     .into_iter()
     .chain(crate::adapters::adapter_tool_schemas())

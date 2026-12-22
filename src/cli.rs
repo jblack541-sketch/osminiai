@@ -26,6 +26,10 @@ struct Cli {
     #[arg(long, global = true, default_value = "default")]
     session: String,
 
+    /// Register a read-only host folder as <host_path>:<alias>
+    #[arg(long = "mount-ro", global = true)]
+    mount_ro: Vec<String>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -87,7 +91,12 @@ enum Commands {
     /// Discover or run headless host adapters
     Adapters {
         #[command(subcommand)]
-        action: AdapterCmd,
+        action: Box<AdapterCmd>,
+    },
+    /// List or register read-only host folders
+    Mounts {
+        #[command(subcommand)]
+        action: MountCmd,
     },
     /// Run the reproducible head-to-head benchmark suite
     Bench {
@@ -101,9 +110,22 @@ enum Commands {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum AdapterCmd {
     /// List discovered headless tools on this host
     List,
+    /// Save a host binary path into <home>/adapters.json
+    Set {
+        /// Adapter name, e.g. blender or browser
+        name: String,
+        /// Absolute path to the tool binary
+        binary_path: PathBuf,
+    },
+    /// Remove a saved adapter binary override
+    Unset {
+        /// Adapter name, e.g. blender or browser
+        name: String,
+    },
     /// Run a headless adapter tool
     Run {
         /// Tool name, e.g. headless_browser_dump_dom
@@ -127,9 +149,47 @@ enum AdapterCmd {
         snapshot: bool,
         #[arg(long)]
         timeout_ms: Option<u64>,
+        /// Use Chrome GPU / hardware acceleration
+        #[arg(long)]
+        gpu: bool,
+        /// Browser wait / virtual-time budget in milliseconds
+        #[arg(long)]
+        wait_ms: Option<u64>,
+        /// JSON array of interactive browser steps
+        #[arg(long)]
+        steps: Option<String>,
+        /// Single Blender frame
+        #[arg(long, short = 'f')]
+        frame: Option<i32>,
+        #[arg(long)]
+        frame_start: Option<i32>,
+        #[arg(long)]
+        frame_end: Option<i32>,
+        /// Render a Blender animation range
+        #[arg(long, short = 'a')]
+        animation: bool,
+        /// Blender engine: EEVEE, CYCLES, or WORKBENCH
+        #[arg(long)]
+        engine: Option<String>,
+        /// Blender Cycles device: OPTIX, CUDA, HIP, METAL, or CPU
+        #[arg(long)]
+        device: Option<String>,
         #[arg(last = true)]
         extra: Vec<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum MountCmd {
+    /// Show registered read-only host folders
+    List,
+    /// Register a read-only host folder
+    Add {
+        host_path: PathBuf,
+        alias: String,
+    },
+    /// Remove a registered read-only host folder
+    Remove { alias: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -139,7 +199,14 @@ enum VfsCmd {
     },
     Write {
         path: String,
-        content: String,
+        /// File contents. Optional when --from-file or --stdin is used.
+        content: Option<String>,
+        /// Read the file contents from a host path
+        #[arg(long)]
+        from_file: Option<PathBuf>,
+        /// Read the file contents from standard input
+        #[arg(long)]
+        stdin: bool,
     },
     Append {
         path: String,
@@ -180,11 +247,11 @@ pub async fn run() -> osminiai::Result<()> {
     let home = cli.home.unwrap_or_else(default_home);
     match cli.command {
         Commands::Mcp => {
-            let kernel = boot(&home, cli.memory_only, &cli.session).await?;
+            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             McpServer::new(kernel).serve_stdio().await
         }
         Commands::Serve { bind, open } => {
-            let kernel = boot(&home, cli.memory_only, &cli.session).await?;
+            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             serve_with(
                 kernel,
                 ServeOptions {
@@ -201,7 +268,7 @@ pub async fn run() -> osminiai::Result<()> {
             bind,
             no_open,
         } => {
-            let kernel = boot(&home, cli.memory_only, &cli.session).await?;
+            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             let bind = ui_bind(&bind, port)?;
             serve_with(
                 kernel,
@@ -215,11 +282,11 @@ pub async fn run() -> osminiai::Result<()> {
             .await
         }
         Commands::Vfs { action } => {
-            let kernel = boot(&home, cli.memory_only, &cli.session).await?;
+            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             handle_vfs(&kernel, &cli.session, action)
         }
         Commands::Snapshot { action } => {
-            let kernel = boot(&home, cli.memory_only, &cli.session).await?;
+            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             handle_snap(&kernel, &cli.session, action)
         }
         Commands::Run {
@@ -230,7 +297,7 @@ pub async fn run() -> osminiai::Result<()> {
             timeout_ms,
             cmd,
         } => {
-            let kernel = boot(&home, cli.memory_only, &cli.session).await?;
+            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             if let Some(path) = wasm.or(wat) {
                 let bytes = std::fs::read(path)?;
                 let result = kernel.wasm_run(
@@ -267,16 +334,32 @@ pub async fn run() -> osminiai::Result<()> {
                 ))
             }
         }
-        Commands::Adapters { action } => {
-            let kernel = boot(&home, cli.memory_only, &cli.session).await?;
-            handle_adapters(&kernel, &cli.session, action).await
+        Commands::Adapters { action } => match *action {
+            AdapterCmd::Set { name, binary_path } => {
+                let cfg = osminiai::adapters::discover::set_adapter_override(
+                    &home,
+                    &name,
+                    &binary_path,
+                )?;
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+                Ok(())
+            }
+            AdapterCmd::Unset { name } => {
+                let cfg = osminiai::adapters::discover::unset_adapter_override(&home, &name)?;
+                println!("{}", serde_json::to_string_pretty(&cfg)?);
+                Ok(())
+            }
+            other => {
+                let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
+                handle_adapters(&kernel, &cli.session, other).await
+            }
+        },
+        Commands::Mounts { action } => {
+            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
+            handle_mounts(&kernel, action)
         }
         Commands::Bench { json, quick } => {
-            let work_dir = if home.ends_with(".osminiai") {
-                home.join("bench")
-            } else {
-                home.join("bench")
-            };
+            let work_dir = home.join("bench");
             let binary = std::env::current_exe()?;
             let report = run_bench(BenchConfig {
                 work_dir,
@@ -305,13 +388,42 @@ pub async fn run() -> osminiai::Result<()> {
     }
 }
 
-async fn boot(home: &PathBuf, memory_only: bool, session: &str) -> osminiai::Result<Kernel> {
-    let mut cfg = KernelConfig::new(home.clone());
+async fn boot(
+    home: &std::path::Path,
+    memory_only: bool,
+    session: &str,
+    mount_ro: &[String],
+) -> osminiai::Result<Kernel> {
+    let mut cfg = KernelConfig::new(home.to_path_buf());
     cfg.memory_only = memory_only;
     cfg.default_session = session.to_string();
     let kernel = Kernel::boot(cfg).await?;
     kernel.ensure_session(session, Capabilities::all())?;
+    for spec in mount_ro {
+        let (host, alias) = osminiai::mounts::parse_mount_ro(spec)?;
+        kernel.mount_add(&host.display().to_string(), &alias, false)?;
+    }
     Ok(kernel)
+}
+
+fn handle_mounts(kernel: &Kernel, action: MountCmd) -> osminiai::Result<()> {
+    match action {
+        MountCmd::List => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&kernel.mounts_list())?
+            );
+        }
+        MountCmd::Add { host_path, alias } => {
+            let mount = kernel.mount_add(&host_path.display().to_string(), &alias, true)?;
+            println!("{}", serde_json::to_string_pretty(&mount)?);
+        }
+        MountCmd::Remove { alias } => {
+            let mount = kernel.mount_remove(&alias, true)?;
+            println!("{}", serde_json::to_string_pretty(&mount)?);
+        }
+    }
+    Ok(())
 }
 
 fn handle_vfs(kernel: &Kernel, session: &str, action: VfsCmd) -> osminiai::Result<()> {
@@ -320,7 +432,15 @@ fn handle_vfs(kernel: &Kernel, session: &str, action: VfsCmd) -> osminiai::Resul
             let bytes = kernel.vfs_read(session, &path)?;
             print!("{}", String::from_utf8_lossy(&bytes));
         }
-        VfsCmd::Write { path, content } => kernel.vfs_write(session, &path, content.as_bytes())?,
+        VfsCmd::Write {
+            path,
+            content,
+            from_file,
+            stdin,
+        } => {
+            let bytes = read_write_payload(content, from_file, stdin)?;
+            kernel.vfs_write(session, &path, &bytes)?;
+        }
         VfsCmd::Append { path, content } => {
             kernel.vfs_append(session, &path, content.as_bytes())?
         }
@@ -361,6 +481,9 @@ async fn handle_adapters(
         AdapterCmd::List => {
             println!("{}", serde_json::to_string_pretty(&kernel.adapters_list())?);
         }
+        AdapterCmd::Set { .. } | AdapterCmd::Unset { .. } => {
+            unreachable!("adapter set/unset are handled before kernel boot");
+        }
         AdapterCmd::Run {
             tool,
             json,
@@ -372,6 +495,15 @@ async fn handle_adapters(
             name,
             snapshot,
             timeout_ms,
+            gpu,
+            wait_ms,
+            steps,
+            frame,
+            frame_start,
+            frame_end,
+            animation,
+            engine,
+            device,
             extra,
         } => {
             let mut args = if let Some(raw) = json {
@@ -404,6 +536,33 @@ async fn handle_adapters(
                 if let Some(timeout_ms) = timeout_ms {
                     obj.insert("timeout_ms".into(), serde_json::json!(timeout_ms));
                 }
+                if gpu {
+                    obj.insert("gpu".into(), serde_json::Value::Bool(true));
+                }
+                if let Some(wait_ms) = wait_ms {
+                    obj.insert("wait_ms".into(), serde_json::json!(wait_ms));
+                }
+                if let Some(steps) = steps {
+                    obj.insert("steps".into(), serde_json::from_str(&steps)?);
+                }
+                if let Some(frame) = frame {
+                    obj.insert("frame".into(), serde_json::json!(frame));
+                }
+                if let Some(frame_start) = frame_start {
+                    obj.insert("frame_start".into(), serde_json::json!(frame_start));
+                }
+                if let Some(frame_end) = frame_end {
+                    obj.insert("frame_end".into(), serde_json::json!(frame_end));
+                }
+                if animation {
+                    obj.insert("animation".into(), serde_json::Value::Bool(true));
+                }
+                if let Some(engine) = engine {
+                    obj.insert("engine".into(), serde_json::Value::String(engine));
+                }
+                if let Some(device) = device {
+                    obj.insert("device".into(), serde_json::Value::String(device));
+                }
                 if !extra.is_empty() {
                     obj.insert(
                         "args".into(),
@@ -418,6 +577,29 @@ async fn handle_adapters(
         }
     }
     Ok(())
+}
+
+fn read_write_payload(
+    content: Option<String>,
+    from_file: Option<PathBuf>,
+    stdin: bool,
+) -> osminiai::Result<Vec<u8>> {
+    let sources = content.is_some() as u8 + from_file.is_some() as u8 + stdin as u8;
+    if sources != 1 {
+        return Err(osminiai::OsMiniError::Invalid(
+            "vfs write needs exactly one of: content, --from-file, or --stdin".into(),
+        ));
+    }
+    if let Some(content) = content {
+        return Ok(content.into_bytes());
+    }
+    if let Some(path) = from_file {
+        return Ok(std::fs::read(path)?);
+    }
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::io::stdin().read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 fn handle_snap(kernel: &Kernel, session: &str, action: SnapCmd) -> osminiai::Result<()> {

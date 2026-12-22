@@ -78,8 +78,10 @@ async fn http_policy_and_local_fetch() {
         let _ = socket.write_all(resp.as_bytes()).await;
     });
 
-    let mut policy = HttpPolicy::default();
-    policy.allow_domains = vec!["127.0.0.1".into()];
+    let policy = HttpPolicy {
+        allow_domains: vec!["127.0.0.1".into()],
+        ..HttpPolicy::default()
+    };
     kernel.set_http_policy(policy);
 
     let url = format!("http://{addr}/");
@@ -208,8 +210,10 @@ async fn mcp_tools_list_and_call() {
 #[tokio::test]
 async fn native_timeout_via_kernel() {
     let (_dir, kernel) = boot().await;
-    let mut policy = NativePolicy::default();
-    policy.timeout_ms = 150;
+    let policy = NativePolicy {
+        timeout_ms: 150,
+        ..NativePolicy::default()
+    };
     kernel.set_native_policy(policy);
     #[cfg(unix)]
     let (program, args) = ("sleep", vec!["4".into()]);

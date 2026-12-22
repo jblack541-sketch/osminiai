@@ -350,6 +350,8 @@ fn status_value(kernel: &Kernel, session: Option<&str>) -> crate::error::Result<
             "adapters_total": adapters.len(),
         },
         "adapters": adapters,
+        "mounts": kernel.mounts_list(),
+        "adapter_timeouts": kernel.adapter_timeouts(),
     }))
 }
 

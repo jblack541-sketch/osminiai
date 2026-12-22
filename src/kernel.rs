@@ -5,6 +5,7 @@ use crate::config::{Capabilities, HttpPolicy, KernelConfig, NativePolicy};
 use crate::error::{OsMiniError, Result};
 use crate::http_tool::{HttpRequest, HttpResponse, HttpTool};
 use crate::memory::{BusEvent, MemoryEntry, MemoryStore};
+use crate::mounts::{MountTable, RoMount};
 use crate::native::{run_native, NativeResult};
 use crate::scheduler::{Scheduler, Task, TaskStatus};
 use crate::vfs::{DiffEntry, FileStat, SnapshotMeta, Vfs};
@@ -41,6 +42,7 @@ struct KernelInner {
     native_policy: RwLock<NativePolicy>,
     http_policy: RwLock<HttpPolicy>,
     adapters: RwLock<AdapterRegistry>,
+    mounts: RwLock<MountTable>,
     boot_ms: RwLock<u64>,
     boot_us: RwLock<u64>,
     activity: ActivityLog,
@@ -79,6 +81,10 @@ impl Kernel {
                     config.home.clone(),
                     config.adapters.clone(),
                 )),
+                mounts: RwLock::new({
+                    let file_cfg = crate::adapters::discover::load_adapter_config(&config.home);
+                    MountTable::load(&config.home, &file_cfg.mounts_ro).unwrap_or_default()
+                }),
                 boot_ms: RwLock::new(0),
                 boot_us: RwLock::new(0),
                 activity: ActivityLog::new(),
@@ -183,6 +189,32 @@ impl Kernel {
         self.inner.adapters.read().list()
     }
 
+    pub fn adapter_timeouts(&self) -> std::collections::HashMap<String, u64> {
+        self.inner.adapters.read().file_config().timeouts.clone()
+    }
+
+    pub fn mounts_list(&self) -> Vec<RoMount> {
+        self.inner.mounts.read().list()
+    }
+
+    pub fn mount_add(&self, host_path: &str, alias: &str, persist: bool) -> Result<RoMount> {
+        let mut mounts = self.inner.mounts.write();
+        let mount = mounts.add(host_path, alias)?;
+        if persist {
+            mounts.persist(&self.inner.config.home)?;
+        }
+        Ok(mount)
+    }
+
+    pub fn mount_remove(&self, alias: &str, persist: bool) -> Result<RoMount> {
+        let mut mounts = self.inner.mounts.write();
+        let mount = mounts.remove(alias)?;
+        if persist {
+            mounts.persist(&self.inner.config.home)?;
+        }
+        Ok(mount)
+    }
+
     pub async fn adapter_run(
         &self,
         session_id: &str,
@@ -207,7 +239,10 @@ impl Kernel {
             Self::require(&session, session.caps.allow_snapshot, "allow_snapshot")?;
         }
         let registry = self.inner.adapters.read().clone();
-        let result = registry.run(&session.vfs, tool, &args, snapshot).await?;
+        let mounts = self.inner.mounts.read().clone();
+        let result = registry
+            .run(&session.vfs, tool, &args, snapshot, &mounts)
+            .await?;
         self.record(
             "adapter",
             Some(session_id),
@@ -381,12 +416,16 @@ impl Kernel {
     pub fn vfs_read(&self, session_id: &str, path: &str) -> Result<Vec<u8>> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_read, "vfs_read")?;
+        if MountTable::is_mount_path(path) {
+            return self.inner.mounts.read().read(path);
+        }
         session.vfs.read(path)
     }
 
     pub fn vfs_write(&self, session_id: &str, path: &str, data: &[u8]) -> Result<()> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_write, "vfs_write")?;
+        crate::mounts::reject_mount_write(path)?;
         session.vfs.write(path, data)?;
         self.record(
             "vfs",
@@ -400,6 +439,7 @@ impl Kernel {
     pub fn vfs_append(&self, session_id: &str, path: &str, data: &[u8]) -> Result<()> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_write, "vfs_write")?;
+        crate::mounts::reject_mount_write(path)?;
         session.vfs.append(path, data)?;
         self.record(
             "vfs",
@@ -413,6 +453,7 @@ impl Kernel {
     pub fn vfs_delete(&self, session_id: &str, path: &str) -> Result<()> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_write, "vfs_write")?;
+        crate::mounts::reject_mount_write(path)?;
         session.vfs.delete(path)?;
         self.record(
             "vfs",
@@ -426,13 +467,32 @@ impl Kernel {
     pub fn vfs_list(&self, session_id: &str, path: &str) -> Result<Vec<FileStat>> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_read, "vfs_read")?;
-        session.vfs.list(path)
+        if MountTable::is_mount_path(path) {
+            return self.inner.mounts.read().list_dir(path);
+        }
+        let mut entries = session.vfs.list(path)?;
+        if (path.is_empty() || path == "." || path == "/") && !self.inner.mounts.read().is_empty()
+        {
+            entries.push(crate::vfs::FileStat {
+                path: "mounts".into(),
+                is_dir: true,
+                is_file: false,
+                size: 0,
+                modified_ms: 0,
+                hash: None,
+            });
+        }
+        Ok(entries)
     }
 
     pub fn vfs_glob(&self, session_id: &str, pattern: &str) -> Result<Vec<String>> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_read, "vfs_read")?;
-        session.vfs.glob(pattern)
+        let mut hits = session.vfs.glob(pattern)?;
+        hits.extend(self.inner.mounts.read().glob(pattern)?);
+        hits.sort();
+        hits.dedup();
+        Ok(hits)
     }
 
     pub fn vfs_search(
@@ -449,6 +509,9 @@ impl Kernel {
     pub fn vfs_stat(&self, session_id: &str, path: &str) -> Result<FileStat> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_read, "vfs_read")?;
+        if MountTable::is_mount_path(path) {
+            return self.inner.mounts.read().stat(path);
+        }
         session.vfs.stat(path)
     }
 
@@ -502,6 +565,7 @@ impl Kernel {
         Ok(meta)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn wasm_run(
         &self,
         session_id: &str,

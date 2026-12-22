@@ -9,6 +9,7 @@ pub mod http_tool;
 pub mod kernel;
 pub mod mcp;
 pub mod memory;
+pub mod mounts;
 pub mod native;
 pub mod scheduler;
 pub mod server;

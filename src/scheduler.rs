@@ -135,7 +135,7 @@ impl Scheduler {
             .filter(|t| session_id.map(|s| t.session_id == s).unwrap_or(true))
             .cloned()
             .collect();
-        tasks.sort_by(|a, b| a.created_ms.cmp(&b.created_ms));
+        tasks.sort_by_key(|t| t.created_ms);
         tasks
     }
 
