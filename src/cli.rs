@@ -107,6 +107,49 @@ enum Commands {
         #[arg(long)]
         quick: bool,
     },
+    /// Save, inspect, and run reusable multi-step skills
+    Skills {
+        #[command(subcommand)]
+        action: SkillCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SkillCmd {
+    /// List available skills
+    List,
+    /// Show a skill's inputs and steps
+    Show {
+        /// Skill name
+        name: String,
+    },
+    /// Install a skill JSON file into <home>/skills
+    Add {
+        /// Path to a skill JSON file
+        path: Option<PathBuf>,
+        /// Read the skill JSON from a host path
+        #[arg(long = "from-file")]
+        from_file: Option<PathBuf>,
+        /// Read the skill JSON from standard input
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Remove a skill installed in <home>/skills
+    Remove {
+        /// Skill name
+        name: String,
+    },
+    /// Run a skill in the current session
+    Run {
+        /// Skill name
+        name: String,
+        /// Input value as key=value (repeatable)
+        #[arg(long = "var")]
+        vars: Vec<String>,
+        /// Show resolved steps without running them
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -375,6 +418,10 @@ pub async fn run() -> osminiai::Result<()> {
             }
             Ok(())
         }
+        Commands::Skills { action } => {
+            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
+            handle_skills(&kernel, &cli.session, action).await
+        }
         Commands::Demo { interactive } => {
             let demo_home = if home.ends_with(".osminiai") {
                 home.join("demo")
@@ -594,6 +641,75 @@ fn read_write_payload(
         return Ok(content.into_bytes());
     }
     if let Some(path) = from_file {
+        return Ok(std::fs::read(path)?);
+    }
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::io::stdin().read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+async fn handle_skills(kernel: &Kernel, session: &str, action: SkillCmd) -> osminiai::Result<()> {
+    match action {
+        SkillCmd::List => {
+            println!("{}", serde_json::to_string_pretty(&kernel.skills_list()?)?);
+        }
+        SkillCmd::Show { name } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&kernel.skills_get(&name)?)?
+            );
+        }
+        SkillCmd::Add {
+            path,
+            from_file,
+            stdin,
+        } => {
+            let raw = read_skill_payload(path, from_file, stdin)?;
+            let record = kernel.skills_save_json(&String::from_utf8_lossy(&raw))?;
+            println!("{}", serde_json::to_string_pretty(&record)?);
+        }
+        SkillCmd::Remove { name } => {
+            let record = kernel.skills_remove(&name)?;
+            println!("{}", serde_json::to_string_pretty(&record)?);
+        }
+        SkillCmd::Run {
+            name,
+            vars,
+            dry_run,
+        } => {
+            let mut parsed = std::collections::BTreeMap::new();
+            for raw in vars {
+                let (key, value) = osminiai::skills::parse_var_flag(&raw)?;
+                parsed.insert(key, value);
+            }
+            let result = kernel.skills_run(session, &name, parsed, dry_run).await?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            if !result.ok {
+                return Err(osminiai::OsMiniError::Other(
+                    result
+                        .error
+                        .unwrap_or_else(|| format!("skill {name} failed")),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_skill_payload(
+    path: Option<PathBuf>,
+    from_file: Option<PathBuf>,
+    stdin: bool,
+) -> osminiai::Result<Vec<u8>> {
+    let file = path.or(from_file);
+    let sources = file.is_some() as u8 + stdin as u8;
+    if sources != 1 {
+        return Err(osminiai::OsMiniError::Invalid(
+            "skills add needs a path, --from-file, or --stdin".into(),
+        ));
+    }
+    if let Some(path) = file {
         return Ok(std::fs::read(path)?);
     }
     use std::io::Read;

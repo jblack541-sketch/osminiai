@@ -29,10 +29,14 @@ need_file BENCHMARKS.md
 need_file LICENSE
 need_file COMMERCIAL-LICENSE.md
 need_file adapters.json
+need_file skills/page-snapshot.json
+need_file skills/blender-preview.json
 
 copy_common() {
   local dest="$1"
   cp README.md BENCHMARKS.md LICENSE COMMERCIAL-LICENSE.md adapters.json "$dest/"
+  mkdir -p "$dest/skills"
+  cp skills/*.json "$dest/skills/"
 }
 
 echo "Building Linux x86_64 release binary"

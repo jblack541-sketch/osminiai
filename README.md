@@ -11,7 +11,7 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.2.0:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.2.0/osminiai-v1.2.0-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.2.0/osminiai-v1.2.0-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.2.0/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.3.0:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.0/osminiai-v1.3.0-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.0/osminiai-v1.3.0-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.0/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
 ## Key features
 
@@ -19,12 +19,13 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 - **Instant undo snapshots**: copy-on-write (CoW) snapshots save and restore a workspace quickly, up to 4.21× faster than copying the folder and 9.09× faster than Git when only a few files changed.
 - **Safe sandbox**: each assistant gets its own private virtual folder, and small tools can run inside a Wasm/WASI sandbox with time and memory limits.
 - **Policy-gated tool adapters**: OSminiAI can drive Chrome, Blender, or other command-line tools already installed on your computer, but only when you allow it.
+- **Reusable skills**: save a multi-step recipe once, then run it from the CLI, dashboard, HTTP API, or an AI app. Skills can take a snapshot first and undo the work if a step fails.
 - **Built-in MCP server**: connect AI apps such as Cursor or Claude Desktop over MCP (stdio or HTTP).
 - **No Docker or VM needed**: runs directly on Windows and Linux.
 
 ## Quick start
 
-1. Download the v1.2.0 build for your computer from the links above and unpack it.
+1. Download the v1.3.0 build for your computer from the links above and unpack it.
 2. Open a terminal in that folder and run:
 
 ```bash
@@ -40,7 +41,7 @@ On Windows PowerShell:
 3. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below).
 4. To watch OSminiAI in a browser, run `osminiai ui` (see [Visual dashboard](#visual-dashboard) below).
 
-The v1.2.0 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.3.0 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Visual dashboard
 
@@ -60,6 +61,7 @@ On the dashboard you can:
 - Take a snapshot and roll back with one click
 - Watch live activity as assistants write files, run tasks, and share memory
 - See detected tools such as Chrome or Blender, and copy MCP setup snippets for Cursor and Claude Desktop
+- Open **Skills**, fill in the inputs, and click **Run Skill** to watch a saved recipe run
 
 The dashboard stays on `127.0.0.1` unless you explicitly pass another `--bind` address. `osminiai serve --open` starts the usual headless daemon and also opens `/ui`.
 
@@ -133,7 +135,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.2.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.2.0-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, and a sample `adapters.json`. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
+The Linux script writes `dist/releases/osminiai-v1.3.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.3.0-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
 
 ## CLI
 
@@ -165,6 +167,13 @@ osminiai adapters run headless_custom_run --name ffmpeg -- -y -i in.mp4 out.mp4
 osminiai mounts add "D:\GameAssets" assets
 osminiai mounts list
 
+osminiai skills list
+osminiai skills show page-snapshot
+osminiai skills add ./skills/page-snapshot.json
+osminiai skills run page-snapshot --var url=https://example.com --dry-run
+osminiai skills run blender-preview --var script=scene.py
+osminiai skills remove page-snapshot
+
 osminiai bench
 osminiai bench --json
 ```
@@ -194,6 +203,7 @@ osminiai serve --bind 127.0.0.1:7420
 
 - `POST /mcp` and `POST /rpc` accept JSON-RPC 2.0
 - `GET /health`, `GET /v1/info`, `GET /v1/adapters`
+- Skills JSON: `GET /v1/skills`, `GET /v1/skills/:name`, `POST /v1/skills`, `DELETE /v1/skills/:name`, `POST /v1/skills/:name/run`
 - `GET /ui` serves the local visual dashboard
 - Dashboard JSON: `/v1/status`, `/v1/sessions`, `/v1/vfs`, `/v1/vfs/tree`, `/v1/vfs/file`, `/v1/snapshots`, `/v1/activity`, `/v1/events`, `/v1/demo`, `/v1/connect`
 
@@ -205,7 +215,7 @@ curl -s http://127.0.0.1:7420/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vfs_write","arguments":{"path":"hello.txt","content":"hi"}}}'
 ```
 
-Core tools include session, VFS, snapshot, Wasm, native, HTTP, task, and memory operations. Adapter tools are listed below.
+Core tools include session, VFS, snapshot, Wasm, native, HTTP, task, memory, and skill operations (`skills_list`, `skills_get`, `skills_save`, `skills_run`). Adapter tools are listed below.
 
 ## Headless Tool Adapter Layer
 
@@ -318,6 +328,38 @@ Example `<home>/adapters.json`:
 
 Custom runs accept `name`, `args`, `inputs`, `outputs`, `stage_workspace`, and `snapshot`. Flags missing from `allowed_flags` are rejected. Use `"allowed_flags": ["*"]` only when you intend to permit every flag.
 
+## Skills
+
+A skill is a small JSON recipe that regular people and AI assistants can save, share, and run. Each recipe lives in `<home>/skills/<name>.json`. If that folder does not have the skill, OSminiAI also looks in a `skills/` folder next to the `osminiai` program, the same way it looks for `adapters.json`.
+
+A skill has a kebab-case `name`, a plain-English `description`, optional `inputs`, and an ordered list of `steps`. By default OSminiAI saves a snapshot before the first step (`snapshot_before: true`). Set `rollback_on_error: true` if a failed step should restore that snapshot automatically.
+
+Steps call OSminiAI's own tools: `vfs_read`, `vfs_write`, `snapshot`, `http_fetch`, `wasm_run`, or `adapter` with a tool such as `headless_browser_screenshot`, `headless_browser_interact`, `headless_blender_python`, `headless_blender_render`, or `custom`. Use `{{input_name}}` for inputs and `{{steps.<id>.stdout}}` for a previous step's output. Skills never skip session permissions, read-only mounts, or custom adapter flag allowlists.
+
+Two example recipes ship in `skills/`:
+
+- `page-snapshot` captures a web page screenshot and writes a short metadata file
+- `blender-preview` runs a Blender Python script, then renders a preview image
+
+```bash
+osminiai skills list
+osminiai skills show page-snapshot
+osminiai skills run page-snapshot --var url=https://example.com
+```
+
+On Windows PowerShell:
+
+```powershell
+.\osminiai.exe skills list
+.\osminiai.exe skills show page-snapshot
+.\osminiai.exe skills add .\skills\page-snapshot.json
+.\osminiai.exe skills run page-snapshot --var url=https://example.com --dry-run
+.\osminiai.exe skills run blender-preview --var script=scene.py --session default
+Get-Content .\skills\page-snapshot.json -Raw | .\osminiai.exe skills add --stdin
+```
+
+From an AI app, call MCP tools `skills_list`, `skills_get`, `skills_save`, and `skills_run`. From a browser, open `/ui` and use the **Skills** tab.
+
 ## Tests
 
 ```bash
@@ -325,7 +367,7 @@ cargo test
 cargo build --release
 ```
 
-Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, Chrome GPU and wait flags, the DevTools step runner, read-only mount path checks, Blender frame-range and device args, `vfs write --from-file` / `--stdin`, portable `adapters.json` lookup, `adapters set`, policy and capability checks, VFS staging and output import, timeouts, hanging browser processes, and MCP tool registration.
+Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, Chrome GPU and wait flags, the DevTools step runner, read-only mount path checks, Blender frame-range and device args, `vfs write --from-file` / `--stdin`, portable `adapters.json` lookup, `adapters set`, policy and capability checks, VFS staging and output import, timeouts, hanging browser processes, MCP tool registration, skill recipe validation, template substitution, snapshot rollback, `--dry-run`, CLI/HTTP/MCP skill commands, and the Skills dashboard tab.
 
 ## Benchmarks
 

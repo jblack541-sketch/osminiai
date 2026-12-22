@@ -107,6 +107,7 @@
       <button data-panel="files">Workspace files</button>
       <button data-panel="snapshots">Undo &amp; snapshots</button>
       <button data-panel="activity">Live activity</button>
+      <button data-panel="skills">Skills</button>
       <button data-panel="adapters">Adapters &amp; AI apps</button>
     </nav>
     <main>
@@ -186,6 +187,27 @@
         </div>
       </section>
 
+      <section id="skills" class="panel">
+        <h1>Skills</h1>
+        <p class="lead">A skill is a saved recipe of steps, such as “take a screenshot, then write a note.” OSminiAI can save a restore point before it runs, and it can undo the work if a step fails. Skills stay inside the same safety rules as the rest of the workspace.</p>
+        <div class="split">
+          <div class="card file-list" id="skill-list"></div>
+          <div class="card">
+            <h2 id="skill-title">Choose a skill</h2>
+            <p class="muted" id="skill-description">Pick a skill on the left to see what it needs and what it will do.</p>
+            <div id="skill-inputs"></div>
+            <div class="row" style="margin:12px 0">
+              <button class="primary" id="run-skill" disabled>Run Skill</button>
+              <span id="skill-status" class="muted"></span>
+            </div>
+            <h2>Steps</h2>
+            <pre id="skill-steps">No skill selected.</pre>
+            <h2>Output</h2>
+            <pre id="skill-output">Run a skill to see the result here.</pre>
+          </div>
+        </div>
+      </section>
+
       <section id="adapters" class="panel">
         <h1>Adapters &amp; connect your AI apps</h1>
         <p class="lead">OSminiAI can use Chrome, Blender, or other tools already installed on this computer. Copy a snippet below to connect Cursor or Claude Desktop. Read-only mounts let large asset folders stay on disk instead of being copied into a workspace.</p>
@@ -226,6 +248,8 @@
     const state = {
       session: "default",
       file: null,
+      skill: null,
+      skills: [],
       panel: "overview"
     };
 
@@ -305,6 +329,7 @@
         ["Tasks", counts.tasks ?? 0],
         ["Memory keys", counts.memory_keys ?? 0],
         ["Adapters found", (counts.adapters_detected ?? 0) + " / " + (counts.adapters_total ?? 0)],
+        ["Skills", counts.skills ?? 0],
         ["Read-only mounts", (data.mounts || []).length]
       ];
       const root = $("stats");
@@ -435,6 +460,74 @@
       if (!(data.memory || []).length) memory.textContent = "No shared memory entries yet.";
     }
 
+    async function loadSkills() {
+      const data = await api("/v1/skills");
+      state.skills = data.skills || [];
+      const list = $("skill-list");
+      list.replaceChildren();
+      if (!state.skills.length) {
+        const empty = document.createElement("div");
+        empty.className = "muted";
+        empty.textContent = "No skills are installed yet.";
+        list.appendChild(empty);
+        return;
+      }
+      state.skills.forEach((skill) => {
+        const btn = document.createElement("button");
+        btn.textContent = skill.name;
+        if (state.skill === skill.name) btn.classList.add("active");
+        btn.addEventListener("click", () => openSkill(skill.name));
+        list.appendChild(btn);
+      });
+    }
+
+    async function openSkill(name) {
+      const data = await api("/v1/skills/" + encodeURIComponent(name));
+      const skill = data.skill || {};
+      state.skill = skill.name || name;
+      $("skill-title").textContent = skill.name || name;
+      $("skill-description").textContent = skill.description || "This skill has no description.";
+      $("skill-status").textContent = "";
+      $("skill-output").textContent = "Run a skill to see the result here.";
+      $("run-skill").disabled = false;
+      const inputs = $("skill-inputs");
+      inputs.replaceChildren();
+      const spec = skill.inputs || {};
+      Object.keys(spec).forEach((key) => {
+        const item = spec[key] || {};
+        const wrap = document.createElement("div");
+        wrap.style.marginBottom = "10px";
+        const label = document.createElement("label");
+        label.className = "muted";
+        label.textContent = key + (item.required ? " (required)" : "");
+        const input = document.createElement("input");
+        input.dataset.skillInput = key;
+        input.placeholder = item.description || key;
+        if (item.default !== undefined && item.default !== null) input.value = String(item.default);
+        wrap.append(label, document.createElement("br"), input);
+        if (item.description) {
+          const help = document.createElement("div");
+          help.className = "muted";
+          help.textContent = item.description;
+          wrap.appendChild(help);
+        }
+        inputs.appendChild(wrap);
+      });
+      const steps = (skill.steps || []).map((step, idx) => {
+        const tool = step.tool ? " · " + step.tool : "";
+        return (idx + 1) + ". " + (step.id || "step") + " · " + (step.action || "") + tool;
+      });
+      $("skill-steps").textContent = steps.length ? steps.join("\n") : "This skill has no steps.";
+      await loadSkillsListOnly();
+    }
+
+    async function loadSkillsListOnly() {
+      const list = $("skill-list");
+      [...list.querySelectorAll("button")].forEach((btn) => {
+        btn.classList.toggle("active", btn.textContent === state.skill);
+      });
+    }
+
     async function loadAdapters() {
       const [adapters, connect] = await Promise.all([api("/v1/adapters"), api("/v1/connect")]);
       const body = $("adapter-rows");
@@ -469,7 +562,7 @@
     async function refreshAll() {
       try {
         await loadSessions();
-        await Promise.all([loadStatus(), loadFiles(), loadSnapshots(), loadActivity(), loadAdapters()]);
+        await Promise.all([loadStatus(), loadFiles(), loadSnapshots(), loadActivity(), loadSkills(), loadAdapters()]);
       } catch (err) {
         $("live").textContent = "Offline";
         $("live").className = "pill off";
@@ -484,6 +577,7 @@
         btn.classList.add("active");
         $(btn.dataset.panel).classList.add("active");
         state.panel = btn.dataset.panel;
+        if (state.panel === "skills") loadSkills().catch((err) => toast(err.message));
       });
     });
 
@@ -581,6 +675,32 @@
       if (state.panel === "files") loadFiles().catch(() => {});
       if (state.panel === "snapshots") loadSnapshots().catch(() => {});
     }, 900);
+
+    $("run-skill").addEventListener("click", async () => {
+      if (!state.skill) return;
+      const vars = {};
+      document.querySelectorAll("[data-skill-input]").forEach((input) => {
+        vars[input.dataset.skillInput] = input.value;
+      });
+      $("skill-status").textContent = "Running…";
+      $("run-skill").disabled = true;
+      try {
+        const data = await api("/v1/skills/" + encodeURIComponent(state.skill) + "/run", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ session: state.session, vars })
+        });
+        $("skill-output").textContent = JSON.stringify(data.result || data, null, 2);
+        $("skill-status").textContent = data.ok ? "Finished" : (data.result && data.result.error) || "The skill did not finish";
+        toast(data.ok ? "Skill finished" : "Skill did not finish");
+        await Promise.all([loadStatus(), loadFiles(), loadSnapshots(), loadActivity()]);
+      } catch (err) {
+        $("skill-status").textContent = err.message;
+        $("skill-output").textContent = err.message;
+      } finally {
+        $("run-skill").disabled = false;
+      }
+    });
 
     if (window.EventSource) {
       const source = new EventSource("/v1/events");

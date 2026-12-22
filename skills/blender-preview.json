@@ -1,0 +1,46 @@
+{
+  "name": "blender-preview",
+  "description": "Run a Blender Python script, then render a preview image from the scene it writes.",
+  "inputs": {
+    "script": {
+      "type": "string",
+      "description": "Python script path already saved in the workspace",
+      "required": true
+    },
+    "scene": {
+      "type": "string",
+      "description": "Blend file written by the script",
+      "required": false,
+      "default": "preview.blend"
+    },
+    "output": {
+      "type": "string",
+      "description": "Preview image path in the workspace",
+      "required": false,
+      "default": "preview.png"
+    }
+  },
+  "snapshot_before": true,
+  "rollback_on_error": true,
+  "steps": [
+    {
+      "id": "build-scene",
+      "action": "adapter",
+      "tool": "headless_blender_python",
+      "args": {
+        "script": "{{script}}",
+        "outputs": ["{{scene}}"]
+      }
+    },
+    {
+      "id": "render",
+      "action": "adapter",
+      "tool": "headless_blender_render",
+      "args": {
+        "scene": "{{scene}}",
+        "output": "{{output}}",
+        "engine": "EEVEE"
+      }
+    }
+  ]
+}

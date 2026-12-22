@@ -65,7 +65,7 @@ impl McpServer {
                 "protocolVersion": params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or(PROTOCOL_VERSION),
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "osminiai", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "OSminiAI micro-kernel: VFS, snapshots, Wasm/native execution, HTTP, tasks, shared memory, and headless host adapters."
+                "instructions": "OSminiAI micro-kernel: VFS, snapshots, Wasm/native execution, HTTP, tasks, shared memory, headless host adapters, and reusable multi-step skills."
             })),
             "notifications/initialized" | "initialized" => {
                 return None;
@@ -329,6 +329,36 @@ impl McpServer {
             })),
             "adapters_list" => Ok(serde_json::to_value(self.kernel.adapters_list())?),
             "mounts_list" => Ok(serde_json::to_value(self.kernel.mounts_list())?),
+            "skills_list" => Ok(serde_json::to_value(self.kernel.skills_list()?)?),
+            "skills_get" => {
+                let name = require(&args, "name")?;
+                Ok(serde_json::to_value(self.kernel.skills_get(&name)?)?)
+            }
+            "skills_save" => {
+                let skill = if let Some(raw) = args.get("skill") {
+                    crate::skills::parse_skill_value(raw.clone())?
+                } else if let Some(raw) = arg_str(&args, "json") {
+                    crate::skills::parse_skill_json(&raw)?
+                } else {
+                    crate::skills::parse_skill_value(args.clone())?
+                };
+                Ok(serde_json::to_value(self.kernel.skills_save(skill)?)?)
+            }
+            "skills_run" => {
+                let name = require(&args, "name")?;
+                let vars = crate::skills::vars_from_json(
+                    args.get("vars").unwrap_or(&json!({})),
+                )?;
+                let dry_run = args
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                Ok(serde_json::to_value(
+                    self.kernel
+                        .skills_run(&session, &name, vars, dry_run)
+                        .await?,
+                )?)
+            }
             "headless_browser_dump_dom"
             | "headless_browser_screenshot"
             | "headless_browser_pdf"
@@ -470,6 +500,10 @@ fn tool_catalog() -> Vec<Value> {
         tool("memory_publish", "Publish a pub/sub event", json!({"session": session, "topic":{"type":"string"},"payload":{} }), &["topic"]),
         tool("kernel_info", "Return kernel boot info and sessions", json!({}), &[]),
         tool("mounts_list", "List read-only host folders mounted for this OSminiAI home", json!({}), &[]),
+        tool("skills_list", "List saved multi-step skills", json!({}), &[]),
+        tool("skills_get", "Show a skill's inputs and steps", json!({"name":{"type":"string"}}), &["name"]),
+        tool("skills_save", "Validate and save a skill recipe into this OSminiAI home", json!({"skill":{"type":"object"},"json":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"inputs":{},"steps":{"type":"array"},"snapshot_before":{"type":"boolean"},"rollback_on_error":{"type":"boolean"}}), &[]),
+        tool("skills_run", "Run a saved skill in one call, with optional inputs and dry-run preview", json!({"session": session, "name":{"type":"string"},"vars":{"type":"object"},"dry_run":{"type":"boolean"}}), &["name"]),
     ]
     .into_iter()
     .chain(crate::adapters::adapter_tool_schemas())

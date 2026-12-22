@@ -13,6 +13,7 @@ pub mod mounts;
 pub mod native;
 pub mod scheduler;
 pub mod server;
+pub mod skills;
 pub mod vfs;
 pub mod wasm;
 

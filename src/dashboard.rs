@@ -1,7 +1,8 @@
 use crate::demo::run_dashboard_demo;
 use crate::error::OsMiniError;
 use crate::kernel::Kernel;
-use axum::extract::{Query, State};
+use crate::skills::{self, Skill};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -67,6 +68,15 @@ pub struct SnapshotRollbackBody {
 pub struct DemoBody {
     pub session: Option<String>,
     pub pace_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SkillRunBody {
+    pub session: Option<String>,
+    #[serde(default)]
+    pub vars: Value,
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 pub async fn ui_page() -> Response {
@@ -296,6 +306,70 @@ pub async fn demo(State(state): State<DashboardState>, Json(body): Json<DemoBody
     }
 }
 
+pub async fn skills_list(State(state): State<DashboardState>) -> Response {
+    match state.kernel.skills_list() {
+        Ok(skills) => Json(json!({ "ok": true, "skills": skills })).into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn skills_get(
+    State(state): State<DashboardState>,
+    Path(name): Path<String>,
+) -> Response {
+    match state.kernel.skills_get(&name) {
+        Ok(skill) => Json(json!({ "ok": true, "skill": skill })).into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn skills_save(
+    State(state): State<DashboardState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let parsed = if body.get("skill").is_some() {
+        skills::parse_skill_value(body["skill"].clone())
+    } else if let Some(raw) = body.get("json").and_then(|v| v.as_str()) {
+        skills::parse_skill_json(raw)
+    } else {
+        skills::parse_skill_value(body)
+    };
+    match parsed.and_then(|skill: Skill| state.kernel.skills_save(skill)) {
+        Ok(skill) => Json(json!({ "ok": true, "skill": skill })).into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn skills_remove(
+    State(state): State<DashboardState>,
+    Path(name): Path<String>,
+) -> Response {
+    match state.kernel.skills_remove(&name) {
+        Ok(skill) => Json(json!({ "ok": true, "skill": skill })).into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn skills_run(
+    State(state): State<DashboardState>,
+    Path(name): Path<String>,
+    Json(body): Json<SkillRunBody>,
+) -> Response {
+    let session = session_id(&state.kernel, body.session.as_deref());
+    let vars = match skills::vars_from_json(&body.vars) {
+        Ok(vars) => vars,
+        Err(err) => return api_error(err),
+    };
+    match state
+        .kernel
+        .skills_run(&session, &name, vars, body.dry_run)
+        .await
+    {
+        Ok(result) => Json(json!({ "ok": result.ok, "result": result })).into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
 pub async fn connect(State(_state): State<DashboardState>) -> Json<Value> {
     let binary = std::env::current_exe()
         .ok()
@@ -348,6 +422,7 @@ fn status_value(kernel: &Kernel, session: Option<&str>) -> crate::error::Result<
             "memory_keys": memory_keys,
             "adapters_detected": detected,
             "adapters_total": adapters.len(),
+            "skills": kernel.skills_list().map(|s| s.len()).unwrap_or(0),
         },
         "adapters": adapters,
         "mounts": kernel.mounts_list(),

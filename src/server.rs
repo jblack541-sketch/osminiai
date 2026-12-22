@@ -68,6 +68,15 @@ pub fn router(kernel: Kernel) -> Router {
         .route("/v1/events", get(dashboard::events_sse))
         .route("/v1/demo", post(dashboard::demo))
         .route("/v1/connect", get(dashboard::connect))
+        .route(
+            "/v1/skills",
+            get(dashboard::skills_list).post(dashboard::skills_save),
+        )
+        .route(
+            "/v1/skills/{name}",
+            get(dashboard::skills_get).delete(dashboard::skills_remove),
+        )
+        .route("/v1/skills/{name}/run", post(dashboard::skills_run))
         .with_state(dashboard_state);
 
     Router::new()

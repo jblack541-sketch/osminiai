@@ -71,6 +71,7 @@ async fn ui_serves_html_dashboard() {
     );
     assert!(body.contains("OSminiAI"));
     assert!(body.contains("Run Quick Demo"));
+    assert!(body.contains("Run Skill"));
     assert!(body.contains("escapeHtml"));
 }
 

@@ -1,0 +1,44 @@
+{
+  "name": "page-snapshot",
+  "description": "Capture a web page screenshot and save a short metadata note next to it.",
+  "inputs": {
+    "url": {
+      "type": "string",
+      "description": "Page address to capture, such as https://example.com",
+      "required": true
+    },
+    "output": {
+      "type": "string",
+      "description": "Screenshot file name in the workspace",
+      "required": false,
+      "default": "page-snapshot.png"
+    },
+    "notes": {
+      "type": "string",
+      "description": "Metadata file name in the workspace",
+      "required": false,
+      "default": "page-snapshot.json"
+    }
+  },
+  "snapshot_before": true,
+  "rollback_on_error": true,
+  "steps": [
+    {
+      "id": "capture",
+      "action": "adapter",
+      "tool": "headless_browser_screenshot",
+      "args": {
+        "url": "{{url}}",
+        "output": "{{output}}"
+      }
+    },
+    {
+      "id": "save-meta",
+      "action": "vfs_write",
+      "args": {
+        "path": "{{notes}}",
+        "content": "{\n  \"url\": \"{{url}}\",\n  \"screenshot\": \"{{output}}\",\n  \"status\": \"{{steps.capture.status}}\",\n  \"duration_ms\": \"{{steps.capture.duration_ms}}\"\n}\n"
+      }
+    }
+  ]
+}
