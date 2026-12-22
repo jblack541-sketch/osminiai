@@ -16,6 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Read version
+        shell: bash
+        run: echo "VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_ENV"
       - name: Test
         run: |
           rustup target add x86_64-unknown-linux-gnu
@@ -26,12 +29,12 @@ jobs:
           sudo apt-get install -y zip
           chmod +x scripts/package-release.sh
           scripts/package-release.sh
-          test -f dist/releases/osminiai-v1.0.0-linux-x86_64.tar.gz
+          test -f dist/releases/osminiai-v${VERSION}-linux-x86_64.tar.gz
       - uses: actions/upload-artifact@v4
         with:
           name: osminiai-linux-x86_64
           path: |
-            dist/releases/osminiai-v1.0.0-linux-x86_64.tar.gz
+            dist/releases/osminiai-v${VERSION}-linux-x86_64.tar.gz
             dist/releases/SHA256SUMS.txt
 
   windows:
@@ -40,6 +43,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Read version
+        shell: bash
+        run: echo "VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_ENV"
       - name: Cross-platform check
         run: cargo check --locked --all-targets
       - name: Package
@@ -48,7 +54,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: osminiai-win64
-          path: dist/releases/osminiai-v1.0.0-win64.zip
+          path: dist/releases/osminiai-v${VERSION}-win64.zip
 
   publish:
     name: publish
@@ -59,16 +65,18 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - name: Read version from tag
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
       - name: Collect archives and checksums
         run: |
           mkdir -p dist/releases
           find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} dist/releases/ \;
-          (cd dist/releases && sha256sum osminiai-v1.0.0-linux-x86_64.tar.gz osminiai-v1.0.0-win64.zip > SHA256SUMS.txt)
+          (cd dist/releases && sha256sum osminiai-v${VERSION}-linux-x86_64.tar.gz osminiai-v${VERSION}-win64.zip > SHA256SUMS.txt)
           cat dist/releases/SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/releases/osminiai-v1.0.0-linux-x86_64.tar.gz
-            dist/releases/osminiai-v1.0.0-win64.zip
+            dist/releases/osminiai-v${VERSION}-linux-x86_64.tar.gz
+            dist/releases/osminiai-v${VERSION}-win64.zip
             dist/releases/SHA256SUMS.txt
           generate_release_notes: true

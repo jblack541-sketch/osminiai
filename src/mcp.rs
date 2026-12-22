@@ -66,7 +66,7 @@ impl McpServer {
             "initialize" => Ok(json!({
                 "protocolVersion": params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or(PROTOCOL_VERSION),
                 "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": "osminiai", "version": "1.0.0" },
+                "serverInfo": { "name": "osminiai", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": "OSminiAI micro-kernel: VFS, snapshots, Wasm/native execution, HTTP, tasks, shared memory, and headless host adapters."
             })),
             "notifications/initialized" | "initialized" => {
@@ -325,7 +325,7 @@ impl McpServer {
             }
             "kernel_info" => Ok(json!({
                 "name": "osminiai",
-                "version": "1.0.0",
+                "version": env!("CARGO_PKG_VERSION"),
                 "boot_ms": self.kernel.boot_ms(),
                 "sessions": self.kernel.list_sessions(),
             })),

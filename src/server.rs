@@ -208,7 +208,7 @@ async fn health() -> Json<Value> {
 async fn info(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "name": "osminiai",
-        "version": "1.0.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "boot_ms": state.kernel.boot_ms(),
         "sessions": state.kernel.list_sessions(),
     }))
