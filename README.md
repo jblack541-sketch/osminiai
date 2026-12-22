@@ -1,0 +1,301 @@
+# OSminiAI
+
+[![License: AGPL-3.0 / Commercial](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-blue.svg)](COMMERCIAL-LICENSE.md)
+[![Website: osminiai.org](https://img.shields.io/badge/website-osminiai.org-6f42c1.svg)](https://osminiai.org)
+[![Rust 1.86+](https://img.shields.io/badge/rust-1.86%2B-orange.svg)](https://www.rust-lang.org)
+[![Windows & Linux](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey.svg)](https://github.com/jblack541-sketch/osminiai/releases/latest)
+
+## What is OSminiAI?
+
+OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux. It starts in a split second, gives each assistant its own private folder, and lets you undo a mistake by restoring a saved snapshot. It can also use tools like Chrome or Blender in the background, without installing Docker or a virtual machine.
+
+It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
+
+**Download OSminiAI v1.0.0:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.0.0/osminiai-v1.0.0-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.0.0/osminiai-v1.0.0-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.0.0/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+
+## Key features
+
+- **Starts in 1.81 ms**: cold start is about **107× faster** than starting a Docker container (`docker run --rm alpine true`, 193.62 ms).
+- **Instant undo snapshots**: copy-on-write (CoW) snapshots save and restore a workspace quickly, up to 4.21× faster than copying the folder and 9.09× faster than Git when only a few files changed.
+- **Safe sandbox**: each assistant gets its own private virtual folder, and small tools can run inside a Wasm/WASI sandbox with time and memory limits.
+- **Policy-gated tool adapters**: OSminiAI can drive Chrome, Blender, or other command-line tools already installed on your computer, but only when you allow it.
+- **Built-in MCP server**: connect AI apps such as Cursor or Claude Desktop over MCP (stdio or HTTP).
+- **No Docker or VM needed**: runs directly on Windows and Linux.
+
+## Quick start
+
+1. Download the v1.0.0 build for your computer from the links above and unpack it.
+2. Open a terminal in that folder and run:
+
+```bash
+osminiai demo
+```
+
+On Windows PowerShell:
+
+```powershell
+.\osminiai.exe demo
+```
+
+3. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below).
+
+The v1.0.0 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+
+## Architecture
+
+```
+                 CLI / MCP stdio / HTTP
+                           |
+                     Kernel (sessions)
+           +---------------+---------------+
+           |               |               |
+          VFS         Wasm/WASI        Native runner
+       snapshots        fuel/timeout     allow/deny
+           |               |               |
+           +-------+-------+-------+-------+
+                   |               |
+              HTTP tools     Headless adapters
+              domain policy   browser / Blender / custom CLI
+                   |
+            Memory + pub/sub + scheduler
+```
+
+- **Sessions** isolate agents. Each session has a capability set (`vfs_read`, `vfs_write`, `allow_exec`, `allow_wasm`, `allow_net`, `allow_snapshot`, `allow_memory`, `allow_adapters`).
+- **VFS** stores files under `home/sessions/<id>/workspace`. Paths are sanitized, symlink escapes are rejected, and snapshots use copy-on-write content-addressed blobs, metadata-only manifests, and diff-based rollback.
+- **Wasm/WASI** uses the `wasmi` interpreter with fuel, memory caps, and timeouts. WASI preview1 stdout/stderr are captured.
+- **Native runner** executes allowlisted host commands with a stripped environment, timeouts, and output caps.
+- **HTTP tools** fetch with a domain allow/block list and optional HTML-to-text extraction.
+- **Scheduler** runs prioritized tasks with dependencies and cancellation.
+- **Shared memory** is a namespaced KV store with tags, TTL, search, and a pub/sub bus. Persistence uses redb unless `--memory-only` is set.
+- **Headless adapters** discover installed host binaries and run them in a scoped temp directory. Inputs are staged from the session VFS; outputs are imported back, with optional automatic snapshots.
+
+Default data directory: `$OSMINIAI_HOME` or `./.osminiai`.
+
+## Build from source
+
+Rust 1.86 or newer is required.
+
+### Linux
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source "$HOME/.cargo/env"
+git clone https://github.com/jblack541-sketch/osminiai.git
+cd osminiai
+cargo build --release
+./target/release/osminiai demo
+```
+
+### Windows
+
+Install Rust from [https://rustup.rs](https://rustup.rs), then in PowerShell:
+
+```powershell
+git clone https://github.com/jblack541-sketch/osminiai.git
+cd osminiai
+cargo build --release
+.\target\release\osminiai.exe demo
+```
+
+The same CLI, MCP server, VFS, and adapter discovery paths are implemented for both platforms. Browser discovery looks for Chrome, Chromium, and Edge; Blender discovery looks for `blender` / `blender.exe` on `PATH` and in standard install locations.
+
+## Release packages
+
+```bash
+scripts/package-release.sh
+```
+
+On Windows PowerShell:
+
+```powershell
+scripts/package-release.ps1
+```
+
+The Linux script writes `dist/releases/osminiai-v1.0.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.0.0-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, and a sample `adapters.json`. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
+
+## CLI
+
+```bash
+osminiai demo
+osminiai mcp
+osminiai serve --bind 127.0.0.1:7420
+
+osminiai vfs write notes.txt "hello"
+osminiai vfs read notes.txt
+osminiai snapshot create before-edit
+osminiai snapshot rollback <id>
+
+osminiai run --wat add.wat --func add
+osminiai run -- hostname
+
+osminiai adapters list
+osminiai adapters run headless_browser_dump_dom --html-path page.html --output dom.html
+osminiai adapters run headless_browser_screenshot --url https://example.com --output shot.png
+osminiai adapters run headless_blender_render --scene scene.blend --output frame.png
+osminiai adapters run headless_custom_run --name ffmpeg -- -y -i in.mp4 out.mp4
+
+osminiai bench
+osminiai bench --json
+```
+
+Global flags: `--home <dir>`, `--session <id>`, `--memory-only`.
+
+## MCP
+
+Stdio server (for Cursor, Claude Desktop, and other MCP clients):
+
+```json
+{
+  "mcpServers": {
+    "osminiai": {
+      "command": "/absolute/path/to/osminiai",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+HTTP daemon:
+
+```bash
+osminiai serve --bind 127.0.0.1:7420
+```
+
+- `POST /mcp` and `POST /rpc` accept JSON-RPC 2.0
+- `GET /health`, `GET /v1/info`, `GET /v1/adapters`
+
+Example tool call:
+
+```bash
+curl -s http://127.0.0.1:7420/mcp \
+  -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vfs_write","arguments":{"path":"hello.txt","content":"hi"}}}'
+```
+
+Core tools include session, VFS, snapshot, Wasm, native, HTTP, task, and memory operations. Adapter tools are listed below.
+
+## Headless Tool Adapter Layer
+
+The `adapters` module lets agents drive heavy host tools with no GUI or window overhead. OSminiAI never bundles Chrome, Blender, FFmpeg, or similar binaries.
+
+### Discovery
+
+On startup the registry searches:
+
+1. Config overrides in `$OSMINIAI_ADAPTERS` or `<home>/adapters.json`
+2. Extra search paths from that config
+3. `PATH`
+4. Standard install locations for the current OS
+
+`adapters_list` (MCP), `GET /v1/adapters`, and `osminiai adapters list` report which tools are available on the current host.
+
+### Runtime contract
+
+Every `HeadlessAdapter` run:
+
+- Checks session capabilities (`allow_adapters`, `allow_exec`, VFS write/read, optional snapshot)
+- Checks adapter policy (`allow_browser`, `allow_blender`, `allow_custom`)
+- Stages VFS inputs into a scoped temp run directory
+- Enforces timeouts and stdout/stderr/output caps
+- Imports generated files back into the session VFS
+- Optionally creates a snapshot after a successful run
+
+Browser runs use a short temp directory because Chromium process-singleton sockets have a tight Unix path limit. If a Chromium build writes the DOM, screenshot, or PDF and then stays alive, the adapter treats the finished artifact as success and stops the process tree.
+
+### Built-in adapters
+
+**Browser (`browser`)** drives Chromium, Google Chrome, or Edge with `--headless=new --disable-gpu` and `--no-sandbox` on Unix:
+
+| Tool | Result |
+| --- | --- |
+| `headless_browser_dump_dom` | Rendered HTML after JavaScript, optionally saved into the VFS |
+| `headless_browser_screenshot` | PNG screenshot written into the VFS |
+| `headless_browser_pdf` | PDF export written into the VFS |
+
+Pass `url` (`http://`, `https://`, or `file://`) or `html_path` (a VFS file). Optional fields: `output`, `width`, `height`, `snapshot`, `timeout_ms`.
+
+**Blender (`blender`)** drives `blender -b`:
+
+| Tool | Result |
+| --- | --- |
+| `headless_blender_render` | Renders a staged `.blend` scene or frame into the VFS |
+| `headless_blender_python` | Runs a staged Python script in background Blender |
+
+**Custom CLI (`custom`)** registers any other headless tool (`ffmpeg`, `python`, `soffice --headless`, …) with allowed flags and VFS input/output mapping.
+
+Example `<home>/adapters.json`:
+
+```json
+{
+  "overrides": {
+    "browser": "/usr/bin/google-chrome",
+    "blender": "/usr/bin/blender"
+  },
+  "extra_paths": ["/opt/tools/bin"],
+  "custom": [
+    {
+      "name": "ffmpeg",
+      "binary": "ffmpeg",
+      "candidates": ["ffmpeg"],
+      "allowed_flags": ["-y", "-i", "-vf"],
+      "timeout_ms": 30000
+    }
+  ]
+}
+```
+
+Custom runs accept `name`, `args`, `inputs`, `outputs`, `stage_workspace`, and `snapshot`. Flags missing from `allowed_flags` are rejected. Use `"allowed_flags": ["*"]` only when you intend to permit every flag.
+
+## Tests
+
+```bash
+cargo test
+cargo build --release
+```
+
+Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, policy and capability checks, VFS staging and output import, timeouts, hanging browser processes, and MCP tool registration.
+
+## Benchmarks
+
+| Comparison | Result |
+| --- | --- |
+| Cold CLI start vs Docker `alpine true` (193.62 ms) | **1.81 ms**, **107.03×** faster |
+| Warm isolated session create vs `sh -c true` | **106 µs**, **3.67×** faster |
+| 200-file snapshot+rollback, 5 files changed, vs directory copy / Git | **3.09 ms**, **4.21×** / **9.09×** faster |
+| 50 concurrent agent sessions | **11.19 ms**, **4468 sessions/s** |
+
+`osminiai bench` runs a reproducible head-to-head suite and prints a Markdown comparison table with median, p95, speedup, and percent time saved. `--json` emits the same measurements as JSON. Public numbers from the release build on the Linux measurement host are in [BENCHMARKS.md](BENCHMARKS.md).
+
+On that host, warm isolated session create was **72.8%** faster than `sh -c true` (3.67x). Cold CLI start was **107.03x** faster than Docker `alpine true` (**193.62 ms** median). A 200-file snapshot+rollback that changes 5 files was **4.21x** faster than directory copy and **9.09x** faster than Git. The same 200-file cycle with every file rewritten was **6.0%** faster than directory copy and **55.6%** faster than Git. Read [BENCHMARKS.md](BENCHMARKS.md) for the full table, including the Wasm vs `python3` subprocess comparison and the note that the Python median is dominated by interpreter startup.
+
+## Demo numbers
+
+Measured with `./target/release/osminiai demo` on the Linux build host (release profile, LTO):
+
+| Step | Time |
+| --- | --- |
+| Kernel boot | 227 µs |
+| VFS write + append | 160 µs |
+| Snapshot create | 165 µs |
+| Snapshot rollback | 72 µs |
+| Wasm `add(19, 23)` | 204 µs |
+| WASI hello | 157 µs |
+| Scheduler (3 tasks, deps + priority) | 6 ms |
+| Shared memory set/get | 10 µs |
+
+Release binary size on that host: 9.5 MiB. Re-run `osminiai demo` on your machine for local numbers.
+
+A live headless Chrome dump-dom of a VFS HTML file with an inline script completed in 630 ms on the same host and imported the rendered DOM (`js-ok`) back into the session workspace.
+
+## Contributing
+
+Issues and pull requests are welcome. Please run `cargo test` before opening a pull request. By contributing, you agree that your contributions are licensed under the same dual-license terms as the project.
+
+## License (AGPL-3.0 + Commercial)
+
+OSminiAI is **dual-licensed**:
+
+- **Free and open source under the [GNU AGPL-3.0](LICENSE)** for personal use, research, and open-source projects.
+- **Commercial licenses (Pro $29/yr and Studio $149/yr)** are available at [osminiai.org/#pricing](https://osminiai.org/#pricing) for businesses that want to use or embed OSminiAI in closed-source commercial products without the AGPL-3.0 copyleft requirements, plus commercial support.
+
+See [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md) for a plain-English explanation of both options.

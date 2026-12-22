@@ -1,0 +1,13 @@
+{
+  "overrides": {},
+  "extra_paths": [],
+  "custom": [
+    {
+      "name": "ffmpeg",
+      "binary": "ffmpeg",
+      "candidates": ["ffmpeg", "ffmpeg.exe"],
+      "allowed_flags": ["-y", "-i", "-vf", "-vn", "-an"],
+      "timeout_ms": 30000
+    }
+  ]
+}

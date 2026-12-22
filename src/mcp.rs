@@ -1,0 +1,476 @@
+use crate::config::Capabilities;
+use crate::error::OsMiniError;
+use crate::http_tool::HttpRequest;
+use crate::kernel::Kernel;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+
+#[derive(Clone)]
+pub struct McpServer {
+    kernel: Kernel,
+}
+
+impl McpServer {
+    pub fn new(kernel: Kernel) -> Self {
+        Self { kernel }
+    }
+
+    pub async fn serve_stdio(&self) -> crate::error::Result<()> {
+        let stdin = BufReader::new(tokio::io::stdin());
+        let mut lines = stdin.lines();
+        let mut stdout = tokio::io::stdout();
+        while let Some(line) = lines.next_line().await? {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(response) = self.handle_line(line).await {
+                stdout.write_all(response.as_bytes()).await?;
+                stdout.write_all(b"\n").await?;
+                stdout.flush().await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn handle_line(&self, line: &str) -> Option<String> {
+        let value: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(err) => {
+                return Some(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {"code": -32700, "message": format!("parse error: {err}")}
+                    })
+                    .to_string(),
+                )
+            }
+        };
+        self.handle_value(value).await.map(|v| v.to_string())
+    }
+
+    pub async fn handle_value(&self, value: Value) -> Option<Value> {
+        if value.get("method").is_none() {
+            return None;
+        }
+        let method = value.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let id = value.get("id").cloned();
+        let params = value.get("params").cloned().unwrap_or(json!({}));
+        let is_notification = id.is_none();
+
+        let result = match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or(PROTOCOL_VERSION),
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "osminiai", "version": "1.0.0" },
+                "instructions": "OSminiAI micro-kernel: VFS, snapshots, Wasm/native execution, HTTP, tasks, shared memory, and headless host adapters."
+            })),
+            "notifications/initialized" | "initialized" => {
+                return None;
+            }
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tool_catalog() })),
+            "tools/call" => self.call_tool(params).await,
+            "resources/list" => Ok(json!({ "resources": [] })),
+            "prompts/list" => Ok(json!({ "prompts": [] })),
+            other => Err(rpc_error(-32601, format!("method not found: {other}"))),
+        };
+
+        if is_notification {
+            return None;
+        }
+        let id = id.unwrap_or(Value::Null);
+        Some(match result {
+            Ok(result) => json!({"jsonrpc":"2.0","id": id, "result": result}),
+            Err(err) => json!({"jsonrpc":"2.0","id": id, "error": err}),
+        })
+    }
+
+    async fn call_tool(&self, params: Value) -> std::result::Result<Value, Value> {
+        let name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| rpc_error(-32602, "missing tool name".into()))?;
+        let args = params.get("arguments").cloned().unwrap_or(json!({}));
+        match self.invoke(name, args).await {
+            Ok(value) => Ok(json!({
+                "content": [{"type":"text","text": pretty(&value)}],
+                "isError": false
+            })),
+            Err(err) => Ok(json!({
+                "content": [{"type":"text","text": err.to_string()}],
+                "isError": true
+            })),
+        }
+    }
+
+    async fn invoke(&self, name: &str, args: Value) -> crate::error::Result<Value> {
+        let session = arg_str(&args, "session").unwrap_or_else(|| "default".into());
+        match name {
+            "session_create" => {
+                let name = arg_str(&args, "name").unwrap_or_else(|| "agent".into());
+                let caps = parse_caps(&args);
+                Ok(serde_json::to_value(self.kernel.create_session(
+                    arg_str(&args, "id").as_deref(),
+                    &name,
+                    caps,
+                )?)?)
+            }
+            "session_list" => Ok(serde_json::to_value(self.kernel.list_sessions())?),
+            "vfs_read" => {
+                let path = require(&args, "path")?;
+                let bytes = self.kernel.vfs_read(&session, &path)?;
+                Ok(json!({"path": path, "content": String::from_utf8_lossy(&bytes)}))
+            }
+            "vfs_write" => {
+                let path = require(&args, "path")?;
+                let content = require(&args, "content")?;
+                self.kernel.vfs_write(&session, &path, content.as_bytes())?;
+                Ok(json!({"ok": true, "path": path}))
+            }
+            "vfs_append" => {
+                let path = require(&args, "path")?;
+                let content = require(&args, "content")?;
+                self.kernel
+                    .vfs_append(&session, &path, content.as_bytes())?;
+                Ok(json!({"ok": true, "path": path}))
+            }
+            "vfs_delete" => {
+                let path = require(&args, "path")?;
+                self.kernel.vfs_delete(&session, &path)?;
+                Ok(json!({"ok": true}))
+            }
+            "vfs_list" => {
+                let path = arg_str(&args, "path").unwrap_or_else(|| ".".into());
+                Ok(serde_json::to_value(
+                    self.kernel.vfs_list(&session, &path)?,
+                )?)
+            }
+            "vfs_glob" => {
+                let pattern = require(&args, "pattern")?;
+                Ok(serde_json::to_value(
+                    self.kernel.vfs_glob(&session, &pattern)?,
+                )?)
+            }
+            "vfs_search" => {
+                let pattern = arg_str(&args, "pattern").unwrap_or_else(|| "**".into());
+                let query = arg_str(&args, "query");
+                Ok(serde_json::to_value(self.kernel.vfs_search(
+                    &session,
+                    &pattern,
+                    query.as_deref(),
+                )?)?)
+            }
+            "vfs_stat" => {
+                let path = require(&args, "path")?;
+                Ok(serde_json::to_value(
+                    self.kernel.vfs_stat(&session, &path)?,
+                )?)
+            }
+            "vfs_diff" => {
+                let left = require(&args, "left")?;
+                let right = require(&args, "right")?;
+                Ok(json!({"diff": self.kernel.vfs_diff(&session, &left, &right)?}))
+            }
+            "snapshot_create" => {
+                let name = arg_str(&args, "name");
+                Ok(serde_json::to_value(
+                    self.kernel.snapshot_create(&session, name.as_deref())?,
+                )?)
+            }
+            "snapshot_list" => Ok(serde_json::to_value(self.kernel.snapshot_list(&session)?)?),
+            "snapshot_diff" => {
+                let left = require(&args, "left")?;
+                let right = arg_str(&args, "right").unwrap_or_else(|| "WORKSPACE".into());
+                Ok(serde_json::to_value(
+                    self.kernel.snapshot_diff(&session, &left, &right)?,
+                )?)
+            }
+            "snapshot_rollback" => {
+                let id = require(&args, "id")?;
+                Ok(serde_json::to_value(
+                    self.kernel.snapshot_rollback(&session, &id)?,
+                )?)
+            }
+            "wasm_run" => {
+                let wasm = load_wasm(&self.kernel, &session, &args)?;
+                let func = arg_str(&args, "func");
+                let func_args = args
+                    .get("func_args")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_i64().map(|n| n as i32))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let wasm_args = string_array(&args, "args");
+                let stdin = arg_str(&args, "stdin").unwrap_or_default();
+                let fuel = args.get("fuel").and_then(|v| v.as_u64());
+                let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
+                Ok(serde_json::to_value(self.kernel.wasm_run(
+                    &session,
+                    &wasm,
+                    &wasm_args,
+                    stdin.as_bytes(),
+                    func.as_deref(),
+                    &func_args,
+                    fuel,
+                    timeout_ms,
+                )?)?)
+            }
+            "native_run" => {
+                let program = require(&args, "program")?;
+                let cmd_args = string_array(&args, "args");
+                let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
+                Ok(serde_json::to_value(
+                    self.kernel
+                        .native_run(&session, &program, &cmd_args, timeout_ms)
+                        .await?,
+                )?)
+            }
+            "http_fetch" => {
+                let req = HttpRequest {
+                    method: arg_str(&args, "method").unwrap_or_else(|| "GET".into()),
+                    url: require(&args, "url")?,
+                    headers: header_map(&args),
+                    body: arg_str(&args, "body"),
+                    extract_text: args
+                        .get("extract_text")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true),
+                };
+                Ok(serde_json::to_value(
+                    self.kernel.http_fetch(&session, req).await?,
+                )?)
+            }
+            "task_submit" => {
+                let name = arg_str(&args, "name").unwrap_or_else(|| "task".into());
+                let priority = args.get("priority").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let deps = string_array(&args, "deps");
+                let payload = args
+                    .get("payload")
+                    .cloned()
+                    .unwrap_or(json!({"kind":"echo"}));
+                Ok(serde_json::to_value(
+                    self.kernel
+                        .task_submit(&session, &name, priority, deps, payload)?,
+                )?)
+            }
+            "task_status" => {
+                let id = require(&args, "id")?;
+                Ok(serde_json::to_value(self.kernel.task_status(&id)?)?)
+            }
+            "task_list" => Ok(serde_json::to_value(
+                self.kernel.task_list(arg_str(&args, "session").as_deref()),
+            )?),
+            "task_cancel" => {
+                let id = require(&args, "id")?;
+                Ok(serde_json::to_value(self.kernel.task_cancel(&id)?)?)
+            }
+            "task_wait" => {
+                let id = require(&args, "id")?;
+                let timeout_ms = args
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5_000);
+                Ok(serde_json::to_value(
+                    self.kernel.wait_task(&id, timeout_ms).await?,
+                )?)
+            }
+            "memory_set" => {
+                let ns = arg_str(&args, "namespace").unwrap_or_else(|| "default".into());
+                let key = require(&args, "key")?;
+                let value = args.get("value").cloned().unwrap_or(Value::Null);
+                let tags = string_array(&args, "tags");
+                let ttl_ms = args.get("ttl_ms").and_then(|v| v.as_u64());
+                Ok(serde_json::to_value(
+                    self.kernel
+                        .memory_set(&session, &ns, &key, value, tags, ttl_ms)?,
+                )?)
+            }
+            "memory_get" => {
+                let ns = arg_str(&args, "namespace").unwrap_or_else(|| "default".into());
+                let key = require(&args, "key")?;
+                Ok(serde_json::to_value(
+                    self.kernel.memory_get(&session, &ns, &key)?,
+                )?)
+            }
+            "memory_delete" => {
+                let ns = arg_str(&args, "namespace").unwrap_or_else(|| "default".into());
+                let key = require(&args, "key")?;
+                Ok(json!({"deleted": self.kernel.memory_delete(&session, &ns, &key)?}))
+            }
+            "memory_search" => {
+                let ns = arg_str(&args, "namespace");
+                let query = arg_str(&args, "query");
+                let tag = arg_str(&args, "tag");
+                Ok(serde_json::to_value(self.kernel.memory_search(
+                    &session,
+                    ns.as_deref(),
+                    query.as_deref(),
+                    tag.as_deref(),
+                )?)?)
+            }
+            "memory_publish" => {
+                let topic = require(&args, "topic")?;
+                let payload = args.get("payload").cloned().unwrap_or(Value::Null);
+                Ok(serde_json::to_value(
+                    self.kernel.publish(&session, &topic, payload)?,
+                )?)
+            }
+            "kernel_info" => Ok(json!({
+                "name": "osminiai",
+                "version": "1.0.0",
+                "boot_ms": self.kernel.boot_ms(),
+                "sessions": self.kernel.list_sessions(),
+            })),
+            "adapters_list" => Ok(serde_json::to_value(self.kernel.adapters_list())?),
+            "headless_browser_dump_dom"
+            | "headless_browser_screenshot"
+            | "headless_browser_pdf"
+            | "headless_blender_render"
+            | "headless_blender_python"
+            | "headless_custom_run" => Ok(serde_json::to_value(
+                self.kernel.adapter_run(&session, name, args).await?,
+            )?),
+            other => Err(OsMiniError::NotFound(format!("tool {other}"))),
+        }
+    }
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+}
+
+fn rpc_error(code: i64, message: String) -> Value {
+    json!({"code": code, "message": message})
+}
+
+fn arg_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+fn require(args: &Value, key: &str) -> crate::error::Result<String> {
+    arg_str(args, key).ok_or_else(|| OsMiniError::Invalid(format!("missing {key}")))
+}
+
+fn string_array(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn header_map(args: &Value) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Some(obj) = args.get("headers").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                map.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn parse_caps(args: &Value) -> Capabilities {
+    let mut caps = Capabilities::all();
+    if args.get("read_only").and_then(|v| v.as_bool()) == Some(true) {
+        caps = Capabilities::read_only();
+    }
+    if let Some(v) = args.get("vfs_read").and_then(|v| v.as_bool()) {
+        caps.vfs_read = v;
+    }
+    if let Some(v) = args.get("vfs_write").and_then(|v| v.as_bool()) {
+        caps.vfs_write = v;
+    }
+    if let Some(v) = args.get("allow_net").and_then(|v| v.as_bool()) {
+        caps.allow_net = v;
+    }
+    if let Some(v) = args.get("allow_exec").and_then(|v| v.as_bool()) {
+        caps.allow_exec = v;
+    }
+    if let Some(v) = args.get("allow_wasm").and_then(|v| v.as_bool()) {
+        caps.allow_wasm = v;
+    }
+    if let Some(v) = args.get("allow_adapters").and_then(|v| v.as_bool()) {
+        caps.allow_adapters = v;
+    }
+    caps
+}
+
+fn load_wasm(kernel: &Kernel, session: &str, args: &Value) -> crate::error::Result<Vec<u8>> {
+    if let Some(wat) = arg_str(args, "wat") {
+        return Ok(wat.into_bytes());
+    }
+    if let Some(hex_bytes) = arg_str(args, "wasm_hex") {
+        return hex::decode(hex_bytes).map_err(|e| OsMiniError::Invalid(e.to_string()));
+    }
+    if let Some(path) = arg_str(args, "path") {
+        return kernel.vfs_read(session, &path);
+    }
+    Err(OsMiniError::Invalid(
+        "wasm_run requires wat, wasm_hex, or path".into(),
+    ))
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required
+        }
+    })
+}
+
+fn tool_catalog() -> Vec<Value> {
+    let session = json!({"type":"string","description":"Session id (default: default)"});
+    vec![
+        tool("session_create", "Create an isolated agent session", json!({"id":{"type":"string"},"name":{"type":"string"},"read_only":{"type":"boolean"},"allow_net":{"type":"boolean"},"allow_exec":{"type":"boolean"},"allow_wasm":{"type":"boolean"}}), &[]),
+        tool("session_list", "List agent sessions", json!({}), &[]),
+        tool("vfs_read", "Read a file from the session workspace", json!({"session": session, "path":{"type":"string"}}), &["path"]),
+        tool("vfs_write", "Write a file in the session workspace", json!({"session": session, "path":{"type":"string"},"content":{"type":"string"}}), &["path","content"]),
+        tool("vfs_append", "Append to a workspace file", json!({"session": session, "path":{"type":"string"},"content":{"type":"string"}}), &["path","content"]),
+        tool("vfs_delete", "Delete a workspace file or directory", json!({"session": session, "path":{"type":"string"}}), &["path"]),
+        tool("vfs_list", "List a workspace directory", json!({"session": session, "path":{"type":"string"}}), &[]),
+        tool("vfs_glob", "Glob workspace paths", json!({"session": session, "pattern":{"type":"string"}}), &["pattern"]),
+        tool("vfs_search", "Search workspace files by glob and content", json!({"session": session, "pattern":{"type":"string"},"query":{"type":"string"}}), &[]),
+        tool("vfs_stat", "Stat a workspace path", json!({"session": session, "path":{"type":"string"}}), &["path"]),
+        tool("vfs_diff", "Diff two workspace files", json!({"session": session, "left":{"type":"string"},"right":{"type":"string"}}), &["left","right"]),
+        tool("snapshot_create", "Create a content-addressed workspace snapshot", json!({"session": session, "name":{"type":"string"}}), &[]),
+        tool("snapshot_list", "List snapshots", json!({"session": session}), &[]),
+        tool("snapshot_diff", "Diff two snapshots or a snapshot vs WORKSPACE", json!({"session": session, "left":{"type":"string"},"right":{"type":"string"}}), &["left"]),
+        tool("snapshot_rollback", "Roll the workspace back to a snapshot", json!({"session": session, "id":{"type":"string"}}), &["id"]),
+        tool("wasm_run", "Run a Wasm/WASI module in the session sandbox", json!({"session": session, "wat":{"type":"string"},"path":{"type":"string"},"func":{"type":"string"},"func_args":{"type":"array"},"fuel":{"type":"integer"},"timeout_ms":{"type":"integer"}}), &[]),
+        tool("native_run", "Run a policy-gated native command", json!({"session": session, "program":{"type":"string"},"args":{"type":"array"},"timeout_ms":{"type":"integer"}}), &["program"]),
+        tool("http_fetch", "Fetch HTTP(S) with domain policy and HTML-to-text", json!({"session": session, "url":{"type":"string"},"method":{"type":"string"},"body":{"type":"string"},"extract_text":{"type":"boolean"}}), &["url"]),
+        tool("task_submit", "Submit a scheduler task", json!({"session": session, "name":{"type":"string"},"priority":{"type":"integer"},"deps":{"type":"array"},"payload":{"type":"object"}}), &[]),
+        tool("task_status", "Get task status", json!({"id":{"type":"string"}}), &["id"]),
+        tool("task_list", "List tasks", json!({"session": session}), &[]),
+        tool("task_cancel", "Cancel a task", json!({"id":{"type":"string"}}), &["id"]),
+        tool("task_wait", "Wait for a task to finish", json!({"id":{"type":"string"},"timeout_ms":{"type":"integer"}}), &["id"]),
+        tool("memory_set", "Set a shared memory entry", json!({"session": session, "namespace":{"type":"string"},"key":{"type":"string"},"value":{},"tags":{"type":"array"},"ttl_ms":{"type":"integer"}}), &["key"]),
+        tool("memory_get", "Get a shared memory entry", json!({"session": session, "namespace":{"type":"string"},"key":{"type":"string"}}), &["key"]),
+        tool("memory_delete", "Delete a shared memory entry", json!({"session": session, "namespace":{"type":"string"},"key":{"type":"string"}}), &["key"]),
+        tool("memory_search", "Search shared memory", json!({"session": session, "namespace":{"type":"string"},"query":{"type":"string"},"tag":{"type":"string"}}), &[]),
+        tool("memory_publish", "Publish a pub/sub event", json!({"session": session, "topic":{"type":"string"},"payload":{} }), &["topic"]),
+        tool("kernel_info", "Return kernel boot info and sessions", json!({}), &[]),
+    ]
+    .into_iter()
+    .chain(crate::adapters::adapter_tool_schemas())
+    .collect()
+}

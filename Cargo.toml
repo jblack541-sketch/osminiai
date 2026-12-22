@@ -1,0 +1,51 @@
+[package]
+name = "osminiai"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.86"
+description = "OSminiAI: a lightweight headless micro-kernel OS for AI agents"
+license = "AGPL-3.0-only"  # Dual-licensed: AGPL-3.0 or a commercial license, see COMMERCIAL-LICENSE.md
+readme = "README.md"
+repository = "https://github.com/jblack541-sketch/osminiai"
+homepage = "https://osminiai.org"
+
+[lib]
+name = "osminiai"
+path = "src/lib.rs"
+
+[[bin]]
+name = "osminiai"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+clap = { version = "4.5", features = ["derive"] }
+globset = "0.4"
+hex = "0.4"
+html2text = "0.14"
+parking_lot = "0.12"
+redb = "2.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "limit"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+wasmi = "2.0.6"
+wasmi_wasi = "2.0.6"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+strip = true
+
+[profile.dev]
+opt-level = 1

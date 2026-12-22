@@ -1,0 +1,6 @@
+/target
+/dist
+/.osminiai
+**/*.rs.bk
+.DS_Store
+*.swp
