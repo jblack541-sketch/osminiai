@@ -1,0 +1,74 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: linux-x86_64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: |
+          rustup target add x86_64-unknown-linux-gnu
+          RUSTFLAGS="-D warnings" cargo test --locked --all-targets
+      - name: Package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zip
+          chmod +x scripts/package-release.sh
+          scripts/package-release.sh
+          test -f dist/releases/osminiai-v1.0.0-linux-x86_64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osminiai-linux-x86_64
+          path: |
+            dist/releases/osminiai-v1.0.0-linux-x86_64.tar.gz
+            dist/releases/SHA256SUMS.txt
+
+  windows:
+    name: windows-x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cross-platform check
+        run: cargo check --locked --all-targets
+      - name: Package
+        shell: pwsh
+        run: scripts/package-release.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osminiai-win64
+          path: dist/releases/osminiai-v1.0.0-win64.zip
+
+  publish:
+    name: publish
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect archives and checksums
+        run: |
+          mkdir -p dist/releases
+          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} dist/releases/ \;
+          (cd dist/releases && sha256sum osminiai-v1.0.0-linux-x86_64.tar.gz osminiai-v1.0.0-win64.zip > SHA256SUMS.txt)
+          cat dist/releases/SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/releases/osminiai-v1.0.0-linux-x86_64.tar.gz
+            dist/releases/osminiai-v1.0.0-win64.zip
+            dist/releases/SHA256SUMS.txt
+          generate_release_notes: true
