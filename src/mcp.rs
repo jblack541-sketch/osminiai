@@ -65,7 +65,7 @@ impl McpServer {
                 "protocolVersion": params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or(PROTOCOL_VERSION),
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "osminiai", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "OSminiAI micro-kernel: VFS, snapshots, Wasm/native execution, HTTP, tasks, shared memory, headless host adapters, and reusable multi-step skills."
+                "instructions": "OSminiAI micro-kernel: VFS, snapshots, Wasm/native execution, HTTP, tasks, shared memory, headless host adapters, reusable multi-step skills, compact page maps, visual checks, session recording, optional approvals, and optional local AI."
             })),
             "notifications/initialized" | "initialized" => {
                 return None;
@@ -177,7 +177,9 @@ impl McpServer {
             "snapshot_create" => {
                 let name = arg_str(&args, "name");
                 Ok(serde_json::to_value(
-                    self.kernel.snapshot_create(&session, name.as_deref())?,
+                    self.kernel
+                        .snapshot_create_named(&session, name.as_deref())
+                        .await?,
                 )?)
             }
             "snapshot_list" => Ok(serde_json::to_value(self.kernel.snapshot_list(&session)?)?),
@@ -412,14 +414,100 @@ impl McpServer {
                 let name = require(&args, "name")?;
                 Ok(serde_json::to_value(self.kernel.tools_remove(&name)?)?)
             }
+            "recorder_start" => Ok(serde_json::to_value(self.kernel.recorder().start())?),
+            "recorder_stop" => Ok(serde_json::to_value(self.kernel.recorder().stop())?),
+            "recorder_status" => Ok(serde_json::to_value(self.kernel.recorder().status())?),
+            "recorder_save" | "recorder_export" => {
+                let skill_name = require(&args, "name")?;
+                let path = arg_str(&args, "path").map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    crate::recorder::SessionRecorder::default_skill_path(
+                        &self.kernel.config().home,
+                        &skill_name,
+                    )
+                });
+                let skill = self.kernel.recorder().export_to_path(
+                    &skill_name,
+                    &path,
+                    arg_str(&args, "description").as_deref(),
+                )?;
+                let _ = self.kernel.skills_save(skill.clone());
+                Ok(json!({"ok": true, "path": path, "skill": skill}))
+            }
+            "approvals_list" => Ok(json!({
+                "config": self.kernel.approvals().config(),
+                "pending": self.kernel.approvals().pending(),
+                "items": self.kernel.approvals().list(),
+            })),
+            "approvals_decide" => {
+                let id = require(&args, "id")?;
+                let decision = match arg_str(&args, "decision").unwrap_or_default().as_str() {
+                    "allow" | "approve" => crate::approvals::ApprovalDecision::Allow,
+                    "undo" => crate::approvals::ApprovalDecision::Undo,
+                    _ => crate::approvals::ApprovalDecision::Deny,
+                };
+                Ok(serde_json::to_value(self.kernel.approvals().decide(&id, decision)?)?)
+            }
+            "local_ai_status" => Ok(serde_json::to_value(self.kernel.local_ai().status().await)?),
+            "local_ai_summarize" => {
+                let text = arg_str(&args, "text").unwrap_or_else(|| {
+                    self.kernel
+                        .activity_recent(8)
+                        .into_iter()
+                        .map(|e| e.message)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                });
+                Ok(json!({"summary": self.kernel.local_ai().summarize(&text).await}))
+            }
+            "local_ai_act" => {
+                let instruction = require(&args, "instruction")?;
+                let map_args = json!({
+                    "url": args.get("url").cloned().unwrap_or(json!(null)),
+                    "html_path": args.get("html_path").cloned().unwrap_or(json!(null)),
+                    "timeout_ms": args.get("timeout_ms").cloned().unwrap_or(json!(15000)),
+                });
+                let observed = self
+                    .kernel
+                    .adapter_run(&session, "headless_browser_page_map", map_args)
+                    .await?;
+                let compact = serde_json::from_str::<Value>(&observed.stdout)
+                    .ok()
+                    .and_then(|v| v.get("compact").and_then(|c| c.as_str()).map(|s| s.to_string()))
+                    .unwrap_or(observed.stdout.clone());
+                if let Some(picked) = self.kernel.local_ai().pick_ref(&instruction, &compact).await {
+                    let mut steps = vec![
+                        json!({"action":"page_map"}),
+                        json!({"action":"click_ref","ref": picked, "return_map": true}),
+                    ];
+                    if let Some(url) = arg_str(&args, "url") {
+                        steps.insert(0, json!({"action":"navigate","url": url}));
+                    } else if let Some(html) = arg_str(&args, "html_path") {
+                        steps.insert(0, json!({"action":"navigate","html_path": html}));
+                    }
+                    let ran = self
+                        .kernel
+                        .adapter_run(&session, "headless_browser_interact", json!({"steps": steps}))
+                        .await?;
+                    Ok(json!({"picked_ref": picked, "page_map": compact, "result": ran}))
+                } else {
+                    Ok(json!({
+                        "picked_ref": null,
+                        "page_map": compact,
+                        "message": "Local AI is off or unavailable, so here is the compact page map for the assistant to choose from."
+                    }))
+                }
+            }
             "headless_browser_dump_dom"
             | "headless_browser_screenshot"
             | "headless_browser_pdf"
             | "headless_browser_interact"
+            | "headless_browser_page_map"
+            | "headless_browser_observe"
             | "headless_browser_close"
             | "headless_blender_render"
             | "headless_blender_python"
-            | "headless_custom_run" => Ok(serde_json::to_value(
+            | "headless_custom_run"
+            | "visual_diff" => Ok(serde_json::to_value(
                 self.kernel.adapter_run(&session, name, args).await?,
             )?),
             other => Err(OsMiniError::NotFound(format!("tool {other}"))),
@@ -564,6 +652,15 @@ fn tool_catalog() -> Vec<Value> {
         tool("tools_list", "List portable tools installed under this OSminiAI home", json!({}), &[]),
         tool("tools_install", "Install a catalog or custom portable tool. System installs stay policy-gated.", json!({"name":{"type":"string"},"url":{"type":"string"},"sha256":{"type":"string"},"bin":{"type":"string"},"system":{"type":"boolean"},"dry_run":{"type":"boolean"},"allow_http":{"type":"boolean"}}), &["name"]),
         tool("tools_remove", "Remove a portable tool and its adapter registration", json!({"name":{"type":"string"}}), &["name"]),
+        tool("recorder_start", "Start recording workspace and browser actions so they can be saved as a skill", json!({}), &[]),
+        tool("recorder_stop", "Stop recording actions", json!({}), &[]),
+        tool("recorder_status", "Show whether recording is on and how many actions were captured", json!({}), &[]),
+        tool("recorder_save", "Save the recorded actions as a reusable skill JSON file", json!({"name":{"type":"string"},"path":{"type":"string"},"description":{"type":"string"}}), &["name"]),
+        tool("approvals_list", "List pending and recent approval requests", json!({}), &[]),
+        tool("approvals_decide", "Allow, deny, or undo a waiting approval", json!({"id":{"type":"string"},"decision":{"type":"string"}}), &["id","decision"]),
+        tool("local_ai_status", "Show whether optional local Ollama AI is on and reachable", json!({}), &[]),
+        tool("local_ai_summarize", "Write one plain-English line about recent work, using local AI when it is available", json!({"text":{"type":"string"}}), &[]),
+        tool("local_ai_act", "Use a compact page map, and local AI when available, to click the control that matches a plain-English instruction", json!({"instruction":{"type":"string"},"url":{"type":"string"},"html_path":{"type":"string"}}), &["instruction"]),
     ]
     .into_iter()
     .chain(crate::adapters::adapter_tool_schemas())

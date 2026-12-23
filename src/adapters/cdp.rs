@@ -55,6 +55,18 @@ pub struct BrowserStep {
     pub height: Option<u32>,
     #[serde(default)]
     pub device_scale_factor: Option<f64>,
+    #[serde(default)]
+    pub r#ref: Option<u32>,
+    #[serde(default)]
+    pub click_ref: Option<u32>,
+    #[serde(default)]
+    pub type_ref: Option<Value>,
+    #[serde(default)]
+    pub check_blank: Option<bool>,
+    #[serde(default)]
+    pub diff_against: Option<String>,
+    #[serde(default)]
+    pub return_map: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,12 +139,36 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
                 return Err(OsMiniError::Invalid("wait_ms requires ms".into()));
             }
         }
-        "wait_for_selector" | "click" => {
+        "wait_for_selector" => {
             if step.selector.as_deref().unwrap_or("").is_empty() {
-                return Err(OsMiniError::Invalid(format!(
-                    "{} requires selector",
-                    step.action
-                )));
+                return Err(OsMiniError::Invalid(
+                    "wait_for_selector requires selector".into(),
+                ));
+            }
+        }
+        "click" => {
+            if step.selector.as_deref().unwrap_or("").is_empty()
+                && step_ref(step).is_none()
+            {
+                return Err(OsMiniError::Invalid(
+                    "click requires selector or click_ref".into(),
+                ));
+            }
+        }
+        "click_ref" => {
+            if step_ref(step).is_none() {
+                return Err(OsMiniError::Invalid("click_ref requires a ref number".into()));
+            }
+        }
+        "page_map" | "observe" => {}
+        "type_ref" => {
+            if step_ref(step).is_none()
+                || crate::adapters::page_map::text_from_type_ref(step.type_ref.as_ref(), step.text.as_deref())
+                    .is_none()
+            {
+                return Err(OsMiniError::Invalid(
+                    "type_ref requires ref and text".into(),
+                ));
             }
         }
         "wait_for" => {
@@ -141,9 +177,12 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
             }
         }
         "type" => {
-            if step.selector.as_deref().unwrap_or("").is_empty() || step.text.is_none() {
+            let has_target = !step.selector.as_deref().unwrap_or("").is_empty() || step_ref(step).is_some();
+            let has_text = step.text.is_some()
+                || crate::adapters::page_map::text_from_type_ref(step.type_ref.as_ref(), None).is_some();
+            if !has_target || !has_text {
                 return Err(OsMiniError::Invalid(
-                    "type requires selector and text".into(),
+                    "type requires selector or type_ref, plus text".into(),
                 ));
             }
         }
@@ -180,6 +219,15 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn step_ref(step: &BrowserStep) -> Option<u32> {
+    crate::adapters::page_map::ref_from_step_fields(
+        &step.action,
+        step.r#ref,
+        step.click_ref,
+        step.type_ref.as_ref(),
+    )
 }
 
 fn step_expression(step: &BrowserStep) -> String {
@@ -789,24 +837,56 @@ pub async fn run_steps(
                 wait_for_expression(client, &expression, timeout).await?;
                 results.push(ok_step(step, Some(json!({"expression": expression})), None));
             }
-            "click" => {
-                let selector = step.selector.clone().unwrap_or_default();
+            "page_map" | "observe" => {
+                let map = capture_page_map(client).await?;
+                let mut value = crate::adapters::page_map::page_map_payload(&map);
+                if step.action == "observe" || step.check_blank == Some(true) {
+                    let png = client.capture_png().await?;
+                    let blank = crate::adapters::visual::blank_frame_check(&png)?;
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("blank".into(), serde_json::to_value(&blank)?);
+                    }
+                }
+                results.push(ok_step(step, Some(value), None));
+            }
+            "click" | "click_ref" => {
+                if step_ref(step).is_some() && step.selector.as_deref().unwrap_or("").is_empty() {
+                    ensure_page_map(client).await?;
+                }
+                let selector = resolve_step_selector(step)?;
                 let expr = format!(
                     "(() => {{ const el = document.querySelector({}); if (!el) throw new Error('selector not found'); el.click(); return true; }})()",
                     serde_json::to_string(&selector)?
                 );
                 client.evaluate(&expr).await?;
-                results.push(ok_step(step, Some(json!({"selector": selector})), None));
+                let mut value = json!({"selector": selector, "ref": step_ref(step)});
+                if step.return_map == Some(true) {
+                    let map = capture_page_map(client).await?;
+                    value["page_map"] = crate::adapters::page_map::page_map_payload(&map);
+                }
+                results.push(ok_step(step, Some(value), None));
             }
-            "type" => {
-                let selector = step.selector.clone().unwrap_or_default();
-                let text = step.text.clone().unwrap_or_default();
+            "type" | "type_ref" => {
+                if step_ref(step).is_some() && step.selector.as_deref().unwrap_or("").is_empty() {
+                    ensure_page_map(client).await?;
+                }
+                let selector = resolve_step_selector(step)?;
+                let text = crate::adapters::page_map::text_from_type_ref(
+                    step.type_ref.as_ref(),
+                    step.text.as_deref(),
+                )
+                .unwrap_or_default();
                 let expr = format!(
                     "(() => {{ const el = document.querySelector({}); if (!el) throw new Error('selector not found'); el.focus(); el.value = {}; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return el.value; }})()",
                     serde_json::to_string(&selector)?,
                     serde_json::to_string(&text)?
                 );
-                let value = client.evaluate(&expr).await?;
+                let typed = client.evaluate(&expr).await?;
+                let mut value = json!({"selector": selector, "ref": step_ref(step), "value": typed});
+                if step.return_map == Some(true) {
+                    let map = capture_page_map(client).await?;
+                    value["page_map"] = crate::adapters::page_map::page_map_payload(&map);
+                }
                 results.push(ok_step(step, Some(value), None));
             }
             "eval_js" => {
@@ -845,7 +925,22 @@ pub async fn run_steps(
                 let bytes = client.capture_png().await?;
                 ctx.vfs.write(&output, &bytes)?;
                 outputs.push(output.clone());
-                results.push(ok_step(step, None, Some(output)));
+                let mut value = json!({});
+                if step.check_blank == Some(true) {
+                    value["blank"] = serde_json::to_value(crate::adapters::visual::blank_frame_check(&bytes)?)?;
+                }
+                if let Some(previous) = &step.diff_against {
+                    if let Ok(before) = ctx.vfs.read(previous) {
+                        let diff = crate::adapters::visual::visual_diff(&before, &bytes, false)?;
+                        value["diff"] = serde_json::to_value(&diff)?;
+                    }
+                }
+                let payload = if value.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+                    None
+                } else {
+                    Some(value)
+                };
+                results.push(ok_step(step, payload, Some(output)));
             }
             "dump_dom" => {
                 let html = client
@@ -864,6 +959,43 @@ pub async fn run_steps(
         }
     }
     Ok((results, outputs, last_dom))
+}
+
+async fn capture_page_map(
+    client: &mut CdpClient,
+) -> Result<Vec<crate::adapters::page_map::PageMapElement>> {
+    let value = client
+        .evaluate(crate::adapters::page_map::PAGE_MAP_JS)
+        .await?;
+    crate::adapters::page_map::parse_page_map_value(&value)
+}
+
+async fn ensure_page_map(client: &mut CdpClient) -> Result<()> {
+    let ready = client
+        .evaluate("!!(window.__osminiaiPageMap && window.__osminiaiPageMap.length)")
+        .await?;
+    if !json_truthy(&ready) {
+        let _ = capture_page_map(client).await?;
+    }
+    Ok(())
+}
+
+fn resolve_step_selector(step: &BrowserStep) -> Result<String> {
+    if let Some(selector) = step.selector.as_deref().filter(|s| !s.is_empty()) {
+        return Ok(selector.to_string());
+    }
+    if let Some(ref_id) = step_ref(step) {
+        return Ok(crate::adapters::page_map::selector_for_ref(ref_id));
+    }
+    Err(OsMiniError::Invalid(
+        "this step needs a selector or a page-map ref".into(),
+    ))
+}
+
+pub async fn extract_page_map(
+    client: &mut CdpClient,
+) -> Result<Vec<crate::adapters::page_map::PageMapElement>> {
+    capture_page_map(client).await
 }
 
 fn ok_step(step: &BrowserStep, value: Option<Value>, output: Option<String>) -> StepResult {
@@ -953,6 +1085,9 @@ mod tests {
                 {"action":"wait_for_selector","selector":"#app"},
                 {"action":"wait_for","expression":"window.ready === true","timeout_ms":250},
                 {"action":"click","selector":"button"},
+                {"action":"page_map"},
+                {"action":"click_ref","ref":1},
+                {"action":"type_ref","type_ref":{"ref":2,"text":"hello"}},
                 {"action":"type","selector":"input","text":"hi"},
                 {"action":"eval_js","expression":"1+1"},
                 {"action":"evaluate_on_new_document","expression":"window.__flag=1"},
@@ -962,7 +1097,9 @@ mod tests {
             ]
         }))
         .unwrap();
-        assert_eq!(steps.len(), 11);
+        assert_eq!(steps.len(), 14);
+        assert!(parse_steps(&json!({"steps":[{"action":"click_ref"}]})).is_err());
+        assert!(parse_steps(&json!({"steps":[{"action":"type_ref","ref":2}]})).is_err());
         assert!(parse_steps(&json!({"steps":[{"action":"explode"}]})).is_err());
         assert!(parse_steps(&json!({"steps":[{"action":"click"}]})).is_err());
         assert!(parse_steps(&json!({"steps":[{"action":"wait_for"}]})).is_err());

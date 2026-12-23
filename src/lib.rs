@@ -1,9 +1,12 @@
 pub mod activity;
 pub mod adapters;
+pub mod approvals;
 pub mod bench;
 pub mod companion;
 pub mod config;
 pub mod dashboard;
+pub mod local_ai;
+pub mod recorder;
 pub mod demo;
 pub mod error;
 pub mod http_tool;

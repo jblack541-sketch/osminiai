@@ -78,6 +78,8 @@
     label.check { display: inline-flex; align-items: center; gap: 8px; color: var(--text); }
     pre { white-space: pre-wrap; word-break: break-word; overflow-x: auto; background: #080b10; border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
     .toast { position: fixed; right: 18px; bottom: 18px; background: var(--surface); border: 1px solid var(--emerald); padding: 10px 14px; border-radius: 10px; display: none; }
+    .banner { display: none; margin: 0 0 16px; padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12); }
+    .banner.show { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
     @media (max-width: 860px) {
       .layout, .split { grid-template-columns: minmax(0, 1fr); }
       nav { display: flex; gap: 6px; overflow: auto; border-right: 0; border-bottom: 1px solid var(--line); }
@@ -136,6 +138,45 @@
             <label class="check"><input type="checkbox" id="auto-update"> Auto-update</label>
             <button class="primary" id="check-update">Check / Install Update</button>
             <span id="update-status" class="muted"></span>
+          </div>
+        </div>
+        <div class="banner" id="approval-banner">
+          <div>
+            <strong>Approval needed</strong>
+            <div class="muted" id="approval-text">A risky action is waiting.</div>
+          </div>
+          <div class="row">
+            <button class="primary" id="approve-latest">Allow</button>
+            <button class="danger" id="deny-latest">Deny</button>
+            <button class="warn" id="undo-latest">Undo</button>
+          </div>
+        </div>
+        <div class="card" style="margin-top:14px">
+          <h2>Record as Skill</h2>
+          <p class="muted">Turn recording on, use OSminiAI as usual, then save the captured steps as a skill you can run later without spending AI tokens.</p>
+          <div class="row">
+            <label class="check"><input type="checkbox" id="record-toggle"> Record as Skill</label>
+            <input id="record-name" placeholder="skill-name">
+            <button class="primary" id="record-save">Save skill</button>
+            <span id="record-status" class="muted"></span>
+          </div>
+        </div>
+        <div class="card" style="margin-top:14px">
+          <h2>Ask before risky actions</h2>
+          <p class="muted">This stays off for scripts and command-line work. Turn it on if you want Mini and this dashboard to ask before deletes, tool installs, or writes outside the workspace.</p>
+          <div class="row">
+            <label class="check"><input type="checkbox" id="approval-toggle"> Ask before risky actions</label>
+            <span id="approval-status" class="muted"></span>
+          </div>
+        </div>
+        <div class="card" style="margin-top:14px">
+          <h2>Optional local AI</h2>
+          <p class="muted">If Ollama is running on this computer, OSminiAI can suggest snapshot names and one-line summaries. If Ollama is off, the usual plain wording is used.</p>
+          <div class="row">
+            <label class="check"><input type="checkbox" id="local-ai-toggle"> Use local AI when available</label>
+            <input id="local-ai-model" placeholder="llama3.2">
+            <button class="ghost" id="local-ai-save">Save AI settings</button>
+            <span id="local-ai-status" class="muted"></span>
           </div>
         </div>
         <div class="card" style="margin-top:14px">
@@ -800,7 +841,7 @@
     async function refreshAll() {
       try {
         await loadSessions();
-        await Promise.all([loadStatus(), loadCompanion(), loadUpdate(), loadFiles(), loadSnapshots(), loadActivity(), loadSkills(), loadTools(), loadAdapters()]);
+        await Promise.all([loadStatus(), loadCompanion(), loadUpdate(), loadFiles(), loadSnapshots(), loadActivity(), loadSkills(), loadTools(), loadAdapters(), loadAiSuite()]);
       } catch (err) {
         $("live").textContent = "Offline";
         $("live").className = "pill off";
@@ -826,6 +867,98 @@
       $("current-file").textContent = "No file selected";
       $("file-body").value = "";
       await refreshAll();
+    });
+
+    async function loadAiSuite() {
+      try {
+        const rec = await api("/api/recorder/status");
+        $("record-toggle").checked = !!(rec.recorder && rec.recorder.recording);
+        $("record-status").textContent = rec.recorder && rec.recorder.recording
+          ? ("Recording · " + rec.recorder.action_count + " actions")
+          : "Recording is off";
+      } catch (_) {}
+      try {
+        const approvals = await api("/api/approvals");
+        $("approval-toggle").checked = !!(approvals.config && approvals.config.enabled);
+        const pending = approvals.pending || [];
+        if (pending.length) {
+          $("approval-banner").classList.add("show");
+          $("approval-text").textContent = pending[0].summary || "A risky action is waiting.";
+          $("approval-banner").dataset.id = pending[0].id;
+        } else {
+          $("approval-banner").classList.remove("show");
+        }
+      } catch (_) {}
+      try {
+        const ai = await api("/api/local-ai/status");
+        const info = ai.local_ai || {};
+        $("local-ai-toggle").checked = !!info.enabled;
+        if (info.model) $("local-ai-model").value = info.model;
+        $("local-ai-status").textContent = info.message || "";
+        const summary = await api("/api/local-ai/summarize", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({})
+        });
+        if (summary.summary) $("local-ai-status").textContent = summary.summary;
+      } catch (_) {}
+    }
+
+    async function decideLatest(decision) {
+      const id = $("approval-banner").dataset.id;
+      if (!id) return;
+      await api("/api/approvals/" + encodeURIComponent(id) + "/decide", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ decision })
+      });
+      await loadAiSuite();
+    }
+
+    $("record-toggle").addEventListener("change", async (ev) => {
+      try {
+        await api(ev.target.checked ? "/api/recorder/start" : "/api/recorder/stop", { method: "POST" });
+        await loadAiSuite();
+      } catch (err) { toast(err.message); }
+    });
+    $("record-save").addEventListener("click", async () => {
+      try {
+        const name = $("record-name").value.trim();
+        if (!name) throw new Error("Give the skill a short name first.");
+        await api("/api/recorder/save", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name })
+        });
+        toast("Skill saved");
+        await loadSkills();
+      } catch (err) { toast(err.message); }
+    });
+    $("approval-toggle").addEventListener("change", async (ev) => {
+      try {
+        await api("/api/approvals", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ enabled: ev.target.checked })
+        });
+        await loadAiSuite();
+      } catch (err) { toast(err.message); }
+    });
+    $("approve-latest").addEventListener("click", () => decideLatest("allow").catch((err) => toast(err.message)));
+    $("deny-latest").addEventListener("click", () => decideLatest("deny").catch((err) => toast(err.message)));
+    $("undo-latest").addEventListener("click", () => decideLatest("undo").catch((err) => toast(err.message)));
+    $("local-ai-save").addEventListener("click", async () => {
+      try {
+        await api("/api/local-ai/config", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            enabled: $("local-ai-toggle").checked,
+            model: $("local-ai-model").value.trim() || "llama3.2"
+          })
+        });
+        await loadAiSuite();
+      } catch (err) { toast(err.message); }
     });
 
     $("toggle-mini").addEventListener("click", async () => {
@@ -1113,6 +1246,7 @@
       source.addEventListener("activity", () => { loadActivity().catch(() => {}); });
       source.onerror = () => {};
     }
+    setInterval(() => { loadAiSuite().catch(() => {}); }, 2000);
   </script>
 </body>
 </html>

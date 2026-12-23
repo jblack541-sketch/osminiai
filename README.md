@@ -11,7 +11,7 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.5.1:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.5.1/osminiai-v1.5.1-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.5.1/osminiai-v1.5.1-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.5.1/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.6.0:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.6.0/osminiai-v1.6.0-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.6.0/osminiai-v1.6.0-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.6.0/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
 ## Key features
 
@@ -24,10 +24,11 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 - **No Docker or VM needed**: runs directly on Windows and Linux.
 - **Desktop Mini on Windows**: an animated companion floats on the desktop, shows live status, and can open the dashboard or quit OSminiAI.
 - **Safe automatic updates**: when you open the dashboard, OSminiAI can check for a newer version, confirm the download with SHA-256, install it, and restart.
+- **AI suite in v1.6.0**: compact page maps, picture checks, one-click skill recording, optional Mini approvals, and optional local Ollama help.
 
 ## Quick start
 
-1. Download the v1.5.1 build for your computer from the links above and unpack it.
+1. Download the v1.6.0 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `osminiai.exe`. You do not need PowerShell. OSminiAI starts on your computer, opens the dashboard in your browser, and shows Desktop Mini with a system tray icon.
    - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
@@ -45,7 +46,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.5.1 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.6.0 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Visual dashboard
 
@@ -75,6 +76,7 @@ On the dashboard you can:
 - See detected tools such as Chrome or Blender, and copy MCP setup snippets for Cursor and Claude Desktop
 - Open **Skills**, fill in the inputs, and click **Run Skill** to watch a saved recipe run
 - See the current version, turn **Auto-update** on or off, and click **Check / Install Update**
+- Turn **Record as Skill** on, save the captured steps, allow or deny a waiting approval, and optionally turn on local AI
 
 The dashboard stays on `127.0.0.1` unless you explicitly pass another `--bind` address. `osminiai serve --open` starts the usual headless daemon and also opens `/ui`.
 
@@ -209,7 +211,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.5.1-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.5.1-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
+The Linux script writes `dist/releases/osminiai-v1.6.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.6.0-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
 
 ## CLI
 
@@ -265,6 +267,16 @@ osminiai tools remove ffmpeg
 
 osminiai bench
 osminiai bench --json
+
+osminiai browser page-map https://example.com
+osminiai visual diff before.png after.png
+osminiai visual check shot.png
+osminiai record start
+osminiai record status
+osminiai record save save-notes
+osminiai record stop
+osminiai ai status
+osminiai ai summarize
 ```
 
 Global flags: `--home <dir>`, `--session <id>`, `--memory-only`, `--no-mini`, `--no-update-check`.
@@ -297,6 +309,7 @@ osminiai serve --bind 127.0.0.1:7420
 - `GET /ui` serves the local visual dashboard
 - Dashboard JSON: `/v1/status`, `/v1/sessions`, `/v1/vfs`, `/v1/vfs/tree`, `/v1/vfs/file`, `/v1/snapshots`, `/v1/activity`, `/v1/events`, `/v1/demo`, `/v1/connect`
 - Desktop Mini JSON (localhost): `GET /api/companion`, `POST /api/companion`, `POST /api/shutdown`
+- AI suite JSON (localhost): `POST /v1/browser/page-map`, `GET/POST /api/recorder/*`, `GET/POST /api/approvals`, `POST /api/approvals/:id/decide`, `GET/POST /api/local-ai/*`
 
 Example tool call:
 
@@ -363,13 +376,18 @@ Navigation finishes at a clear point in the page lifetime. The default is the `l
 | `headless_browser_screenshot` | PNG screenshot written into the VFS |
 | `headless_browser_pdf` | PDF export written into the VFS |
 | `headless_browser_interact` | Runs a JSON list of Chrome DevTools steps and saves screenshots or HTML into the VFS |
+| `headless_browser_page_map` | Returns a compact numbered list of visible buttons, links, and fields |
+| `headless_browser_observe` | Returns the page map plus a blank-frame check, without sending a screenshot unless you ask |
+| `visual_diff` | Compares two PNG files, or checks whether one picture looks blank |
 | `headless_browser_close` | Closes the warm Chrome process kept by `serve`, `ui`, or `mcp` |
 
 Pass `url` (`http://`, `https://`, or `file://`) or `html_path` (a VFS file). Optional fields: `output`, `width`, `height`, `device_scale_factor`, `snapshot`, `timeout_ms`, `gpu`, `wait_ms`, `wait_until`, `init_script`, `close_browser`.
 
 `init_script` is JavaScript that runs before any script on the page, on every navigation in that call. Use it to set `localStorage`, `sessionStorage`, or window flags without loading the page twice.
 
-Interactive steps: `navigate`, `wait_ms`, `wait_for`, `wait_for_selector`, `click`, `type`, `eval_js`, `init_script` / `evaluate_on_new_document`, `set_viewport`, `screenshot`, `dump_dom`. `wait_for` keeps checking a JavaScript expression until it is true or `timeout_ms` expires. `headless_browser_interact` accepts `width`, `height`, and `device_scale_factor`, and `set_viewport` can change the size between screenshots. Chrome listens only on `127.0.0.1`.
+Interactive steps: `navigate`, `wait_ms`, `wait_for`, `wait_for_selector`, `click`, `type`, `eval_js`, `init_script` / `evaluate_on_new_document`, `set_viewport`, `screenshot`, `dump_dom`, `page_map`, `observe`, `click_ref`, and `type_ref`. `wait_for` keeps checking a JavaScript expression until it is true or `timeout_ms` expires. `headless_browser_interact` accepts `width`, `height`, and `device_scale_factor`, and `set_viewport` can change the size between screenshots. Chrome listens only on `127.0.0.1`.
+
+A page map is a short numbered list such as `[1] button "Sign in"`. After that, an assistant can click or type by number (`click_ref: 1`, `type_ref: { "ref": 2, "text": "hello" }`) instead of guessing pixel positions or sending a large screenshot on every step. Screenshot and interact calls can also set `check_blank` or `diff_against` to see whether a picture is blank or how much it changed.
 
 A single command-line call starts Chrome, does the work, and shuts Chrome down so the command can exit. `osminiai serve`, `osminiai ui`, and `osminiai mcp` keep one warm Chrome process and reuse it across calls, opening a fresh tab for each call. That warm process closes when the session ends, after 60 seconds of idle time, or when you call `headless_browser_close`. If Chrome dies, the next call starts it again.
 
@@ -489,6 +507,18 @@ On Windows PowerShell:
 ```
 
 From an AI app, call MCP tools `tools_catalog`, `tools_list`, `tools_install`, and `tools_remove`. From a browser, open `/ui` and use the **Tools** tab.
+
+## AI suite (v1.6.0)
+
+These tools help people and AI assistants work faster with less back-and-forth.
+
+1. **Page map.** `osminiai browser page-map <url>` lists the visible controls on a page. Assistants can then click or type by number.
+2. **Picture checks.** `osminiai visual check shot.png` says if a picture looks blank. `osminiai visual diff a.png b.png` says how much changed and where.
+3. **Record as Skill.** Turn recording on, do the work once, then save it as a skill. Later you can run that skill locally in milliseconds with no AI tokens.
+4. **Approvals.** Off by default, so scripts never hang. When you turn it on, Mini and the dashboard ask before deletes, tool installs, or writes outside the workspace. If nobody answers, the request times out safely.
+5. **Optional local AI.** If Ollama is running, OSminiAI can suggest snapshot names and one-line summaries. If Ollama is not running, the usual plain wording is used. Local AI stays off until you turn it on.
+
+For extra speed, `headless_browser_observe` returns the compact page map and a blank-frame check in one call. When local AI is on, `local_ai_act` can pick a numbered control from a plain-English instruction. If local AI is off, it still returns the page map so the assistant can choose.
 
 ## Tests
 

@@ -138,6 +138,93 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
+    /// List buttons, links, and fields on a page as a compact numbered map
+    Browser {
+        #[command(subcommand)]
+        action: BrowserCmd,
+    },
+    /// Compare pictures or check whether a picture looks blank
+    Visual {
+        #[command(subcommand)]
+        action: VisualCmd,
+    },
+    /// Record actions and save them as a reusable skill
+    Record {
+        #[command(subcommand)]
+        action: RecordCmd,
+    },
+    /// Optional local AI helpers (Ollama). Off unless you turn them on.
+    Ai {
+        #[command(subcommand)]
+        action: AiCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum BrowserCmd {
+    /// Print a compact numbered list of visible page controls
+    PageMap {
+        /// Page URL, or a workspace HTML file path
+        target: String,
+        #[arg(long)]
+        html_path: bool,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum VisualCmd {
+    /// Compare two PNG files
+    Diff {
+        before: PathBuf,
+        after: PathBuf,
+        /// Also write a highlight picture of changed pixels
+        #[arg(long)]
+        overlay: Option<PathBuf>,
+    },
+    /// Check whether a PNG looks blank
+    Check { image: PathBuf },
+}
+
+#[derive(Subcommand, Debug)]
+enum RecordCmd {
+    /// Start recording workspace and browser actions
+    Start,
+    /// Stop recording
+    Stop,
+    /// Show whether recording is on
+    Status,
+    /// Save the recorded actions as a skill
+    Save {
+        /// Skill name, e.g. save-notes
+        name: String,
+        /// Optional output path (default: <home>/skills/<name>.json)
+        #[arg(long)]
+        path: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AiCmd {
+    /// Show whether local AI is on and reachable
+    Status,
+    /// Summarize recent activity in one plain-English line
+    Summarize {
+        /// Optional text to summarize
+        text: Option<String>,
+    },
+    /// Turn local AI on or off
+    Config {
+        #[arg(long)]
+        enable: bool,
+        #[arg(long)]
+        disable: bool,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        endpoint: Option<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -484,7 +571,7 @@ pub async fn run() -> osminiai::Result<()> {
         }
         Commands::Snapshot { action } => {
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
-            handle_snap(&kernel, &cli.session, action)
+            handle_snap(&kernel, &cli.session, action).await
         }
         Commands::Run {
             wasm,
@@ -578,6 +665,19 @@ pub async fn run() -> osminiai::Result<()> {
             handle_tools(&kernel, action).await
         }
         Commands::Update { check } => osminiai::updater::run_cli_update(&home, check).await,
+        Commands::Browser { action } => {
+            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
+            handle_browser(&kernel, &cli.session, action).await
+        }
+        Commands::Visual { action } => handle_visual(action),
+        Commands::Record { action } => {
+            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
+            handle_record(&kernel, action)
+        }
+        Commands::Ai { action } => {
+            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
+            handle_ai(&kernel, action).await
+        }
         Commands::Demo { interactive } => {
             let demo_home = if home.ends_with(".osminiai") {
                 home.join("demo")
@@ -1040,10 +1140,133 @@ fn read_skill_payload(
     Ok(buf)
 }
 
-fn handle_snap(kernel: &Kernel, session: &str, action: SnapCmd) -> osminiai::Result<()> {
+async fn handle_browser(kernel: &Kernel, session: &str, action: BrowserCmd) -> osminiai::Result<()> {
+    match action {
+        BrowserCmd::PageMap {
+            target,
+            html_path,
+            timeout_ms,
+        } => {
+            let mut args = serde_json::json!({});
+            if html_path || !(target.starts_with("http://") || target.starts_with("https://") || target.starts_with("file:")) {
+                args["html_path"] = serde_json::Value::String(target);
+            } else {
+                args["url"] = serde_json::Value::String(target);
+            }
+            if let Some(timeout_ms) = timeout_ms {
+                args["timeout_ms"] = serde_json::json!(timeout_ms);
+            }
+            let result = kernel
+                .adapter_run(session, "headless_browser_page_map", args)
+                .await?;
+            print!("{}", result.stdout);
+            if !result.stdout.ends_with('\n') {
+                println!();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_visual(action: VisualCmd) -> osminiai::Result<()> {
+    match action {
+        VisualCmd::Diff {
+            before,
+            after,
+            overlay,
+        } => {
+            let report = osminiai::adapters::visual::visual_diff(
+                &std::fs::read(&before)?,
+                &std::fs::read(&after)?,
+                overlay.is_some(),
+            )?;
+            if let (Some(path), Some(png)) = (overlay, report.overlay_png.as_ref()) {
+                std::fs::write(path, png)?;
+            }
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        VisualCmd::Check { image } => {
+            let report = osminiai::adapters::visual::blank_frame_check(&std::fs::read(&image)?)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+    }
+    Ok(())
+}
+
+fn handle_record(kernel: &Kernel, action: RecordCmd) -> osminiai::Result<()> {
+    match action {
+        RecordCmd::Start => {
+            println!("{}", serde_json::to_string_pretty(&kernel.recorder().start())?);
+        }
+        RecordCmd::Stop => {
+            println!("{}", serde_json::to_string_pretty(&kernel.recorder().stop())?);
+        }
+        RecordCmd::Status => {
+            println!("{}", serde_json::to_string_pretty(&kernel.recorder().status())?);
+        }
+        RecordCmd::Save { name, path } => {
+            let path = path.unwrap_or_else(|| {
+                osminiai::recorder::SessionRecorder::default_skill_path(&kernel.config().home, &name)
+            });
+            let skill = kernel.recorder().export_to_path(&name, &path, None)?;
+            let _ = kernel.skills_save(skill.clone());
+            println!("{}", serde_json::to_string_pretty(&skill)?);
+        }
+    }
+    Ok(())
+}
+
+async fn handle_ai(kernel: &Kernel, action: AiCmd) -> osminiai::Result<()> {
+    match action {
+        AiCmd::Status => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&kernel.local_ai().status().await)?
+            );
+        }
+        AiCmd::Summarize { text } => {
+            let text = text.unwrap_or_else(|| {
+                kernel
+                    .activity_recent(8)
+                    .into_iter()
+                    .map(|event| event.message)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            });
+            println!("{}", kernel.local_ai().summarize(&text).await);
+        }
+        AiCmd::Config {
+            enable,
+            disable,
+            model,
+            endpoint,
+        } => {
+            let mut config = kernel.local_ai().config();
+            if enable {
+                config.enabled = true;
+            }
+            if disable {
+                config.enabled = false;
+            }
+            if let Some(model) = model {
+                config.model = model;
+            }
+            if let Some(endpoint) = endpoint {
+                config.endpoint = endpoint;
+            }
+            kernel.local_ai().save_config(&config)?;
+            println!("{}", serde_json::to_string_pretty(&config)?);
+        }
+    }
+    Ok(())
+}
+
+async fn handle_snap(kernel: &Kernel, session: &str, action: SnapCmd) -> osminiai::Result<()> {
     match action {
         SnapCmd::Create { name } => {
-            let meta = kernel.snapshot_create(session, name.as_deref())?;
+            let meta = kernel
+                .snapshot_create_named(session, name.as_deref())
+                .await?;
             println!("{}", serde_json::to_string_pretty(&meta)?);
         }
         SnapCmd::List => {
