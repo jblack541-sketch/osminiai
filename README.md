@@ -11,7 +11,7 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.5.0:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.5.0/osminiai-v1.5.0-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.5.0/osminiai-v1.5.0-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.5.0/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.5.1:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.5.1/osminiai-v1.5.1-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.5.1/osminiai-v1.5.1-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.5.1/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
 ## Key features
 
@@ -27,7 +27,7 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 ## Quick start
 
-1. Download the v1.5.0 build for your computer from the links above and unpack it.
+1. Download the v1.5.1 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `osminiai.exe`. You do not need PowerShell. OSminiAI starts on your computer, opens the dashboard in your browser, and shows Desktop Mini with a system tray icon.
    - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
@@ -45,7 +45,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.5.0 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.5.1 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Visual dashboard
 
@@ -209,7 +209,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.5.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.5.0-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
+The Linux script writes `dist/releases/osminiai-v1.5.1-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.5.1-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
 
 ## CLI
 

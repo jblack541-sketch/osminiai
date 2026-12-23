@@ -147,7 +147,10 @@ pub fn init_scripts_from_args(args: &serde_json::Value) -> crate::error::Result<
     Ok(scripts)
 }
 
-fn push_init_script(scripts: &mut Vec<String>, value: &serde_json::Value) -> crate::error::Result<()> {
+fn push_init_script(
+    scripts: &mut Vec<String>,
+    value: &serde_json::Value,
+) -> crate::error::Result<()> {
     if let Some(text) = value.as_str() {
         if text.trim().is_empty() {
             return Err(crate::error::OsMiniError::Invalid(
@@ -189,6 +192,7 @@ pub fn browser_base_args_with(user_data_dir: &Path, opts: BrowserLaunchOpts) -> 
         "--allow-file-access-from-files".into(),
         format!("--user-data-dir={}", user_data_dir.display()),
     ];
+    push_clean_headless_args(&mut args);
     if opts.wait_ms > 0 {
         args.push(format!("--virtual-time-budget={}", opts.wait_ms));
     }
@@ -247,12 +251,7 @@ pub fn screenshot_args_with(
 }
 
 pub fn pdf_args(user_data_dir: &Path, target: &str, output: &Path) -> Vec<String> {
-    pdf_args_with(
-        user_data_dir,
-        target,
-        output,
-        BrowserLaunchOpts::default(),
-    )
+    pdf_args_with(user_data_dir, target, output, BrowserLaunchOpts::default())
 }
 
 pub fn pdf_args_with(
@@ -289,12 +288,31 @@ pub fn interactive_args_with_viewport(
         "--remote-allow-origins=*".into(),
         format!("--window-size={},{}", viewport.width, viewport.height),
     ];
+    push_clean_headless_args(&mut args);
     push_gpu_args(&mut args, opts.gpu);
     if cfg!(unix) {
         args.push("--no-sandbox".into());
     }
     args.push("about:blank".into());
     args
+}
+
+pub const CLEAN_HEADLESS_FLAGS: &[&str] = &[
+    "--disable-extensions",
+    "--disable-component-extensions-with-background-pages",
+    "--disable-component-update",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--disable-default-apps",
+    "--disable-breakpad",
+    "--hide-scrollbars",
+    "--mute-audio",
+];
+
+fn push_clean_headless_args(args: &mut Vec<String>) {
+    for flag in CLEAN_HEADLESS_FLAGS {
+        args.push((*flag).to_string());
+    }
 }
 
 fn push_gpu_args(args: &mut Vec<String>, gpu: bool) {
@@ -341,6 +359,7 @@ mod tests {
         let args = dump_dom_args(Path::new("/tmp/profile"), "https://example.com");
         assert!(args.iter().any(|a| a == "--headless=new"));
         assert!(args.iter().any(|a| a == "--disable-gpu"));
+        assert_clean_headless_flags(&args);
         assert!(!args.iter().any(|a| a.starts_with("--virtual-time-budget=")));
         assert!(args.iter().any(|a| a == "--dump-dom"));
         assert_eq!(args.last().unwrap(), "https://example.com");
@@ -413,7 +432,34 @@ mod tests {
             .any(|a| a == "--remote-debugging-address=127.0.0.1"));
         assert!(args.iter().any(|a| a == "--disable-gpu"));
         assert!(args.iter().any(|a| a == "--window-size=1280,720"));
+        assert_clean_headless_flags(&args);
         assert_eq!(args.last().unwrap(), "about:blank");
+        let user_data = args
+            .iter()
+            .find(|a| a.starts_with("--user-data-dir="))
+            .unwrap();
+        assert_eq!(user_data, "--user-data-dir=/tmp/profile");
+    }
+
+    fn assert_clean_headless_flags(args: &[String]) {
+        for flag in CLEAN_HEADLESS_FLAGS {
+            assert!(
+                args.iter().any(|a| a == flag),
+                "missing Playwright-style headless flag {flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_headless_flags_are_present_for_dump_and_interactive() {
+        let dump = dump_dom_args(Path::new("/tmp/profile"), "https://example.com");
+        let interactive = interactive_args(Path::new("/tmp/profile"), BrowserLaunchOpts::default());
+        assert_clean_headless_flags(&dump);
+        assert_clean_headless_flags(&interactive);
+        assert!(dump.iter().any(|a| a == "--user-data-dir=/tmp/profile"));
+        assert!(interactive
+            .iter()
+            .any(|a| a == "--user-data-dir=/tmp/profile"));
     }
 
     #[test]

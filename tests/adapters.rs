@@ -456,12 +456,18 @@ async fn blender_frame_range_engine_device_and_adapter_timeout() {
     assert!(render.args.windows(2).any(|w| w[0] == "-s" && w[1] == "2"));
     assert!(render.args.windows(2).any(|w| w[0] == "-e" && w[1] == "4"));
     assert!(render.args.iter().any(|a| a == "-a"));
-    assert!(render.args.windows(2).any(|w| w[0] == "-E" && w[1] == "CYCLES"));
+    assert!(render
+        .args
+        .windows(2)
+        .any(|w| w[0] == "-E" && w[1] == "CYCLES"));
     assert!(render
         .args
         .windows(2)
         .any(|w| w[0] == "--cycles-device" && w[1] == "CPU"));
-    assert!(render.args.iter().any(|a| a.contains("osminiai_blender_bootstrap.py")));
+    assert!(render
+        .args
+        .iter()
+        .any(|a| a.contains("osminiai_blender_bootstrap.py")));
 
     let (_dir, kernel, sleeper, _) = boot_with_stubs().await;
     let mut overrides = HashMap::new();
@@ -592,6 +598,16 @@ def handle_cdp(req):
     method = req.get("method")
     params = req.get("params") or {}
     events = []
+    if method == "Browser.getVersion":
+        return {"protocolVersion": "1.3", "product": "osminiai-stub"}, events
+    if method == "Target.getTargets":
+        infos = [{"targetId": pid, "type": "page", "url": "about:blank"} for pid in STATE["pages"]]
+        return {"targetInfos": infos}, events
+    if method == "Page.removeScriptToEvaluateOnNewDocument":
+        STATE["init"] = []
+        return {}, events
+    if method in ("Network.clearBrowserCookies", "Storage.clearDataForOrigin", "Emulation.clearDeviceMetricsOverride"):
+        return {}, events
     if method == "Runtime.evaluate":
         expr = params.get("expression", "")
         value = None
@@ -618,6 +634,13 @@ def handle_cdp(req):
         kind = "string" if isinstance(value, str) else "number" if isinstance(value, (int, float)) and not isinstance(value, bool) else "boolean"
         return {"result": {"type": kind, "value": value}}, events
     if method == "Page.navigate":
+        url = params.get("url", "")
+        if url == "about:blank":
+            STATE["html"] = "<html><body>blank</body></html>"
+            events.append({"method": "Page.domContentEventFired", "params": {"timestamp": 1}})
+            events.append({"method": "Page.loadEventFired", "params": {"timestamp": 2}})
+            events.append({"method": "Page.lifecycleEvent", "params": {"name": "load"}})
+            return {"frameId": "1"}, events
         marker = "init" if STATE["init"] else "navigated"
         STATE["html"] = f"<html><body>{marker}</body></html>"
         events.append({"method": "Page.domContentEventFired", "params": {"timestamp": 1}})
@@ -691,6 +714,8 @@ def main():
     port = httpd.server_address[1]
     with open(os.path.join(profile, "DevToolsActivePort"), "w", encoding="utf-8") as fh:
         fh.write(f"{port}\n/devtools/browser/stub\n")
+    sys.stderr.write(f"DevTools listening on ws://127.0.0.1:{port}/devtools/browser/stub\n")
+    sys.stderr.flush()
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     time.sleep(300)
@@ -873,6 +898,13 @@ async fn warm_browser_reuses_process_and_recovers_after_idle() {
     );
     assert!(first.duration_ms < 15_000);
     assert!(second.duration_ms < first.duration_ms + 5_000);
+    assert_eq!(kernel.warm_browser_launches().await, 1);
+    assert_eq!(kernel.warm_browser_extra_tabs().await, 0);
+    let idle = kernel.warm_browser_idle_tab().await;
+    assert!(
+        idle.is_some(),
+        "warm pool should keep an idle tab after sequential calls"
+    );
 
     tokio::time::sleep(std::time::Duration::from_millis(900)).await;
     let third = kernel
@@ -1041,4 +1073,3 @@ document.body.setAttribute('data-theme', localStorage.getItem('theme') || '');
     let html = String::from_utf8(kernel.vfs_read("default", "live.html").unwrap()).unwrap();
     assert!(html.contains("data-theme=\"dark\""), "{html}");
 }
-

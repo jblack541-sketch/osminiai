@@ -18,6 +18,13 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 const NETWORK_IDLE_MS: u64 = 500;
+pub const DEBUG_PORT_POLL_MS: u64 = 4;
+
+#[derive(Debug, Clone)]
+pub struct BrowserReady {
+    pub port: u16,
+    pub browser_ws: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserStep {
@@ -130,9 +137,7 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
         }
         "wait_for" => {
             if step_expression(step).is_empty() {
-                return Err(OsMiniError::Invalid(
-                    "wait_for requires expression".into(),
-                ));
+                return Err(OsMiniError::Invalid("wait_for requires expression".into()));
             }
         }
         "type" => {
@@ -184,24 +189,90 @@ fn step_expression(step: &BrowserStep) -> String {
         .unwrap_or_default()
 }
 
+pub fn parse_devtools_listening(text: &str) -> Option<BrowserReady> {
+    for line in text.lines() {
+        let Some(idx) = line.find("DevTools listening on ") else {
+            continue;
+        };
+        let url = line[idx + "DevTools listening on ".len()..].trim();
+        if !is_local_ws(url) {
+            continue;
+        }
+        if let Some(port) = port_from_ws_url(url) {
+            return Some(BrowserReady {
+                port,
+                browser_ws: Some(url.to_string()),
+            });
+        }
+    }
+    None
+}
+
+pub fn parse_devtools_active_port(text: &str) -> Option<BrowserReady> {
+    let mut lines = text.lines();
+    let port = lines.next()?.trim().parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let browser_ws = lines.next().and_then(|line| {
+        let path = line.trim();
+        if path.is_empty() {
+            None
+        } else if is_local_ws(path) {
+            Some(path.to_string())
+        } else if path.starts_with('/') {
+            Some(format!("ws://127.0.0.1:{port}{path}"))
+        } else {
+            Some(format!("ws://127.0.0.1:{port}/{path}"))
+        }
+    });
+    Some(BrowserReady { port, browser_ws })
+}
+
+fn port_from_ws_url(url: &str) -> Option<u16> {
+    let rest = url
+        .strip_prefix("ws://127.0.0.1:")
+        .or_else(|| url.strip_prefix("ws://localhost:"))?;
+    let port = rest.split('/').next()?.parse::<u16>().ok()?;
+    (port > 0).then_some(port)
+}
+
+pub fn page_websocket_url(port: u16, target_id: &str) -> String {
+    format!("ws://127.0.0.1:{port}/devtools/page/{target_id}")
+}
+
+pub fn target_id_from_page_ws(ws: &str) -> Option<String> {
+    let id = ws.rsplit('/').next()?.trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
 pub async fn wait_for_debug_port(user_data_dir: &Path, timeout_ms: u64) -> Result<u16> {
+    Ok(wait_for_debug_endpoint(user_data_dir, timeout_ms)
+        .await?
+        .port)
+}
+
+pub async fn wait_for_debug_endpoint(
+    user_data_dir: &Path,
+    timeout_ms: u64,
+) -> Result<BrowserReady> {
     let path = user_data_dir.join("DevToolsActivePort");
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
     loop {
         if path.exists() {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
-            if let Some(line) = text.lines().next() {
-                if let Ok(port) = line.trim().parse::<u16>() {
-                    if port > 0 {
-                        return Ok(port);
-                    }
-                }
+            if let Some(ready) = parse_devtools_active_port(&text) {
+                return Ok(ready);
             }
         }
         if Instant::now() >= deadline {
             return Err(OsMiniError::Timeout(timeout_ms));
         }
-        sleep(Duration::from_millis(40)).await;
+        sleep(Duration::from_millis(DEBUG_PORT_POLL_MS)).await;
     }
 }
 
@@ -303,6 +374,7 @@ pub struct CdpClient {
     saw_load: bool,
     inflight: HashSet<String>,
     last_network_activity: Instant,
+    init_script_ids: Vec<String>,
 }
 
 impl CdpClient {
@@ -318,6 +390,7 @@ impl CdpClient {
             saw_load: false,
             inflight: HashSet::new(),
             last_network_activity: Instant::now(),
+            init_script_ids: Vec::new(),
         })
     }
 
@@ -421,7 +494,11 @@ impl CdpClient {
         self.events.clear();
     }
 
-    pub async fn prepare_page(&mut self, viewport: Viewport, init_scripts: &[String]) -> Result<()> {
+    pub async fn prepare_page(
+        &mut self,
+        viewport: Viewport,
+        init_scripts: &[String],
+    ) -> Result<()> {
         self.call("Page.enable", json!({})).await?;
         self.call("Runtime.enable", json!({})).await?;
         self.call("Network.enable", json!({})).await?;
@@ -432,6 +509,89 @@ impl CdpClient {
         for script in init_scripts {
             self.add_init_script(script).await?;
         }
+        Ok(())
+    }
+
+    pub async fn ping(&mut self) -> Result<()> {
+        self.call("Browser.getVersion", json!({})).await?;
+        Ok(())
+    }
+
+    pub async fn page_targets(&mut self) -> Result<Vec<String>> {
+        let result = self.call("Target.getTargets", json!({})).await?;
+        let mut ids = Vec::new();
+        if let Some(infos) = result.get("targetInfos").and_then(|v| v.as_array()) {
+            for info in infos {
+                let kind = info.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if kind != "page" {
+                    continue;
+                }
+                if let Some(id) = info.get("targetId").and_then(|v| v.as_str()) {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    pub async fn create_page_target(&mut self) -> Result<String> {
+        let created = self
+            .call("Target.createTarget", json!({"url": "about:blank"}))
+            .await?;
+        created
+            .get("targetId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| OsMiniError::Other("Chrome did not create a page target".into()))
+    }
+
+    pub async fn close_page_target(&mut self, target_id: &str) -> Result<()> {
+        let _ = self
+            .call("Target.closeTarget", json!({"targetId": target_id}))
+            .await;
+        Ok(())
+    }
+
+    pub async fn reset_warm_page(&mut self) -> Result<()> {
+        for id in self.init_script_ids.drain(..).collect::<Vec<_>>() {
+            let _ = self
+                .call(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({ "identifier": id }),
+                )
+                .await;
+        }
+        let _ = self.call("Page.enable", json!({})).await;
+        let _ = self.call("Runtime.enable", json!({})).await;
+        let _ = self.call("Network.enable", json!({})).await;
+        let _ = self.call("Network.clearBrowserCookies", json!({})).await;
+        if let Ok(origin) = self.evaluate("location.origin").await {
+            if let Some(origin) = origin.as_str() {
+                if !origin.is_empty() && origin != "null" {
+                    let _ = self
+                        .call(
+                            "Storage.clearDataForOrigin",
+                            json!({"origin": origin, "storageTypes": "all"}),
+                        )
+                        .await;
+                }
+            }
+        }
+        let _ = self
+            .call(
+                "Storage.clearDataForOrigin",
+                json!({"origin": "*", "storageTypes": "all"}),
+            )
+            .await;
+        let _ = self
+            .evaluate("(() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} return true; })()")
+            .await;
+        let _ = self
+            .call("Emulation.clearDeviceMetricsOverride", json!({}))
+            .await;
+        self.navigate_and_wait("about:blank", WaitUntil::Load, 5_000)
+            .await?;
+        self.reset_lifecycle();
         Ok(())
     }
 
@@ -450,11 +610,16 @@ impl CdpClient {
     }
 
     pub async fn add_init_script(&mut self, source: &str) -> Result<Value> {
-        self.call(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": source }),
-        )
-        .await
+        let result = self
+            .call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": source }),
+            )
+            .await?;
+        if let Some(id) = result.get("identifier").and_then(|v| v.as_str()) {
+            self.init_script_ids.push(id.to_string());
+        }
+        Ok(result)
     }
 
     pub async fn navigate_and_wait(
@@ -506,7 +671,8 @@ impl CdpClient {
             WaitUntil::NetworkIdle => {
                 self.saw_load
                     && self.inflight.is_empty()
-                    && self.last_network_activity.elapsed() >= Duration::from_millis(NETWORK_IDLE_MS)
+                    && self.last_network_activity.elapsed()
+                        >= Duration::from_millis(NETWORK_IDLE_MS)
             }
         }
     }
@@ -604,7 +770,10 @@ pub async fn run_steps(
                 });
             }
             "wait_ms" => {
-                let ms = step.ms.unwrap_or(0).min(crate::adapters::browser::MAX_WAIT_MS);
+                let ms = step
+                    .ms
+                    .unwrap_or(0)
+                    .min(crate::adapters::browser::MAX_WAIT_MS);
                 sleep(Duration::from_millis(ms)).await;
                 results.push(ok_step(step, None, None));
             }
@@ -736,7 +905,11 @@ async fn wait_for_selector(client: &mut CdpClient, selector: &str, timeout_ms: u
     wait_for_expression(client, &expr, timeout_ms).await
 }
 
-async fn wait_for_expression(client: &mut CdpClient, expression: &str, timeout_ms: u64) -> Result<()> {
+async fn wait_for_expression(
+    client: &mut CdpClient,
+    expression: &str,
+    timeout_ms: u64,
+) -> Result<()> {
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
     loop {
         let found = client.evaluate(expression).await?;
@@ -822,6 +995,36 @@ mod tests {
     }
 
     #[test]
+    fn parses_devtools_listening_and_active_port() {
+        let ready = parse_devtools_listening(
+            "noise\nDevTools listening on ws://127.0.0.1:9333/devtools/browser/abc\n",
+        )
+        .unwrap();
+        assert_eq!(ready.port, 9333);
+        assert_eq!(
+            ready.browser_ws.as_deref(),
+            Some("ws://127.0.0.1:9333/devtools/browser/abc")
+        );
+        assert!(parse_devtools_listening("DevTools listening on ws://example.com:1/x").is_none());
+
+        let file = parse_devtools_active_port("9444\n/devtools/browser/stub\n").unwrap();
+        assert_eq!(file.port, 9444);
+        assert_eq!(
+            file.browser_ws.as_deref(),
+            Some("ws://127.0.0.1:9444/devtools/browser/stub")
+        );
+        assert_eq!(DEBUG_PORT_POLL_MS, 4);
+        assert_eq!(
+            page_websocket_url(9444, "page-1"),
+            "ws://127.0.0.1:9444/devtools/page/page-1"
+        );
+        assert_eq!(
+            target_id_from_page_ws("ws://127.0.0.1:9444/devtools/page/page-1").as_deref(),
+            Some("page-1")
+        );
+    }
+
+    #[test]
     fn json_truthy_matches_javascript_basics() {
         assert!(!json_truthy(&json!(null)));
         assert!(!json_truthy(&json!(false)));
@@ -873,7 +1076,8 @@ mod tests {
                 if let Message::Text(text) = msg {
                     let req: Value = serde_json::from_str(&text).unwrap();
                     let id = req.get("id").cloned().unwrap_or(json!(1));
-                    let reply = json!({"id": id, "result": {"result": {"type":"boolean","value": false}}});
+                    let reply =
+                        json!({"id": id, "result": {"result": {"type":"boolean","value": false}}});
                     ws.send(Message::Text(reply.to_string().into()))
                         .await
                         .unwrap();
@@ -881,7 +1085,9 @@ mod tests {
             }
         });
         let mut client = CdpClient::connect(&format!("ws://{addr}")).await.unwrap();
-        let err = wait_for_expression(&mut client, "false", 120).await.unwrap_err();
+        let err = wait_for_expression(&mut client, "false", 120)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("timeout"));
     }
 }
