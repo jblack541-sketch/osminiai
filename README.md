@@ -11,7 +11,7 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.3.0:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.0/osminiai-v1.3.0-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.0/osminiai-v1.3.0-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.0/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.3.1:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.1/osminiai-v1.3.1-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.1/osminiai-v1.3.1-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.1/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
 ## Key features
 
@@ -25,7 +25,7 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 ## Quick start
 
-1. Download the v1.3.0 build for your computer from the links above and unpack it.
+1. Download the v1.3.1 build for your computer from the links above and unpack it.
 2. Open a terminal in that folder and run:
 
 ```bash
@@ -41,7 +41,7 @@ On Windows PowerShell:
 3. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below).
 4. To watch OSminiAI in a browser, run `osminiai ui` (see [Visual dashboard](#visual-dashboard) below).
 
-The v1.3.0 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.3.1 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Visual dashboard
 
@@ -135,7 +135,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.3.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.3.0-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
+The Linux script writes `dist/releases/osminiai-v1.3.1-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.3.1-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
 
 ## CLI
 
@@ -178,6 +178,7 @@ osminiai skills remove page-snapshot
 
 osminiai tools catalog
 osminiai tools install ffmpeg --dry-run
+osminiai tools install ffmpeg jq node yt-dlp --dry-run
 osminiai tools install my-tool --url https://example.com/tool.tar.gz --sha256 <hex> --bin bin/tool
 osminiai tools list
 osminiai tools remove ffmpeg
@@ -376,15 +377,16 @@ From an AI app, call MCP tools `skills_list`, `skills_get`, `skills_save`, `skil
 
 ## Tools
 
-OSminiAI can install portable copies of common tools into `<home>/tools/<name>/` without changing system folders. The curated catalog includes `ffmpeg`, `uv`, `node`, `jq`, `ripgrep`, `yt-dlp`, `imagemagick`, and `blender`. At install time OSminiAI asks GitHub for the latest release and picks the matching asset, so download links do not have to be hardcoded. You can override or add catalog entries in `<home>/tools-catalog.json`.
+OSminiAI can install portable copies of common tools into `<home>/tools/<name>/` without changing system folders. The curated catalog includes `ffmpeg`, `uv`, `node`, `jq`, `ripgrep`, `yt-dlp`, `imagemagick`, and `blender`. At install time OSminiAI asks GitHub for the latest release and picks the matching asset, so download links do not have to be hardcoded. Node.js is resolved from the official `https://nodejs.org/dist/` index and the current LTS build, then checked against `SHASUMS256.txt`. You can override or add catalog entries in `<home>/tools-catalog.json`.
 
-Portable installs are the default. Downloads must use HTTPS unless you pass `--allow-http` for a local test server. SHA-256 is checked when you provide it or the release publishes a checksum file. Archives cannot escape the tool folder. After install, OSminiAI writes the binary path into `<home>/adapters.json`.
+Portable installs are the default. Downloads must use HTTPS unless you pass `--allow-http` for a local test server. SHA-256 is checked when you provide it or the release publishes a checksum file. Archives cannot escape the tool folder. `.zip`, `.tar.gz`, `.tar.xz`, and `.7z` archives are supported. After install, OSminiAI writes the binary path into `<home>/adapters.json`. You can install one tool or several in a single command.
 
 System package managers (`winget`, `scoop`, `brew`, `apt-get`) stay off unless `allow_system_install` is true in `<home>/tools-policy.json` or you pass `--system`, and the package is on the catalog or `allowed_system_packages` allowlist. `--dry-run` shows the resolved URL or command first.
 
 ```bash
 osminiai tools catalog
 osminiai tools install jq --dry-run
+osminiai tools install ffmpeg jq node yt-dlp --dry-run
 osminiai tools install jq
 ```
 
@@ -393,6 +395,7 @@ On Windows PowerShell:
 ```powershell
 .\osminiai.exe tools catalog
 .\osminiai.exe tools install ffmpeg --dry-run
+.\osminiai.exe tools install ffmpeg jq node yt-dlp --dry-run
 .\osminiai.exe tools install my-tool --url https://example.com/tool.zip --bin tool.exe
 .\osminiai.exe tools remove my-tool
 ```
@@ -406,7 +409,7 @@ cargo test
 cargo build --release
 ```
 
-Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, Chrome GPU and wait flags, the DevTools step runner, read-only mount path checks, Blender frame-range and device args, `vfs write --from-file` / `--stdin`, portable `adapters.json` lookup, `adapters set`, policy and capability checks, VFS staging and output import, timeouts, hanging browser processes, MCP tool registration, skill recipe validation, template substitution, snapshot rollback, `--dry-run`, CLI/HTTP/MCP skill commands, and the Skills dashboard tab.
+Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, Chrome GPU and wait flags, the DevTools step runner, read-only mount path checks, Blender frame-range and device args, `vfs write --from-file` / `--stdin`, portable `adapters.json` lookup, `adapters set`, policy and capability checks, VFS staging and output import, timeouts, hanging browser processes, MCP tool registration, skill recipe validation, template substitution, snapshot rollback, `--dry-run`, CLI/HTTP/MCP skill commands, the Skills dashboard tab, multi-tool portable installs, `.zip` / `.tar.gz` / `.tar.xz` / `.7z` extraction, and catalog resolution for `ffmpeg`, `node`, `jq`, and `yt-dlp` on Linux x86_64 and Windows x86_64.
 
 ## Benchmarks
 

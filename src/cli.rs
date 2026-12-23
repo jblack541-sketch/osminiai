@@ -125,10 +125,11 @@ enum ToolCmd {
     Catalog,
     /// List portable tools installed under <home>/tools
     List,
-    /// Install a catalog or custom portable tool
+    /// Install one or more catalog or custom portable tools
     Install {
-        /// Tool name, e.g. ffmpeg or a custom slug
-        name: String,
+        /// Tool names, e.g. ffmpeg or ffmpeg jq node yt-dlp
+        #[arg(required = true, num_args = 1.., value_name = "NAME")]
+        names: Vec<String>,
         /// Custom portable download URL
         #[arg(long)]
         url: Option<String>,
@@ -293,10 +294,7 @@ enum MountCmd {
     /// Show registered read-only host folders
     List,
     /// Register a read-only host folder
-    Add {
-        host_path: PathBuf,
-        alias: String,
-    },
+    Add { host_path: PathBuf, alias: String },
     /// Remove a registered read-only host folder
     Remove { alias: String },
 }
@@ -445,11 +443,8 @@ pub async fn run() -> osminiai::Result<()> {
         }
         Commands::Adapters { action } => match *action {
             AdapterCmd::Set { name, binary_path } => {
-                let cfg = osminiai::adapters::discover::set_adapter_override(
-                    &home,
-                    &name,
-                    &binary_path,
-                )?;
+                let cfg =
+                    osminiai::adapters::discover::set_adapter_override(&home, &name, &binary_path)?;
                 println!("{}", serde_json::to_string_pretty(&cfg)?);
                 Ok(())
             }
@@ -526,10 +521,7 @@ async fn boot(
 fn handle_mounts(kernel: &Kernel, action: MountCmd) -> osminiai::Result<()> {
     match action {
         MountCmd::List => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&kernel.mounts_list())?
-            );
+            println!("{}", serde_json::to_string_pretty(&kernel.mounts_list())?);
         }
         MountCmd::Add { host_path, alias } => {
             let mount = kernel.mount_add(&host_path.display().to_string(), &alias, true)?;
@@ -728,7 +720,7 @@ async fn handle_tools(kernel: &Kernel, action: ToolCmd) -> osminiai::Result<()> 
             println!("{}", serde_json::to_string_pretty(&kernel.tools_list())?);
         }
         ToolCmd::Install {
-            name,
+            names,
             url,
             sha256,
             bin,
@@ -736,19 +728,79 @@ async fn handle_tools(kernel: &Kernel, action: ToolCmd) -> osminiai::Result<()> 
             dry_run,
             allow_http,
         } => {
-            let result = kernel
-                .tools_install(osminiai::tools::InstallRequest {
-                    name,
-                    url,
-                    sha256,
-                    bin,
-                    system,
-                    dry_run,
-                    allow_http,
-                    cli_system_flag: system,
-                })
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
+            if names.len() > 1 && (url.is_some() || sha256.is_some() || bin.is_some()) {
+                return Err(osminiai::OsMiniError::Invalid(
+                    "--url, --sha256, and --bin apply to a single tool install".into(),
+                ));
+            }
+            let mut results = Vec::new();
+            let mut failures = Vec::new();
+            for name in &names {
+                match kernel
+                    .tools_install(osminiai::tools::InstallRequest {
+                        name: name.clone(),
+                        url: url.clone(),
+                        sha256: sha256.clone(),
+                        bin: bin.clone(),
+                        system,
+                        dry_run,
+                        allow_http,
+                        cli_system_flag: system,
+                    })
+                    .await
+                {
+                    Ok(result) => {
+                        if names.len() > 1 {
+                            let status = if result.dry_run { "dry-run ok" } else { "ok" };
+                            println!("{name}: {status}");
+                            if let Some(url) = &result.url {
+                                println!("  url: {url}");
+                            }
+                            if let Some(sha256) = &result.sha256 {
+                                println!("  sha256: {sha256}");
+                            }
+                            if let Some(binary) = &result.binary {
+                                println!("  binary: {binary}");
+                            }
+                            if let Some(command) = &result.command {
+                                println!("  command: {}", command.join(" "));
+                            }
+                        }
+                        results.push(result);
+                    }
+                    Err(err) => {
+                        if names.len() > 1 {
+                            println!("{name}: error: {err}");
+                        }
+                        failures.push(format!("{name}: {err}"));
+                    }
+                }
+            }
+            if names.len() == 1 {
+                if let Some(err) = failures.first() {
+                    return Err(osminiai::OsMiniError::Other(err.clone()));
+                }
+                println!("{}", serde_json::to_string_pretty(&results[0])?);
+            } else {
+                let summary = serde_json::json!({
+                    "ok": failures.is_empty(),
+                    "dry_run": dry_run,
+                    "requested": names,
+                    "installed": results.iter().filter(|item| item.ok && !item.dry_run).count(),
+                    "resolved": results.len(),
+                    "failed": failures.len(),
+                    "results": results,
+                    "errors": failures,
+                });
+                println!("summary: {} ok, {} failed", results.len(), failures.len());
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+                if !failures.is_empty() {
+                    return Err(osminiai::OsMiniError::Other(format!(
+                        "{} tool install(s) failed",
+                        failures.len()
+                    )));
+                }
+            }
         }
         ToolCmd::Remove { name } => {
             let tool = kernel.tools_remove(&name)?;
@@ -827,9 +879,7 @@ async fn handle_skills(kernel: &Kernel, session: &str, action: SkillCmd) -> osmi
             };
             println!("{}", serde_json::to_string_pretty(&result)?);
             if !result.errors.is_empty() && result.imported.is_empty() {
-                return Err(osminiai::OsMiniError::Invalid(
-                    "skill import failed".into(),
-                ));
+                return Err(osminiai::OsMiniError::Invalid("skill import failed".into()));
             }
         }
         SkillCmd::Export { name, all, out } => {
