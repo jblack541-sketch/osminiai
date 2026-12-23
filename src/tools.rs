@@ -1,6 +1,4 @@
-use crate::adapters::discover::{
-    load_adapter_config, save_adapter_config, CustomAdapterConfig,
-};
+use crate::adapters::discover::{load_adapter_config, save_adapter_config, CustomAdapterConfig};
 use crate::error::{OsMiniError, Result};
 use crate::kernel::Kernel;
 use globset::Glob;
@@ -8,12 +6,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
+use std::io::{BufReader, Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_NAME_LEN: usize = 64;
 const MANIFEST_NAME: &str = "osminiai-tool.json";
+const DOWNLOAD_TIMEOUT_SECS: u64 = 300;
+const NODEJS_RESOLVER: &str = "nodejs-dist";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCatalogEntry {
@@ -46,6 +47,9 @@ pub struct ToolCatalogEntry {
     pub brew_pkg: Option<String>,
     #[serde(default)]
     pub apt_pkg: Option<String>,
+    /// Optional resolver override. `nodejs-dist` uses https://nodejs.org/dist.
+    #[serde(default)]
+    pub resolver: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -58,6 +62,43 @@ pub struct ToolsPolicy {
     pub allow_http: bool,
     #[serde(default)]
     pub github_api: Option<String>,
+    #[serde(default)]
+    pub nodejs_dist: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolOs {
+    LinuxX86_64,
+    WindowsX86_64,
+}
+
+impl ToolOs {
+    pub fn host() -> Self {
+        if cfg!(windows) {
+            Self::WindowsX86_64
+        } else {
+            Self::LinuxX86_64
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 => "linux-x86_64",
+            Self::WindowsX86_64 => "windows-x86_64",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedDownload {
+    pub name: String,
+    pub os: String,
+    pub asset: String,
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,7 +146,9 @@ pub struct InstallPreview {
 
 pub fn validate_tool_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > MAX_NAME_LEN {
-        return Err(OsMiniError::Invalid("tool name is empty or too long".into()));
+        return Err(OsMiniError::Invalid(
+            "tool name is empty or too long".into(),
+        ));
     }
     if name.contains('\0')
         || name.contains('/')
@@ -138,11 +181,11 @@ pub fn builtin_catalog() -> Vec<ToolCatalogEntry> {
         catalog_entry(
             "ffmpeg",
             "Record, convert, and stream audio and video.",
-            Some("BtbN/FFmpeg-Builds"),
-            Some("ffmpeg-master-latest-linux64-gpl.tar.gz"),
+            Some("FFmpeg-Builds/FFmpeg-Builds"),
+            Some("ffmpeg-master-latest-linux64-gpl.tar.xz"),
             Some("ffmpeg-master-latest-win64-gpl.zip"),
-            None,
-            None,
+            Some("checksums.sha256"),
+            Some("checksums.sha256"),
             Some("bin/ffmpeg"),
             Some("bin/ffmpeg.exe"),
             None,
@@ -172,7 +215,7 @@ pub fn builtin_catalog() -> Vec<ToolCatalogEntry> {
         catalog_entry(
             "node",
             "JavaScript runtime for local tools and scripts.",
-            Some("nodejs/node"),
+            None,
             Some("node-v*-linux-x64.tar.gz"),
             Some("node-v*-win-x64.zip"),
             Some("SHASUMS256.txt"),
@@ -241,11 +284,11 @@ pub fn builtin_catalog() -> Vec<ToolCatalogEntry> {
             "imagemagick",
             "Convert and edit images.",
             Some("ImageMagick/ImageMagick"),
-            Some("ImageMagick-*-gcc-x86_64.tar.gz"),
-            Some("ImageMagick-*-portable-Q16-HDRI-x64.zip"),
+            Some("ImageMagick-*-portable-Q16-HDRI-linux-x64.tar.xz"),
+            Some("ImageMagick-*-portable-Q16-HDRI-x64.7z"),
             None,
             None,
-            Some("magick"),
+            Some("bin/magick"),
             Some("magick.exe"),
             None,
             &["convert", "identify"],
@@ -308,6 +351,11 @@ fn catalog_entry(
         scoop_pkg: scoop_pkg.map(|s| s.to_string()),
         brew_pkg: brew_pkg.map(|s| s.to_string()),
         apt_pkg: apt_pkg.map(|s| s.to_string()),
+        resolver: if name == "node" {
+            Some(NODEJS_RESOLVER.into())
+        } else {
+            None
+        },
     }
 }
 
@@ -422,35 +470,35 @@ pub fn list_installed(home: &Path) -> Vec<InstalledTool> {
 }
 
 fn current_os() -> &'static str {
-    if cfg!(windows) {
-        "windows-x86_64"
-    } else {
-        "linux-x86_64"
+    ToolOs::host().as_str()
+}
+
+fn asset_for_os(entry: &ToolCatalogEntry, os: ToolOs) -> Option<String> {
+    match os {
+        ToolOs::WindowsX86_64 => entry.asset_windows.clone(),
+        ToolOs::LinuxX86_64 => entry.asset_linux.clone(),
+    }
+}
+
+fn checksum_for_os(entry: &ToolCatalogEntry, os: ToolOs) -> Option<String> {
+    match os {
+        ToolOs::WindowsX86_64 => entry.checksum_windows.clone(),
+        ToolOs::LinuxX86_64 => entry.checksum_linux.clone(),
+    }
+}
+
+fn bin_for_os(entry: &ToolCatalogEntry, os: ToolOs) -> Option<String> {
+    match os {
+        ToolOs::WindowsX86_64 => entry
+            .bin_windows
+            .clone()
+            .or_else(|| entry.bin_linux.clone()),
+        ToolOs::LinuxX86_64 => entry.bin_linux.clone(),
     }
 }
 
 fn current_asset(entry: &ToolCatalogEntry) -> Option<String> {
-    if cfg!(windows) {
-        entry.asset_windows.clone()
-    } else {
-        entry.asset_linux.clone()
-    }
-}
-
-fn current_checksum_asset(entry: &ToolCatalogEntry) -> Option<String> {
-    if cfg!(windows) {
-        entry.checksum_windows.clone()
-    } else {
-        entry.checksum_linux.clone()
-    }
-}
-
-fn current_bin(entry: &ToolCatalogEntry) -> Option<String> {
-    if cfg!(windows) {
-        entry.bin_windows.clone().or_else(|| entry.bin_linux.clone())
-    } else {
-        entry.bin_linux.clone()
-    }
+    asset_for_os(entry, ToolOs::host())
 }
 
 pub fn match_release_asset(release: &Value, pattern: &str) -> Option<(String, String)> {
@@ -458,9 +506,7 @@ pub fn match_release_asset(release: &Value, pattern: &str) -> Option<(String, St
     let glob = Glob::new(pattern).ok()?.compile_matcher();
     for asset in assets {
         let name = asset.get("name").and_then(|v| v.as_str())?;
-        let url = asset
-            .get("browser_download_url")
-            .and_then(|v| v.as_str())?;
+        let url = asset.get("browser_download_url").and_then(|v| v.as_str())?;
         if glob.is_match(name) || name == pattern {
             return Some((name.to_string(), url.to_string()));
         }
@@ -508,10 +554,20 @@ fn github_api_base(policy: &ToolsPolicy) -> String {
         .to_string()
 }
 
+fn nodejs_dist_base(policy: &ToolsPolicy) -> String {
+    policy
+        .nodejs_dist
+        .clone()
+        .or_else(|| std::env::var("OSMINIAI_NODEJS_DIST").ok())
+        .unwrap_or_else(|| "https://nodejs.org/dist".into())
+        .trim_end_matches('/')
+        .to_string()
+}
+
 async fn fetch_bytes(url: &str, allow_http: bool) -> Result<Vec<u8>> {
     check_download_url(url, allow_http)?;
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(DOWNLOAD_TIMEOUT_SECS))
         .user_agent("osminiai-tools")
         .build()?;
     let response = client.get(url).send().await?;
@@ -543,9 +599,81 @@ fn check_download_url(url: &str, allow_http: bool) -> Result<()> {
     ))
 }
 
+fn uses_nodejs_dist(entry: &ToolCatalogEntry) -> bool {
+    entry.resolver.as_deref() == Some(NODEJS_RESOLVER) || entry.name == "node"
+}
+
+pub fn pick_latest_node_lts(index: &Value) -> Result<String> {
+    let items = index
+        .as_array()
+        .ok_or_else(|| OsMiniError::Invalid("Node.js dist index.json must be an array".into()))?;
+    for item in items {
+        let is_lts = match item.get("lts") {
+            Some(Value::String(name)) => !name.is_empty(),
+            Some(Value::Bool(true)) => true,
+            _ => false,
+        };
+        if !is_lts {
+            continue;
+        }
+        let files = item.get("files").and_then(|v| v.as_array());
+        let has_linux = files
+            .map(|list| list.iter().any(|file| file.as_str() == Some("linux-x64")))
+            .unwrap_or(false);
+        let has_win = files
+            .map(|list| list.iter().any(|file| file.as_str() == Some("win-x64-zip")))
+            .unwrap_or(false);
+        if has_linux && has_win {
+            if let Some(version) = item.get("version").and_then(|v| v.as_str()) {
+                return Ok(version.to_string());
+            }
+        }
+    }
+    Err(OsMiniError::NotFound(
+        "no Node.js LTS build with linux-x64 and win-x64 zip archives".into(),
+    ))
+}
+
+pub fn node_archive_name(version: &str, os: ToolOs) -> String {
+    match os {
+        ToolOs::LinuxX86_64 => format!("node-{version}-linux-x64.tar.gz"),
+        ToolOs::WindowsX86_64 => format!("node-{version}-win-x64.zip"),
+    }
+}
+
+async fn resolve_nodejs_asset(
+    policy: &ToolsPolicy,
+    os: ToolOs,
+    allow_http: bool,
+) -> Result<(String, String, Option<String>)> {
+    let base = nodejs_dist_base(policy);
+    let index_url = format!("{base}/index.json");
+    let index_bytes =
+        fetch_bytes(&index_url, allow_http || index_url.starts_with("http://")).await?;
+    let index: Value = serde_json::from_slice(&index_bytes)?;
+    let version = pick_latest_node_lts(&index)?;
+    let asset_name = node_archive_name(&version, os);
+    let url = format!("{base}/{version}/{asset_name}");
+    let checksum_url = format!("{base}/{version}/SHASUMS256.txt");
+    let checksum_bytes = fetch_bytes(
+        &checksum_url,
+        allow_http || checksum_url.starts_with("http://"),
+    )
+    .await?;
+    let text = String::from_utf8_lossy(&checksum_bytes);
+    let sha = parse_checksum_text(&text, &asset_name);
+    if sha.is_none() {
+        return Err(OsMiniError::NotFound(format!(
+            "SHASUMS256.txt did not list {asset_name}"
+        )));
+    }
+    Ok((asset_name, url, sha))
+}
+
 async fn resolve_github_asset(
     policy: &ToolsPolicy,
     entry: &ToolCatalogEntry,
+    os: ToolOs,
     allow_http: bool,
 ) -> Result<(String, String, Option<String>)> {
     let repo = entry.github_repo.as_deref().ok_or_else(|| {
@@ -554,16 +682,13 @@ async fn resolve_github_asset(
             entry.name
         ))
     })?;
-    let pattern = current_asset(entry).ok_or_else(|| {
+    let pattern = asset_for_os(entry, os).ok_or_else(|| {
         OsMiniError::Invalid(format!(
             "catalog tool '{}' has no portable asset for this OS; use --system if policy allows",
             entry.name
         ))
     })?;
-    let api = format!(
-        "{}/repos/{repo}/releases/latest",
-        github_api_base(policy)
-    );
+    let api = format!("{}/repos/{repo}/releases/latest", github_api_base(policy));
     let bytes = fetch_bytes(&api, allow_http || api.starts_with("http://")).await?;
     let release: Value = serde_json::from_slice(&bytes)?;
     let (asset_name, url) = match_release_asset(&release, &pattern).ok_or_else(|| {
@@ -573,7 +698,7 @@ async fn resolve_github_asset(
         ))
     })?;
     let mut sha = None;
-    if let Some(checksum_pattern) = current_checksum_asset(entry) {
+    if let Some(checksum_pattern) = checksum_for_os(entry, os) {
         if let Some((_, checksum_url)) = match_release_asset(&release, &checksum_pattern) {
             let checksum_bytes = fetch_bytes(&checksum_url, allow_http).await?;
             let text = String::from_utf8_lossy(&checksum_bytes);
@@ -581,6 +706,47 @@ async fn resolve_github_asset(
         }
     }
     Ok((asset_name, url, sha))
+}
+
+async fn resolve_catalog_asset(
+    policy: &ToolsPolicy,
+    entry: &ToolCatalogEntry,
+    os: ToolOs,
+    allow_http: bool,
+) -> Result<(String, String, Option<String>)> {
+    if uses_nodejs_dist(entry) {
+        resolve_nodejs_asset(policy, os, allow_http).await
+    } else {
+        resolve_github_asset(policy, entry, os, allow_http).await
+    }
+}
+
+pub async fn resolve_portable_download(
+    home: &Path,
+    name: &str,
+    os: ToolOs,
+) -> Result<ResolvedDownload> {
+    validate_tool_name(name)?;
+    let policy = load_policy(home);
+    let catalog = load_catalog(home);
+    let entry = catalog
+        .iter()
+        .find(|item| item.name == name)
+        .ok_or_else(|| {
+            OsMiniError::Invalid(format!(
+                "unknown tool '{name}'; pass --url for a custom portable install"
+            ))
+        })?;
+    let allow_http = policy.allow_http;
+    let (asset, url, sha256) = resolve_catalog_asset(&policy, entry, os, allow_http).await?;
+    Ok(ResolvedDownload {
+        name: name.to_string(),
+        os: os.as_str().to_string(),
+        asset,
+        url,
+        sha256,
+        binary: bin_for_os(entry, os),
+    })
 }
 
 pub async fn preview_or_install(home: &Path, req: InstallRequest) -> Result<InstallPreview> {
@@ -603,11 +769,14 @@ pub async fn preview_or_install(home: &Path, req: InstallRequest) -> Result<Inst
                 req.name
             ))
         })?;
-        let (_asset, url, catalog_sha) = resolve_github_asset(&policy, entry, allow_http).await?;
+        let (_asset, url, catalog_sha) =
+            resolve_catalog_asset(&policy, entry, ToolOs::host(), allow_http).await?;
         (
             url,
             req.sha256.clone().or(catalog_sha),
-            req.bin.clone().or_else(|| current_bin(entry)),
+            req.bin
+                .clone()
+                .or_else(|| bin_for_os(entry, ToolOs::host())),
         )
     };
     check_download_url(&url, allow_http)?;
@@ -637,7 +806,14 @@ pub async fn preview_or_install(home: &Path, req: InstallRequest) -> Result<Inst
         }
     }
 
-    let installed = install_portable_bytes(home, &req.name, &bytes, &url, bin_hint.as_deref(), sha256.clone().or(Some(actual)))?;
+    let installed = install_portable_bytes(
+        home,
+        &req.name,
+        &bytes,
+        &url,
+        bin_hint.as_deref(),
+        sha256.clone().or(Some(actual)),
+    )?;
     register_adapter(home, &installed, entry.as_ref())?;
     Ok(InstallPreview {
         ok: true,
@@ -708,7 +884,11 @@ async fn preview_or_system_install(
 }
 
 fn package_allowed(name: &str, policy: &ToolsPolicy, entry: Option<&ToolCatalogEntry>) -> bool {
-    if policy.allowed_system_packages.iter().any(|item| item == name) {
+    if policy
+        .allowed_system_packages
+        .iter()
+        .any(|item| item == name)
+    {
         return true;
     }
     entry.is_some_and(|item| {
@@ -750,12 +930,7 @@ fn system_install_command(name: &str, entry: Option<&ToolCatalogEntry>) -> Resul
             let pkg = entry
                 .and_then(|e| e.apt_pkg.clone())
                 .unwrap_or_else(|| name.to_string());
-            return Ok(vec![
-                "apt-get".into(),
-                "install".into(),
-                "-y".into(),
-                pkg,
-            ]);
+            return Ok(vec!["apt-get".into(), "install".into(), "-y".into(), pkg]);
         }
         if command_exists("brew") {
             let pkg = entry
@@ -826,10 +1001,7 @@ fn install_portable_bytes(
             source: source.to_string(),
             adapter: None,
         };
-        fs::write(
-            dest.join(MANIFEST_NAME),
-            serde_json::to_vec_pretty(&tool)?,
-        )?;
+        fs::write(dest.join(MANIFEST_NAME), serde_json::to_vec_pretty(&tool)?)?;
         Ok(tool)
     })();
     let _ = fs::remove_dir_all(&staging);
@@ -856,6 +1028,10 @@ pub fn extract_archive(archive: &Path, dest: &Path, tool_name: &str) -> Result<(
         extract_zip(archive, dest)
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         extract_tar_gz(archive, dest)
+    } else if name.ends_with(".tar.xz") || name.ends_with(".txz") {
+        extract_tar_xz(archive, dest)
+    } else if name.ends_with(".7z") {
+        extract_7z(archive, dest)
     } else {
         let file_name = if cfg!(windows) {
             format!("{tool_name}.exe")
@@ -898,7 +1074,20 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
 fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
     let file = File::open(archive)?;
     let decoder = flate2::read::GzDecoder::new(file);
-    let mut tar = tar::Archive::new(decoder);
+    extract_tar_reader(decoder, dest)
+}
+
+fn extract_tar_xz(archive: &Path, dest: &Path) -> Result<()> {
+    let file = File::open(archive)?;
+    let mut reader = BufReader::new(file);
+    let mut tar_bytes = Vec::new();
+    lzma_rs::xz_decompress(&mut reader, &mut tar_bytes)
+        .map_err(|e| OsMiniError::Invalid(format!("tar.xz decompress failed: {e}")))?;
+    extract_tar_reader(Cursor::new(tar_bytes), dest)
+}
+
+fn extract_tar_reader<R: Read>(reader: R, dest: &Path) -> Result<()> {
+    let mut tar = tar::Archive::new(reader);
     for entry in tar.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.to_string_lossy().replace('\\', "/");
@@ -920,9 +1109,37 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+fn extract_7z(archive: &Path, dest: &Path) -> Result<()> {
+    let file = File::open(archive)?;
+    sevenz_rust::decompress_with_extract_fn(file, dest, |entry, reader, _| {
+        let name = entry.name().replace('\\', "/");
+        if name.is_empty() {
+            return Ok(true);
+        }
+        if entry.is_directory() || name.ends_with('/') {
+            let dir = safe_join(dest, name.trim_end_matches('/'))
+                .map_err(|e| sevenz_rust::Error::Other(e.to_string().into()))?;
+            fs::create_dir_all(dir)?;
+            return Ok(true);
+        }
+        let out_path =
+            safe_join(dest, &name).map_err(|e| sevenz_rust::Error::Other(e.to_string().into()))?;
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut out = File::create(&out_path)?;
+        std::io::copy(reader, &mut out)?;
+        Ok(true)
+    })
+    .map_err(|e| OsMiniError::Invalid(e.to_string()))?;
+    Ok(())
+}
+
 pub fn safe_join(root: &Path, relative: &str) -> Result<PathBuf> {
     if relative.is_empty() || relative.contains('\0') {
-        return Err(OsMiniError::Invalid("archive path is empty or invalid".into()));
+        return Err(OsMiniError::Invalid(
+            "archive path is empty or invalid".into(),
+        ));
     }
     let rel = Path::new(relative);
     if rel.is_absolute() {
@@ -950,7 +1167,13 @@ fn find_installed_binary(root: &Path, name: &str, hint: Option<&str>) -> Result<
         if candidate.is_file() {
             return Ok(candidate);
         }
-        if let Some(found) = find_file_named(root, Path::new(hint).file_name().and_then(|s| s.to_str()).unwrap_or(hint)) {
+        if let Some(found) = find_file_named(
+            root,
+            Path::new(hint)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(hint),
+        ) {
             return Ok(found);
         }
     }
@@ -1006,9 +1229,7 @@ fn register_adapter(
             name: tool.name.clone(),
             binary: tool.binary.clone(),
             candidates: vec![tool.name.clone()],
-            allowed_flags: entry
-                .map(|e| e.allowed_flags.clone())
-                .unwrap_or_default(),
+            allowed_flags: entry.map(|e| e.allowed_flags.clone()).unwrap_or_default(),
             timeout_ms: Some(30_000),
         });
     }
@@ -1030,7 +1251,9 @@ pub fn remove_tool(home: &Path, name: &str) -> Result<InstalledTool> {
     validate_tool_name(name)?;
     let dir = home.join("tools").join(name);
     if dir.parent() != Some(home.join("tools").as_path()) {
-        return Err(OsMiniError::Invalid("tool path escaped tools directory".into()));
+        return Err(OsMiniError::Invalid(
+            "tool path escaped tools directory".into(),
+        ));
     }
     let manifest = dir.join(MANIFEST_NAME);
     let tool: InstalledTool = if manifest.is_file() {
@@ -1146,7 +1369,8 @@ mod tests {
 
     #[test]
     fn parses_checksum_lines() {
-        let text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  uv-linux.tar.gz\n";
+        let text =
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  uv-linux.tar.gz\n";
         assert_eq!(
             parse_checksum_text(text, "uv-linux.tar.gz").as_deref(),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
@@ -1159,5 +1383,50 @@ mod tests {
         assert!(safe_join(root, "../escape").is_err());
         assert!(safe_join(root, "/abs").is_err());
         assert!(safe_join(root, "bin/tool").is_ok());
+    }
+
+    #[test]
+    fn picks_latest_nodejs_lts_with_portable_archives() {
+        let index = json!([
+            {"version":"v27.0.0","lts":false,"files":["linux-x64","win-x64-zip"]},
+            {"version":"v26.15.1","lts":"Lithium","files":["linux-x64","win-x64-zip"]},
+            {"version":"v24.24.0","lts":"Krypton","files":["linux-x64","win-x64-zip"]}
+        ]);
+        assert_eq!(pick_latest_node_lts(&index).unwrap(), "v26.15.1");
+        assert_eq!(
+            node_archive_name("v26.15.1", ToolOs::LinuxX86_64),
+            "node-v26.15.1-linux-x64.tar.gz"
+        );
+        assert_eq!(
+            node_archive_name("v26.15.1", ToolOs::WindowsX86_64),
+            "node-v26.15.1-win-x64.zip"
+        );
+    }
+
+    #[test]
+    fn builtin_catalog_patterns_cover_linux_and_windows() {
+        let catalog = builtin_catalog();
+        for name in ["ffmpeg", "node", "jq", "yt-dlp"] {
+            let entry = catalog.iter().find(|item| item.name == name).unwrap();
+            assert!(
+                asset_for_os(entry, ToolOs::LinuxX86_64).is_some(),
+                "{name} linux"
+            );
+            assert!(
+                asset_for_os(entry, ToolOs::WindowsX86_64).is_some(),
+                "{name} windows"
+            );
+        }
+        let ffmpeg = catalog.iter().find(|item| item.name == "ffmpeg").unwrap();
+        assert_eq!(
+            ffmpeg.asset_linux.as_deref(),
+            Some("ffmpeg-master-latest-linux64-gpl.tar.xz")
+        );
+        assert_eq!(
+            ffmpeg.asset_windows.as_deref(),
+            Some("ffmpeg-master-latest-win64-gpl.zip")
+        );
+        let node = catalog.iter().find(|item| item.name == "node").unwrap();
+        assert_eq!(node.resolver.as_deref(), Some(NODEJS_RESOLVER));
     }
 }
