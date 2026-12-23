@@ -32,7 +32,7 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 1. Download the v1.7.0 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
-   - **Windows:** double-click `osminiai.exe`. You do not need PowerShell. OSminiAI starts on your computer, opens the dashboard in your browser, and shows Desktop Mini with a system tray icon.
+   - **Windows:** double-click `OSminiAI-Desktop.exe` for a native desktop window with no console and no browser tab. If you double-click `osminiai.exe` and `OSminiAI-Desktop.exe` is beside it, OSminiAI opens that desktop window and exits. Desktop Mini still appears with a system tray icon.
    - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
 3. Developers and scripts can still use the command line. For a short self-check, run:
 
@@ -54,7 +54,7 @@ The v1.7.0 downloads are not digitally signed yet, so your computer may show a w
 
 OSminiAI includes a local web dashboard inside the same program. No extra app, Electron window, or internet connection is required.
 
-On Windows, double-click `osminiai.exe`. On Linux, run:
+On Windows, double-click `OSminiAI-Desktop.exe`. On Linux, run:
 
 ```bash
 osminiai
@@ -84,14 +84,14 @@ The dashboard stays on `127.0.0.1` unless you explicitly pass another `--bind` a
 
 ## Desktop Mini (Windows)
 
-When you start OSminiAI on Windows by double-clicking `osminiai.exe`, or by running `osminiai ui`, an animated Desktop Mini companion appears above the taskbar. She is part of the same `osminiai.exe` program. There is no extra app to install.
+When you start OSminiAI on Windows by double-clicking `OSminiAI-Desktop.exe`, or by running `osminiai ui`, an animated Desktop Mini companion appears above the taskbar. In the native desktop window, clicking Mini or choosing **Open Dashboard** focuses that window instead of opening a browser tab.
 
 Mini stays gently animated while OSminiAI is ready: she breathes, her hair and arms sway a little, the glowing cube floats, and she blinks. When OSminiAI is busy with a request, skill, or job, the cube moves more and a small status bubble can show that she is working.
 
 You can:
 
 - **Drag** Mini anywhere on the desktop. OSminiAI remembers where you left her.
-- **Click** Mini to open or focus the dashboard at `http://127.0.0.1:7777/ui` (or the port OSminiAI printed).
+- **Click** Mini to focus the native `OSminiAI` desktop window, or to open the dashboard at `http://127.0.0.1:7777/ui` when you started the browser preview.
 - **Right-click** Mini, or right-click the OSminiAI icon in the Windows system tray, to open a menu with live status, **Open Dashboard**, **Show Status Bubble** / **Hide Status Bubble**, **Hide Mini** / **Show Mini**, **Check for Updates**, **Auto-update**, and **Quit OSminiAI**.
 
 The tray icon stays visible even if Mini is hidden, so you can bring her back or quit. **Quit OSminiAI** stops the local server, removes the tray icon, and closes Mini.
@@ -213,7 +213,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.7.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.7.0-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
+The Linux script writes `dist/releases/osminiai-v1.7.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.7.0-win64.zip`. The Linux archive contains the `osminiai` binary. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
 
 ## CLI
 
@@ -224,6 +224,7 @@ osminiai mcp
 osminiai serve --bind 127.0.0.1:7420
 osminiai serve --bind 127.0.0.1:7420 --open
 osminiai ui
+osminiai ui --browser
 osminiai ui --port 7777 --no-open
 osminiai ui --no-mini
 osminiai ui --no-update-check

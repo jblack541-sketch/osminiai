@@ -20,7 +20,7 @@ struct AppState {
     mcp: McpServer,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServeOptions {
     pub bind: String,
     pub open_browser: bool,
@@ -29,6 +29,8 @@ pub struct ServeOptions {
     pub launch_mini: bool,
     pub check_updates: bool,
     pub idle_timeout_secs: Option<u64>,
+    pub ready_tx: Option<std::sync::mpsc::Sender<std::net::SocketAddr>>,
+    pub native_focus: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ServeOptions {
@@ -41,6 +43,8 @@ impl ServeOptions {
             launch_mini: false,
             check_updates: false,
             idle_timeout_secs: None,
+            ready_tx: None,
+            native_focus: None,
         }
     }
 }
@@ -65,6 +69,7 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         updater,
     };
     let dashboard = Router::new()
+        .route("/", get(dashboard::ui_page))
         .route("/ui", get(dashboard::ui_page))
         .route("/ui/", get(dashboard::ui_page))
         .route("/v1/status", get(dashboard::status))
@@ -191,6 +196,12 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
     let (listener, addr) = bind_listener(&opts.bind, opts.fallback_ports).await?;
     hub.set_port(addr.port());
     hub.refresh_from_kernel(&kernel);
+    if let Some(handler) = opts.native_focus.clone() {
+        hub.set_native_desktop_focus(handler);
+    }
+    if let Some(ready) = &opts.ready_tx {
+        let _ = ready.send(addr);
+    }
     if opts.check_updates {
         updater.spawn_startup_check();
     }

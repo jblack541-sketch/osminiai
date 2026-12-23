@@ -368,6 +368,7 @@ impl UpdateHub {
         let new_binary = extract_osminiai_binary(&downloaded.archive_path, &extract_dir)?;
         let bytes = fs::read(&new_binary)?;
         replace_binary(&target, &bytes)?;
+        replace_windows_desktop_binaries(&extract_dir, &target)?;
         let _ = fs::remove_dir_all(&work);
 
         if self.inner.relaunch_ui.load(Ordering::SeqCst) {
@@ -802,6 +803,29 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn replace_windows_desktop_binaries(extract_dir: &Path, current_exe: &Path) -> Result<()> {
+    if !cfg!(windows) {
+        return Ok(());
+    }
+    let Some(dir) = current_exe.parent() else {
+        return Ok(());
+    };
+    if let Some(cli) = find_file_named(extract_dir, "osminiai.exe") {
+        let target = dir.join("osminiai.exe");
+        if target != current_exe {
+            replace_binary(&target, &fs::read(cli)?)?;
+        }
+    }
+    if let Some(desktop) = find_file_named(extract_dir, "OSminiAI-Desktop.exe") {
+        let target = dir.join("OSminiAI-Desktop.exe");
+        if target.exists() || current_exe.file_name().and_then(|n| n.to_str()) == Some("OSminiAI-Desktop.exe")
+        {
+            replace_binary(&target, &fs::read(desktop)?)?;
+        }
+    }
+    Ok(())
+}
+
 fn find_extracted_binary(root: &Path) -> Result<PathBuf> {
     let preferred = expected_binary_name();
     let fallback = if cfg!(windows) {
@@ -1101,6 +1125,24 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *osminiai-v1.4.
         let zip_out = dir.path().join("zip-out");
         let extracted = extract_osminiai_binary(&zip_path, &zip_out).unwrap();
         assert_eq!(fs::read(extracted).unwrap(), b"windows-binary");
+        let desktop_zip = dir.path().join("desktop-win64.zip");
+        {
+            let file = File::create(&desktop_zip).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("osminiai-pack/osminiai.exe", options).unwrap();
+            zip.write_all(b"cli-bytes").unwrap();
+            zip.start_file("osminiai-pack/OSminiAI-Desktop.exe", options)
+                .unwrap();
+            zip.write_all(b"desktop-bytes").unwrap();
+            zip.finish().unwrap();
+        }
+        let desktop_out = dir.path().join("desktop-out");
+        extract_osminiai_binary(&desktop_zip, &desktop_out).unwrap();
+        assert_eq!(
+            fs::read(desktop_out.join("osminiai-pack").join("OSminiAI-Desktop.exe")).unwrap(),
+            b"desktop-bytes"
+        );
 
         let tar_path = dir.path().join("osminiai-v9.9.9-linux-x86_64.tar.gz");
         write_tar_gz_with_binary(&tar_path, "osminiai", b"linux-binary").unwrap();

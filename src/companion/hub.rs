@@ -102,6 +102,8 @@ struct CompanionInner {
     status: Mutex<CompanionStatus>,
     update_message: Mutex<Option<String>>,
     shutdown_tx: watch::Sender<bool>,
+    native_desktop: AtomicBool,
+    focus_handler: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl CompanionHub {
@@ -123,6 +125,8 @@ impl CompanionHub {
                 status: Mutex::new(CompanionStatus::idle(7777)),
                 update_message: Mutex::new(None),
                 shutdown_tx,
+                native_desktop: AtomicBool::new(false),
+                focus_handler: Mutex::new(None),
             }),
         };
         (hub, shutdown_rx)
@@ -221,6 +225,28 @@ impl CompanionHub {
 
     pub fn request_shutdown(&self) {
         let _ = self.inner.shutdown_tx.send(true);
+    }
+
+    pub fn set_native_desktop_focus(
+        &self,
+        handler: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.inner.native_desktop.store(true, Ordering::SeqCst);
+        *self.inner.focus_handler.lock() = Some(handler);
+    }
+
+    pub fn native_desktop(&self) -> bool {
+        self.inner.native_desktop.load(Ordering::SeqCst)
+    }
+
+    pub fn request_dashboard_focus(&self) -> bool {
+        let handler = self.inner.focus_handler.lock().clone();
+        if let Some(handler) = handler {
+            handler();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn shutdown_requested(&self) -> bool {

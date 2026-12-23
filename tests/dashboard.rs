@@ -258,6 +258,7 @@ async fn cli_ui_help_and_dashboard_boot() {
     assert!(stdout.contains("--port"));
     assert!(stdout.contains("--bind"));
     assert!(stdout.contains("--no-open"));
+    assert!(stdout.contains("--browser"));
     assert!(stdout.contains("--no-mini"));
     assert!(stdout.contains("--no-update-check"));
     assert!(stdout.contains("--memory-only") || stdout.contains("memory-only"));

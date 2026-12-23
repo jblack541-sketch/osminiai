@@ -626,6 +626,18 @@ fn default_or_saved_position(hub: &CompanionHub, width: i32, height: i32) -> (i3
 }
 
 fn open_dashboard(port: u16) {
+    let hwnd = HOST_HWND.load(Ordering::SeqCst);
+    if hwnd != 0 {
+        unsafe {
+            let ptr = windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                hwnd as HWND,
+                windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            ) as *mut HostState;
+            if !ptr.is_null() && (*ptr).hub.request_dashboard_focus() {
+                return;
+            }
+        }
+    }
     let url = format!("http://127.0.0.1:{port}/ui");
     let _ = std::process::Command::new("cmd")
         .args(["/C", "start", "", &url])

@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Cross-platform check
-        run: cargo check --locked --all-targets
+        run: cargo check --locked --all-targets --features desktop-gui
       - name: Package
         shell: pwsh
         run: scripts/package-release.ps1

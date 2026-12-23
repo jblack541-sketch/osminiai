@@ -69,6 +69,9 @@ enum Commands {
         /// Do not open a browser window automatically
         #[arg(long)]
         no_open: bool,
+        /// Open the dashboard in the default web browser
+        #[arg(long)]
+        browser: bool,
         /// Do not show the Windows desktop Mini companion or tray icon
         #[arg(long = "no-mini", alias = "no-companion")]
         no_mini: bool,
@@ -575,6 +578,7 @@ fn resolved_command(command: Option<Commands>) -> Commands {
         port: 7777,
         bind: "127.0.0.1".to_string(),
         no_open: false,
+        browser: false,
         no_mini: false,
         no_update_check: false,
     })
@@ -588,6 +592,7 @@ async fn run_ui(
     port: u16,
     bind: String,
     no_open: bool,
+    browser: bool,
     no_mini: bool,
     no_update_check: bool,
 ) -> osminiai::Result<()> {
@@ -595,16 +600,23 @@ async fn run_ui(
     kernel.enable_warm_browser();
     let shutdown = kernel.clone();
     let bind = ui_bind(&bind, port)?;
+    let open_browser = if cfg!(windows) {
+        browser && !no_open
+    } else {
+        !no_open
+    };
     let result = serve_with(
         kernel,
         ServeOptions {
             bind,
-            open_browser: !no_open,
+            open_browser,
             fallback_ports: true,
             dashboard_banner: true,
             launch_mini: osminiai::companion::should_launch_desktop(no_mini),
             check_updates: !no_update_check && !osminiai::updater::env_disables_update(),
             idle_timeout_secs: None,
+            ready_tx: None,
+            native_focus: None,
         },
     )
     .await;
@@ -614,6 +626,9 @@ async fn run_ui(
 
 pub async fn run() -> osminiai::Result<()> {
     osminiai::updater::cleanup_leftover_old_binary();
+    if maybe_handoff_to_desktop()? {
+        return Ok(());
+    }
     let cli = Cli::parse();
     let home = cli.home.unwrap_or_else(default_home);
     match resolved_command(cli.command) {
@@ -646,6 +661,8 @@ pub async fn run() -> osminiai::Result<()> {
                     launch_mini: false,
                     check_updates: false,
                     idle_timeout_secs,
+                    ready_tx: None,
+                    native_focus: None,
                 },
             )
             .await;
@@ -657,6 +674,7 @@ pub async fn run() -> osminiai::Result<()> {
             port,
             bind,
             no_open,
+            browser,
             no_mini,
             no_update_check,
         } => {
@@ -668,6 +686,7 @@ pub async fn run() -> osminiai::Result<()> {
                 port,
                 bind,
                 no_open,
+                browser,
                 no_mini || cli.no_mini,
                 no_update_check || cli.no_update_check,
             )
@@ -797,6 +816,21 @@ pub async fn run() -> osminiai::Result<()> {
             Ok(())
         }
     }
+}
+
+fn maybe_handoff_to_desktop() -> osminiai::Result<bool> {
+    let args_len = std::env::args_os().count();
+    let Ok(cli_exe) = std::env::current_exe() else {
+        return Ok(false);
+    };
+    let desktop = osminiai::desktop::desktop_exe_beside(&cli_exe);
+    if osminiai::desktop::should_handoff_to_desktop(args_len, desktop.as_deref()) {
+        if let Some(desktop) = desktop {
+            osminiai::desktop::launch_desktop_detached(&desktop)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn boot(
@@ -1646,12 +1680,14 @@ mod tests {
                 port,
                 bind,
                 no_open,
+                browser,
                 no_mini,
                 no_update_check,
             } => {
                 assert_eq!(port, 7777);
                 assert_eq!(bind, "127.0.0.1");
                 assert!(!no_open);
+                assert!(!browser);
                 assert!(!no_mini);
                 assert!(!no_update_check);
             }
@@ -1679,12 +1715,14 @@ mod tests {
                 port,
                 bind,
                 no_open,
+                browser,
                 no_mini,
                 no_update_check,
             }) => {
                 assert_eq!(port, 7777);
                 assert_eq!(bind, "127.0.0.1");
                 assert!(no_open);
+                assert!(!browser);
                 assert!(!no_mini);
                 assert!(!no_update_check);
             }
@@ -1827,5 +1865,14 @@ mod tests {
         let root = Cli::try_parse_from(["osminiai", "--no-update-check"]).unwrap();
         assert!(root.no_update_check);
         assert!(root.command.is_none());
+
+        let browser = Cli::try_parse_from(["osminiai", "ui", "--browser", "--no-open"]).unwrap();
+        match browser.command {
+            Some(Commands::Ui { browser, no_open, .. }) => {
+                assert!(browser);
+                assert!(no_open);
+            }
+            other => panic!("expected ui --browser, got {other:?}"),
+        }
     }
 }
