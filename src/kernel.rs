@@ -309,6 +309,8 @@ impl Kernel {
         Self::require(&session, session.caps.allow_exec, "allow_exec")?;
         let writes_output = tool != "headless_browser_dump_dom"
             && tool != "headless_browser_close"
+            && tool != "headless_browser_list_tabs"
+            && tool != "headless_browser_close_tab"
             && tool != "headless_browser_page_map"
             && tool != "headless_browser_observe"
             || args.get("output").and_then(|v| v.as_str()).is_some()

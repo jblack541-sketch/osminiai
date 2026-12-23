@@ -11,7 +11,7 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.6.1:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.6.1/osminiai-v1.6.1-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.6.1/osminiai-v1.6.1-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.6.1/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.7.0:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.7.0/osminiai-v1.7.0-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.7.0/osminiai-v1.7.0-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.7.0/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
 ## Key features
 
@@ -26,10 +26,11 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 - **Safe automatic updates**: when you open the dashboard, OSminiAI can check for a newer version, confirm the download with SHA-256, install it, and restart.
 - **AI suite in v1.6.0**: compact page maps, picture checks, one-click skill recording, optional Mini approvals, and optional local Ollama help.
 - **AI-Native Headless Speed Mode in v1.6.1**: `--ai-fast` keeps a cached browser profile, skips human-only page bloat, and can wait until the picture actually stops changing.
+- **Auto-Detect and Live-Tab Speed Engine in v1.7.0**: OSminiAI learns the fastest browser settings per site, keeps named live tabs open between shots, waits for a stable frame with a fast in-page hash, and can keep a warm background browser daemon for plain CLI calls.
 
 ## Quick start
 
-1. Download the v1.6.1 build for your computer from the links above and unpack it.
+1. Download the v1.7.0 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `osminiai.exe`. You do not need PowerShell. OSminiAI starts on your computer, opens the dashboard in your browser, and shows Desktop Mini with a system tray icon.
    - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
@@ -47,7 +48,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.6.1 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.7.0 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Visual dashboard
 
@@ -212,7 +213,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.6.1-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.6.1-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
+The Linux script writes `dist/releases/osminiai-v1.7.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.7.0-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
 
 ## CLI
 
@@ -271,6 +272,11 @@ osminiai bench
 osminiai bench --json
 
 osminiai browser page-map https://example.com
+osminiai browser page-map https://example.com --daemon --tab docs
+osminiai browser profiles
+osminiai browser tabs
+osminiai browser daemon status
+osminiai adapters run headless_browser_interact --tab scene --steps "[{\"action\":\"navigate\",\"url\":\"https://example.com\"},{\"action\":\"screenshot\",\"output\":\"shot.png\"}]"
 osminiai visual diff before.png after.png
 osminiai visual check shot.png
 osminiai record start
@@ -372,9 +378,15 @@ Browser runs use a short temp directory because Chromium process-singleton socke
 
 OSminiAI keeps one isolated browser profile per renderer mode in `<home>/browser-profiles/<mode>` (`gpu`, `software`, or `ai-fast`). That folder keeps Chrome’s `ShaderCache`, `GrShaderCache`, `GPUPersistentCache`, and `Code Cache` between runs, which is what makes a cold Windows WebGL launch fast. A lock file stops two runs from sharing the same profile at once. If the cached profile is busy, OSminiAI falls back to a temporary profile and deletes that temporary folder on exit. It never opens your real Chrome profile. Pass `--fresh-profile` or `fresh_profile: true` when a test needs a brand-new empty profile.
 
-Navigation finishes at a clear point in the page lifetime. The default is the `load` event, the same point Playwright and Puppeteer use. Pass `wait_until` / `--wait-until` as `domcontentloaded`, `load`, or `networkidle` when you need a different point. Later steps do not wait for the page to go idle unless you ask for that. `wait_ms` / `--wait-ms` is an optional extra pause after navigation. The wait happens in OSminiAI itself, so a busy page cannot stretch `4500` ms into a longer pause. The default is `0`, so OSminiAI does not sleep unless you request it. The maximum is `120000`. Pass `--wait-stable` or a `wait_stable` step to poll screenshots until the frame is no longer blank and two pictures in a row match. That snaps as soon as the page is done drawing, instead of guessing a fixed sleep.
+Navigation finishes at a clear point in the page lifetime. The default is the `load` event, the same point Playwright and Puppeteer use. Pass `wait_until` / `--wait-until` as `domcontentloaded`, `load`, or `networkidle` when you need a different point. Later steps do not wait for the page to go idle unless you ask for that. `wait_ms` / `--wait-ms` is an optional extra pause after navigation. The wait happens in OSminiAI itself, so a busy page cannot stretch `4500` ms into a longer pause. The default is `0`, so OSminiAI does not sleep unless you request it. The maximum is `120000`. Pass `--wait-stable` or a `wait_stable` step to wait until the page stops changing. By default OSminiAI hashes a tiny in-page sample instead of taking a full PNG on every poll: a visible WebGL canvas is drawn onto a 64×48 offscreen canvas, and plain pages use a lightweight DOM and layout hash. If that hash cannot be read, it falls back to a small JPEG screenshot. The step result reports `method` (`canvas-hash`, `dom-hash`, or `cdp-jpeg`), `polls`, `duration_ms`, and `stable`.
 
 `--ai-fast` / `ai_fast: true` is the speed mode for AI agents. When `--gpu` is off, OSminiAI prefers `chrome-headless-shell` if that binary is installed, including Playwright’s cache or `PATH`. `--ai-fast` also blocks common analytics, ads, tag managers, and telemetry, and it turns off CSS animations and transitions so the page settles immediately. `--block-media` skips audio, video, and font files such as `.mp3`, `.mp4`, `.woff`, and `.ttf`. `--block-urls` adds your own URL patterns. `--timings` includes phase timings in the JSON result: `profile_mode`, `browser_launch_ms`, `cdp_connect_ms`, `navigate_ms`, `wait_ms`, `screenshot_ms`, and `total_ms`.
+
+`--auto` is on by default. After a browser run, OSminiAI records a small site profile in `<home>/site-profiles.json`, keyed by origin such as `https://example.com`. If a site used WebGL, WebGL2, or WebGPU and this is Windows with a hardware GPU, later runs for that origin turn on `--gpu` automatically. Plain 2D pages prefer `--ai-fast` and `chrome-headless-shell` when that binary is available. Learned media, font, and tracker URLs become suggested block patterns. Pass `--no-auto` or `auto: false` to ignore those learned settings. Explicit `--gpu` or `--ai-fast` still win. Use `osminiai browser profiles` to view the learned profiles, or `osminiai browser profiles --clear` to forget them.
+
+`--tab <name>` or `--reuse-tab` keeps a named live tab open after the call. If that tab is already on the same URL, OSminiAI skips the reload unless you pass `--force-reload`. Later `eval_js`, `click`, `wait`, and `screenshot` steps run on the already-loaded page, and the step result records `skipped_navigate: true` when a reload was skipped. At most 8 live tabs stay open, and idle tabs are cleaned up. Use `osminiai browser tabs` to list them, or `osminiai browser tabs --close scene` to close one.
+
+`--daemon` on a browser command, or `auto_daemon` in settings, sends the call to a warm background browser daemon. If none is running, OSminiAI starts one in the background with `--no-mini --no-update-check --idle-timeout-secs 300`. The daemon writes `<home>/browser-daemon.json`, keeps live tabs warm, and exits after 5 minutes of inactivity. Use `osminiai browser daemon start`, `status`, or `stop` to manage it.
 
 | Tool | Result |
 | --- | --- |
@@ -386,16 +398,18 @@ Navigation finishes at a clear point in the page lifetime. The default is the `l
 | `headless_browser_observe` | Returns the page map plus a blank-frame check, without sending a screenshot unless you ask |
 | `visual_diff` | Compares two PNG files, or checks whether one picture looks blank |
 | `headless_browser_close` | Closes the warm Chrome process kept by `serve`, `ui`, or `mcp` |
+| `headless_browser_list_tabs` | Lists named live tabs that are still open |
+| `headless_browser_close_tab` | Closes one named live tab |
 
-Pass `url` (`http://`, `https://`, or `file://`) or `html_path` (a VFS file). Optional fields: `output`, `width`, `height`, `device_scale_factor`, `snapshot`, `timeout_ms`, `gpu`, `wait_ms`, `wait_until`, `wait_stable`, `init_script`, `close_browser`, `ai_fast`, `fresh_profile`, `swiftshader`, `block_media`, `block_urls`, `timings`.
+Pass `url` (`http://`, `https://`, or `file://`) or `html_path` (a VFS file). Optional fields: `output`, `width`, `height`, `device_scale_factor`, `snapshot`, `timeout_ms`, `gpu`, `wait_ms`, `wait_until`, `wait_stable`, `init_script`, `close_browser`, `ai_fast`, `fresh_profile`, `swiftshader`, `block_media`, `block_urls`, `timings`, `auto`, `no_auto`, `tab`, `reuse_tab`, `force_reload`, `daemon`.
 
 `init_script` is JavaScript that runs before any script on the page, on every navigation in that call. Use it to set `localStorage`, `sessionStorage`, or window flags without loading the page twice.
 
-Interactive steps: `navigate`, `wait_ms` / `wait`, `wait_stable`, `wait_for`, `wait_for_selector`, `click`, `type`, `eval_js`, `init_script` / `evaluate_on_new_document`, `set_viewport`, `screenshot`, `dump_dom`, `page_map`, `observe`, `click_ref`, and `type_ref`. `wait_for` keeps checking a JavaScript expression until it is true or `timeout_ms` expires. `headless_browser_interact` can take several `screenshot` steps on one live page, so a heavy 3D scene can load once and then capture more camera angles or UI states without reloading. The JSON result lists every saved screenshot path and the time spent on each step. `headless_browser_interact` accepts `width`, `height`, and `device_scale_factor`, and `set_viewport` can change the size between screenshots. Chrome listens only on `127.0.0.1`.
+Interactive steps: `navigate`, `wait_ms` / `wait`, `wait_stable`, `wait_for`, `wait_for_selector`, `click`, `type`, `eval_js`, `init_script` / `evaluate_on_new_document`, `set_viewport`, `screenshot`, `dump_dom`, `page_map`, `observe`, `click_ref`, `type_ref`, `list_tabs`, and `close_tab`. `wait_for` keeps checking a JavaScript expression until it is true or `timeout_ms` expires. `headless_browser_interact` can take several `screenshot` steps on one live page, so a heavy 3D scene can load once and then capture more camera angles or UI states without reloading. The JSON result lists every saved screenshot path and the time spent on each step. `headless_browser_interact` accepts `width`, `height`, and `device_scale_factor`, and `set_viewport` can change the size between screenshots. Chrome listens only on `127.0.0.1`.
 
 A page map is a short numbered list such as `[1] button "Sign in"`. After that, an assistant can click or type by number (`click_ref: 1`, `type_ref: { "ref": 2, "text": "hello" }`) instead of guessing pixel positions or sending a large screenshot on every step. Screenshot and interact calls can also set `check_blank` or `diff_against` to see whether a picture is blank or how much it changed.
 
-A single command-line call starts Chrome, does the work, and shuts Chrome down so the command can exit. The cached profile folder stays on disk for the next call. `osminiai serve`, `osminiai ui`, and `osminiai mcp` keep one warm Chrome process and reuse it across calls, opening a fresh tab for each call. That warm process closes when the session ends, after 60 seconds of idle time, or when you call `headless_browser_close`. If Chrome dies, the next call starts it again.
+A single command-line call starts Chrome, does the work, and shuts Chrome down so the command can exit, unless `--daemon` or a named live tab is in use. The cached profile folder stays on disk for the next call. `osminiai serve`, `osminiai ui`, and `osminiai mcp` keep one warm Chrome process and reuse it across calls. Without `--tab`, each call still gets a fresh page. With `--tab`, the named live tab stays open for the next call. That warm process closes when the session ends, after idle time, or when you call `headless_browser_close`. If Chrome dies, the next call starts it again.
 
 **Blender (`blender`)** drives `blender -b`:
 
@@ -533,7 +547,7 @@ cargo test
 cargo build --release
 ```
 
-Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, Chrome GPU flags, Windows versus non-Windows SwiftShader defaults, timer-throttling flags, persistent browser profiles, lock fallback, `--fresh-profile`, `--ai-fast` blocked URLs, `--block-media`, reduced-motion CSS, `wait_stable`, multi-shot screenshots, default `wait_ms` of 0, `wait_until` parsing, the DevTools step runner, `wait_for`, `init_script`, interact viewport and `set_viewport`, warm Chrome reuse and idle relaunch, read-only mount path checks, Blender frame-range and device args, `vfs write --from-file` / `--stdin`, portable `adapters.json` lookup, `adapters set`, policy and capability checks, VFS staging and output import, timeouts, MCP tool registration, skill recipe validation, template substitution, snapshot rollback, `--dry-run`, CLI/HTTP/MCP skill commands, the Skills dashboard tab, multi-tool portable installs, `.zip` / `.tar.gz` / `.tar.xz` / `.7z` extraction, and catalog resolution for `ffmpeg`, `node`, `jq`, and `yt-dlp` on Linux x86_64 and Windows x86_64. When Chrome is installed, a live test also checks screenshot pixel size and `localStorage` setup before page scripts.
+Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, Chrome GPU flags, Windows versus non-Windows SwiftShader defaults, timer-throttling flags, persistent browser profiles, lock fallback, `--fresh-profile`, `--ai-fast` blocked URLs, `--block-media`, reduced-motion CSS, `wait_stable`, site-profile auto GPU and headless-shell choices, named live-tab reuse, daemon metadata, multi-shot screenshots, default `wait_ms` of 0, `wait_until` parsing, the DevTools step runner, `wait_for`, `init_script`, interact viewport and `set_viewport`, warm Chrome reuse and idle relaunch, read-only mount path checks, Blender frame-range and device args, `vfs write --from-file` / `--stdin`, portable `adapters.json` lookup, `adapters set`, policy and capability checks, VFS staging and output import, timeouts, MCP tool registration, skill recipe validation, template substitution, snapshot rollback, `--dry-run`, CLI/HTTP/MCP skill commands, the Skills dashboard tab, multi-tool portable installs, `.zip` / `.tar.gz` / `.tar.xz` / `.7z` extraction, and catalog resolution for `ffmpeg`, `node`, `jq`, and `yt-dlp` on Linux x86_64 and Windows x86_64. When Chrome is installed, a live test also checks screenshot pixel size and `localStorage` setup before page scripts.
 
 ## Benchmarks
 

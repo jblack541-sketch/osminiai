@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -97,6 +97,7 @@ struct CompanionInner {
     highlight_until_ms: AtomicU32,
     port: AtomicU16,
     active: AtomicU32,
+    last_activity_ms: AtomicU64,
     prefs: Mutex<CompanionPrefs>,
     status: Mutex<CompanionStatus>,
     update_message: Mutex<Option<String>>,
@@ -117,6 +118,7 @@ impl CompanionHub {
                 highlight_until_ms: AtomicU32::new(0),
                 port: AtomicU16::new(7777),
                 active: AtomicU32::new(0),
+                last_activity_ms: AtomicU64::new(now_ms()),
                 prefs: Mutex::new(prefs),
                 status: Mutex::new(CompanionStatus::idle(7777)),
                 update_message: Mutex::new(None),
@@ -161,7 +163,14 @@ impl CompanionHub {
 
     pub fn begin_request(&self) {
         self.inner.active.fetch_add(1, Ordering::SeqCst);
+        self.inner
+            .last_activity_ms
+            .store(now_ms(), Ordering::SeqCst);
         self.refresh_status_text();
+    }
+
+    pub fn last_activity_ms(&self) -> u64 {
+        self.inner.last_activity_ms.load(Ordering::SeqCst)
     }
 
     pub fn end_request(&self) {

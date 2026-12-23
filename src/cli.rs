@@ -54,6 +54,9 @@ enum Commands {
         /// Open the local dashboard in the default browser
         #[arg(long)]
         open: bool,
+        /// Exit after this many seconds with no browser or adapter work
+        #[arg(long = "idle-timeout-secs")]
+        idle_timeout_secs: Option<u64>,
     },
     /// Open the local visual dashboard in a browser
     Ui {
@@ -170,6 +173,61 @@ enum BrowserCmd {
         html_path: bool,
         #[arg(long)]
         timeout_ms: Option<u64>,
+        /// Keep a named live tab open between calls
+        #[arg(long)]
+        tab: Option<String>,
+        /// Reuse a live tab that is already on this URL
+        #[arg(long = "reuse-tab")]
+        reuse_tab: bool,
+        /// Reload even when the live tab is already on this URL
+        #[arg(long = "force-reload")]
+        force_reload: bool,
+        /// Use learned per-site speed settings (default on)
+        #[arg(long)]
+        auto: bool,
+        /// Ignore learned per-site speed settings
+        #[arg(long = "no-auto")]
+        no_auto: bool,
+        /// Forward this call to the warm background browser daemon
+        #[arg(long)]
+        daemon: bool,
+    },
+    /// Show or clear learned per-site browser speed profiles
+    Profiles {
+        /// Remove every learned site profile
+        #[arg(long)]
+        clear: bool,
+        /// Remove one origin, e.g. https://example.com
+        #[arg(long)]
+        origin: Option<String>,
+    },
+    /// List or close named live browser tabs
+    Tabs {
+        /// Close this named live tab
+        #[arg(long)]
+        close: Option<String>,
+    },
+    /// Start, stop, or inspect the auto-idle background browser daemon
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum DaemonCmd {
+    /// Start the background browser daemon if it is not already running
+    Start,
+    /// Stop the background browser daemon
+    Stop,
+    /// Show whether the background browser daemon is running
+    Status,
+    /// Turn automatic daemon use on or off for later CLI calls
+    Auto {
+        #[arg(long)]
+        enable: bool,
+        #[arg(long)]
+        disable: bool,
     },
 }
 
@@ -412,6 +470,24 @@ enum AdapterCmd {
         /// Include phase timings in the JSON result
         #[arg(long)]
         timings: bool,
+        /// Keep a named live tab open between calls
+        #[arg(long)]
+        tab: Option<String>,
+        /// Reuse a live tab that is already on this URL
+        #[arg(long = "reuse-tab")]
+        reuse_tab: bool,
+        /// Reload even when the live tab is already on this URL
+        #[arg(long = "force-reload")]
+        force_reload: bool,
+        /// Use learned per-site speed settings (default on)
+        #[arg(long)]
+        auto: bool,
+        /// Ignore learned per-site speed settings
+        #[arg(long = "no-auto")]
+        no_auto: bool,
+        /// Forward this call to the warm background browser daemon
+        #[arg(long)]
+        daemon: bool,
         /// Single Blender frame
         #[arg(long, short = 'f')]
         frame: Option<i32>,
@@ -528,6 +604,7 @@ async fn run_ui(
             dashboard_banner: true,
             launch_mini: osminiai::companion::should_launch_desktop(no_mini),
             check_updates: !no_update_check && !osminiai::updater::env_disables_update(),
+            idle_timeout_secs: None,
         },
     )
     .await;
@@ -547,9 +624,17 @@ pub async fn run() -> osminiai::Result<()> {
             kernel.shutdown_warm_browser().await;
             result
         }
-        Commands::Serve { bind, open } => {
+        Commands::Serve {
+            bind,
+            open,
+            idle_timeout_secs,
+        } => {
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             kernel.enable_warm_browser();
+            if let Some(secs) = idle_timeout_secs {
+                kernel.set_browser_idle_ms(secs.saturating_mul(1000).max(1));
+                let _ = osminiai::adapters::daemon::write_running_meta(&home, &bind, secs);
+            }
             let shutdown = kernel.clone();
             let result = serve_with(
                 kernel,
@@ -560,9 +645,11 @@ pub async fn run() -> osminiai::Result<()> {
                     dashboard_banner: open,
                     launch_mini: false,
                     check_updates: false,
+                    idle_timeout_secs,
                 },
             )
             .await;
+            let _ = std::fs::remove_file(osminiai::adapters::daemon::daemon_path(&home));
             shutdown.shutdown_warm_browser().await;
             result
         }
@@ -831,6 +918,12 @@ async fn handle_adapters(
             block_urls,
             wait_stable,
             timings,
+            tab,
+            reuse_tab,
+            force_reload,
+            auto,
+            no_auto,
+            daemon,
             frame,
             frame_start,
             frame_end,
@@ -925,6 +1018,25 @@ async fn handle_adapters(
                 if timings {
                     obj.insert("timings".into(), serde_json::Value::Bool(true));
                 }
+                if let Some(tab) = tab {
+                    obj.insert("tab".into(), serde_json::Value::String(tab));
+                }
+                if reuse_tab {
+                    obj.insert("reuse_tab".into(), serde_json::Value::Bool(true));
+                }
+                if force_reload {
+                    obj.insert("force_reload".into(), serde_json::Value::Bool(true));
+                }
+                if auto {
+                    obj.insert("auto".into(), serde_json::Value::Bool(true));
+                }
+                if no_auto {
+                    obj.insert("no_auto".into(), serde_json::Value::Bool(true));
+                    obj.insert("auto".into(), serde_json::Value::Bool(false));
+                }
+                if daemon {
+                    obj.insert("daemon".into(), serde_json::Value::Bool(true));
+                }
                 if let Some(frame) = frame {
                     obj.insert("frame".into(), serde_json::json!(frame));
                 }
@@ -952,8 +1064,22 @@ async fn handle_adapters(
                     );
                 }
             }
-            let result = kernel.adapter_run(session, &tool, args).await?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
+            let home = kernel.config().home.clone();
+            if is_browser_tool(&tool) && osminiai::adapters::daemon::daemon_requested(&args, &home)
+            {
+                let meta = osminiai::adapters::daemon::ensure_daemon(
+                    &home,
+                    osminiai::adapters::daemon::DEFAULT_DAEMON_IDLE_SECS,
+                )
+                .await?;
+                let result =
+                    osminiai::adapters::daemon::forward_adapter_run(&meta, session, &tool, args)
+                        .await?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                let result = kernel.adapter_run(session, &tool, args).await?;
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            }
         }
     }
     Ok(())
@@ -1207,6 +1333,12 @@ async fn handle_browser(
             target,
             html_path,
             timeout_ms,
+            tab,
+            reuse_tab,
+            force_reload,
+            auto,
+            no_auto,
+            daemon,
         } => {
             let mut args = serde_json::json!({});
             if html_path
@@ -1221,16 +1353,150 @@ async fn handle_browser(
             if let Some(timeout_ms) = timeout_ms {
                 args["timeout_ms"] = serde_json::json!(timeout_ms);
             }
-            let result = kernel
-                .adapter_run(session, "headless_browser_page_map", args)
+            if let Some(tab) = tab {
+                args["tab"] = serde_json::Value::String(tab);
+            }
+            if reuse_tab {
+                args["reuse_tab"] = serde_json::Value::Bool(true);
+            }
+            if force_reload {
+                args["force_reload"] = serde_json::Value::Bool(true);
+            }
+            if auto {
+                args["auto"] = serde_json::Value::Bool(true);
+            }
+            if no_auto {
+                args["no_auto"] = serde_json::Value::Bool(true);
+                args["auto"] = serde_json::Value::Bool(false);
+            }
+            if daemon {
+                args["daemon"] = serde_json::Value::Bool(true);
+            }
+            let home = kernel.config().home.clone();
+            let result = if osminiai::adapters::daemon::daemon_requested(&args, &home) {
+                let meta = osminiai::adapters::daemon::ensure_daemon(
+                    &home,
+                    osminiai::adapters::daemon::DEFAULT_DAEMON_IDLE_SECS,
+                )
                 .await?;
+                osminiai::adapters::daemon::forward_adapter_run(
+                    &meta,
+                    session,
+                    "headless_browser_page_map",
+                    args,
+                )
+                .await?
+            } else {
+                kernel
+                    .adapter_run(session, "headless_browser_page_map", args)
+                    .await?
+            };
             print!("{}", result.stdout);
             if !result.stdout.ends_with('\n') {
                 println!();
             }
         }
+        BrowserCmd::Profiles { clear, origin } => {
+            let home = kernel.config().home.clone();
+            let store = if clear || origin.is_some() {
+                osminiai::adapters::site_profiles::clear_profiles(&home, origin.as_deref())?
+            } else {
+                osminiai::adapters::site_profiles::load_profiles(&home)
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&osminiai::adapters::site_profiles::profiles_json(
+                    &store
+                ))?
+            );
+        }
+        BrowserCmd::Tabs { close } => {
+            let home = kernel.config().home.clone();
+            let daemon_meta = osminiai::adapters::daemon::load_daemon_meta(&home);
+            let use_daemon = if let Some(meta) = daemon_meta.as_ref() {
+                osminiai::adapters::daemon::daemon_healthy(meta).await
+            } else {
+                false
+            };
+            if let Some(name) = close {
+                let args = serde_json::json!({ "tab": name });
+                let result = if use_daemon {
+                    osminiai::adapters::daemon::forward_adapter_run(
+                        daemon_meta.as_ref().unwrap(),
+                        session,
+                        "headless_browser_close_tab",
+                        args,
+                    )
+                    .await?
+                } else {
+                    kernel
+                        .adapter_run(session, "headless_browser_close_tab", args)
+                        .await?
+                };
+                println!("{}", result.stdout);
+            } else {
+                let result = if use_daemon {
+                    osminiai::adapters::daemon::forward_adapter_run(
+                        daemon_meta.as_ref().unwrap(),
+                        session,
+                        "headless_browser_list_tabs",
+                        serde_json::json!({}),
+                    )
+                    .await?
+                } else {
+                    kernel
+                        .adapter_run(session, "headless_browser_list_tabs", serde_json::json!({}))
+                        .await?
+                };
+                println!("{}", result.stdout);
+            }
+        }
+        BrowserCmd::Daemon { action } => {
+            let home = kernel.config().home.clone();
+            match action {
+                DaemonCmd::Start => {
+                    let meta = osminiai::adapters::daemon::ensure_daemon(
+                        &home,
+                        osminiai::adapters::daemon::DEFAULT_DAEMON_IDLE_SECS,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string_pretty(&meta)?);
+                }
+                DaemonCmd::Stop => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &osminiai::adapters::daemon::stop_daemon(&home).await?
+                        )?
+                    );
+                }
+                DaemonCmd::Status => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(
+                            &osminiai::adapters::daemon::daemon_status(&home).await
+                        )?
+                    );
+                }
+                DaemonCmd::Auto { enable, disable } => {
+                    let mut settings = osminiai::adapters::daemon::load_settings(&home);
+                    if enable {
+                        settings.auto_daemon = true;
+                    }
+                    if disable {
+                        settings.auto_daemon = false;
+                    }
+                    osminiai::adapters::daemon::save_settings(&home, &settings)?;
+                    println!("{}", serde_json::to_string_pretty(&settings)?);
+                }
+            }
+        }
     }
     Ok(())
+}
+
+fn is_browser_tool(tool: &str) -> bool {
+    tool.starts_with("headless_browser_")
 }
 
 fn handle_visual(action: VisualCmd) -> osminiai::Result<()> {
@@ -1490,6 +1756,45 @@ mod tests {
                     assert!(wait_stable);
                     assert!(timings);
                     assert!(swiftshader);
+                }
+                other => panic!("expected adapters run, got {other:?}"),
+            },
+            other => panic!("expected adapters, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn adapter_run_auto_tab_and_daemon_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "osminiai",
+            "adapters",
+            "run",
+            "headless_browser_interact",
+            "--tab",
+            "scene",
+            "--reuse-tab",
+            "--force-reload",
+            "--no-auto",
+            "--daemon",
+            "--steps",
+            "[{\"action\":\"navigate\",\"url\":\"https://example.com\"}]",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Adapters { action }) => match *action {
+                AdapterCmd::Run {
+                    tab,
+                    reuse_tab,
+                    force_reload,
+                    no_auto,
+                    daemon,
+                    ..
+                } => {
+                    assert_eq!(tab.as_deref(), Some("scene"));
+                    assert!(reuse_tab);
+                    assert!(force_reload);
+                    assert!(no_auto);
+                    assert!(daemon);
                 }
                 other => panic!("expected adapters run, got {other:?}"),
             },
