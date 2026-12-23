@@ -73,6 +73,9 @@
     .ok { color: var(--emerald); }
     .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; background: var(--emerald-dim); color: #a7f3d0; font-size: 12px; }
     .pill.off { background: rgba(156, 163, 175, 0.12); color: var(--muted); }
+    .pill.warn { background: rgba(245, 158, 11, 0.16); color: var(--amber); }
+    .pill.bad { background: rgba(248, 113, 113, 0.12); color: var(--danger); }
+    label.check { display: inline-flex; align-items: center; gap: 8px; color: var(--text); }
     pre { white-space: pre-wrap; word-break: break-word; overflow-x: auto; background: #080b10; border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
     .toast { position: fixed; right: 18px; bottom: 18px; background: var(--surface); border: 1px solid var(--emerald); padding: 10px 14px; border-radius: 10px; display: none; }
     @media (max-width: 860px) {
@@ -99,6 +102,8 @@
       <label class="muted" for="session">Workspace</label>
       <select id="session"></select>
       <span id="live" class="pill">Connecting…</span>
+      <span id="version-pill" class="pill off">Version</span>
+      <span id="update-pill" class="pill off">Updates</span>
     </div>
   </header>
   <div class="layout">
@@ -122,6 +127,15 @@
           <div class="row">
             <button class="primary" id="run-demo">Run Quick Demo</button>
             <span id="demo-status" class="muted"></span>
+          </div>
+        </div>
+        <div class="card" style="margin-top:14px">
+          <h2>Updates</h2>
+          <p class="muted">OSminiAI can check for a newer version, confirm the download is authentic, and install it for you. Command-line tools such as MCP stay on the version you started.</p>
+          <div class="row">
+            <label class="check"><input type="checkbox" id="auto-update"> Auto-update</label>
+            <button class="primary" id="check-update">Check / Install Update</button>
+            <span id="update-status" class="muted"></span>
           </div>
         </div>
         <div class="card" style="margin-top:14px">
@@ -378,6 +392,43 @@
         state.session = current;
       }
       select.value = state.session;
+    }
+
+    async function loadUpdate() {
+      const data = await api("/api/update/status");
+      $("version-pill").textContent = "v" + (data.current_version || "");
+      $("version-pill").className = "pill off";
+      const pill = $("update-pill");
+      const status = $("update-status");
+      const button = $("check-update");
+      $("auto-update").checked = !!data.auto_update;
+      status.textContent = data.message || "";
+      if (data.phase === "checking" || data.phase === "downloading" || data.phase === "verifying" || data.phase === "installing" || data.phase === "restarting") {
+        pill.textContent = data.message || "Updating…";
+        pill.className = "pill warn";
+        button.disabled = true;
+        button.textContent = "Working…";
+      } else if (data.update_available) {
+        pill.textContent = "Update v" + (data.latest_version || "") + " available";
+        pill.className = "pill warn";
+        button.disabled = false;
+        button.textContent = "Update Now";
+      } else if (data.phase === "failed") {
+        pill.textContent = "Update check failed";
+        pill.className = "pill bad";
+        button.disabled = false;
+        button.textContent = "Check / Install Update";
+      } else if (data.phase === "up_to_date") {
+        pill.textContent = "Up to date";
+        pill.className = "pill";
+        button.disabled = false;
+        button.textContent = "Check / Install Update";
+      } else {
+        pill.textContent = "Updates";
+        pill.className = "pill off";
+        button.disabled = false;
+        button.textContent = "Check / Install Update";
+      }
     }
 
     async function loadCompanion() {
@@ -749,7 +800,7 @@
     async function refreshAll() {
       try {
         await loadSessions();
-        await Promise.all([loadStatus(), loadCompanion(), loadFiles(), loadSnapshots(), loadActivity(), loadSkills(), loadTools(), loadAdapters()]);
+        await Promise.all([loadStatus(), loadCompanion(), loadUpdate(), loadFiles(), loadSnapshots(), loadActivity(), loadSkills(), loadTools(), loadAdapters()]);
       } catch (err) {
         $("live").textContent = "Offline";
         $("live").className = "pill off";
@@ -801,6 +852,41 @@
         await loadCompanion();
       } catch (err) {
         toast(err.message);
+      }
+    });
+    $("auto-update").addEventListener("change", async (ev) => {
+      try {
+        await api("/api/update/config", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ auto_update: ev.target.checked })
+        });
+        await loadUpdate();
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+    $("check-update").addEventListener("click", async () => {
+      const button = $("check-update");
+      button.disabled = true;
+      try {
+        const current = await api("/api/update/status");
+        if (current.update_available) {
+          $("update-status").textContent = "Installing the new version…";
+          await api("/api/update/install", { method: "POST" });
+        } else {
+          $("update-status").textContent = "Checking for updates…";
+          const checked = await api("/api/update/check", { method: "POST" });
+          if (checked.update_available) {
+            $("update-status").textContent = "Installing the new version…";
+            await api("/api/update/install", { method: "POST" });
+          }
+        }
+        await loadUpdate();
+      } catch (err) {
+        $("update-status").textContent = err.message;
+        toast(err.message);
+        button.disabled = false;
       }
     });
     $("stop-osminiai").addEventListener("click", async () => {
@@ -898,6 +984,7 @@
     setInterval(() => {
       loadStatus().catch(() => {});
       loadActivity().catch(() => {});
+      loadUpdate().catch(() => {});
       if (state.panel === "files") loadFiles().catch(() => {});
       if (state.panel === "snapshots") loadSnapshots().catch(() => {});
     }, 900);

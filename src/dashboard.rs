@@ -3,6 +3,7 @@ use crate::demo::run_dashboard_demo;
 use crate::error::OsMiniError;
 use crate::kernel::Kernel;
 use crate::skills::{self, Skill};
+use crate::updater::UpdateHub;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -21,6 +22,7 @@ const DASHBOARD_HTML: &str = include_str!("ui.html");
 pub struct DashboardState {
     pub kernel: Kernel,
     pub companion: CompanionHub,
+    pub updater: UpdateHub,
 }
 
 #[derive(Debug, Deserialize)]
@@ -320,20 +322,14 @@ pub async fn skills_list(State(state): State<DashboardState>) -> Response {
     }
 }
 
-pub async fn skills_get(
-    State(state): State<DashboardState>,
-    Path(name): Path<String>,
-) -> Response {
+pub async fn skills_get(State(state): State<DashboardState>, Path(name): Path<String>) -> Response {
     match state.kernel.skills_get(&name) {
         Ok(skill) => Json(json!({ "ok": true, "skill": skill })).into_response(),
         Err(err) => api_error(err),
     }
 }
 
-pub async fn skills_save(
-    State(state): State<DashboardState>,
-    Json(body): Json<Value>,
-) -> Response {
+pub async fn skills_save(State(state): State<DashboardState>, Json(body): Json<Value>) -> Response {
     let parsed = if body.get("skill").is_some() {
         skills::parse_skill_value(body["skill"].clone())
     } else if let Some(raw) = body.get("json").and_then(|v| v.as_str()) {
@@ -460,7 +456,10 @@ pub async fn tools_install(
             .get("bin")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string()),
-        system: body.get("system").and_then(|v| v.as_bool()).unwrap_or(false),
+        system: body
+            .get("system")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
         dry_run: body
             .get("dry_run")
             .and_then(|v| v.as_bool())
@@ -490,6 +489,91 @@ pub async fn tools_remove(
 pub async fn companion_get(State(state): State<DashboardState>) -> Json<Value> {
     state.companion.refresh_from_kernel(&state.kernel);
     Json(state.companion.api_value())
+}
+
+pub async fn update_status(
+    State(state): State<DashboardState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if !localhost_request(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "update controls are localhost-only" })),
+        )
+            .into_response();
+    }
+    Json(state.updater.api_value()).into_response()
+}
+
+pub async fn update_check(
+    State(state): State<DashboardState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if !localhost_request(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "update controls are localhost-only" })),
+        )
+            .into_response();
+    }
+    match state.updater.check_now().await {
+        Ok(_) => Json(state.updater.api_value()).into_response(),
+        Err(err) => {
+            let mut value = state.updater.api_value();
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("ok".into(), json!(false));
+                obj.insert("error".into(), json!(err.to_string()));
+            }
+            (StatusCode::BAD_GATEWAY, Json(value)).into_response()
+        }
+    }
+}
+
+pub async fn update_install(
+    State(state): State<DashboardState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if !localhost_request(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "update controls are localhost-only" })),
+        )
+            .into_response();
+    }
+    match state.updater.install_latest().await {
+        Ok(_) => Json(state.updater.api_value()).into_response(),
+        Err(err) => {
+            let mut value = state.updater.api_value();
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("ok".into(), json!(false));
+                obj.insert("error".into(), json!(err.to_string()));
+            }
+            (StatusCode::BAD_GATEWAY, Json(value)).into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateConfigBody {
+    pub auto_update: Option<bool>,
+}
+
+pub async fn update_config(
+    State(state): State<DashboardState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<UpdateConfigBody>,
+) -> Response {
+    if !localhost_request(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "update controls are localhost-only" })),
+        )
+            .into_response();
+    }
+    if let Some(auto_update) = body.auto_update {
+        state.updater.set_auto_update(auto_update);
+    }
+    Json(state.updater.api_value()).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -547,9 +631,7 @@ fn localhost_request(headers: &axum::http::HeaderMap) -> bool {
     } else {
         host.rsplit_once(':').map(|(name, _)| name).unwrap_or(host)
     };
-    host_only.eq_ignore_ascii_case("localhost")
-        || host_only == "127.0.0.1"
-        || host_only == "::1"
+    host_only.eq_ignore_ascii_case("localhost") || host_only == "127.0.0.1" || host_only == "::1"
 }
 
 pub async fn connect(State(_state): State<DashboardState>) -> Json<Value> {

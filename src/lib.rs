@@ -16,6 +16,7 @@ pub mod scheduler;
 pub mod server;
 pub mod skills;
 pub mod tools;
+pub mod updater;
 pub mod vfs;
 pub mod wasm;
 

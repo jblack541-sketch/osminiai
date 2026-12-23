@@ -5,6 +5,7 @@ use super::frame::FrameRenderer;
 use super::hub::CompanionHub;
 use super::png_codec::decode_png;
 use crate::kernel::Kernel;
+use crate::updater::UpdateHub;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::thread::{self, JoinHandle};
@@ -24,12 +25,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
     GetWindowRect, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HMENU, IDC_ARROW,
-    MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, HMENU, IDC_ARROW, MF_CHECKED, MF_DISABLED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    ULW_ALPHA, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -66,12 +67,15 @@ const MENU_OPEN: usize = 1001;
 const MENU_BUBBLE: usize = 1002;
 const MENU_MINI: usize = 1003;
 const MENU_QUIT: usize = 1004;
+const MENU_CHECK_UPDATE: usize = 1005;
+const MENU_AUTO_UPDATE: usize = 1006;
 const DRAG_THRESHOLD: i32 = 4;
 
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
 
 struct HostState {
     hub: CompanionHub,
+    updater: UpdateHub,
     kernel: Kernel,
     renderer: FrameRenderer,
     dragging: bool,
@@ -91,12 +95,16 @@ pub struct DesktopHost {
 }
 
 impl DesktopHost {
-    pub fn start(hub: CompanionHub, kernel: Kernel) -> crate::error::Result<Self> {
+    pub fn start(
+        hub: CompanionHub,
+        kernel: Kernel,
+        updater: UpdateHub,
+    ) -> crate::error::Result<Self> {
         hub.mark_launched();
         let thread = thread::Builder::new()
             .name("osminiai-mini".into())
             .spawn(move || {
-                if let Err(err) = run_message_loop(hub, kernel) {
+                if let Err(err) = run_message_loop(hub, kernel, updater) {
                     eprintln!("osminiai: desktop Mini could not start ({err})");
                 }
             })
@@ -125,7 +133,11 @@ impl Drop for DesktopHost {
     }
 }
 
-fn run_message_loop(hub: CompanionHub, kernel: Kernel) -> crate::error::Result<()> {
+fn run_message_loop(
+    hub: CompanionHub,
+    kernel: Kernel,
+    updater: UpdateHub,
+) -> crate::error::Result<()> {
     unsafe {
         let instance = GetModuleHandleW(std::ptr::null());
         let cursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
@@ -177,6 +189,7 @@ fn run_message_loop(hub: CompanionHub, kernel: Kernel) -> crate::error::Result<(
         let icon = load_tray_icon();
         let state = Box::new(HostState {
             hub: hub.clone(),
+            updater,
             kernel,
             renderer,
             dragging: false,
@@ -332,6 +345,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 MENU_OPEN => open_dashboard(state.hub.port()),
                 MENU_BUBBLE => state.hub.set_bubble(!state.hub.bubble()),
                 MENU_MINI => state.hub.set_visible(!state.hub.visible()),
+                MENU_CHECK_UPDATE => state.updater.request_check_from_ui(),
+                MENU_AUTO_UPDATE => state.updater.set_auto_update(!state.updater.auto_update()),
                 MENU_QUIT => {
                     state.hub.request_shutdown();
                     DestroyWindow(hwnd);
@@ -370,9 +385,12 @@ unsafe fn paint_layered(hwnd: HWND, state: &mut HostState) {
     state.last_tick = now;
     let status = state.hub.snapshot_status();
     let show_bubble = state.hub.bubble();
-    let frame = state
-        .renderer
-        .render(dt.max(0.016), &status, show_bubble, state.hub.highlighted() || state.hovering);
+    let frame = state.renderer.render(
+        dt.max(0.016),
+        &status,
+        show_bubble,
+        state.hub.highlighted() || state.hovering,
+    );
     let (width, height) = (frame.width, frame.height);
     let mut rect = RECT {
         left: 0,
@@ -450,15 +468,7 @@ unsafe fn paint_layered(hwnd: HWND, state: &mut HostState) {
         AlphaFormat: AC_SRC_ALPHA as u8,
     };
     UpdateLayeredWindow(
-        hwnd,
-        screen_dc,
-        &dst,
-        &size,
-        mem_dc,
-        &src,
-        0,
-        &blend,
-        ULW_ALPHA,
+        hwnd, screen_dc, &dst, &size, mem_dc, &src, 0, &blend, ULW_ALPHA,
     );
     SelectObject(mem_dc, old);
     DeleteObject(bitmap);
@@ -510,7 +520,12 @@ unsafe fn show_menu(hwnd: HWND, state: &mut HostState) {
         return;
     }
     let status = state.hub.snapshot_status();
-    append_menu(menu, MF_STRING | MF_DISABLED | MF_GRAYED, MENU_HEADER, &status.header_text);
+    append_menu(
+        menu,
+        MF_STRING | MF_DISABLED | MF_GRAYED,
+        MENU_HEADER,
+        &status.header_text,
+    );
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     append_menu(menu, MF_STRING, MENU_OPEN, "Open Dashboard");
     if state.hub.bubble() {
@@ -523,6 +538,14 @@ unsafe fn show_menu(hwnd: HWND, state: &mut HostState) {
     } else {
         append_menu(menu, MF_STRING, MENU_MINI, "Show Mini");
     }
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    append_menu(menu, MF_STRING, MENU_CHECK_UPDATE, "Check for Updates");
+    let auto_flags = if state.updater.auto_update() {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    append_menu(menu, auto_flags, MENU_AUTO_UPDATE, "Auto-update");
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     append_menu(menu, MF_STRING, MENU_QUIT, "Quit OSminiAI");
     let mut pt = POINT { x: 0, y: 0 };
@@ -654,7 +677,14 @@ fn icon_from_rgba(
                 rgbReserved: 0,
             }],
         };
-        let color = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        let color = CreateDIBSection(
+            mem,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
         if color.is_null() || bits.is_null() {
             DeleteDC(mem);
             ReleaseDC(std::ptr::null_mut(), screen);
@@ -689,7 +719,11 @@ fn to_wide(text: &str) -> Vec<u16> {
 
 fn write_wide(dest: &mut [u16], text: &str) {
     dest.fill(0);
-    for (i, unit) in text.encode_utf16().take(dest.len().saturating_sub(1)).enumerate() {
+    for (i, unit) in text
+        .encode_utf16()
+        .take(dest.len().saturating_sub(1))
+        .enumerate()
+    {
         dest[i] = unit;
     }
 }

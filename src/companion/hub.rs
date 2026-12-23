@@ -99,6 +99,7 @@ struct CompanionInner {
     active: AtomicU32,
     prefs: Mutex<CompanionPrefs>,
     status: Mutex<CompanionStatus>,
+    update_message: Mutex<Option<String>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -118,6 +119,7 @@ impl CompanionHub {
                 active: AtomicU32::new(0),
                 prefs: Mutex::new(prefs),
                 status: Mutex::new(CompanionStatus::idle(7777)),
+                update_message: Mutex::new(None),
                 shutdown_tx,
             }),
         };
@@ -224,6 +226,15 @@ impl CompanionHub {
         self.inner.status.lock().clone()
     }
 
+    pub fn set_update_message(&self, message: Option<String>) {
+        *self.inner.update_message.lock() = message;
+        self.refresh_status_text();
+    }
+
+    pub fn update_message(&self) -> Option<String> {
+        self.inner.update_message.lock().clone()
+    }
+
     pub fn refresh_from_kernel(&self, kernel: &Kernel) {
         let session = kernel.default_session().to_string();
         let workspaces = kernel.list_sessions().len();
@@ -254,7 +265,10 @@ impl CompanionHub {
         let was_working = status.working;
         status.working = working;
         status.port = port;
-        status.bubble_text = if working {
+        let update_message = self.inner.update_message.lock().clone();
+        status.bubble_text = if let Some(message) = update_message {
+            message
+        } else if working {
             if status.last_event.is_empty() {
                 "Working...".into()
             } else {

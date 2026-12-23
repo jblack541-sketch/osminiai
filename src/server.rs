@@ -2,6 +2,7 @@ use crate::companion::{CompanionHub, CompanionRuntime};
 use crate::dashboard::{self, DashboardState};
 use crate::kernel::Kernel;
 use crate::mcp::McpServer;
+use crate::updater::{self, UpdateHub};
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
@@ -26,6 +27,7 @@ pub struct ServeOptions {
     pub fallback_ports: bool,
     pub dashboard_banner: bool,
     pub launch_mini: bool,
+    pub check_updates: bool,
 }
 
 impl ServeOptions {
@@ -36,17 +38,20 @@ impl ServeOptions {
             fallback_ports: false,
             dashboard_banner: false,
             launch_mini: false,
+            check_updates: false,
         }
     }
 }
 
 pub fn router(kernel: Kernel) -> Router {
     let home = kernel.config().home.clone();
-    let (hub, _) = CompanionHub::new(home, false);
-    router_with(kernel, hub)
+    let (hub, _) = CompanionHub::new(home.clone(), false);
+    let updater = UpdateHub::new(home, false);
+    router_with(kernel, hub, updater)
 }
 
-pub fn router_with(kernel: Kernel, hub: CompanionHub) -> Router {
+pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Router {
+    updater.attach_companion(hub.clone());
     let mcp = McpServer::new(kernel.clone());
     let state = AppState {
         kernel: kernel.clone(),
@@ -55,6 +60,7 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub) -> Router {
     let dashboard_state = DashboardState {
         kernel,
         companion: hub.clone(),
+        updater,
     };
     let dashboard = Router::new()
         .route("/ui", get(dashboard::ui_page))
@@ -87,6 +93,10 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub) -> Router {
             get(dashboard::companion_get).post(dashboard::companion_set),
         )
         .route("/api/shutdown", post(dashboard::shutdown))
+        .route("/api/update/status", get(dashboard::update_status))
+        .route("/api/update/check", post(dashboard::update_check))
+        .route("/api/update/install", post(dashboard::update_install))
+        .route("/api/update/config", post(dashboard::update_config))
         .route(
             "/v1/skills",
             get(dashboard::skills_list).post(dashboard::skills_save),
@@ -101,7 +111,10 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub) -> Router {
         .route("/v1/tools/catalog", get(dashboard::tools_catalog))
         .route("/v1/tools", get(dashboard::tools_list))
         .route("/v1/tools/install", post(dashboard::tools_install))
-        .route("/v1/tools/{name}", axum::routing::delete(dashboard::tools_remove))
+        .route(
+            "/v1/tools/{name}",
+            axum::routing::delete(dashboard::tools_remove),
+        )
         .with_state(dashboard_state);
 
     Router::new()
@@ -117,17 +130,14 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub) -> Router {
         .with_state(state)
 }
 
-async fn track_activity(
-    State(hub): State<CompanionHub>,
-    request: Request,
-    next: Next,
-) -> Response {
+async fn track_activity(State(hub): State<CompanionHub>, request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     let track = !(path == "/health"
         || path.starts_with("/ui")
         || path == "/v1/status"
         || path == "/v1/events"
         || path.starts_with("/api/companion")
+        || path.starts_with("/api/update")
         || path == "/api/shutdown");
     if track {
         hub.begin_request();
@@ -145,11 +155,17 @@ pub async fn serve(kernel: Kernel, bind: &str) -> crate::error::Result<()> {
 
 pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Result<()> {
     let home = kernel.config().home.clone();
-    let (hub, mut shutdown_rx) = CompanionHub::new(home, opts.launch_mini);
-    let app = router_with(kernel.clone(), hub.clone());
+    let (hub, mut shutdown_rx) = CompanionHub::new(home.clone(), opts.launch_mini);
+    let updater = UpdateHub::new(home, opts.dashboard_banner || opts.launch_mini);
+    updater.attach_companion(hub.clone());
+    updater.set_runtime(tokio::runtime::Handle::current());
+    let app = router_with(kernel.clone(), hub.clone(), updater.clone());
     let (listener, addr) = bind_listener(&opts.bind, opts.fallback_ports).await?;
     hub.set_port(addr.port());
     hub.refresh_from_kernel(&kernel);
+    if opts.check_updates {
+        updater.spawn_startup_check();
+    }
     if !is_loopback(addr.ip()) {
         eprintln!(
             "osminiai warning: bound to {addr}; the dashboard is reachable beyond this computer"
@@ -164,7 +180,8 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
             open_browser(&ui);
         }
     }
-    let mut runtime = CompanionRuntime::start(hub.clone(), kernel, opts.launch_mini)?;
+    let mut runtime =
+        CompanionRuntime::start(hub.clone(), kernel, opts.launch_mini, updater.clone())?;
     let shutdown_hub = hub.clone();
     let shutdown = async move {
         loop {
@@ -190,6 +207,9 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
         .map_err(|e| crate::error::OsMiniError::Other(e.to_string()));
     runtime.stop();
     result?;
+    if updater.should_relaunch() {
+        updater::spawn_relaunch(updater.original_args())?;
+    }
     Ok(())
 }
 
