@@ -1,7 +1,9 @@
 use crate::adapters::browser::{
     file_url, init_scripts_from_args, wait_until_from_args, BrowserLaunchOpts, Viewport, WaitUntil,
-    DEFAULT_NAV_TIMEOUT_MS, REDUCED_MOTION_SCRIPT, WAIT_STABLE_MATCH_PERCENT, WAIT_STABLE_POLL_MS,
+    DEFAULT_NAV_TIMEOUT_MS, REDUCED_MOTION_SCRIPT, WAIT_STABLE_INTERVAL_MS,
+    WAIT_STABLE_MATCH_PERCENT, WAIT_STABLE_MEAN_DELTA,
 };
+use crate::adapters::live_tabs::should_skip_navigate;
 use crate::error::{OsMiniError, Result};
 use crate::vfs::Vfs;
 use base64::Engine;
@@ -69,6 +71,10 @@ pub struct BrowserStep {
     pub return_map: Option<bool>,
     #[serde(default)]
     pub wait_stable: Option<bool>,
+    #[serde(default)]
+    pub force_reload: Option<bool>,
+    #[serde(default)]
+    pub interval_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +97,8 @@ pub struct InteractOptions {
     pub init_scripts: Vec<String>,
     pub timeout_ms: u64,
     pub launch: BrowserLaunchOpts,
+    pub live_tab: bool,
+    pub force_reload: bool,
 }
 
 impl InteractOptions {
@@ -107,6 +115,8 @@ impl InteractOptions {
             init_scripts,
             timeout_ms,
             launch,
+            live_tab: crate::adapters::live_tabs::keep_live_tab(args),
+            force_reload: crate::adapters::live_tabs::force_reload(args),
         })
     }
 }
@@ -144,6 +154,7 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
                 WaitUntil::parse(Some(wait_until))?;
             }
         }
+        "close_tab" | "list_tabs" => {}
         "wait_ms" | "wait" => {
             if step.ms.is_none() {
                 return Err(OsMiniError::Invalid("wait_ms requires ms".into()));
@@ -802,9 +813,19 @@ impl CdpClient {
     }
 
     pub async fn capture_png(&mut self) -> Result<Vec<u8>> {
-        let shot = self
-            .call("Page.captureScreenshot", json!({"format": "png"}))
-            .await?;
+        self.capture_screenshot("png", None).await
+    }
+
+    pub async fn capture_jpeg(&mut self, quality: u8) -> Result<Vec<u8>> {
+        self.capture_screenshot("jpeg", Some(quality)).await
+    }
+
+    async fn capture_screenshot(&mut self, format: &str, quality: Option<u8>) -> Result<Vec<u8>> {
+        let mut params = json!({"format": format});
+        if let Some(quality) = quality {
+            params["quality"] = json!(quality);
+        }
+        let shot = self.call("Page.captureScreenshot", params).await?;
         let data = shot
             .get("data")
             .and_then(|v| v.as_str())
@@ -812,6 +833,11 @@ impl CdpClient {
         base64::engine::general_purpose::STANDARD
             .decode(data)
             .map_err(|e| OsMiniError::Invalid(format!("screenshot decode failed: {e}")))
+    }
+
+    pub async fn current_url(&mut self) -> Result<String> {
+        let value = self.evaluate("location.href").await?;
+        Ok(value.as_str().unwrap_or("").to_string())
     }
 
     pub async fn print_pdf(&mut self) -> Result<Vec<u8>> {
@@ -859,11 +885,17 @@ pub async fn run_steps(
                     Some(raw) => WaitUntil::parse(Some(raw))?,
                     None => options.wait_until,
                 };
-                client
-                    .navigate_and_wait(&target, wait_until, nav_timeout)
-                    .await?;
-                let wait = step.ms.unwrap_or(options.wait_ms);
-                host_sleep_ms(wait).await;
+                let force_reload = step.force_reload.unwrap_or(options.force_reload);
+                let current = client.current_url().await.unwrap_or_default();
+                let skipped =
+                    should_skip_navigate(options.live_tab, force_reload, &current, &target);
+                if !skipped {
+                    client
+                        .navigate_and_wait(&target, wait_until, nav_timeout)
+                        .await?;
+                    let wait = step.ms.unwrap_or(options.wait_ms);
+                    host_sleep_ms(wait).await;
+                }
                 if step.wait_stable.unwrap_or(options.launch.wait_stable) {
                     let timeout = step
                         .timeout_ms
@@ -873,7 +905,11 @@ pub async fn run_steps(
                 results.push(StepResult {
                     action: step.action.clone(),
                     ok: true,
-                    value: Some(json!({"url": target, "wait_until": wait_until.as_str()})),
+                    value: Some(json!({
+                        "url": target,
+                        "wait_until": wait_until.as_str(),
+                        "skipped_navigate": skipped
+                    })),
                     output: None,
                     duration_ms: None,
                 });
@@ -892,8 +928,16 @@ pub async fn run_steps(
                     .timeout_ms
                     .or(step.ms)
                     .unwrap_or(options.launch.wait_stable_timeout_ms);
-                let value = wait_for_stable_frame(client, timeout).await?;
+                let interval = step.interval_ms.unwrap_or(WAIT_STABLE_INTERVAL_MS);
+                let value = wait_for_stable_frame_with(client, timeout, interval).await?;
                 results.push(ok_step(step, Some(value), None));
+            }
+            "list_tabs" | "close_tab" => {
+                results.push(ok_step(
+                    step,
+                    Some(json!({"action": step.action, "handled": "pool"})),
+                    None,
+                ));
             }
             "wait_for_selector" => {
                 let selector = step.selector.clone().unwrap_or_default();
@@ -1071,31 +1115,222 @@ pub fn frame_looks_blank(png: &[u8]) -> bool {
     }
 }
 
+pub fn wait_stable_hash_script() -> &'static str {
+    r#"(() => {
+  const marker = 'osminiai-wait-stable';
+  const fnv = (bytes) => {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < bytes.length; i++) {
+      hash ^= bytes[i];
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return (hash >>> 0).toString(16);
+  };
+  const canvases = Array.from(document.querySelectorAll('canvas'));
+  const visible = canvases.find((canvas) => {
+    const rect = canvas.getBoundingClientRect();
+    return canvas.width > 0 && canvas.height > 0 && rect.width > 0 && rect.height > 0;
+  });
+  if (visible) {
+    try {
+      const off = document.createElement('canvas');
+      off.width = 64;
+      off.height = 48;
+      const ctx = off.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(visible, 0, 0, 64, 48);
+      const data = ctx.getImageData(0, 0, 64, 48).data;
+      let sum = 0;
+      let nonzero = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const v = data[i] + data[i + 1] + data[i + 2];
+        sum += v;
+        if (v > 12) nonzero += 1;
+      }
+      const mean = sum / (64 * 48);
+      return {
+        marker,
+        method: 'canvas-hash',
+        hash: fnv(data),
+        mean,
+        blank: nonzero < 8,
+        tainted: false
+      };
+    } catch (e) {
+      // Cross-origin canvas pixels cannot be read; fall through to a DOM hash.
+    }
+  }
+  const ready = document.readyState || '';
+  const text = (document.body && document.body.innerText) ? document.body.innerText : '';
+  const images = Array.from(document.images || []);
+  const loaded = images.filter((img) => img.complete).length;
+  const nodes = Array.from(document.querySelectorAll('body *')).slice(0, 80);
+  const rects = nodes.map((el) => {
+    const r = el.getBoundingClientRect();
+    return [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)].join(',');
+  }).join('|');
+  const payload = [ready, text.length, loaded, images.length, rects].join('#');
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < payload.length; i++) {
+    hash ^= payload.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return {
+    marker,
+    method: 'dom-hash',
+    hash: (hash >>> 0).toString(16),
+    mean: text.length,
+    blank: ready !== 'complete' && text.length === 0,
+    tainted: !!visible
+  };
+})()"#
+}
+
+#[derive(Debug, Clone)]
+pub struct FrameHash {
+    pub method: String,
+    pub hash: String,
+    pub mean: f64,
+    pub blank: bool,
+}
+
+pub fn parse_frame_hash(value: &Value) -> Option<FrameHash> {
+    let obj = value.as_object()?;
+    let method = obj.get("method")?.as_str()?.to_string();
+    if method != "canvas-hash" && method != "dom-hash" {
+        return None;
+    }
+    Some(FrameHash {
+        method,
+        hash: obj.get("hash")?.as_str()?.to_string(),
+        mean: obj.get("mean").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        blank: obj.get("blank").and_then(|v| v.as_bool()).unwrap_or(false),
+    })
+}
+
+pub fn hashes_are_stable(previous: &FrameHash, current: &FrameHash) -> bool {
+    if current.blank {
+        return false;
+    }
+    if previous.hash == current.hash {
+        return true;
+    }
+    (previous.mean - current.mean).abs() <= WAIT_STABLE_MEAN_DELTA
+}
+
+pub fn choose_wait_stable_fallback(
+    hash: Option<&FrameHash>,
+    evaluate_failed: bool,
+) -> &'static str {
+    if evaluate_failed {
+        return "cdp-jpeg";
+    }
+    match hash.map(|h| h.method.as_str()) {
+        Some("canvas-hash") => "canvas-hash",
+        Some("dom-hash") => "dom-hash",
+        _ => "cdp-jpeg",
+    }
+}
+
 pub async fn wait_for_stable_frame(client: &mut CdpClient, timeout_ms: u64) -> Result<Value> {
+    wait_for_stable_frame_with(client, timeout_ms, WAIT_STABLE_INTERVAL_MS).await
+}
+
+pub async fn wait_for_stable_frame_with(
+    client: &mut CdpClient,
+    timeout_ms: u64,
+    interval_ms: u64,
+) -> Result<Value> {
     let timeout_ms = timeout_ms.max(1);
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut previous: Option<Vec<u8>> = None;
+    let interval_ms = interval_ms.max(1);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(timeout_ms);
+    let mut previous_hash: Option<FrameHash> = None;
+    let mut previous_jpeg: Option<Vec<u8>> = None;
     let mut polls = 0u32;
+    let mut consecutive = 0u32;
     loop {
-        let png = client.capture_png().await?;
         polls += 1;
-        if !frame_looks_blank(&png) {
-            if let Some(prev) = previous.as_ref() {
-                if frames_are_stable(prev, &png) {
+        let method = match client.evaluate(wait_stable_hash_script()).await {
+            Ok(value) => {
+                if let Some(hash) = parse_frame_hash(&value) {
+                    let method = if hash.method == "canvas-hash" {
+                        "canvas-hash"
+                    } else {
+                        "dom-hash"
+                    };
+                    if !hash.blank {
+                        if let Some(prev) = previous_hash.as_ref() {
+                            if hashes_are_stable(prev, &hash) {
+                                consecutive += 1;
+                            } else {
+                                consecutive = 0;
+                            }
+                            if consecutive >= 1 {
+                                return Ok(json!({
+                                    "stable": true,
+                                    "method": method,
+                                    "polls": polls,
+                                    "duration_ms": started.elapsed().as_millis() as u64
+                                }));
+                            }
+                        }
+                    } else {
+                        consecutive = 0;
+                    }
+                    previous_hash = Some(hash);
+                    previous_jpeg = None;
+                    method
+                } else if jpeg_poll_stable(client, &mut previous_jpeg).await? {
                     return Ok(json!({
                         "stable": true,
+                        "method": "cdp-jpeg",
                         "polls": polls,
-                        "bytes": png.len()
+                        "duration_ms": started.elapsed().as_millis() as u64
                     }));
+                } else {
+                    "cdp-jpeg"
                 }
             }
-        }
-        previous = Some(png);
+            Err(_) => {
+                if jpeg_poll_stable(client, &mut previous_jpeg).await? {
+                    return Ok(json!({
+                        "stable": true,
+                        "method": "cdp-jpeg",
+                        "polls": polls,
+                        "duration_ms": started.elapsed().as_millis() as u64
+                    }));
+                }
+                "cdp-jpeg"
+            }
+        };
         if Instant::now() >= deadline {
-            return Err(OsMiniError::Timeout(timeout_ms));
+            return Ok(json!({
+                "stable": false,
+                "method": method,
+                "polls": polls,
+                "duration_ms": started.elapsed().as_millis() as u64
+            }));
         }
-        sleep(Duration::from_millis(WAIT_STABLE_POLL_MS)).await;
+        sleep(Duration::from_millis(interval_ms)).await;
     }
+}
+
+async fn jpeg_poll_stable(client: &mut CdpClient, previous: &mut Option<Vec<u8>>) -> Result<bool> {
+    let frame = match client.capture_jpeg(40).await {
+        Ok(bytes) => bytes,
+        Err(_) => client.capture_png().await?,
+    };
+    let blank = frame_looks_blank(&frame) && frame.starts_with(&[0x89, b'P', b'N', b'G']);
+    let stable = if !blank {
+        previous
+            .as_ref()
+            .map(|prev| frames_are_stable(prev, &frame) || prev == &frame)
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    *previous = Some(frame);
+    Ok(stable)
 }
 
 async fn capture_page_map(
@@ -1309,6 +1544,46 @@ mod tests {
         assert!(frames_are_stable(b"png-bytes", b"png-bytes"));
         assert!(!frame_looks_blank(b"png-bytes"));
         assert!(frame_looks_blank(b""));
+    }
+
+    #[test]
+    fn wait_stable_hash_script_and_fallback_logic() {
+        let script = wait_stable_hash_script();
+        assert!(script.contains("osminiai-wait-stable"));
+        assert!(script.contains("canvas-hash"));
+        assert!(script.contains("dom-hash"));
+        assert!(script.contains("64"));
+        assert!(script.contains("48"));
+        assert!(script.contains("drawImage"));
+        let canvas = parse_frame_hash(&json!({
+            "method": "canvas-hash",
+            "hash": "abc",
+            "mean": 12.0,
+            "blank": false
+        }))
+        .unwrap();
+        let same = parse_frame_hash(&json!({
+            "method": "canvas-hash",
+            "hash": "abc",
+            "mean": 12.2,
+            "blank": false
+        }))
+        .unwrap();
+        assert!(hashes_are_stable(&canvas, &same));
+        let blank = parse_frame_hash(&json!({
+            "method": "dom-hash",
+            "hash": "zzz",
+            "mean": 0.0,
+            "blank": true
+        }))
+        .unwrap();
+        assert!(!hashes_are_stable(&canvas, &blank));
+        assert_eq!(
+            choose_wait_stable_fallback(Some(&canvas), false),
+            "canvas-hash"
+        );
+        assert_eq!(choose_wait_stable_fallback(None, true), "cdp-jpeg");
+        assert!(parse_frame_hash(&json!("(() => {})()")).is_none());
     }
 
     #[tokio::test]

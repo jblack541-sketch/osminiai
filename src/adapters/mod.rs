@@ -2,10 +2,13 @@ pub mod blender;
 pub mod browser;
 pub mod cdp;
 pub mod custom;
+pub mod daemon;
 pub mod discover;
+pub mod live_tabs;
 pub mod page_map;
 pub mod pool;
 pub mod profile;
+pub mod site_profiles;
 pub mod stage;
 pub mod visual;
 
@@ -85,6 +88,8 @@ impl HeadlessAdapter for BrowserAdapter {
             "headless_browser_page_map".into(),
             "headless_browser_observe".into(),
             "headless_browser_close".into(),
+            "headless_browser_list_tabs".into(),
+            "headless_browser_close_tab".into(),
         ]
     }
     fn discover(&self, cfg: &AdapterFileConfig) -> AdapterInfo {
@@ -278,6 +283,42 @@ impl AdapterRegistry {
                     duration_ms: 0,
                 })
             }
+            "headless_browser_list_tabs" => {
+                let tabs = self.pool.list_live_tabs().await;
+                Ok(AdapterRunResult {
+                    adapter: "browser".into(),
+                    tool: "headless_browser_list_tabs".into(),
+                    binary: String::new(),
+                    args: Vec::new(),
+                    status: 0,
+                    stdout: serde_json::to_string_pretty(&json!({ "tabs": tabs }))?,
+                    stderr: String::new(),
+                    outputs: Vec::new(),
+                    snapshot_id: None,
+                    duration_ms: 0,
+                })
+            }
+            "headless_browser_close_tab" => {
+                let name = arg_str(args, "tab")
+                    .or_else(|| arg_str(args, "name"))
+                    .ok_or_else(|| OsMiniError::Invalid("close_tab requires tab".into()))?;
+                let closed = self.pool.close_live_tab(&name).await?;
+                Ok(AdapterRunResult {
+                    adapter: "browser".into(),
+                    tool: "headless_browser_close_tab".into(),
+                    binary: String::new(),
+                    args: Vec::new(),
+                    status: 0,
+                    stdout: serde_json::to_string_pretty(&json!({
+                        "tab": name,
+                        "closed": closed
+                    }))?,
+                    stderr: String::new(),
+                    outputs: Vec::new(),
+                    snapshot_id: None,
+                    duration_ms: 0,
+                })
+            }
             "headless_blender_render" | "headless_blender_python" => {
                 self.run_blender(vfs, tool, args, snapshot, mounts).await
             }
@@ -351,12 +392,14 @@ impl AdapterRegistry {
             return Err(OsMiniError::Policy("browser adapter is disabled".into()));
         }
         let timeout_ms = self.adapter_timeout(args, "browser");
-        let launch = cdp::launch_opts_from_args(args)?;
+        let url_hint = arg_str(args, "url");
+        let args = site_profiles::apply_auto_to_args(&self.home, args, url_hint.as_deref());
+        let launch = cdp::launch_opts_from_args(&args)?;
         let binary = discover_browser_for_launch(&self.file_config, &launch).ok_or_else(|| {
             OsMiniError::NotFound("no Chromium/Chrome/Edge binary discovered".into())
         })?;
         self.run_browser_cdp(
-            vfs, tool, args, snapshot, mounts, &binary, timeout_ms, launch,
+            vfs, tool, &args, snapshot, mounts, &binary, timeout_ms, launch,
         )
         .await
     }
@@ -372,6 +415,17 @@ impl AdapterRegistry {
             return Err(OsMiniError::Policy("browser adapter is disabled".into()));
         }
         let steps = cdp::parse_steps(args)?;
+        let url_hint = steps
+            .iter()
+            .find_map(|step| step.url.clone())
+            .or_else(|| arg_str(args, "url"));
+        let mut args_owned =
+            site_profiles::apply_auto_to_args(&self.home, args, url_hint.as_deref());
+        if let (Some(url), Some(obj)) = (url_hint.as_ref(), args_owned.as_object_mut()) {
+            obj.entry("url")
+                .or_insert_with(|| Value::String(url.clone()));
+        }
+        let args = &args_owned;
         let launch = cdp::launch_opts_from_args(args)?;
         let binary = discover_browser_for_launch(&self.file_config, &launch).ok_or_else(|| {
             OsMiniError::NotFound("no Chromium/Chrome/Edge binary discovered".into())
@@ -388,6 +442,7 @@ impl AdapterRegistry {
                 options.viewport,
                 timeout_ms,
                 &stage,
+                args,
             )
             .await?;
         let cmd_args = session.cmd_args.clone();
@@ -406,12 +461,54 @@ impl AdapterRegistry {
             let result = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), run)
                 .await
                 .map_err(|_| OsMiniError::Timeout(timeout_ms))?;
+            if site_profiles::auto_enabled(args) {
+                if let Some(url) = url_hint.as_deref() {
+                    if let Ok(value) = client.evaluate(site_profiles::telemetry_script()).await {
+                        if let Some(telemetry) = site_profiles::parse_telemetry(
+                            &value,
+                            started.elapsed().as_millis() as u64,
+                        ) {
+                            let _ = site_profiles::record_run(
+                                &self.home,
+                                url,
+                                &telemetry,
+                                cfg!(windows),
+                                site_profiles::detect_hardware_gpu(),
+                            );
+                        }
+                    }
+                }
+            }
+            session.current_url = client.current_url().await.unwrap_or_default();
             session.page = Some(client);
             Ok::<_, OsMiniError>((result?, connect_ms))
         }
         .await;
         session.close().await;
-        let ((step_results, outputs, last_dom), connect_ms) = outcome?;
+        let ((mut step_results, outputs, last_dom), connect_ms) = outcome?;
+        for step in &steps {
+            if step.action == "list_tabs" {
+                let tabs = self.pool.list_live_tabs().await;
+                if let Some(result) = step_results.iter_mut().find(|r| r.action == "list_tabs") {
+                    result.value = Some(json!({ "tabs": tabs }));
+                }
+            }
+            if step.action == "close_tab" {
+                let name = step
+                    .text
+                    .clone()
+                    .or_else(|| arg_str(args, "tab"))
+                    .unwrap_or_default();
+                let closed = if name.is_empty() {
+                    false
+                } else {
+                    self.pool.close_live_tab(&name).await.unwrap_or(false)
+                };
+                if let Some(result) = step_results.iter_mut().find(|r| r.action == "close_tab") {
+                    result.value = Some(json!({ "tab": name, "closed": closed }));
+                }
+            }
+        }
         let snapshot_id = maybe_snapshot(vfs, snapshot)?;
         let timings = browser_phase_timings(
             &profile_mode,
@@ -462,11 +559,19 @@ impl AdapterRegistry {
         let options = cdp::InteractOptions::from_args(args, timeout_ms)?;
         let started = std::time::Instant::now();
         let mut session = self
-            .open_cdp_session(binary, launch.clone(), options.viewport, timeout_ms, &stage)
+            .open_cdp_session(
+                binary,
+                launch.clone(),
+                options.viewport,
+                timeout_ms,
+                &stage,
+                args,
+            )
             .await?;
         let cmd_args = session.cmd_args.clone();
         let profile_mode = session.profile_mode.clone();
         let launch_ms = session.browser_launch_ms;
+        let session_live_name = session.live_name.clone();
         let work = async {
             let connect_started = std::time::Instant::now();
             let mut client = session.connect_page().await?;
@@ -475,13 +580,30 @@ impl AdapterRegistry {
                 .prepare_page_with(options.viewport, &options.init_scripts, &options.launch)
                 .await?;
             let nav_started = std::time::Instant::now();
-            client
-                .navigate_and_wait(
-                    &target,
-                    options.wait_until,
-                    timeout_ms.min(browser::DEFAULT_NAV_TIMEOUT_MS).max(1),
-                )
-                .await?;
+            let current = client.current_url().await.unwrap_or_default();
+            let skipped = live_tabs::should_skip_navigate(
+                session.live,
+                live_tabs::force_reload(args),
+                if session.reused_live {
+                    if current.is_empty() {
+                        session.current_url.as_str()
+                    } else {
+                        current.as_str()
+                    }
+                } else {
+                    current.as_str()
+                },
+                &target,
+            );
+            if !skipped {
+                client
+                    .navigate_and_wait(
+                        &target,
+                        options.wait_until,
+                        timeout_ms.min(browser::DEFAULT_NAV_TIMEOUT_MS).max(1),
+                    )
+                    .await?;
+            }
             let navigate_ms = nav_started.elapsed().as_millis() as u64;
             let wait_started = std::time::Instant::now();
             if options.wait_ms > 0 {
@@ -544,19 +666,43 @@ impl AdapterRegistry {
                 }
                 _ => unreachable!(),
             };
-            session.page = Some(client);
             let screenshot_ms = if tool == "headless_browser_screenshot" {
                 shot_started.elapsed().as_millis() as u64
             } else {
                 0
             };
-            Ok::<_, OsMiniError>((captured, connect_ms, navigate_ms, wait_ms, screenshot_ms))
+            if site_profiles::auto_enabled(args) {
+                if let Ok(value) = client.evaluate(site_profiles::telemetry_script()).await {
+                    if let Some(telemetry) =
+                        site_profiles::parse_telemetry(&value, started.elapsed().as_millis() as u64)
+                    {
+                        let _ = site_profiles::record_run(
+                            &self.home,
+                            &target,
+                            &telemetry,
+                            cfg!(windows),
+                            site_profiles::detect_hardware_gpu(),
+                        );
+                    }
+                }
+            }
+            session.current_url = client.current_url().await.unwrap_or(target.clone());
+            session.page = Some(client);
+            Ok::<_, OsMiniError>((
+                captured,
+                connect_ms,
+                navigate_ms,
+                wait_ms,
+                screenshot_ms,
+                skipped,
+            ))
         };
         let outcome = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), work)
             .await
             .map_err(|_| OsMiniError::Timeout(timeout_ms))?;
         session.close().await;
-        let ((stdout, mut saved), connect_ms, navigate_ms, wait_ms, screenshot_ms) = outcome?;
+        let ((stdout, mut saved), connect_ms, navigate_ms, wait_ms, screenshot_ms, skipped) =
+            outcome?;
         if tool == "headless_browser_dump_dom" {
             if let Some(path) = arg_str(args, "output") {
                 vfs.write(&path, stdout.as_bytes())?;
@@ -573,6 +719,8 @@ impl AdapterRegistry {
             "wait_ms": wait_ms,
             "screenshot_ms": screenshot_ms,
             "total_ms": total_ms,
+            "skipped_navigate": skipped,
+            "live_tab": session_live_name,
         });
         let stdout = attach_timings(tool, stdout, &timings, launch.timings)?;
         Ok(AdapterRunResult {
@@ -596,12 +744,19 @@ impl AdapterRegistry {
         viewport: browser::Viewport,
         timeout_ms: u64,
         stage: &StageDir,
+        args: &Value,
     ) -> Result<CdpSession> {
         let launch_started = std::time::Instant::now();
         if self.pool.is_enabled() && !launch.fresh_profile {
+            let url = arg_str(args, "url");
+            let checkout = pool::TabCheckout {
+                name: live_tabs::tab_name_from_args(args, url.as_deref()),
+                url,
+                reuse_tab: args.get("reuse_tab").and_then(|v| v.as_bool()) == Some(true),
+            };
             let warm = self
                 .pool
-                .acquire_tab(binary, launch.clone(), viewport, timeout_ms)
+                .acquire_tab_for(binary, launch.clone(), viewport, timeout_ms, checkout)
                 .await?;
             return Ok(CdpSession {
                 page_ws: warm.page_ws,
@@ -621,6 +776,10 @@ impl AdapterRegistry {
                 profile_lease: None,
                 profile_mode: format!("warm-{}", browser_profile_mode(&launch)),
                 browser_launch_ms: launch_started.elapsed().as_millis() as u64,
+                live: warm.live,
+                live_name: warm.live_name,
+                reused_live: warm.reused_live,
+                current_url: warm.current_url,
             });
         }
         let lease = profile::acquire_profile(&self.home, &launch)?;
@@ -665,6 +824,10 @@ impl AdapterRegistry {
             profile_lease: Some(lease),
             profile_mode,
             browser_launch_ms: launch_started.elapsed().as_millis() as u64,
+            live: false,
+            live_name: None,
+            reused_live: false,
+            current_url: String::new(),
         })
     }
 
@@ -898,6 +1061,10 @@ struct CdpSession {
     profile_lease: Option<profile::ProfileLease>,
     profile_mode: String,
     browser_launch_ms: u64,
+    live: bool,
+    live_name: Option<String>,
+    reused_live: bool,
+    current_url: String,
 }
 
 impl CdpSession {
@@ -929,8 +1096,14 @@ impl CdpSession {
     async fn close(mut self) {
         if self.tab_checked_out {
             if let Some(pool) = &self.pool {
-                pool.release_tab(self.target_id.as_deref(), self.extra_tab, self.page.take())
-                    .await;
+                pool.release_live_tab(
+                    self.target_id.as_deref(),
+                    self.extra_tab,
+                    self.page.take(),
+                    self.live_name.as_deref(),
+                    Some(self.current_url.as_str()),
+                )
+                .await;
             }
         }
         if let Some(child) = self.child.as_mut() {
@@ -1625,7 +1798,10 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "ai_fast":{"type":"boolean"}, "fresh_profile":{"type":"boolean"},
                 "swiftshader":{"type":"boolean"}, "block_media":{"type":"boolean"},
                 "block_urls":{"type":"array"}, "wait_stable":{"type":"boolean"},
-                "timings":{"type":"boolean"}
+                "timings":{"type":"boolean"},
+                "auto":{"type":"boolean"}, "no_auto":{"type":"boolean"},
+                "tab":{"type":"string"}, "reuse_tab":{"type":"boolean"},
+                "force_reload":{"type":"boolean"}, "daemon":{"type":"boolean"}
             }}
         }),
         json!({
@@ -1643,7 +1819,10 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "ai_fast":{"type":"boolean"}, "fresh_profile":{"type":"boolean"},
                 "swiftshader":{"type":"boolean"}, "block_media":{"type":"boolean"},
                 "block_urls":{"type":"array"}, "wait_stable":{"type":"boolean"},
-                "timings":{"type":"boolean"}
+                "timings":{"type":"boolean"},
+                "auto":{"type":"boolean"}, "no_auto":{"type":"boolean"},
+                "tab":{"type":"string"}, "reuse_tab":{"type":"boolean"},
+                "force_reload":{"type":"boolean"}, "daemon":{"type":"boolean"}
             }}
         }),
         json!({
@@ -1654,7 +1833,10 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "output":{"type":"string"}, "width":{"type":"integer"}, "height":{"type":"integer"},
                 "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"},
                 "wait_until":{"type":"string"}, "init_script":{"type":"string"},
-                "timeout_ms":{"type":"integer"}, "close_browser":{"type":"boolean"}
+                "timeout_ms":{"type":"integer"}, "close_browser":{"type":"boolean"},
+                "auto":{"type":"boolean"}, "no_auto":{"type":"boolean"},
+                "tab":{"type":"string"}, "reuse_tab":{"type":"boolean"},
+                "force_reload":{"type":"boolean"}, "daemon":{"type":"boolean"}
             }}
         }),
         json!({
@@ -1694,7 +1876,10 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "ai_fast":{"type":"boolean"}, "fresh_profile":{"type":"boolean"},
                 "swiftshader":{"type":"boolean"}, "block_media":{"type":"boolean"},
                 "block_urls":{"type":"array"}, "wait_stable":{"type":"boolean"},
-                "timings":{"type":"boolean"}
+                "timings":{"type":"boolean"},
+                "auto":{"type":"boolean"}, "no_auto":{"type":"boolean"},
+                "tab":{"type":"string"}, "reuse_tab":{"type":"boolean"},
+                "force_reload":{"type":"boolean"}, "daemon":{"type":"boolean"}
             }, "required":["steps"]}
         }),
         json!({
@@ -1711,6 +1896,20 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
             "inputSchema": {"type":"object","properties":{
                 "session": session
             }}
+        }),
+        json!({
+            "name": "headless_browser_list_tabs",
+            "description": "List named live browser tabs kept open by serve, MCP, or the browser daemon",
+            "inputSchema": {"type":"object","properties":{
+                "session": session
+            }}
+        }),
+        json!({
+            "name": "headless_browser_close_tab",
+            "description": "Close one named live browser tab",
+            "inputSchema": {"type":"object","properties":{
+                "session": session, "tab":{"type":"string"}
+            }, "required":["tab"]}
         }),
         json!({
             "name": "headless_blender_render",

@@ -20,7 +20,7 @@ struct AppState {
     mcp: McpServer,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServeOptions {
     pub bind: String,
     pub open_browser: bool,
@@ -28,6 +28,9 @@ pub struct ServeOptions {
     pub dashboard_banner: bool,
     pub launch_mini: bool,
     pub check_updates: bool,
+    pub idle_timeout_secs: Option<u64>,
+    pub ready_tx: Option<std::sync::mpsc::Sender<std::net::SocketAddr>>,
+    pub native_focus: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ServeOptions {
@@ -39,6 +42,9 @@ impl ServeOptions {
             dashboard_banner: false,
             launch_mini: false,
             check_updates: false,
+            idle_timeout_secs: None,
+            ready_tx: None,
+            native_focus: None,
         }
     }
 }
@@ -63,6 +69,7 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         updater,
     };
     let dashboard = Router::new()
+        .route("/", get(dashboard::ui_page))
         .route("/ui", get(dashboard::ui_page))
         .route("/ui/", get(dashboard::ui_page))
         .route("/v1/status", get(dashboard::status))
@@ -132,7 +139,10 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
             "/api/local-ai/status",
             get(dashboard::local_ai_status).post(dashboard::local_ai_config),
         )
-        .route("/api/local-ai/summarize", post(dashboard::local_ai_summarize))
+        .route(
+            "/api/local-ai/summarize",
+            post(dashboard::local_ai_summarize),
+        )
         .route("/api/local-ai/config", post(dashboard::local_ai_config))
         .route("/v1/browser/page-map", post(dashboard::browser_page_map))
         .with_state(dashboard_state);
@@ -186,6 +196,12 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
     let (listener, addr) = bind_listener(&opts.bind, opts.fallback_ports).await?;
     hub.set_port(addr.port());
     hub.refresh_from_kernel(&kernel);
+    if let Some(handler) = opts.native_focus.clone() {
+        hub.set_native_desktop_focus(handler);
+    }
+    if let Some(ready) = &opts.ready_tx {
+        let _ = ready.send(addr);
+    }
     if opts.check_updates {
         updater.spawn_startup_check();
     }
@@ -206,6 +222,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
     let mut runtime =
         CompanionRuntime::start(hub.clone(), kernel, opts.launch_mini, updater.clone())?;
     let shutdown_hub = hub.clone();
+    let idle_timeout_secs = opts.idle_timeout_secs;
     let shutdown = async move {
         loop {
             if *shutdown_rx.borrow() {
@@ -220,6 +237,15 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
                 _ = tokio::signal::ctrl_c() => {
                     shutdown_hub.request_shutdown();
                     break;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                    if let Some(limit) = idle_timeout_secs {
+                        let idle_ms = now_ms().saturating_sub(shutdown_hub.last_activity_ms());
+                        if shutdown_hub.active_count() == 0 && idle_ms >= limit.saturating_mul(1000) {
+                            shutdown_hub.request_shutdown();
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -326,6 +352,13 @@ fn open_browser(url: &str) {
     if let Err(err) = result {
         eprintln!("osminiai: could not open a browser automatically ({err}). Open {url}");
     }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 async fn health() -> Json<Value> {

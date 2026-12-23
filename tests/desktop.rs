@@ -1,0 +1,23 @@
+use std::process::Command;
+
+#[test]
+fn desktop_binary_stays_windows_only_on_linux() {
+    let output = Command::new(env!("CARGO_BIN_EXE_OSminiAI-Desktop"))
+        .output()
+        .unwrap();
+    if cfg!(windows) {
+        return;
+    }
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Windows desktop app"),
+        "unexpected desktop stub output: {stderr}"
+    );
+}
+
+#[test]
+fn desktop_handoff_helpers_keep_cli_binary_name() {
+    assert_eq!(osminiai::desktop::DESKTOP_EXE_NAME, "OSminiAI-Desktop.exe");
+    assert_eq!(osminiai::desktop::DESKTOP_WINDOW_TITLE, "OSminiAI");
+}

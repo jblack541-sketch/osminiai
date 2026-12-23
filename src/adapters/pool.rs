@@ -2,6 +2,7 @@ use crate::adapters::browser::{
     interactive_args_for, BrowserLaunchOpts, Viewport, DEFAULT_BROWSER_IDLE_MS,
 };
 use crate::adapters::cdp::{self, CdpClient};
+use crate::adapters::live_tabs::{LiveTabRecord, LiveTabTable, LIVE_TAB_IDLE_MS, MAX_LIVE_TABS};
 use crate::adapters::profile::{self, ProfileLease};
 use crate::error::{OsMiniError, Result};
 use parking_lot::Mutex as SyncMutex;
@@ -27,6 +28,14 @@ struct IdleTab {
     page: Option<CdpClient>,
 }
 
+struct LiveCheckout {
+    name: String,
+    target_id: String,
+    page_ws: String,
+    url: String,
+    reused: bool,
+}
+
 struct PoolInner {
     child: Option<Child>,
     profile_lease: Option<ProfileLease>,
@@ -45,6 +54,14 @@ struct PoolInner {
     launch: BrowserLaunchOpts,
     viewport: Viewport,
     timeout_ms: u64,
+    live_tabs: LiveTabTable,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TabCheckout {
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub reuse_tab: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +73,10 @@ pub struct WarmTab {
     pub reused: bool,
     pub extra: bool,
     pub launches: u64,
+    pub live: bool,
+    pub live_name: Option<String>,
+    pub reused_live: bool,
+    pub current_url: String,
 }
 
 impl Default for BrowserPool {
@@ -88,6 +109,7 @@ impl BrowserPool {
                 launch: BrowserLaunchOpts::default(),
                 viewport: Viewport::default(),
                 timeout_ms: 15_000,
+                live_tabs: LiveTabTable::new(),
             }),
             watcher_started: AtomicBool::new(false),
         }
@@ -142,7 +164,9 @@ impl BrowserPool {
                 if inner.child.is_none() {
                     continue;
                 }
+                pool.cleanup_live_tabs_locked(&mut inner).await;
                 if inner.busy_tabs == 0
+                    && inner.live_tabs.is_empty()
                     && inner.last_used.elapsed() >= Duration::from_millis(idle_ms)
                 {
                     pool.shutdown_locked(&mut inner).await;
@@ -165,7 +189,27 @@ impl BrowserPool {
         let reused_process = self
             .ensure_browser_locked(&mut inner, binary, launch, viewport, timeout_ms)
             .await?;
-        self.checkout_tab_locked(&mut inner, reused_process).await
+        self.checkout_tab_locked(&mut inner, reused_process, TabCheckout::default())
+            .await
+    }
+
+    pub async fn acquire_tab_for(
+        &self,
+        binary: &Path,
+        launch: BrowserLaunchOpts,
+        viewport: Viewport,
+        timeout_ms: u64,
+        checkout: TabCheckout,
+    ) -> Result<WarmTab> {
+        let mut inner = self.inner.lock().await;
+        inner.launch = launch.clone();
+        inner.viewport = viewport;
+        inner.timeout_ms = timeout_ms;
+        let reused_process = self
+            .ensure_browser_locked(&mut inner, binary, launch, viewport, timeout_ms)
+            .await?;
+        self.checkout_tab_locked(&mut inner, reused_process, checkout)
+            .await
     }
 
     pub async fn recover_tab(&self) -> Result<WarmTab> {
@@ -182,7 +226,8 @@ impl BrowserPool {
         let reused = self
             .ensure_browser_locked(&mut inner, &binary, launch, viewport, timeout_ms)
             .await?;
-        self.checkout_tab_locked(&mut inner, reused).await
+        self.checkout_tab_locked(&mut inner, reused, TabCheckout::default())
+            .await
     }
 
     pub async fn release(&self) {
@@ -196,12 +241,60 @@ impl BrowserPool {
         extra: bool,
         mut page: Option<CdpClient>,
     ) {
+        self.release_tab_ex(target_id, extra, page.take(), None, None)
+            .await;
+    }
+
+    pub async fn release_live_tab(
+        &self,
+        target_id: Option<&str>,
+        extra: bool,
+        page: Option<CdpClient>,
+        live_name: Option<&str>,
+        url: Option<&str>,
+    ) {
+        self.release_tab_ex(target_id, extra, page, live_name, url)
+            .await;
+    }
+
+    async fn release_tab_ex(
+        &self,
+        target_id: Option<&str>,
+        extra: bool,
+        mut page: Option<CdpClient>,
+        live_name: Option<&str>,
+        url: Option<&str>,
+    ) {
         let mut inner = self.inner.lock().await;
         inner.busy_tabs = inner.busy_tabs.saturating_sub(1);
         inner.last_used = Instant::now();
         let Some(target_id) = target_id.filter(|id| !id.is_empty()) else {
             return;
         };
+        if let Some(name) = live_name.filter(|n| !n.is_empty()) {
+            let current = if let Some(client) = page.as_mut() {
+                client.current_url().await.unwrap_or_default()
+            } else {
+                url.unwrap_or("").to_string()
+            };
+            let page_ws = inner
+                .port
+                .map(|port| cdp::page_websocket_url(port, target_id))
+                .unwrap_or_default();
+            inner.live_tabs.insert(LiveTabRecord {
+                name: name.to_string(),
+                target_id: target_id.to_string(),
+                page_ws,
+                url: if current.is_empty() {
+                    url.unwrap_or("").to_string()
+                } else {
+                    current
+                },
+                last_used: std::time::Instant::now(),
+                busy: false,
+            });
+            return;
+        }
         if extra {
             if let Some(browser) = inner.browser.as_mut() {
                 let _ = browser.close_page_target(target_id).await;
@@ -277,6 +370,7 @@ impl BrowserPool {
                 inner.browser = None;
                 inner.idle_tab = None;
                 inner.busy_tabs = 0;
+                inner.live_tabs.clear();
                 false
             }
         }
@@ -337,6 +431,7 @@ impl BrowserPool {
         &self,
         inner: &mut PoolInner,
         reused_process: bool,
+        checkout: TabCheckout,
     ) -> Result<WarmTab> {
         let port = inner
             .port
@@ -345,6 +440,23 @@ impl BrowserPool {
             .profile
             .clone()
             .ok_or_else(|| OsMiniError::Other("warm browser has no profile".into()))?;
+        if let Some(live) = self.checkout_live_tab_locked(inner, &checkout).await? {
+            inner.busy_tabs += 1;
+            inner.last_used = Instant::now();
+            return Ok(WarmTab {
+                port,
+                profile,
+                target_id: live.target_id,
+                page_ws: live.page_ws,
+                reused: reused_process,
+                extra: true,
+                launches: inner.launches,
+                live: true,
+                live_name: Some(live.name),
+                reused_live: live.reused,
+                current_url: live.url,
+            });
+        }
         if inner.idle_tab.is_none() && inner.busy_tabs == 0 {
             self.adopt_or_create_idle_tab(inner).await?;
         }
@@ -360,6 +472,10 @@ impl BrowserPool {
                 reused: reused_process,
                 extra: false,
                 launches: inner.launches,
+                live: false,
+                live_name: None,
+                reused_live: false,
+                current_url: String::new(),
             });
         }
         if inner.browser.is_none() {
@@ -382,7 +498,127 @@ impl BrowserPool {
             reused: reused_process,
             extra: true,
             launches: inner.launches,
+            live: checkout.name.is_some() || checkout.reuse_tab,
+            live_name: checkout.name.clone().or_else(|| {
+                checkout
+                    .url
+                    .as_ref()
+                    .filter(|_| checkout.reuse_tab)
+                    .map(|url| format!("url:{url}"))
+            }),
+            reused_live: false,
+            current_url: String::new(),
         })
+    }
+
+    async fn checkout_live_tab_locked(
+        &self,
+        inner: &mut PoolInner,
+        checkout: &TabCheckout,
+    ) -> Result<Option<LiveCheckout>> {
+        let name = checkout.name.clone().or_else(|| {
+            if checkout.reuse_tab {
+                checkout.url.as_ref().and_then(|url| {
+                    inner
+                        .live_tabs
+                        .find_by_url(url)
+                        .map(|tab| tab.name.clone())
+                        .or_else(|| Some(format!("url:{url}")))
+                })
+            } else {
+                None
+            }
+        });
+        let Some(name) = name.filter(|n| !n.is_empty()) else {
+            return Ok(None);
+        };
+        if let Some(existing) = inner.live_tabs.get(&name).cloned() {
+            if existing.busy {
+                return Err(OsMiniError::Other(format!(
+                    "live tab '{name}' is already in use"
+                )));
+            }
+            if let Some(tab) = inner.live_tabs.get_mut(&name) {
+                tab.busy = true;
+                tab.last_used = std::time::Instant::now();
+            }
+            return Ok(Some(LiveCheckout {
+                name,
+                target_id: existing.target_id,
+                page_ws: existing.page_ws,
+                url: existing.url,
+                reused: true,
+            }));
+        }
+        if inner.live_tabs.len() >= MAX_LIVE_TABS {
+            if let Some(evicted) = inner.live_tabs.evict_if_needed() {
+                if let Some(browser) = inner.browser.as_mut() {
+                    let _ = browser.close_page_target(&evicted.target_id).await;
+                }
+            }
+        }
+        if inner.browser.is_none() {
+            self.connect_browser_locked(inner).await?;
+        }
+        let target_id = inner
+            .browser
+            .as_mut()
+            .ok_or_else(|| OsMiniError::Other("warm browser CDP connection missing".into()))?
+            .create_page_target()
+            .await?;
+        inner.extra_creates += 1;
+        let port = inner
+            .port
+            .ok_or_else(|| OsMiniError::Other("warm browser has no debug port".into()))?;
+        let page_ws = cdp::page_websocket_url(port, &target_id);
+        inner.live_tabs.insert(LiveTabRecord {
+            name: name.clone(),
+            target_id: target_id.clone(),
+            page_ws: page_ws.clone(),
+            url: String::new(),
+            last_used: std::time::Instant::now(),
+            busy: true,
+        });
+        Ok(Some(LiveCheckout {
+            name,
+            target_id,
+            page_ws,
+            url: String::new(),
+            reused: false,
+        }))
+    }
+
+    async fn cleanup_live_tabs_locked(&self, inner: &mut PoolInner) {
+        let expired = inner
+            .live_tabs
+            .idle_expired(Duration::from_millis(LIVE_TAB_IDLE_MS.max(self.idle_ms())));
+        for name in expired {
+            if let Some(tab) = inner.live_tabs.remove(&name) {
+                if let Some(browser) = inner.browser.as_mut() {
+                    let _ = browser.close_page_target(&tab.target_id).await;
+                }
+            }
+        }
+    }
+
+    pub async fn list_live_tabs(&self) -> Vec<crate::adapters::live_tabs::LiveTabInfo> {
+        self.inner.lock().await.live_tabs.list()
+    }
+
+    pub async fn close_live_tab(&self, name: &str) -> Result<bool> {
+        let mut inner = self.inner.lock().await;
+        let Some(tab) = inner.live_tabs.remove(name) else {
+            return Ok(false);
+        };
+        if tab.busy {
+            inner.live_tabs.insert(tab);
+            return Err(OsMiniError::Other(format!("live tab '{name}' is busy")));
+        }
+        if let Some(browser) = inner.browser.as_mut() {
+            let _ = browser.close_page_target(&tab.target_id).await;
+        }
+        inner.last_used = Instant::now();
+        Ok(true)
     }
 
     async fn adopt_or_create_idle_tab(&self, inner: &mut PoolInner) -> Result<()> {
@@ -466,6 +702,7 @@ impl BrowserPool {
         inner.browser = None;
         inner.idle_tab = None;
         inner.busy_tabs = 0;
+        inner.live_tabs.clear();
         self.connect_browser_locked(inner).await?;
         self.adopt_or_create_idle_tab(inner).await?;
         Ok(())
@@ -476,6 +713,7 @@ impl BrowserPool {
         inner.browser_ws = None;
         inner.idle_tab = None;
         inner.busy_tabs = 0;
+        inner.live_tabs.clear();
         if let Some(mut child) = inner.child.take() {
             crate::adapters::kill_process_tree(&mut child).await;
             let _ = child.wait().await;

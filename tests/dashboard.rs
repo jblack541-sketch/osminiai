@@ -258,6 +258,7 @@ async fn cli_ui_help_and_dashboard_boot() {
     assert!(stdout.contains("--port"));
     assert!(stdout.contains("--bind"));
     assert!(stdout.contains("--no-open"));
+    assert!(stdout.contains("--browser"));
     assert!(stdout.contains("--no-mini"));
     assert!(stdout.contains("--no-update-check"));
     assert!(stdout.contains("--memory-only") || stdout.contains("memory-only"));
@@ -448,7 +449,7 @@ async fn companion_and_shutdown_endpoints_are_localhost_controls() {
     assert_eq!(status, 200);
     let update: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(update["ok"], true);
-    assert_eq!(update["current_version"], "1.6.1");
+    assert_eq!(update["current_version"], "1.7.0");
     assert_eq!(update["auto_update"], true);
 
     let (status, configured) = post_json(

@@ -21,20 +21,25 @@ foreach ($Required in @("README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LIC
     }
 }
 
-Write-Host "Building Windows x86_64 release binary"
-cargo build --release --locked --target x86_64-pc-windows-msvc
+Write-Host "Building Windows x86_64 release binaries"
+cargo build --release --locked --bins --features desktop-gui --target x86_64-pc-windows-msvc
 if ($LASTEXITCODE -ne 0) {
-    cargo build --release --locked
+    cargo build --release --locked --bins --features desktop-gui
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build --release failed"
     }
     $Binary = Join-Path $Root "target\release\osminiai.exe"
+    $DesktopBinary = Join-Path $Root "target\release\OSminiAI-Desktop.exe"
 } else {
     $Binary = Join-Path $Root "target\x86_64-pc-windows-msvc\release\osminiai.exe"
+    $DesktopBinary = Join-Path $Root "target\x86_64-pc-windows-msvc\release\OSminiAI-Desktop.exe"
 }
 
 if (-not (Test-Path $Binary)) {
     throw "Windows release binary was not produced: $Binary"
+}
+if (-not (Test-Path $DesktopBinary)) {
+    throw "Windows desktop binary was not produced: $DesktopBinary"
 }
 
 $Name = "osminiai-v$Version-win64"
@@ -44,6 +49,7 @@ if (Test-Path $Payload) {
 }
 New-Item -ItemType Directory -Force -Path $Payload | Out-Null
 Copy-Item $Binary (Join-Path $Payload "osminiai.exe")
+Copy-Item $DesktopBinary (Join-Path $Payload "OSminiAI-Desktop.exe")
 Copy-Item "README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LICENSE.md", "adapters.json" $Payload
 New-Item -ItemType Directory -Force -Path (Join-Path $Payload "skills") | Out-Null
 Copy-Item "skills\*.json" (Join-Path $Payload "skills")

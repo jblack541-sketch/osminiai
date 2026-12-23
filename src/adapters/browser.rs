@@ -101,7 +101,9 @@ impl Viewport {
 
 pub const DEFAULT_WAIT_STABLE_TIMEOUT_MS: u64 = 15_000;
 pub const WAIT_STABLE_POLL_MS: u64 = 50;
+pub const WAIT_STABLE_INTERVAL_MS: u64 = 120;
 pub const WAIT_STABLE_MATCH_PERCENT: f64 = 0.15;
+pub const WAIT_STABLE_MEAN_DELTA: f64 = 1.5;
 
 pub const AI_FAST_BLOCKED_URLS: &[&str] = &[
     "*://*.google-analytics.com/*",

@@ -1,0 +1,474 @@
+use crate::error::{OsMiniError, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const DAEMON_FILE: &str = "browser-daemon.json";
+pub const DAEMON_SETTINGS_FILE: &str = "browser-settings.json";
+pub const DEFAULT_DAEMON_IDLE_SECS: u64 = 300;
+pub const DEFAULT_DAEMON_BIND: &str = "127.0.0.1:7421";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonMeta {
+    pub pid: u32,
+    pub bind: String,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default = "default_idle")]
+    pub idle_timeout_secs: u64,
+}
+
+fn default_idle() -> u64 {
+    DEFAULT_DAEMON_IDLE_SECS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BrowserSettings {
+    #[serde(default)]
+    pub auto_daemon: bool,
+}
+
+pub fn daemon_path(home: &Path) -> PathBuf {
+    home.join(DAEMON_FILE)
+}
+
+pub fn settings_path(home: &Path) -> PathBuf {
+    home.join(DAEMON_SETTINGS_FILE)
+}
+
+pub fn load_daemon_meta(home: &Path) -> Option<DaemonMeta> {
+    let text = std::fs::read_to_string(daemon_path(home)).ok()?;
+    parse_daemon_meta(&text)
+}
+
+pub fn parse_daemon_meta(text: &str) -> Option<DaemonMeta> {
+    let meta: DaemonMeta = serde_json::from_str(text).ok()?;
+    if meta.pid == 0 || meta.bind.trim().is_empty() {
+        return None;
+    }
+    Some(meta)
+}
+
+pub fn save_daemon_meta(home: &Path, meta: &DaemonMeta) -> Result<()> {
+    std::fs::create_dir_all(home)?;
+    std::fs::write(daemon_path(home), serde_json::to_string_pretty(meta)?)?;
+    Ok(())
+}
+
+pub fn clear_daemon_meta(home: &Path) {
+    let _ = std::fs::remove_file(daemon_path(home));
+}
+
+pub fn load_settings(home: &Path) -> BrowserSettings {
+    let Ok(text) = std::fs::read_to_string(settings_path(home)) else {
+        return BrowserSettings::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_settings(home: &Path, settings: &BrowserSettings) -> Result<()> {
+    std::fs::create_dir_all(home)?;
+    std::fs::write(settings_path(home), serde_json::to_string_pretty(settings)?)?;
+    Ok(())
+}
+
+pub fn daemon_requested(args: &Value, home: &Path) -> bool {
+    if args.get("daemon").and_then(|v| v.as_bool()) == Some(true) {
+        return true;
+    }
+    if args.get("auto_daemon").and_then(|v| v.as_bool()) == Some(true) {
+        return true;
+    }
+    load_settings(home).auto_daemon
+}
+
+pub fn idle_timeout_secs(raw: Option<u64>) -> u64 {
+    raw.unwrap_or(DEFAULT_DAEMON_IDLE_SECS).max(1)
+}
+
+pub fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(windows)]
+    {
+        windows_pid_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn windows_pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        CloseHandle(handle);
+        ok != 0 && code == STILL_ACTIVE as u32
+    }
+}
+
+pub async fn daemon_healthy(meta: &DaemonMeta) -> bool {
+    if !pid_is_alive(meta.pid) {
+        return false;
+    }
+    let url = format!("http://{}/health", meta.bind);
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_millis(800))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return false,
+    };
+    match client.get(url).send().await {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+pub async fn ensure_daemon(home: &Path, idle_timeout_secs: u64) -> Result<DaemonMeta> {
+    if let Some(meta) = load_daemon_meta(home) {
+        if daemon_healthy(&meta).await {
+            return Ok(meta);
+        }
+        clear_daemon_meta(home);
+    }
+    spawn_daemon(home, idle_timeout_secs).await
+}
+
+pub async fn spawn_daemon(home: &Path, idle_timeout_secs: u64) -> Result<DaemonMeta> {
+    std::fs::create_dir_all(home)?;
+    let bind = pick_bind().await?;
+    let exe = std::env::current_exe()
+        .map_err(|e| OsMiniError::Other(format!("cannot find osminiai binary: {e}")))?;
+    spawn_detached(
+        &exe,
+        home,
+        &[
+            "--home".into(),
+            home.display().to_string(),
+            "--no-mini".into(),
+            "--no-update-check".into(),
+            "serve".into(),
+            "--bind".into(),
+            bind.clone(),
+            "--idle-timeout-secs".into(),
+            idle_timeout_secs.max(1).to_string(),
+        ],
+    )?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if health_ok(&bind).await {
+            let pid = load_daemon_meta(home)
+                .map(|m| m.pid)
+                .filter(|pid| *pid != 0)
+                .unwrap_or_else(std::process::id);
+            // The child writes its own pid after boot; poll the file, then fall back
+            // to probing /proc isn't needed because serve writes metadata itself.
+            let meta = wait_for_meta(home, &bind, deadline)
+                .await
+                .unwrap_or(DaemonMeta {
+                    pid,
+                    bind: bind.clone(),
+                    started_at_ms: now_ms(),
+                    idle_timeout_secs: idle_timeout_secs.max(1),
+                });
+            if meta.pid == 0 || !daemon_healthy(&meta).await {
+                if health_ok(&bind).await {
+                    let mut filled = meta;
+                    if filled.pid == 0 {
+                        filled.pid = std::process::id();
+                    }
+                    save_daemon_meta(home, &filled)?;
+                    return Ok(filled);
+                }
+            } else {
+                return Ok(meta);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(OsMiniError::Other(
+                "browser daemon did not become healthy".into(),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_for_meta(
+    home: &Path,
+    bind: &str,
+    deadline: tokio::time::Instant,
+) -> Option<DaemonMeta> {
+    loop {
+        if let Some(meta) = load_daemon_meta(home) {
+            if meta.bind == bind && pid_is_alive(meta.pid) {
+                return Some(meta);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return load_daemon_meta(home);
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+pub fn write_running_meta(home: &Path, bind: &str, idle_timeout_secs: u64) -> Result<DaemonMeta> {
+    let meta = DaemonMeta {
+        pid: std::process::id(),
+        bind: bind.to_string(),
+        started_at_ms: now_ms(),
+        idle_timeout_secs: idle_timeout_secs.max(1),
+    };
+    save_daemon_meta(home, &meta)?;
+    Ok(meta)
+}
+
+pub async fn stop_daemon(home: &Path) -> Result<Value> {
+    let Some(meta) = load_daemon_meta(home) else {
+        return Ok(
+            json!({"ok": true, "running": false, "message": "browser daemon is not running"}),
+        );
+    };
+    let _ = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|e| OsMiniError::Other(e.to_string()))?
+        .post(format!("http://{}/api/shutdown", meta.bind))
+        .send()
+        .await;
+    if pid_is_alive(meta.pid) {
+        kill_pid(meta.pid);
+    }
+    clear_daemon_meta(home);
+    Ok(json!({"ok": true, "running": false, "stopped_pid": meta.pid}))
+}
+
+pub async fn daemon_status(home: &Path) -> Value {
+    match load_daemon_meta(home) {
+        Some(meta) => {
+            let healthy = daemon_healthy(&meta).await;
+            json!({
+                "running": healthy,
+                "pid": meta.pid,
+                "bind": meta.bind,
+                "idle_timeout_secs": meta.idle_timeout_secs,
+                "started_at_ms": meta.started_at_ms,
+                "auto_daemon": load_settings(home).auto_daemon,
+            })
+        }
+        None => json!({
+            "running": false,
+            "auto_daemon": load_settings(home).auto_daemon,
+        }),
+    }
+}
+
+pub async fn forward_adapter_run(
+    meta: &DaemonMeta,
+    session: &str,
+    tool: &str,
+    args: Value,
+) -> Result<crate::adapters::AdapterRunResult> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| OsMiniError::Other(e.to_string()))?;
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": tool,
+            "arguments": merge_session(args, session),
+        }
+    });
+    let response = client
+        .post(format!("http://{}/rpc", meta.bind))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| OsMiniError::Other(format!("browser daemon request failed: {e}")))?;
+    let value: Value = response
+        .json()
+        .await
+        .map_err(|e| OsMiniError::Other(format!("browser daemon JSON failed: {e}")))?;
+    if let Some(err) = value.get("error") {
+        return Err(OsMiniError::Other(format!("browser daemon error: {err}")));
+    }
+    let result = value.get("result").cloned().unwrap_or(Value::Null);
+    if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+        let text = result
+            .get("content")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("browser daemon tool failed");
+        return Err(OsMiniError::Other(text.to_string()));
+    }
+    let text = result
+        .get("content")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("text"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| OsMiniError::Other("browser daemon returned no tool result".into()))?;
+    serde_json::from_str(text).map_err(|e| {
+        OsMiniError::Other(format!(
+            "browser daemon result was not an adapter payload: {e}"
+        ))
+    })
+}
+
+fn merge_session(mut args: Value, session: &str) -> Value {
+    if let Some(obj) = args.as_object_mut() {
+        obj.entry("session")
+            .or_insert_with(|| Value::String(session.to_string()));
+        obj.insert("daemon".into(), Value::Bool(false));
+    }
+    args
+}
+
+async fn pick_bind() -> Result<String> {
+    if health_ok(DEFAULT_DAEMON_BIND).await {
+        // Port is taken by something else that is not our daemon.
+    }
+    let listener = tokio::net::TcpListener::bind(DEFAULT_DAEMON_BIND).await;
+    match listener {
+        Ok(listener) => {
+            let addr = listener.local_addr()?;
+            drop(listener);
+            Ok(addr.to_string())
+        }
+        Err(_) => {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            drop(listener);
+            Ok(addr.to_string())
+        }
+    }
+}
+
+async fn health_ok(bind: &str) -> bool {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_millis(400))
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => return false,
+    };
+    match client.get(format!("http://{bind}/health")).send().await {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+fn spawn_detached(exe: &Path, home: &Path, args: &[String]) -> Result<()> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args)
+        .current_dir(home)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    cmd.spawn()
+        .map_err(|e| OsMiniError::Other(format!("failed to spawn browser daemon: {e}")))?;
+    Ok(())
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .status();
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn daemon_metadata_parses_and_rejects_empty() {
+        let meta = parse_daemon_meta(
+            r#"{"pid": 4242, "bind": "127.0.0.1:7421", "idle_timeout_secs": 300}"#,
+        )
+        .unwrap();
+        assert_eq!(meta.pid, 4242);
+        assert_eq!(meta.bind, "127.0.0.1:7421");
+        assert_eq!(meta.idle_timeout_secs, 300);
+        assert!(parse_daemon_meta(r#"{"pid": 0, "bind": "127.0.0.1:7421"}"#).is_none());
+        assert!(parse_daemon_meta("not-json").is_none());
+        assert_eq!(idle_timeout_secs(None), 300);
+        assert_eq!(idle_timeout_secs(Some(0)), 1);
+        assert_eq!(idle_timeout_secs(Some(12)), 12);
+    }
+
+    #[test]
+    fn daemon_lock_file_round_trip_and_auto_setting() {
+        let dir = tempdir().unwrap();
+        let meta = DaemonMeta {
+            pid: 99,
+            bind: "127.0.0.1:7421".into(),
+            started_at_ms: 1,
+            idle_timeout_secs: 300,
+        };
+        save_daemon_meta(dir.path(), &meta).unwrap();
+        assert_eq!(load_daemon_meta(dir.path()).unwrap(), meta);
+        assert!(daemon_path(dir.path()).ends_with("browser-daemon.json"));
+        clear_daemon_meta(dir.path());
+        assert!(load_daemon_meta(dir.path()).is_none());
+
+        assert!(!load_settings(dir.path()).auto_daemon);
+        save_settings(dir.path(), &BrowserSettings { auto_daemon: true }).unwrap();
+        assert!(load_settings(dir.path()).auto_daemon);
+        assert!(daemon_requested(&json!({}), dir.path()));
+        assert!(daemon_requested(&json!({"daemon": true}), dir.path()));
+        save_settings(dir.path(), &BrowserSettings { auto_daemon: false }).unwrap();
+        assert!(!daemon_requested(&json!({}), dir.path()));
+        assert!(daemon_requested(&json!({"auto_daemon": true}), dir.path()));
+    }
+}

@@ -504,6 +504,8 @@ impl McpServer {
             | "headless_browser_page_map"
             | "headless_browser_observe"
             | "headless_browser_close"
+            | "headless_browser_list_tabs"
+            | "headless_browser_close_tab"
             | "headless_blender_render"
             | "headless_blender_python"
             | "headless_custom_run"

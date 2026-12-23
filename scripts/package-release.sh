@@ -57,12 +57,13 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 \
   && rustup target list --installed | grep -qx 'x86_64-pc-windows-gnu'; then
   echo "Cross-compiling Windows x86_64 release binary"
   export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER:-x86_64-w64-mingw32-gcc}"
-  cargo build --release --locked --target x86_64-pc-windows-gnu
+  cargo build --release --locked --bins --features desktop-gui --target x86_64-pc-windows-gnu
   WIN_NAME="osminiai-v${VERSION}-win64"
   WIN_DIR="$STAGE/$WIN_NAME"
   rm -rf "$WIN_DIR"
   mkdir -p "$WIN_DIR"
   cp "target/x86_64-pc-windows-gnu/release/osminiai.exe" "$WIN_DIR/osminiai.exe"
+  cp "target/x86_64-pc-windows-gnu/release/OSminiAI-Desktop.exe" "$WIN_DIR/OSminiAI-Desktop.exe"
   copy_common "$WIN_DIR"
   rm -f "$DIST/${WIN_NAME}.zip"
   (cd "$STAGE" && zip -qr "$DIST/${WIN_NAME}.zip" "$WIN_NAME")
