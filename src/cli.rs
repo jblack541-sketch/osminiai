@@ -11,7 +11,8 @@ use std::path::PathBuf;
 #[command(
     name = "osminiai",
     version,
-    about = "Lightweight headless OS for AI agents"
+    about = "Lightweight headless OS for AI agents",
+    after_help = "Run osminiai with no command to open the local visual dashboard (same as `osminiai ui`)."
 )]
 struct Cli {
     /// Data directory (default: $OSMINIAI_HOME or ./.osminiai)
@@ -31,7 +32,7 @@ struct Cli {
     mount_ro: Vec<String>,
 
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -349,10 +350,42 @@ enum SnapCmd {
     Rollback { id: String },
 }
 
+/// Running `osminiai` with no subcommand opens the visual dashboard.
+fn resolved_command(command: Option<Commands>) -> Commands {
+    command.unwrap_or(Commands::Ui {
+        port: 7777,
+        bind: "127.0.0.1".to_string(),
+        no_open: false,
+    })
+}
+
+async fn run_ui(
+    home: &std::path::Path,
+    memory_only: bool,
+    session: &str,
+    mount_ro: &[String],
+    port: u16,
+    bind: String,
+    no_open: bool,
+) -> osminiai::Result<()> {
+    let kernel = boot(home, memory_only, session, mount_ro).await?;
+    let bind = ui_bind(&bind, port)?;
+    serve_with(
+        kernel,
+        ServeOptions {
+            bind,
+            open_browser: !no_open,
+            fallback_ports: true,
+            dashboard_banner: true,
+        },
+    )
+    .await
+}
+
 pub async fn run() -> osminiai::Result<()> {
     let cli = Cli::parse();
     let home = cli.home.unwrap_or_else(default_home);
-    match cli.command {
+    match resolved_command(cli.command) {
         Commands::Mcp => {
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             McpServer::new(kernel).serve_stdio().await
@@ -375,16 +408,14 @@ pub async fn run() -> osminiai::Result<()> {
             bind,
             no_open,
         } => {
-            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
-            let bind = ui_bind(&bind, port)?;
-            serve_with(
-                kernel,
-                ServeOptions {
-                    bind,
-                    open_browser: !no_open,
-                    fallback_ports: true,
-                    dashboard_banner: true,
-                },
+            run_ui(
+                &home,
+                cli.memory_only,
+                &cli.session,
+                &cli.mount_ro,
+                port,
+                bind,
+                no_open,
             )
             .await
         }
@@ -949,4 +980,67 @@ fn handle_snap(kernel: &Kernel, session: &str, action: SnapCmd) -> osminiai::Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+    use clap::Parser;
+
+    #[test]
+    fn no_subcommand_parses_as_none_and_defaults_to_ui() {
+        let cli = Cli::try_parse_from(["osminiai"]).expect("no-arg invocation should parse");
+        assert!(cli.command.is_none());
+        match resolved_command(cli.command) {
+            Commands::Ui {
+                port,
+                bind,
+                no_open,
+            } => {
+                assert_eq!(port, 7777);
+                assert_eq!(bind, "127.0.0.1");
+                assert!(!no_open);
+            }
+            other => panic!("expected ui default, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn help_and_version_exit_without_a_subcommand() {
+        for flag in ["--help", "-h"] {
+            let err = Cli::try_parse_from(["osminiai", flag]).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DisplayHelp, "{flag}");
+        }
+        for flag in ["--version", "-V"] {
+            let err = Cli::try_parse_from(["osminiai", flag]).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DisplayVersion, "{flag}");
+        }
+    }
+
+    #[test]
+    fn explicit_ui_and_other_subcommands_still_parse() {
+        let ui = Cli::try_parse_from(["osminiai", "ui", "--no-open", "--port", "7777"]).unwrap();
+        match ui.command {
+            Some(Commands::Ui {
+                port,
+                bind,
+                no_open,
+            }) => {
+                assert_eq!(port, 7777);
+                assert_eq!(bind, "127.0.0.1");
+                assert!(no_open);
+            }
+            other => panic!("expected ui, got {other:?}"),
+        }
+
+        let demo = Cli::try_parse_from(["osminiai", "demo"]).unwrap();
+        assert!(matches!(demo.command, Some(Commands::Demo { .. })));
+
+        let serve = Cli::try_parse_from(["osminiai", "serve"]).unwrap();
+        assert!(matches!(serve.command, Some(Commands::Serve { .. })));
+
+        let mcp = Cli::try_parse_from(["osminiai", "mcp"]).unwrap();
+        assert!(matches!(mcp.command, Some(Commands::Mcp)));
+    }
 }

@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::process::Stdio;
 use std::time::Duration;
 use tempfile::tempdir;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 
@@ -303,6 +304,58 @@ async fn cli_ui_help_and_dashboard_boot() {
     }
     let _ = child.kill().await;
     assert!(ok, "dashboard did not start: {last_err}");
+}
+
+#[tokio::test]
+async fn cli_no_args_starts_dashboard() {
+    let dir = tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .args(["--home", dir.path().to_str().unwrap(), "--memory-only"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    let mut dashboard_url = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), lines.next_line()).await {
+            Ok(Ok(Some(line))) => {
+                if let Some(url) = line.strip_prefix("OSminiAI dashboard: ") {
+                    dashboard_url = Some(url.trim().to_string());
+                    break;
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => panic!("failed to read dashboard banner: {err}"),
+            Err(_) => {}
+        }
+    }
+
+    let url = dashboard_url.expect("no-arg launch should print the dashboard URL");
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+    assert!(url.ends_with("/ui"), "{url}");
+
+    let mut last_err = String::new();
+    let mut ok = false;
+    for _ in 0..40 {
+        match reqwest::get(&url).await {
+            Ok(resp) if resp.status().as_u16() == 200 => {
+                let body = resp.text().await.unwrap();
+                assert!(body.contains("OSminiAI"));
+                ok = true;
+                break;
+            }
+            Ok(resp) => last_err = format!("status {}", resp.status()),
+            Err(err) => last_err = err.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = child.kill().await;
+    assert!(ok, "no-arg dashboard did not start: {last_err}");
 }
 
 #[tokio::test]
