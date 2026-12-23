@@ -99,10 +99,77 @@ impl Viewport {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+pub const DEFAULT_WAIT_STABLE_TIMEOUT_MS: u64 = 15_000;
+pub const WAIT_STABLE_POLL_MS: u64 = 50;
+pub const WAIT_STABLE_MATCH_PERCENT: f64 = 0.15;
+
+pub const AI_FAST_BLOCKED_URLS: &[&str] = &[
+    "*://*.google-analytics.com/*",
+    "*://*.googletagmanager.com/*",
+    "*://*.googleadservices.com/*",
+    "*://*.googlesyndication.com/*",
+    "*://*.doubleclick.net/*",
+    "*://*.facebook.net/*",
+    "*://*.facebook.com/tr*",
+    "*://*.hotjar.com/*",
+    "*://*.scorecardresearch.com/*",
+    "*://*.adnxs.com/*",
+    "*://*.adsrvr.org/*",
+    "*://*.ads-twitter.com/*",
+    "*://*.analytics.yahoo.com/*",
+    "*://*.segment.io/*",
+    "*://*.segment.com/*",
+    "*://*.mixpanel.com/*",
+    "*://*.amplitude.com/*",
+    "*://*.newrelic.com/*",
+    "*://*.nr-data.net/*",
+    "*://*.sentry.io/*",
+    "*://*.clarity.ms/*",
+    "*://*.optimizely.com/*",
+    "*://*.crazyegg.com/*",
+    "*://*.mouseflow.com/*",
+    "*://*.quantserve.com/*",
+    "*://*.chartbeat.com/*",
+    "*://*.parsely.com/*",
+    "*://*.taboola.com/*",
+    "*://*.outbrain.com/*",
+    "*://*.criteo.com/*",
+    "*://*.amazon-adsystem.com/*",
+    "*://*.adservice.google.com/*",
+];
+
+pub const BLOCK_MEDIA_URLS: &[&str] = &[
+    "*.mp3", "*.wav", "*.ogg", "*.mp4", "*.m4a", "*.aac", "*.flac", "*.webm", "*.woff", "*.woff2",
+    "*.ttf", "*.otf", "*.eot",
+];
+
+pub const REDUCED_MOTION_CSS: &str = "* { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; scroll-behavior: auto !important; }";
+
+pub const REDUCED_MOTION_SCRIPT: &str = r#"(() => {
+  const css = '* { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; scroll-behavior: auto !important; }';
+  const inject = () => {
+    if (document.querySelector('style[data-osminiai-ai-fast]')) return;
+    const style = document.createElement('style');
+    style.setAttribute('data-osminiai-ai-fast', '1');
+    style.textContent = css;
+    (document.head || document.documentElement).appendChild(style);
+  };
+  if (document.documentElement) inject();
+  else document.addEventListener('DOMContentLoaded', inject);
+})()"#;
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct BrowserLaunchOpts {
     pub gpu: bool,
     pub wait_ms: u64,
+    pub ai_fast: bool,
+    pub swiftshader: bool,
+    pub fresh_profile: bool,
+    pub block_media: bool,
+    pub block_urls: Vec<String>,
+    pub wait_stable: bool,
+    pub wait_stable_timeout_ms: u64,
+    pub timings: bool,
 }
 
 impl Default for BrowserLaunchOpts {
@@ -110,6 +177,14 @@ impl Default for BrowserLaunchOpts {
         Self {
             gpu: false,
             wait_ms: DEFAULT_WAIT_MS,
+            ai_fast: false,
+            swiftshader: false,
+            fresh_profile: false,
+            block_media: false,
+            block_urls: Vec::new(),
+            wait_stable: false,
+            wait_stable_timeout_ms: DEFAULT_WAIT_STABLE_TIMEOUT_MS,
+            timings: false,
         }
     }
 }
@@ -119,7 +194,101 @@ impl BrowserLaunchOpts {
         Ok(Self {
             gpu,
             wait_ms: clamp_wait_ms(wait_ms.unwrap_or(DEFAULT_WAIT_MS))?,
+            ..Self::default()
         })
+    }
+
+    pub fn from_args(args: &serde_json::Value) -> crate::error::Result<Self> {
+        let gpu = args.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false);
+        let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64());
+        let mut opts = Self::new(gpu, wait_ms)?;
+        opts.ai_fast = bool_arg(args, "ai_fast");
+        opts.swiftshader = bool_arg(args, "swiftshader");
+        opts.fresh_profile = bool_arg(args, "fresh_profile");
+        opts.block_media = bool_arg(args, "block_media") || opts.ai_fast;
+        opts.wait_stable = bool_arg(args, "wait_stable");
+        opts.timings = bool_arg(args, "timings") || opts.ai_fast;
+        if let Some(timeout) = args.get("wait_stable_timeout_ms").and_then(|v| v.as_u64()) {
+            opts.wait_stable_timeout_ms = timeout.max(1);
+        }
+        opts.block_urls = blocked_urls_from_args(args, &opts);
+        Ok(opts)
+    }
+
+    pub fn uses_swiftshader(&self) -> bool {
+        uses_swiftshader(self.swiftshader, cfg!(windows), self.gpu)
+    }
+
+    pub fn reduced_motion(&self) -> bool {
+        self.ai_fast
+    }
+
+    pub fn process_key(&self) -> (bool, bool, bool, bool) {
+        (self.gpu, self.ai_fast, self.swiftshader, self.fresh_profile)
+    }
+}
+
+fn bool_arg(args: &serde_json::Value, key: &str) -> bool {
+    args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn uses_swiftshader(explicit: bool, windows: bool, gpu: bool) -> bool {
+    if gpu {
+        return false;
+    }
+    if explicit {
+        return true;
+    }
+    // Windows software WebGL is faster on d3d11-warp-webgl with plain --disable-gpu.
+    // Non-Windows still benefits from SwiftShader for WebGL pages.
+    !windows
+}
+
+pub fn blocked_urls_from_args(args: &serde_json::Value, opts: &BrowserLaunchOpts) -> Vec<String> {
+    let mut urls = Vec::new();
+    if opts.ai_fast {
+        urls.extend(AI_FAST_BLOCKED_URLS.iter().map(|s| (*s).to_string()));
+    }
+    if opts.block_media {
+        urls.extend(block_media_patterns());
+    }
+    urls.extend(string_list_arg(args, "block_urls"));
+    urls.sort();
+    urls.dedup();
+    urls
+}
+
+pub fn block_media_patterns() -> Vec<String> {
+    let mut out = Vec::new();
+    for ext in BLOCK_MEDIA_URLS {
+        out.push((*ext).to_string());
+        out.push(format!("*://*/*{ext}"));
+        out.push(format!("*://*/*{ext}?*"));
+    }
+    out
+}
+
+pub fn default_ai_fast_blocked_urls() -> Vec<String> {
+    AI_FAST_BLOCKED_URLS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn string_list_arg(args: &serde_json::Value, key: &str) -> Vec<String> {
+    match args.get(key) {
+        Some(serde_json::Value::String(text)) => text
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect(),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .filter(|s| !s.trim().is_empty())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -184,8 +353,16 @@ pub fn browser_base_args(user_data_dir: &Path) -> Vec<String> {
 }
 
 pub fn browser_base_args_with(user_data_dir: &Path, opts: BrowserLaunchOpts) -> Vec<String> {
+    browser_base_args_for(user_data_dir, &opts, false)
+}
+
+pub fn browser_base_args_for(
+    user_data_dir: &Path,
+    opts: &BrowserLaunchOpts,
+    headless_shell: bool,
+) -> Vec<String> {
     let mut args = vec![
-        "--headless=new".into(),
+        headless_flag(headless_shell).into(),
         "--disable-dev-shm-usage".into(),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
@@ -196,11 +373,19 @@ pub fn browser_base_args_with(user_data_dir: &Path, opts: BrowserLaunchOpts) -> 
     if opts.wait_ms > 0 {
         args.push(format!("--virtual-time-budget={}", opts.wait_ms));
     }
-    push_gpu_args(&mut args, opts.gpu);
+    push_gpu_args(&mut args, opts);
     if cfg!(unix) {
         args.push("--no-sandbox".into());
     }
     args
+}
+
+fn headless_flag(headless_shell: bool) -> &'static str {
+    if headless_shell {
+        "--headless"
+    } else {
+        "--headless=new"
+    }
 }
 
 pub fn dump_dom_args(user_data_dir: &Path, target: &str) -> Vec<String> {
@@ -213,6 +398,18 @@ pub fn dump_dom_args_with(
     opts: BrowserLaunchOpts,
 ) -> Vec<String> {
     let mut args = browser_base_args_with(user_data_dir, opts);
+    args.push("--dump-dom".into());
+    args.push(target.to_string());
+    args
+}
+
+pub fn dump_dom_args_for(
+    user_data_dir: &Path,
+    target: &str,
+    opts: &BrowserLaunchOpts,
+    headless_shell: bool,
+) -> Vec<String> {
+    let mut args = browser_base_args_for(user_data_dir, opts, headless_shell);
     args.push("--dump-dom".into());
     args.push(target.to_string());
     args
@@ -276,8 +473,17 @@ pub fn interactive_args_with_viewport(
     opts: BrowserLaunchOpts,
     viewport: Viewport,
 ) -> Vec<String> {
+    interactive_args_for(user_data_dir, &opts, viewport, false)
+}
+
+pub fn interactive_args_for(
+    user_data_dir: &Path,
+    opts: &BrowserLaunchOpts,
+    viewport: Viewport,
+    headless_shell: bool,
+) -> Vec<String> {
     let mut args = vec![
-        "--headless=new".into(),
+        headless_flag(headless_shell).into(),
         "--disable-dev-shm-usage".into(),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
@@ -289,7 +495,7 @@ pub fn interactive_args_with_viewport(
         format!("--window-size={},{}", viewport.width, viewport.height),
     ];
     push_clean_headless_args(&mut args);
-    push_gpu_args(&mut args, opts.gpu);
+    push_gpu_args(&mut args, opts);
     if cfg!(unix) {
         args.push("--no-sandbox".into());
     }
@@ -305,6 +511,9 @@ pub const CLEAN_HEADLESS_FLAGS: &[&str] = &[
     "--disable-sync",
     "--disable-default-apps",
     "--disable-breakpad",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
     "--hide-scrollbars",
     "--mute-audio",
 ];
@@ -315,20 +524,25 @@ fn push_clean_headless_args(args: &mut Vec<String>) {
     }
 }
 
-fn push_gpu_args(args: &mut Vec<String>, gpu: bool) {
-    if gpu {
+pub fn gpu_launch_flags(opts: &BrowserLaunchOpts, windows: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if opts.gpu {
         args.push("--ignore-gpu-blocklist".into());
         args.push("--enable-webgl".into());
-        #[cfg(windows)]
-        {
+        if windows {
             args.push("--use-angle=d3d11".into());
         }
     } else {
         args.push("--disable-gpu".into());
-        // Match Playwright headless Chrome so WebGL can use SwiftShader
-        // instead of stalling on a slower fallback path.
-        args.push("--enable-unsafe-swiftshader".into());
+        if uses_swiftshader(opts.swiftshader, windows, opts.gpu) {
+            args.push("--enable-unsafe-swiftshader".into());
+        }
     }
+    args
+}
+
+fn push_gpu_args(args: &mut Vec<String>, opts: &BrowserLaunchOpts) {
+    args.extend(gpu_launch_flags(opts, cfg!(windows)));
 }
 
 pub fn file_url(path: &Path) -> String {
@@ -362,7 +576,7 @@ mod tests {
         let args = dump_dom_args(Path::new("/tmp/profile"), "https://example.com");
         assert!(args.iter().any(|a| a == "--headless=new"));
         assert!(args.iter().any(|a| a == "--disable-gpu"));
-        assert!(args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+        assert_software_swiftshader_default(&args);
         assert_clean_headless_flags(&args);
         assert!(!args.iter().any(|a| a.starts_with("--virtual-time-budget=")));
         assert!(args.iter().any(|a| a == "--dump-dom"));
@@ -436,7 +650,7 @@ mod tests {
             .iter()
             .any(|a| a == "--remote-debugging-address=127.0.0.1"));
         assert!(args.iter().any(|a| a == "--disable-gpu"));
-        assert!(args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+        assert_software_swiftshader_default(&args);
         assert!(args.iter().any(|a| a == "--window-size=1280,720"));
         assert_clean_headless_flags(&args);
         assert_eq!(args.last().unwrap(), "about:blank");
@@ -472,7 +686,7 @@ mod tests {
     fn software_webgl_uses_swiftshader_and_gpu_mode_does_not() {
         let software = interactive_args(Path::new("/tmp/profile"), BrowserLaunchOpts::default());
         assert!(software.iter().any(|a| a == "--disable-gpu"));
-        assert!(software.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+        assert_software_swiftshader_default(&software);
         assert!(!software.iter().any(|a| a == "--enable-webgl"));
 
         let gpu = interactive_args(
@@ -486,6 +700,94 @@ mod tests {
         if cfg!(windows) {
             assert!(gpu.iter().any(|a| a == "--use-angle=d3d11"));
         }
+    }
+
+    fn assert_software_swiftshader_default(args: &[String]) {
+        if cfg!(windows) {
+            assert!(
+                !args.iter().any(|a| a == "--enable-unsafe-swiftshader"),
+                "Windows software mode must use plain --disable-gpu"
+            );
+        } else {
+            assert!(args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+        }
+    }
+
+    #[test]
+    fn windows_default_software_flags_omit_swiftshader_and_keep_timer_flags() {
+        let windows_software = gpu_launch_flags(&BrowserLaunchOpts::default(), true);
+        assert!(windows_software.iter().any(|a| a == "--disable-gpu"));
+        assert!(!windows_software
+            .iter()
+            .any(|a| a == "--enable-unsafe-swiftshader"));
+
+        let linux_software = gpu_launch_flags(&BrowserLaunchOpts::default(), false);
+        assert!(linux_software.iter().any(|a| a == "--disable-gpu"));
+        assert!(linux_software
+            .iter()
+            .any(|a| a == "--enable-unsafe-swiftshader"));
+
+        let forced = BrowserLaunchOpts {
+            swiftshader: true,
+            ..BrowserLaunchOpts::default()
+        };
+        let windows_forced = gpu_launch_flags(&forced, true);
+        assert!(windows_forced
+            .iter()
+            .any(|a| a == "--enable-unsafe-swiftshader"));
+
+        let args = interactive_args(Path::new("/tmp/profile"), BrowserLaunchOpts::default());
+        assert!(args
+            .iter()
+            .any(|a| a == "--disable-background-timer-throttling"));
+        assert!(args
+            .iter()
+            .any(|a| a == "--disable-backgrounding-occluded-windows"));
+        assert!(args.iter().any(|a| a == "--disable-renderer-backgrounding"));
+        if cfg!(windows) {
+            assert!(!args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+        }
+    }
+
+    #[test]
+    fn ai_fast_blocked_urls_and_block_media_patterns() {
+        let opts = BrowserLaunchOpts::from_args(&serde_json::json!({
+            "ai_fast": true,
+            "block_urls": ["*://example.com/editor.js"]
+        }))
+        .unwrap();
+        assert!(opts.ai_fast);
+        assert!(opts.block_media);
+        assert!(opts
+            .block_urls
+            .iter()
+            .any(|u| u.contains("google-analytics.com")));
+        assert!(opts
+            .block_urls
+            .iter()
+            .any(|u| u.contains("googletagmanager")));
+        assert!(opts.block_urls.iter().any(|u| u.contains(".mp3")));
+        assert!(opts.block_urls.iter().any(|u| u.contains(".woff2")));
+        assert!(opts
+            .block_urls
+            .iter()
+            .any(|u| u == "*://example.com/editor.js"));
+        assert!(REDUCED_MOTION_CSS.contains("animation-duration: 0.001ms"));
+        assert!(REDUCED_MOTION_CSS.contains("transition-duration: 0.001ms"));
+        assert!(REDUCED_MOTION_CSS.contains("scroll-behavior: auto"));
+        assert!(REDUCED_MOTION_SCRIPT.contains("animation-duration: 0.001ms"));
+        assert!(REDUCED_MOTION_SCRIPT.contains("data-osminiai-ai-fast"));
+
+        let media_only = BrowserLaunchOpts::from_args(&serde_json::json!({
+            "block_media": true
+        }))
+        .unwrap();
+        assert!(!media_only.ai_fast);
+        assert!(media_only.block_urls.iter().any(|u| u.contains(".ttf")));
+        assert!(!media_only
+            .block_urls
+            .iter()
+            .any(|u| u.contains("google-analytics.com")));
     }
 
     #[test]

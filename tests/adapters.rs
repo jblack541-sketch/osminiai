@@ -409,10 +409,7 @@ async fn browser_gpu_and_wait_ms_are_forwarded() {
         .await
         .unwrap();
     assert!(!dump.args.iter().any(|a| a == "--disable-gpu"));
-    assert!(!dump
-        .args
-        .iter()
-        .any(|a| a == "--enable-unsafe-swiftshader"));
+    assert!(!dump.args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
     assert!(!dump
         .args
         .iter()
@@ -429,14 +426,146 @@ async fn browser_gpu_and_wait_ms_are_forwarded() {
         .await
         .unwrap();
     assert!(safe.args.iter().any(|a| a == "--disable-gpu"));
+    if cfg!(windows) {
+        assert!(!safe.args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+    } else {
+        assert!(safe.args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+    }
     assert!(safe
         .args
         .iter()
-        .any(|a| a == "--enable-unsafe-swiftshader"));
+        .any(|a| a == "--disable-background-timer-throttling"));
+    assert!(safe
+        .args
+        .iter()
+        .any(|a| a == "--disable-backgrounding-occluded-windows"));
+    assert!(safe
+        .args
+        .iter()
+        .any(|a| a == "--disable-renderer-backgrounding"));
     assert!(!safe
         .args
         .iter()
         .any(|a| a.starts_with("--virtual-time-budget=")));
+}
+
+#[tokio::test]
+async fn persistent_profile_is_reused_and_fresh_profile_is_temporary() {
+    let (dir, kernel, _, _) = boot_with_stubs().await;
+    let first = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_dump_dom",
+            json!({"url":"https://example.com"}),
+        )
+        .await
+        .unwrap();
+    let first_profile = first
+        .args
+        .iter()
+        .find(|a| a.starts_with("--user-data-dir="))
+        .cloned()
+        .unwrap();
+    let expected = dir
+        .path()
+        .join("home")
+        .join("browser-profiles")
+        .join("software");
+    assert!(
+        first_profile.contains("browser-profiles") && first_profile.contains("software"),
+        "{first_profile}"
+    );
+    assert!(expected.exists());
+    std::fs::create_dir_all(expected.join("ShaderCache")).unwrap();
+    std::fs::write(expected.join("ShaderCache").join("keep.bin"), b"shader").unwrap();
+
+    let second = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_dump_dom",
+            json!({"url":"https://example.com"}),
+        )
+        .await
+        .unwrap();
+    let second_profile = second
+        .args
+        .iter()
+        .find(|a| a.starts_with("--user-data-dir="))
+        .cloned()
+        .unwrap();
+    assert_eq!(first_profile, second_profile);
+    assert_eq!(
+        std::fs::read(expected.join("ShaderCache").join("keep.bin")).unwrap(),
+        b"shader"
+    );
+
+    let fresh = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_dump_dom",
+            json!({"url":"https://example.com","fresh_profile":true}),
+        )
+        .await
+        .unwrap();
+    let fresh_profile = fresh
+        .args
+        .iter()
+        .find(|a| a.starts_with("--user-data-dir="))
+        .cloned()
+        .unwrap();
+    assert_ne!(fresh_profile, first_profile);
+    assert!(!fresh_profile.contains("browser-profiles"));
+}
+
+#[tokio::test]
+async fn interact_ai_fast_wait_stable_and_multi_shot() {
+    let (_dir, kernel) = boot_with_interactive_stub().await;
+    let result = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 15000,
+                "ai_fast": true,
+                "wait_stable": true,
+                "steps": [
+                    {"action":"navigate","url":"https://example.com"},
+                    {"action":"wait_stable","timeout_ms":1000},
+                    {"action":"screenshot","output":"angle-a.png"},
+                    {"action":"eval_js","expression":"1+1"},
+                    {"action":"screenshot","output":"angle-b.png"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        kernel.vfs_read("default", "angle-a.png").unwrap(),
+        b"png-bytes"
+    );
+    assert_eq!(
+        kernel.vfs_read("default", "angle-b.png").unwrap(),
+        b"png-bytes"
+    );
+    let payload: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(
+        payload["screenshots"],
+        json!(["angle-a.png", "angle-b.png"])
+    );
+    assert!(payload["timings"]["total_ms"].as_u64().is_some());
+    assert!(payload["timings"]["profile_mode"]
+        .as_str()
+        .unwrap()
+        .contains("ai-fast"));
+    assert!(payload["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|step| step["action"] == "wait_stable"));
+    assert!(result
+        .args
+        .iter()
+        .any(|a| a.starts_with("--user-data-dir=")));
 }
 
 #[tokio::test]

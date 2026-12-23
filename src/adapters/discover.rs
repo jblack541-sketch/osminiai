@@ -92,10 +92,7 @@ pub fn load_adapter_config_from_paths(paths: &[PathBuf]) -> AdapterFileConfig {
 
 pub fn save_adapter_config(home: &Path, cfg: &AdapterFileConfig) -> Result<()> {
     std::fs::create_dir_all(home)?;
-    std::fs::write(
-        home.join("adapters.json"),
-        serde_json::to_vec_pretty(cfg)?,
-    )?;
+    std::fs::write(home.join("adapters.json"), serde_json::to_vec_pretty(cfg)?)?;
     Ok(())
 }
 
@@ -312,6 +309,85 @@ pub fn browser_binary_names() -> &'static [&'static str] {
     ]
 }
 
+pub fn headless_shell_binary_names() -> &'static [&'static str] {
+    &["chrome-headless-shell"]
+}
+
+pub fn headless_shell_standard_locations() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(unix)]
+    {
+        out.extend(
+            [
+                "/usr/bin/chrome-headless-shell",
+                "/usr/local/bin/chrome-headless-shell",
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        );
+    }
+    out.extend(playwright_headless_shell_candidates());
+    out
+}
+
+pub fn playwright_headless_shell_candidates() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(explicit) = std::env::var("PLAYWRIGHT_BROWSERS_PATH") {
+        if !explicit.trim().is_empty() && explicit.trim() != "0" {
+            roots.push(PathBuf::from(explicit));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(PathBuf::from(home).join(".cache").join("ms-playwright"));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("ms-playwright"));
+    }
+    if let Ok(user) = std::env::var("USERPROFILE") {
+        roots.push(
+            PathBuf::from(user)
+                .join("AppData")
+                .join("Local")
+                .join("ms-playwright"),
+        );
+    }
+    roots.push(PathBuf::from("/ms-playwright"));
+    let mut found = Vec::new();
+    for root in roots {
+        collect_headless_shell_bins(&root, &mut found);
+    }
+    found
+}
+
+fn collect_headless_shell_bins(root: &Path, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                let lower = name.to_ascii_lowercase();
+                if lower == "chrome-headless-shell" || lower == "chrome-headless-shell.exe" {
+                    found.push(path);
+                }
+            }
+            continue;
+        }
+        if !path.is_dir() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if name.contains("headless") || name.contains("chromium") || name.starts_with("chrome") {
+            collect_headless_shell_bins(&path, found);
+        }
+    }
+}
+
 pub fn blender_binary_names() -> &'static [&'static str] {
     &["blender"]
 }
@@ -343,6 +419,32 @@ mod tests {
 
         let found =
             find_binary(&["google-chrome"], None, &[dir.path().to_path_buf()], &[]).unwrap();
+        assert_eq!(found, stub);
+    }
+
+    #[test]
+    fn finds_chrome_headless_shell_on_extra_path() {
+        let dir = tempdir().unwrap();
+        let stub = dir.path().join(if cfg!(windows) {
+            "chrome-headless-shell.exe"
+        } else {
+            "chrome-headless-shell"
+        });
+        fs::write(&stub, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&stub, perms).unwrap();
+        }
+        let found = find_binary(
+            headless_shell_binary_names(),
+            None,
+            &[dir.path().to_path_buf()],
+            &[],
+        )
+        .unwrap();
         assert_eq!(found, stub);
     }
 

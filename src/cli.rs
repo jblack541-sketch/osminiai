@@ -391,6 +391,27 @@ enum AdapterCmd {
         /// JSON array of interactive browser steps
         #[arg(long)]
         steps: Option<String>,
+        /// AI-native headless speed mode
+        #[arg(long = "ai-fast")]
+        ai_fast: bool,
+        /// Force SwiftShader even on Windows software rendering
+        #[arg(long)]
+        swiftshader: bool,
+        /// Use a brand-new empty browser profile for this run
+        #[arg(long = "fresh-profile")]
+        fresh_profile: bool,
+        /// Block audio, video, and font downloads
+        #[arg(long = "block-media")]
+        block_media: bool,
+        /// Extra URL patterns to block, e.g. *://example.com/editor.js
+        #[arg(long = "block-urls", num_args = 1..)]
+        block_urls: Vec<String>,
+        /// Wait until two consecutive frames match instead of a fixed sleep
+        #[arg(long = "wait-stable")]
+        wait_stable: bool,
+        /// Include phase timings in the JSON result
+        #[arg(long)]
+        timings: bool,
         /// Single Blender frame
         #[arg(long, short = 'f')]
         frame: Option<i32>,
@@ -803,6 +824,13 @@ async fn handle_adapters(
             device_scale_factor,
             init_script,
             steps,
+            ai_fast,
+            swiftshader,
+            fresh_profile,
+            block_media,
+            block_urls,
+            wait_stable,
+            timings,
             frame,
             frame_start,
             frame_end,
@@ -867,6 +895,35 @@ async fn handle_adapters(
                 }
                 if let Some(steps) = steps {
                     obj.insert("steps".into(), serde_json::from_str(&steps)?);
+                }
+                if ai_fast {
+                    obj.insert("ai_fast".into(), serde_json::Value::Bool(true));
+                }
+                if swiftshader {
+                    obj.insert("swiftshader".into(), serde_json::Value::Bool(true));
+                }
+                if fresh_profile {
+                    obj.insert("fresh_profile".into(), serde_json::Value::Bool(true));
+                }
+                if block_media {
+                    obj.insert("block_media".into(), serde_json::Value::Bool(true));
+                }
+                if !block_urls.is_empty() {
+                    obj.insert(
+                        "block_urls".into(),
+                        serde_json::Value::Array(
+                            block_urls
+                                .into_iter()
+                                .map(serde_json::Value::String)
+                                .collect(),
+                        ),
+                    );
+                }
+                if wait_stable {
+                    obj.insert("wait_stable".into(), serde_json::Value::Bool(true));
+                }
+                if timings {
+                    obj.insert("timings".into(), serde_json::Value::Bool(true));
                 }
                 if let Some(frame) = frame {
                     obj.insert("frame".into(), serde_json::json!(frame));
@@ -1140,7 +1197,11 @@ fn read_skill_payload(
     Ok(buf)
 }
 
-async fn handle_browser(kernel: &Kernel, session: &str, action: BrowserCmd) -> osminiai::Result<()> {
+async fn handle_browser(
+    kernel: &Kernel,
+    session: &str,
+    action: BrowserCmd,
+) -> osminiai::Result<()> {
     match action {
         BrowserCmd::PageMap {
             target,
@@ -1148,7 +1209,11 @@ async fn handle_browser(kernel: &Kernel, session: &str, action: BrowserCmd) -> o
             timeout_ms,
         } => {
             let mut args = serde_json::json!({});
-            if html_path || !(target.starts_with("http://") || target.starts_with("https://") || target.starts_with("file:")) {
+            if html_path
+                || !(target.starts_with("http://")
+                    || target.starts_with("https://")
+                    || target.starts_with("file:"))
+            {
                 args["html_path"] = serde_json::Value::String(target);
             } else {
                 args["url"] = serde_json::Value::String(target);
@@ -1196,17 +1261,29 @@ fn handle_visual(action: VisualCmd) -> osminiai::Result<()> {
 fn handle_record(kernel: &Kernel, action: RecordCmd) -> osminiai::Result<()> {
     match action {
         RecordCmd::Start => {
-            println!("{}", serde_json::to_string_pretty(&kernel.recorder().start())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&kernel.recorder().start())?
+            );
         }
         RecordCmd::Stop => {
-            println!("{}", serde_json::to_string_pretty(&kernel.recorder().stop())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&kernel.recorder().stop())?
+            );
         }
         RecordCmd::Status => {
-            println!("{}", serde_json::to_string_pretty(&kernel.recorder().status())?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&kernel.recorder().status())?
+            );
         }
         RecordCmd::Save { name, path } => {
             let path = path.unwrap_or_else(|| {
-                osminiai::recorder::SessionRecorder::default_skill_path(&kernel.config().home, &name)
+                osminiai::recorder::SessionRecorder::default_skill_path(
+                    &kernel.config().home,
+                    &name,
+                )
             });
             let skill = kernel.recorder().export_to_path(&name, &path, None)?;
             let _ = kernel.skills_save(skill.clone());
@@ -1373,6 +1450,51 @@ mod tests {
             other => panic!("expected ui, got {other:?}"),
         }
         assert!(!osminiai::companion::should_launch_desktop(true));
+    }
+
+    #[test]
+    fn adapter_run_ai_fast_and_profile_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "osminiai",
+            "adapters",
+            "run",
+            "headless_browser_screenshot",
+            "--url",
+            "https://example.com",
+            "--ai-fast",
+            "--fresh-profile",
+            "--block-media",
+            "--block-urls",
+            "*://example.com/editor.js",
+            "--wait-stable",
+            "--timings",
+            "--swiftshader",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Adapters { action }) => match *action {
+                AdapterCmd::Run {
+                    ai_fast,
+                    fresh_profile,
+                    block_media,
+                    block_urls,
+                    wait_stable,
+                    timings,
+                    swiftshader,
+                    ..
+                } => {
+                    assert!(ai_fast);
+                    assert!(fresh_profile);
+                    assert!(block_media);
+                    assert_eq!(block_urls, vec!["*://example.com/editor.js".to_string()]);
+                    assert!(wait_stable);
+                    assert!(timings);
+                    assert!(swiftshader);
+                }
+                other => panic!("expected adapters run, got {other:?}"),
+            },
+            other => panic!("expected adapters, got {other:?}"),
+        }
     }
 
     #[test]

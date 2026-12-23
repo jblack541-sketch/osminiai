@@ -1,8 +1,10 @@
 use crate::adapters::browser::{
-    interactive_args_with_viewport, BrowserLaunchOpts, Viewport, DEFAULT_BROWSER_IDLE_MS,
+    interactive_args_for, BrowserLaunchOpts, Viewport, DEFAULT_BROWSER_IDLE_MS,
 };
 use crate::adapters::cdp::{self, CdpClient};
+use crate::adapters::profile::{self, ProfileLease};
 use crate::error::{OsMiniError, Result};
+use parking_lot::Mutex as SyncMutex;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -14,6 +16,7 @@ use tokio::time::Instant;
 pub struct BrowserPool {
     enabled: AtomicBool,
     idle_ms: AtomicU64,
+    home: SyncMutex<PathBuf>,
     inner: Mutex<PoolInner>,
     watcher_started: AtomicBool,
 }
@@ -26,11 +29,12 @@ struct IdleTab {
 
 struct PoolInner {
     child: Option<Child>,
-    profile_root: Option<PathBuf>,
+    profile_lease: Option<ProfileLease>,
     profile: Option<PathBuf>,
     port: Option<u16>,
     binary: Option<PathBuf>,
     gpu: bool,
+    launch_key: BrowserLaunchOpts,
     last_used: Instant,
     launches: u64,
     extra_creates: u64,
@@ -65,13 +69,15 @@ impl BrowserPool {
         Self {
             enabled: AtomicBool::new(false),
             idle_ms: AtomicU64::new(DEFAULT_BROWSER_IDLE_MS),
+            home: SyncMutex::new(PathBuf::new()),
             inner: Mutex::new(PoolInner {
                 child: None,
-                profile_root: None,
+                profile_lease: None,
                 profile: None,
                 port: None,
                 binary: None,
                 gpu: false,
+                launch_key: BrowserLaunchOpts::default(),
                 last_used: Instant::now(),
                 launches: 0,
                 extra_creates: 0,
@@ -101,6 +107,19 @@ impl BrowserPool {
 
     pub fn enable(&self) {
         self.enabled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn set_home(&self, home: PathBuf) {
+        *self.home.lock() = home;
+    }
+
+    fn home_dir(&self) -> PathBuf {
+        let home = self.home.lock().clone();
+        if home.as_os_str().is_empty() {
+            std::env::temp_dir().join("osminiai-browser-home")
+        } else {
+            home
+        }
     }
 
     pub fn start_idle_watcher(self: &Arc<Self>) {
@@ -140,7 +159,7 @@ impl BrowserPool {
         timeout_ms: u64,
     ) -> Result<WarmTab> {
         let mut inner = self.inner.lock().await;
-        inner.launch = launch;
+        inner.launch = launch.clone();
         inner.viewport = viewport;
         inner.timeout_ms = timeout_ms;
         let reused_process = self
@@ -155,7 +174,7 @@ impl BrowserPool {
             .binary
             .clone()
             .ok_or_else(|| OsMiniError::Other("warm browser is not running".into()))?;
-        let launch = inner.launch;
+        let launch = inner.launch.clone();
         let viewport = inner.viewport;
         let timeout_ms = inner.timeout_ms;
         inner.idle_tab = None;
@@ -274,6 +293,7 @@ impl BrowserPool {
         if self.process_alive(inner).await
             && inner.binary.as_deref() == Some(binary)
             && inner.gpu == launch.gpu
+            && inner.launch_key.process_key() == launch.process_key()
         {
             if self.browser_healthy(inner).await {
                 inner.last_used = Instant::now();
@@ -405,12 +425,19 @@ impl BrowserPool {
         viewport: Viewport,
         timeout_ms: u64,
     ) -> Result<()> {
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        let root = std::env::temp_dir().join(format!("omiw{}", &id[..10]));
-        let profile = root.join("p");
-        std::fs::create_dir_all(&profile)?;
-        let args = interactive_args_with_viewport(&profile, launch, viewport);
-        let mut child = crate::adapters::spawn_browser_daemon(binary, &args, &root)?;
+        let lease = profile::acquire_profile(&self.home_dir(), &launch)?;
+        let profile = lease.dir.clone();
+        let cwd = profile
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| profile.clone());
+        let args = interactive_args_for(
+            &profile,
+            &launch,
+            viewport,
+            profile::is_headless_shell_binary(binary),
+        );
+        let mut child = crate::adapters::spawn_browser_daemon(binary, &args, &cwd)?;
         let ready = match crate::adapters::wait_for_browser_ready(
             &mut child,
             &profile,
@@ -422,17 +449,18 @@ impl BrowserPool {
             Err(err) => {
                 crate::adapters::kill_process_tree(&mut child).await;
                 let _ = child.wait().await;
-                let _ = std::fs::remove_dir_all(&root);
+                drop(lease);
                 return Err(err);
             }
         };
         inner.child = Some(child);
-        inner.profile_root = Some(root);
+        inner.profile_lease = Some(lease);
         inner.profile = Some(profile);
         inner.port = Some(ready.port);
         inner.browser_ws = ready.browser_ws;
         inner.binary = Some(binary.to_path_buf());
         inner.gpu = launch.gpu;
+        inner.launch_key = launch.clone();
         inner.last_used = Instant::now();
         inner.launches += 1;
         inner.browser = None;
@@ -452,11 +480,9 @@ impl BrowserPool {
             crate::adapters::kill_process_tree(&mut child).await;
             let _ = child.wait().await;
         }
-        if let Some(root) = inner.profile_root.take() {
-            // Only the isolated warm-profile directory is removed. Host cache
-            // paths such as XDG_CACHE_HOME live outside this tree.
-            let _ = std::fs::remove_dir_all(root);
-        }
+        // Dropping the lease releases the lock. Persistent profiles stay on
+        // disk so ShaderCache / Code Cache survive the next warm launch.
+        inner.profile_lease.take();
         inner.profile = None;
         inner.port = None;
         inner.binary = None;
@@ -469,9 +495,7 @@ impl Drop for BrowserPool {
             if let Some(child) = inner.child.as_mut() {
                 let _ = child.start_kill();
             }
-            if let Some(root) = inner.profile_root.take() {
-                let _ = std::fs::remove_dir_all(root);
-            }
+            inner.profile_lease.take();
         }
     }
 }
@@ -502,7 +526,7 @@ mod tests {
         let launch = BrowserLaunchOpts::default();
         let viewport = Viewport::default();
         let first = pool
-            .acquire_tab(&chrome, launch, viewport, 15_000)
+            .acquire_tab(&chrome, launch.clone(), viewport, 15_000)
             .await
             .unwrap();
         assert!(!first.target_id.is_empty());
@@ -515,7 +539,7 @@ mod tests {
         assert_eq!(idle_id.as_deref(), Some(first.target_id.as_str()));
 
         let second = pool
-            .acquire_tab(&chrome, launch, viewport, 15_000)
+            .acquire_tab(&chrome, launch.clone(), viewport, 15_000)
             .await
             .unwrap();
         assert!(second.reused);
@@ -529,7 +553,7 @@ mod tests {
         pool.shutdown().await;
         assert!(!pool.is_running().await);
         let recovered = pool
-            .acquire_tab(&chrome, launch, viewport, 15_000)
+            .acquire_tab(&chrome, launch.clone(), viewport, 15_000)
             .await
             .unwrap();
         assert!(!recovered.reused);

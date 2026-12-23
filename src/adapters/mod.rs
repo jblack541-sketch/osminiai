@@ -5,6 +5,7 @@ pub mod custom;
 pub mod discover;
 pub mod page_map;
 pub mod pool;
+pub mod profile;
 pub mod stage;
 pub mod visual;
 
@@ -13,7 +14,8 @@ use crate::mounts::MountTable;
 use crate::vfs::Vfs;
 use discover::{
     blender_binary_names, blender_standard_locations, browser_binary_names,
-    browser_standard_locations, find_binary, load_adapter_config, AdapterFileConfig, AdapterPolicy,
+    browser_standard_locations, find_binary, headless_shell_binary_names,
+    headless_shell_standard_locations, load_adapter_config, AdapterFileConfig, AdapterPolicy,
     CustomAdapterConfig,
 };
 use parking_lot::Mutex;
@@ -155,11 +157,13 @@ pub struct AdapterRegistry {
 impl AdapterRegistry {
     pub fn new(home: PathBuf, policy: AdapterPolicy) -> Self {
         let file_config = load_adapter_config(&home);
+        let pool = Arc::new(BrowserPool::new());
+        pool.set_home(home.clone());
         Self {
             home,
             file_config,
             policy,
-            pool: Arc::new(BrowserPool::new()),
+            pool,
         }
     }
 
@@ -168,11 +172,13 @@ impl AdapterRegistry {
         file_config: AdapterFileConfig,
         policy: AdapterPolicy,
     ) -> Self {
+        let pool = Arc::new(BrowserPool::new());
+        pool.set_home(home.clone());
         Self {
             home,
             file_config,
             policy,
-            pool: Arc::new(BrowserPool::new()),
+            pool,
         }
     }
 
@@ -182,6 +188,7 @@ impl AdapterRegistry {
         policy: AdapterPolicy,
         pool: Arc<BrowserPool>,
     ) -> Self {
+        pool.set_home(home.clone());
         Self {
             home,
             file_config,
@@ -298,11 +305,17 @@ impl AdapterRegistry {
                 duration_ms: started.elapsed().as_millis() as u64,
             });
         }
-        let before = arg_str(args, "before")
-            .ok_or_else(|| OsMiniError::Invalid("visual_diff needs before and after PNG paths, or image for a blank check".into()))?;
+        let before = arg_str(args, "before").ok_or_else(|| {
+            OsMiniError::Invalid(
+                "visual_diff needs before and after PNG paths, or image for a blank check".into(),
+            )
+        })?;
         let after = arg_str(args, "after")
             .ok_or_else(|| OsMiniError::Invalid("visual_diff needs an after PNG path".into()))?;
-        let overlay = args.get("overlay").and_then(|v| v.as_bool()).unwrap_or(false);
+        let overlay = args
+            .get("overlay")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let mut report = visual::visual_diff(&vfs.read(&before)?, &vfs.read(&after)?, overlay)?;
         let mut outputs = Vec::new();
         if overlay {
@@ -337,11 +350,11 @@ impl AdapterRegistry {
         if !self.policy.allow_browser {
             return Err(OsMiniError::Policy("browser adapter is disabled".into()));
         }
-        let binary = discover_browser(&self.file_config).ok_or_else(|| {
-            OsMiniError::NotFound("no Chromium/Chrome/Edge binary discovered".into())
-        })?;
         let timeout_ms = self.adapter_timeout(args, "browser");
         let launch = cdp::launch_opts_from_args(args)?;
+        let binary = discover_browser_for_launch(&self.file_config, &launch).ok_or_else(|| {
+            OsMiniError::NotFound("no Chromium/Chrome/Edge binary discovered".into())
+        })?;
         self.run_browser_cdp(
             vfs, tool, args, snapshot, mounts, &binary, timeout_ms, launch,
         )
@@ -358,22 +371,32 @@ impl AdapterRegistry {
         if !self.policy.allow_browser {
             return Err(OsMiniError::Policy("browser adapter is disabled".into()));
         }
-        let binary = discover_browser(&self.file_config).ok_or_else(|| {
-            OsMiniError::NotFound("no Chromium/Chrome/Edge binary discovered".into())
-        })?;
         let steps = cdp::parse_steps(args)?;
         let launch = cdp::launch_opts_from_args(args)?;
+        let binary = discover_browser_for_launch(&self.file_config, &launch).ok_or_else(|| {
+            OsMiniError::NotFound("no Chromium/Chrome/Edge binary discovered".into())
+        })?;
         let timeout_ms = self.adapter_timeout(args, "browser");
         let options = cdp::InteractOptions::from_args(args, timeout_ms)?;
         let stage = StageDir::create_short()?;
         link_mounts_into_stage(&stage, mounts)?;
         let started = std::time::Instant::now();
         let mut session = self
-            .open_cdp_session(&binary, launch, options.viewport, timeout_ms, &stage)
+            .open_cdp_session(
+                &binary,
+                launch.clone(),
+                options.viewport,
+                timeout_ms,
+                &stage,
+            )
             .await?;
         let cmd_args = session.cmd_args.clone();
+        let profile_mode = session.profile_mode.clone();
+        let launch_ms = session.browser_launch_ms;
         let outcome = async {
+            let connect_started = std::time::Instant::now();
             let mut client = session.connect_page().await?;
+            let connect_ms = connect_started.elapsed().as_millis() as u64;
             let resolve_html = |path: &str| resolve_input_file(vfs, mounts, &stage, path);
             let ctx = cdp::InteractContext {
                 vfs,
@@ -384,12 +407,24 @@ impl AdapterRegistry {
                 .await
                 .map_err(|_| OsMiniError::Timeout(timeout_ms))?;
             session.page = Some(client);
-            result
+            Ok::<_, OsMiniError>((result?, connect_ms))
         }
         .await;
         session.close().await;
-        let (step_results, outputs, last_dom) = outcome?;
+        let ((step_results, outputs, last_dom), connect_ms) = outcome?;
         let snapshot_id = maybe_snapshot(vfs, snapshot)?;
+        let timings = browser_phase_timings(
+            &profile_mode,
+            launch_ms,
+            connect_ms,
+            &step_results,
+            started.elapsed().as_millis() as u64,
+        );
+        let screenshots: Vec<String> = step_results
+            .iter()
+            .filter(|step| step.action == "screenshot")
+            .filter_map(|step| step.output.clone())
+            .collect();
         Ok(AdapterRunResult {
             adapter: "browser".into(),
             tool: "headless_browser_interact".into(),
@@ -399,6 +434,9 @@ impl AdapterRegistry {
             stdout: serde_json::to_string_pretty(&json!({
                 "steps": step_results,
                 "dom": last_dom,
+                "screenshots": screenshots,
+                "outputs": outputs,
+                "timings": timings,
             }))?,
             stderr: String::new(),
             outputs,
@@ -424,14 +462,19 @@ impl AdapterRegistry {
         let options = cdp::InteractOptions::from_args(args, timeout_ms)?;
         let started = std::time::Instant::now();
         let mut session = self
-            .open_cdp_session(binary, launch, options.viewport, timeout_ms, &stage)
+            .open_cdp_session(binary, launch.clone(), options.viewport, timeout_ms, &stage)
             .await?;
         let cmd_args = session.cmd_args.clone();
+        let profile_mode = session.profile_mode.clone();
+        let launch_ms = session.browser_launch_ms;
         let work = async {
+            let connect_started = std::time::Instant::now();
             let mut client = session.connect_page().await?;
+            let connect_ms = connect_started.elapsed().as_millis() as u64;
             client
-                .prepare_page(options.viewport, &options.init_scripts)
+                .prepare_page_with(options.viewport, &options.init_scripts, &options.launch)
                 .await?;
+            let nav_started = std::time::Instant::now();
             client
                 .navigate_and_wait(
                     &target,
@@ -439,28 +482,37 @@ impl AdapterRegistry {
                     timeout_ms.min(browser::DEFAULT_NAV_TIMEOUT_MS).max(1),
                 )
                 .await?;
+            let navigate_ms = nav_started.elapsed().as_millis() as u64;
+            let wait_started = std::time::Instant::now();
             if options.wait_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(options.wait_ms)).await;
+                cdp::host_sleep_ms(options.wait_ms).await;
             }
-            let result = match tool {
+            if options.launch.wait_stable {
+                cdp::wait_for_stable_frame(&mut client, options.launch.wait_stable_timeout_ms)
+                    .await?;
+            }
+            let wait_ms = wait_started.elapsed().as_millis() as u64;
+            let shot_started = std::time::Instant::now();
+            let captured = match tool {
                 "headless_browser_dump_dom" => {
                     let html = client
                         .evaluate(
                             "document.documentElement ? document.documentElement.outerHTML : ''",
                         )
                         .await?;
-                    Ok::<_, OsMiniError>((html.as_str().unwrap_or("").to_string(), Vec::new()))
+                    (html.as_str().unwrap_or("").to_string(), Vec::new())
                 }
                 "headless_browser_screenshot" => {
                     let output = arg_str(args, "output").unwrap_or_else(|| "screenshot.png".into());
                     let bytes = client.capture_png().await?;
                     vfs.write(&output, &bytes)?;
                     let stdout = screenshot_extras(vfs, args, &bytes)?;
-                    Ok((stdout, vec![output]))
+                    (stdout, vec![output])
                 }
                 "headless_browser_page_map" | "headless_browser_observe" => {
                     let elements = cdp::extract_page_map(&mut client).await?;
                     let mut payload = page_map::page_map_payload(&elements);
+                    let mut saved = Vec::new();
                     if tool == "headless_browser_observe"
                         || args.get("check_blank").and_then(|v| v.as_bool()) == Some(true)
                     {
@@ -473,38 +525,38 @@ impl AdapterRegistry {
                             let output =
                                 arg_str(args, "output").unwrap_or_else(|| "observe.png".into());
                             vfs.write(&output, &png)?;
-                            return Ok((
-                                serde_json::to_string_pretty(&payload)?,
-                                vec![output],
-                            ));
+                            saved.push(output);
                         }
                     }
-                    if let Some(path) = arg_str(args, "output") {
-                        vfs.write(&path, serde_json::to_string_pretty(&payload)?.as_bytes())?;
-                        Ok((
-                            serde_json::to_string_pretty(&payload)?,
-                            vec![path],
-                        ))
-                    } else {
-                        Ok((serde_json::to_string_pretty(&payload)?, Vec::new()))
+                    if saved.is_empty() {
+                        if let Some(path) = arg_str(args, "output") {
+                            vfs.write(&path, serde_json::to_string_pretty(&payload)?.as_bytes())?;
+                            saved.push(path);
+                        }
                     }
+                    (serde_json::to_string_pretty(&payload)?, saved)
                 }
                 "headless_browser_pdf" => {
                     let output = arg_str(args, "output").unwrap_or_else(|| "page.pdf".into());
                     let bytes = client.print_pdf().await?;
                     vfs.write(&output, &bytes)?;
-                    Ok((String::new(), vec![output]))
+                    (String::new(), vec![output])
                 }
                 _ => unreachable!(),
             };
             session.page = Some(client);
-            result
+            let screenshot_ms = if tool == "headless_browser_screenshot" {
+                shot_started.elapsed().as_millis() as u64
+            } else {
+                0
+            };
+            Ok::<_, OsMiniError>((captured, connect_ms, navigate_ms, wait_ms, screenshot_ms))
         };
         let outcome = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), work)
             .await
             .map_err(|_| OsMiniError::Timeout(timeout_ms))?;
         session.close().await;
-        let (stdout, mut saved) = outcome?;
+        let ((stdout, mut saved), connect_ms, navigate_ms, wait_ms, screenshot_ms) = outcome?;
         if tool == "headless_browser_dump_dom" {
             if let Some(path) = arg_str(args, "output") {
                 vfs.write(&path, stdout.as_bytes())?;
@@ -512,6 +564,17 @@ impl AdapterRegistry {
             }
         }
         let snapshot_id = maybe_snapshot(vfs, snapshot)?;
+        let total_ms = started.elapsed().as_millis() as u64;
+        let timings = json!({
+            "profile_mode": profile_mode,
+            "browser_launch_ms": launch_ms,
+            "cdp_connect_ms": connect_ms,
+            "navigate_ms": navigate_ms,
+            "wait_ms": wait_ms,
+            "screenshot_ms": screenshot_ms,
+            "total_ms": total_ms,
+        });
+        let stdout = attach_timings(tool, stdout, &timings, launch.timings)?;
         Ok(AdapterRunResult {
             adapter: "browser".into(),
             tool: tool.into(),
@@ -522,7 +585,7 @@ impl AdapterRegistry {
             stderr: String::new(),
             outputs: saved,
             snapshot_id,
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms: total_ms,
         })
     }
 
@@ -534,14 +597,20 @@ impl AdapterRegistry {
         timeout_ms: u64,
         stage: &StageDir,
     ) -> Result<CdpSession> {
-        if self.pool.is_enabled() {
+        let launch_started = std::time::Instant::now();
+        if self.pool.is_enabled() && !launch.fresh_profile {
             let warm = self
                 .pool
-                .acquire_tab(binary, launch, viewport, timeout_ms)
+                .acquire_tab(binary, launch.clone(), viewport, timeout_ms)
                 .await?;
             return Ok(CdpSession {
                 page_ws: warm.page_ws,
-                cmd_args: browser::interactive_args_with_viewport(&warm.profile, launch, viewport),
+                cmd_args: browser::interactive_args_for(
+                    &warm.profile,
+                    &launch,
+                    viewport,
+                    profile::is_headless_shell_binary(binary),
+                ),
                 child: None,
                 pool: Some(self.pool.clone()),
                 port: Some(warm.port),
@@ -549,11 +618,20 @@ impl AdapterRegistry {
                 extra_tab: warm.extra,
                 page: None,
                 tab_checked_out: true,
+                profile_lease: None,
+                profile_mode: format!("warm-{}", browser_profile_mode(&launch)),
+                browser_launch_ms: launch_started.elapsed().as_millis() as u64,
             });
         }
-        let profile = stage.path.join("p");
-        std::fs::create_dir_all(&profile)?;
-        let cmd_args = browser::interactive_args_with_viewport(&profile, launch, viewport);
+        let lease = profile::acquire_profile(&self.home, &launch)?;
+        let profile = lease.dir.clone();
+        let profile_mode = lease.profile_mode_label();
+        let cmd_args = browser::interactive_args_for(
+            &profile,
+            &launch,
+            viewport,
+            profile::is_headless_shell_binary(binary),
+        );
         let mut child = spawn_browser_daemon(binary, &cmd_args, &stage.path)?;
         let ready = match wait_for_browser_ready(&mut child, &profile, timeout_ms.min(15_000)).await
         {
@@ -561,6 +639,7 @@ impl AdapterRegistry {
             Err(err) => {
                 kill_process_tree(&mut child).await;
                 let _ = child.wait().await;
+                drop(lease);
                 return Err(err);
             }
         };
@@ -569,6 +648,7 @@ impl AdapterRegistry {
             Err(err) => {
                 kill_process_tree(&mut child).await;
                 let _ = child.wait().await;
+                drop(lease);
                 return Err(err);
             }
         };
@@ -582,6 +662,9 @@ impl AdapterRegistry {
             extra_tab: false,
             page: None,
             tab_checked_out: false,
+            profile_lease: Some(lease),
+            profile_mode,
+            browser_launch_ms: launch_started.elapsed().as_millis() as u64,
         })
     }
 
@@ -812,6 +895,9 @@ struct CdpSession {
     extra_tab: bool,
     page: Option<cdp::CdpClient>,
     tab_checked_out: bool,
+    profile_lease: Option<profile::ProfileLease>,
+    profile_mode: String,
+    browser_launch_ms: u64,
 }
 
 impl CdpSession {
@@ -851,6 +937,7 @@ impl CdpSession {
             kill_process_tree(child).await;
             let _ = child.wait().await;
         }
+        self.profile_lease.take();
     }
 }
 
@@ -938,6 +1025,84 @@ fn discover_browser(cfg: &AdapterFileConfig) -> Option<PathBuf> {
         &extra,
         &browser_standard_locations(),
     )
+}
+
+fn discover_headless_shell(cfg: &AdapterFileConfig) -> Option<PathBuf> {
+    let extra: Vec<PathBuf> = cfg.extra_paths.iter().map(PathBuf::from).collect();
+    find_binary(
+        headless_shell_binary_names(),
+        None,
+        &extra,
+        &headless_shell_standard_locations(),
+    )
+}
+
+fn discover_browser_for_launch(
+    cfg: &AdapterFileConfig,
+    launch: &browser::BrowserLaunchOpts,
+) -> Option<PathBuf> {
+    if cfg.overrides.contains_key("browser") {
+        return discover_browser(cfg);
+    }
+    if launch.ai_fast && !launch.gpu {
+        if let Some(shell) = discover_headless_shell(cfg) {
+            return Some(shell);
+        }
+    }
+    discover_browser(cfg)
+}
+
+fn browser_profile_mode(launch: &browser::BrowserLaunchOpts) -> &'static str {
+    profile::profile_mode_key(launch)
+}
+
+fn browser_phase_timings(
+    profile_mode: &str,
+    browser_launch_ms: u64,
+    cdp_connect_ms: u64,
+    steps: &[cdp::StepResult],
+    total_ms: u64,
+) -> Value {
+    let sum = |action: &str| -> u64 {
+        steps
+            .iter()
+            .filter(|step| step.action == action)
+            .map(|step| step.duration_ms.unwrap_or(0))
+            .sum()
+    };
+    json!({
+        "profile_mode": profile_mode,
+        "browser_launch_ms": browser_launch_ms,
+        "cdp_connect_ms": cdp_connect_ms,
+        "navigate_ms": sum("navigate"),
+        "wait_ms": sum("wait_ms") + sum("wait") + sum("wait_stable"),
+        "screenshot_ms": sum("screenshot"),
+        "total_ms": total_ms,
+    })
+}
+
+fn attach_timings(tool: &str, stdout: String, timings: &Value, requested: bool) -> Result<String> {
+    if !requested {
+        return Ok(stdout);
+    }
+    if tool == "headless_browser_dump_dom" {
+        return Ok(serde_json::to_string_pretty(&json!({
+            "dom": stdout,
+            "timings": timings,
+        }))?);
+    }
+    if stdout.trim().is_empty() {
+        return Ok(serde_json::to_string_pretty(
+            &json!({ "timings": timings }),
+        )?);
+    }
+    if let Ok(mut value) = serde_json::from_str::<Value>(&stdout) {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("timings".into(), timings.clone());
+            return Ok(serde_json::to_string_pretty(&value)?);
+        }
+    }
+    Ok(stdout)
 }
 
 fn discover_blender(cfg: &AdapterFileConfig) -> Option<PathBuf> {
@@ -1396,12 +1561,15 @@ fn screenshot_extras(vfs: &Vfs, args: &Value, bytes: &[u8]) -> Result<String> {
     }
     if let Some(previous) = arg_str(args, "diff_against") {
         if let Ok(before) = vfs.read(&previous) {
-            let overlay = args.get("overlay").and_then(|v| v.as_bool()).unwrap_or(false);
+            let overlay = args
+                .get("overlay")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let mut diff = visual::visual_diff(&before, bytes, overlay)?;
             if overlay {
                 if let Some(png) = diff.overlay_png.take() {
-                    let overlay_path =
-                        arg_str(args, "overlay_output").unwrap_or_else(|| "diff-overlay.png".into());
+                    let overlay_path = arg_str(args, "overlay_output")
+                        .unwrap_or_else(|| "diff-overlay.png".into());
                     vfs.write(&overlay_path, &png)?;
                     payload["overlay"] = json!(overlay_path);
                 }
@@ -1453,7 +1621,11 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "output":{"type":"string"}, "snapshot":{"type":"boolean"}, "timeout_ms":{"type":"integer"},
                 "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"},
                 "wait_until":{"type":"string"}, "init_script":{"type":"string"},
-                "close_browser":{"type":"boolean"}
+                "close_browser":{"type":"boolean"},
+                "ai_fast":{"type":"boolean"}, "fresh_profile":{"type":"boolean"},
+                "swiftshader":{"type":"boolean"}, "block_media":{"type":"boolean"},
+                "block_urls":{"type":"array"}, "wait_stable":{"type":"boolean"},
+                "timings":{"type":"boolean"}
             }}
         }),
         json!({
@@ -1467,7 +1639,11 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "wait_until":{"type":"string"}, "init_script":{"type":"string"},
                 "timeout_ms":{"type":"integer"}, "close_browser":{"type":"boolean"},
                 "check_blank":{"type":"boolean"}, "diff_against":{"type":"string"},
-                "overlay":{"type":"boolean"}
+                "overlay":{"type":"boolean"},
+                "ai_fast":{"type":"boolean"}, "fresh_profile":{"type":"boolean"},
+                "swiftshader":{"type":"boolean"}, "block_media":{"type":"boolean"},
+                "block_urls":{"type":"array"}, "wait_stable":{"type":"boolean"},
+                "timings":{"type":"boolean"}
             }}
         }),
         json!({
@@ -1514,7 +1690,11 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "device_scale_factor":{"type":"number"}, "init_script":{"type":"string"},
                 "timeout_ms":{"type":"integer"}, "snapshot":{"type":"boolean"},
                 "close_browser":{"type":"boolean"},
-                "check_blank":{"type":"boolean"}, "diff_against":{"type":"string"}
+                "check_blank":{"type":"boolean"}, "diff_against":{"type":"string"},
+                "ai_fast":{"type":"boolean"}, "fresh_profile":{"type":"boolean"},
+                "swiftshader":{"type":"boolean"}, "block_media":{"type":"boolean"},
+                "block_urls":{"type":"array"}, "wait_stable":{"type":"boolean"},
+                "timings":{"type":"boolean"}
             }, "required":["steps"]}
         }),
         json!({

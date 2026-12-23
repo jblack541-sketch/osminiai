@@ -1,6 +1,6 @@
 use crate::adapters::browser::{
     file_url, init_scripts_from_args, wait_until_from_args, BrowserLaunchOpts, Viewport, WaitUntil,
-    DEFAULT_NAV_TIMEOUT_MS,
+    DEFAULT_NAV_TIMEOUT_MS, REDUCED_MOTION_SCRIPT, WAIT_STABLE_MATCH_PERCENT, WAIT_STABLE_POLL_MS,
 };
 use crate::error::{OsMiniError, Result};
 use crate::vfs::Vfs;
@@ -67,6 +67,8 @@ pub struct BrowserStep {
     pub diff_against: Option<String>,
     #[serde(default)]
     pub return_map: Option<bool>,
+    #[serde(default)]
+    pub wait_stable: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +79,8 @@ pub struct StepResult {
     pub value: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,17 +90,23 @@ pub struct InteractOptions {
     pub viewport: Viewport,
     pub init_scripts: Vec<String>,
     pub timeout_ms: u64,
+    pub launch: BrowserLaunchOpts,
 }
 
 impl InteractOptions {
     pub fn from_args(args: &Value, timeout_ms: u64) -> Result<Self> {
         let launch = launch_opts_from_args(args)?;
+        let mut init_scripts = init_scripts_from_args(args)?;
+        if launch.reduced_motion() {
+            init_scripts.insert(0, REDUCED_MOTION_SCRIPT.to_string());
+        }
         Ok(Self {
             wait_ms: launch.wait_ms,
             wait_until: wait_until_from_args(args)?,
             viewport: Viewport::from_args(args)?,
-            init_scripts: init_scripts_from_args(args)?,
+            init_scripts,
             timeout_ms,
+            launch,
         })
     }
 }
@@ -134,11 +144,12 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
                 WaitUntil::parse(Some(wait_until))?;
             }
         }
-        "wait_ms" => {
+        "wait_ms" | "wait" => {
             if step.ms.is_none() {
                 return Err(OsMiniError::Invalid("wait_ms requires ms".into()));
             }
         }
+        "wait_stable" => {}
         "wait_for_selector" => {
             if step.selector.as_deref().unwrap_or("").is_empty() {
                 return Err(OsMiniError::Invalid(
@@ -147,9 +158,7 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
             }
         }
         "click" => {
-            if step.selector.as_deref().unwrap_or("").is_empty()
-                && step_ref(step).is_none()
-            {
+            if step.selector.as_deref().unwrap_or("").is_empty() && step_ref(step).is_none() {
                 return Err(OsMiniError::Invalid(
                     "click requires selector or click_ref".into(),
                 ));
@@ -157,14 +166,19 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
         }
         "click_ref" => {
             if step_ref(step).is_none() {
-                return Err(OsMiniError::Invalid("click_ref requires a ref number".into()));
+                return Err(OsMiniError::Invalid(
+                    "click_ref requires a ref number".into(),
+                ));
             }
         }
         "page_map" | "observe" => {}
         "type_ref" => {
             if step_ref(step).is_none()
-                || crate::adapters::page_map::text_from_type_ref(step.type_ref.as_ref(), step.text.as_deref())
-                    .is_none()
+                || crate::adapters::page_map::text_from_type_ref(
+                    step.type_ref.as_ref(),
+                    step.text.as_deref(),
+                )
+                .is_none()
             {
                 return Err(OsMiniError::Invalid(
                     "type_ref requires ref and text".into(),
@@ -177,9 +191,11 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
             }
         }
         "type" => {
-            let has_target = !step.selector.as_deref().unwrap_or("").is_empty() || step_ref(step).is_some();
+            let has_target =
+                !step.selector.as_deref().unwrap_or("").is_empty() || step_ref(step).is_some();
             let has_text = step.text.is_some()
-                || crate::adapters::page_map::text_from_type_ref(step.type_ref.as_ref(), None).is_some();
+                || crate::adapters::page_map::text_from_type_ref(step.type_ref.as_ref(), None)
+                    .is_some();
             if !has_target || !has_text {
                 return Err(OsMiniError::Invalid(
                     "type requires selector or type_ref, plus text".into(),
@@ -547,16 +563,52 @@ impl CdpClient {
         viewport: Viewport,
         init_scripts: &[String],
     ) -> Result<()> {
+        self.prepare_page_with(viewport, init_scripts, &BrowserLaunchOpts::default())
+            .await
+    }
+
+    pub async fn prepare_page_with(
+        &mut self,
+        viewport: Viewport,
+        init_scripts: &[String],
+        launch: &BrowserLaunchOpts,
+    ) -> Result<()> {
         self.call("Page.enable", json!({})).await?;
         self.call("Runtime.enable", json!({})).await?;
         self.call("Network.enable", json!({})).await?;
         let _ = self
             .call("Page.setLifecycleEventsEnabled", json!({"enabled": true}))
             .await;
+        if !launch.block_urls.is_empty() {
+            self.set_blocked_urls(&launch.block_urls).await?;
+        }
+        if launch.reduced_motion() {
+            self.enable_reduced_motion().await?;
+        }
         self.set_viewport(viewport).await?;
         for script in init_scripts {
             self.add_init_script(script).await?;
         }
+        if launch.reduced_motion() {
+            let _ = self.evaluate(REDUCED_MOTION_SCRIPT).await;
+        }
+        Ok(())
+    }
+
+    pub async fn set_blocked_urls(&mut self, urls: &[String]) -> Result<()> {
+        self.call("Network.setBlockedURLs", json!({ "urls": urls }))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn enable_reduced_motion(&mut self) -> Result<()> {
+        self.call(
+            "Emulation.setEmulatedMedia",
+            json!({
+                "features": [{ "name": "prefers-reduced-motion", "value": "reduce" }]
+            }),
+        )
+        .await?;
         Ok(())
     }
 
@@ -612,6 +664,9 @@ impl CdpClient {
         let _ = self.call("Page.enable", json!({})).await;
         let _ = self.call("Runtime.enable", json!({})).await;
         let _ = self.call("Network.enable", json!({})).await;
+        let _ = self
+            .call("Network.setBlockedURLs", json!({ "urls": [] }))
+            .await;
         let _ = self.call("Network.clearBrowserCookies", json!({})).await;
         if let Ok(origin) = self.evaluate("location.origin").await {
             if let Some(origin) = origin.as_str() {
@@ -788,7 +843,7 @@ pub async fn run_steps(
     options: &InteractOptions,
 ) -> Result<(Vec<StepResult>, Vec<String>, String)> {
     client
-        .prepare_page(options.viewport, &options.init_scripts)
+        .prepare_page_with(options.viewport, &options.init_scripts, &options.launch)
         .await?;
     let mut results = Vec::new();
     let mut outputs = Vec::new();
@@ -796,6 +851,7 @@ pub async fn run_steps(
     let nav_timeout = options.timeout_ms.min(DEFAULT_NAV_TIMEOUT_MS).max(1);
 
     for step in steps {
+        let step_started = Instant::now();
         match step.action.as_str() {
             "navigate" => {
                 let target = resolve_navigate_target(ctx, step)?;
@@ -807,23 +863,37 @@ pub async fn run_steps(
                     .navigate_and_wait(&target, wait_until, nav_timeout)
                     .await?;
                 let wait = step.ms.unwrap_or(options.wait_ms);
-                if wait > 0 {
-                    sleep(Duration::from_millis(wait)).await;
+                host_sleep_ms(wait).await;
+                if step.wait_stable.unwrap_or(options.launch.wait_stable) {
+                    let timeout = step
+                        .timeout_ms
+                        .unwrap_or(options.launch.wait_stable_timeout_ms);
+                    wait_for_stable_frame(client, timeout).await?;
                 }
                 results.push(StepResult {
                     action: step.action.clone(),
                     ok: true,
                     value: Some(json!({"url": target, "wait_until": wait_until.as_str()})),
                     output: None,
+                    duration_ms: None,
                 });
             }
-            "wait_ms" => {
+            "wait_ms" | "wait" => {
                 let ms = step
                     .ms
                     .unwrap_or(0)
                     .min(crate::adapters::browser::MAX_WAIT_MS);
-                sleep(Duration::from_millis(ms)).await;
+                // Sleep on the Rust host so a busy page cannot stretch the wait.
+                host_sleep_ms(ms).await;
                 results.push(ok_step(step, None, None));
+            }
+            "wait_stable" => {
+                let timeout = step
+                    .timeout_ms
+                    .or(step.ms)
+                    .unwrap_or(options.launch.wait_stable_timeout_ms);
+                let value = wait_for_stable_frame(client, timeout).await?;
+                results.push(ok_step(step, Some(value), None));
             }
             "wait_for_selector" => {
                 let selector = step.selector.clone().unwrap_or_default();
@@ -882,7 +952,8 @@ pub async fn run_steps(
                     serde_json::to_string(&text)?
                 );
                 let typed = client.evaluate(&expr).await?;
-                let mut value = json!({"selector": selector, "ref": step_ref(step), "value": typed});
+                let mut value =
+                    json!({"selector": selector, "ref": step_ref(step), "value": typed});
                 if step.return_map == Some(true) {
                     let map = capture_page_map(client).await?;
                     value["page_map"] = crate::adapters::page_map::page_map_payload(&map);
@@ -918,6 +989,12 @@ pub async fn run_steps(
                 ));
             }
             "screenshot" => {
+                if step.wait_stable.unwrap_or(false) || options.launch.wait_stable {
+                    let timeout = step
+                        .timeout_ms
+                        .unwrap_or(options.launch.wait_stable_timeout_ms);
+                    wait_for_stable_frame(client, timeout).await?;
+                }
                 let output = step
                     .output
                     .clone()
@@ -927,7 +1004,8 @@ pub async fn run_steps(
                 outputs.push(output.clone());
                 let mut value = json!({});
                 if step.check_blank == Some(true) {
-                    value["blank"] = serde_json::to_value(crate::adapters::visual::blank_frame_check(&bytes)?)?;
+                    value["blank"] =
+                        serde_json::to_value(crate::adapters::visual::blank_frame_check(&bytes)?)?;
                 }
                 if let Some(previous) = &step.diff_against {
                     if let Ok(before) = ctx.vfs.read(previous) {
@@ -957,8 +1035,67 @@ pub async fn run_steps(
             }
             _ => unreachable!(),
         }
+        if let Some(last) = results.last_mut() {
+            last.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+        }
     }
     Ok((results, outputs, last_dom))
+}
+
+pub async fn host_sleep_ms(ms: u64) {
+    if ms > 0 {
+        sleep(Duration::from_millis(ms)).await;
+    }
+}
+
+pub fn frames_are_stable(previous: &[u8], current: &[u8]) -> bool {
+    if previous == current {
+        return !current.is_empty();
+    }
+    match crate::adapters::visual::visual_diff(previous, current, false) {
+        Ok(report) => {
+            report.dimensions_match && report.changed_percent <= WAIT_STABLE_MATCH_PERCENT
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn frame_looks_blank(png: &[u8]) -> bool {
+    if png.is_empty() {
+        return true;
+    }
+    match crate::adapters::visual::blank_frame_check(png) {
+        Ok(report) => report.is_blank,
+        // Stub browsers may return non-PNG bytes; treat those as drawn frames.
+        Err(_) => false,
+    }
+}
+
+pub async fn wait_for_stable_frame(client: &mut CdpClient, timeout_ms: u64) -> Result<Value> {
+    let timeout_ms = timeout_ms.max(1);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut previous: Option<Vec<u8>> = None;
+    let mut polls = 0u32;
+    loop {
+        let png = client.capture_png().await?;
+        polls += 1;
+        if !frame_looks_blank(&png) {
+            if let Some(prev) = previous.as_ref() {
+                if frames_are_stable(prev, &png) {
+                    return Ok(json!({
+                        "stable": true,
+                        "polls": polls,
+                        "bytes": png.len()
+                    }));
+                }
+            }
+        }
+        previous = Some(png);
+        if Instant::now() >= deadline {
+            return Err(OsMiniError::Timeout(timeout_ms));
+        }
+        sleep(Duration::from_millis(WAIT_STABLE_POLL_MS)).await;
+    }
 }
 
 async fn capture_page_map(
@@ -1004,6 +1141,7 @@ fn ok_step(step: &BrowserStep, value: Option<Value>, output: Option<String>) -> 
         ok: true,
         value,
         output,
+        duration_ms: None,
     }
 }
 
@@ -1066,9 +1204,7 @@ pub fn json_truthy(value: &Value) -> bool {
 }
 
 pub fn launch_opts_from_args(args: &Value) -> Result<BrowserLaunchOpts> {
-    let gpu = args.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false);
-    let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64());
-    BrowserLaunchOpts::new(gpu, wait_ms)
+    BrowserLaunchOpts::from_args(args)
 }
 
 #[cfg(test)]
@@ -1093,11 +1229,16 @@ mod tests {
                 {"action":"evaluate_on_new_document","expression":"window.__flag=1"},
                 {"action":"set_viewport","width":800,"height":600},
                 {"action":"screenshot","output":"shot.png"},
+                {"action":"screenshot","output":"shot-2.png"},
+                {"action":"wait_stable","timeout_ms":250},
+                {"action":"wait","ms":5},
                 {"action":"dump_dom","output":"dom.html"}
             ]
         }))
         .unwrap();
-        assert_eq!(steps.len(), 14);
+        assert_eq!(steps.len(), 17);
+        assert_eq!(steps.iter().filter(|s| s.action == "screenshot").count(), 2);
+        assert!(steps.iter().any(|s| s.action == "wait_stable"));
         assert!(parse_steps(&json!({"steps":[{"action":"click_ref"}]})).is_err());
         assert!(parse_steps(&json!({"steps":[{"action":"type_ref","ref":2}]})).is_err());
         assert!(parse_steps(&json!({"steps":[{"action":"explode"}]})).is_err());
@@ -1129,6 +1270,57 @@ mod tests {
         assert_eq!(custom.wait_ms, 25);
         assert_eq!(custom.viewport.width, 800);
         assert_eq!(custom.init_scripts, vec!["window.__x=1".to_string()]);
+        let fast = InteractOptions::from_args(&json!({"ai_fast": true}), 10_000).unwrap();
+        assert!(fast.launch.ai_fast);
+        assert!(fast
+            .init_scripts
+            .iter()
+            .any(|s| s.contains("animation-duration: 0.001ms")));
+        assert!(fast.launch.block_urls.iter().any(|u| u.contains(".woff")));
+    }
+
+    #[test]
+    fn wait_stable_and_multi_shot_steps_parse() {
+        let steps = parse_steps(&json!({
+            "steps": [
+                {"action":"navigate","url":"https://example.com","wait_stable": true},
+                {"action":"wait_stable","timeout_ms": 400},
+                {"action":"screenshot","output":"angle-a.png"},
+                {"action":"click","selector":"#next"},
+                {"action":"screenshot","output":"angle-b.png"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[1].action, "wait_stable");
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|s| s.action == "screenshot")
+                .map(|s| s.output.clone().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["angle-a.png".to_string(), "angle-b.png".to_string()]
+        );
+        assert!(parse_steps(&json!({"steps":[{"action":"wait"}]})).is_err());
+    }
+
+    #[test]
+    fn identical_stub_frames_count_as_stable() {
+        assert!(frames_are_stable(b"png-bytes", b"png-bytes"));
+        assert!(!frame_looks_blank(b"png-bytes"));
+        assert!(frame_looks_blank(b""));
+    }
+
+    #[tokio::test]
+    async fn host_wait_sleeps_on_the_runtime_clock() {
+        let started = Instant::now();
+        host_sleep_ms(40).await;
+        let elapsed = started.elapsed().as_millis();
+        assert!(elapsed >= 40, "host wait returned too quickly: {elapsed}ms");
+        assert!(
+            elapsed < 400,
+            "host wait stretched far beyond 40ms: {elapsed}ms"
+        );
     }
 
     #[test]
