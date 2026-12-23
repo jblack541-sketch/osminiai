@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Storage page</title>
+  <style>
+    html, body { margin: 0; height: 100%; font-family: sans-serif; }
+    body { background: #ffffff; color: #111111; }
+    body[data-theme="dark"] { background: #111111; color: #f4f1ea; }
+    main { padding: 32px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Storage benchmark page</h1>
+    <p id="theme-label">theme unset</p>
+  </main>
+  <script>
+    const theme = localStorage.getItem('theme') || 'missing';
+    document.body.setAttribute('data-theme', theme);
+    document.getElementById('theme-label').textContent = 'theme ' + theme;
+    window.storageReady = theme;
+  </script>
+</body>
+</html>

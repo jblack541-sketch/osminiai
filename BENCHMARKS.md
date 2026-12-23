@@ -129,3 +129,32 @@ The Wasm vs `python3` speedup measures sandbox call latency against spawning a h
 - Docker baseline: `sudo docker pull alpine` before timing, then `sudo docker run --rm alpine true`. Ubuntu's `ubuntu` user cannot talk to the daemon without sudo.
 - Density sessions each create a workspace, write 5 files, snapshot, run Wasm Fibonacci(28), write shared memory, mutate a file, and roll back.
 - Browser pages are local VFS HTML with an inline script that mutates the DOM.
+
+## Browser comparison against Playwright
+
+These numbers come from one official run of the release binary on this Linux host, using the same Chrome install for both drivers:
+
+```bash
+cargo build --release
+python3 -m pip install playwright
+python3 scripts/browser-bench.py --runs 5
+python3 scripts/browser-bench.py --runs 5 --json
+```
+
+The suite serves four local pages from `benchmarks/pages/`:
+
+1. a simple static page
+2. a busy page that keeps animating, polling, and holding an event stream open after `load`
+3. a page that reads `localStorage` during startup, with the value set by `init_script`
+4. a batch of 5 screenshots in one warm `osminiai serve` session
+
+Every timed screenshot is checked to be exactly 800×600 pixels. Playwright was installed for this run. Puppeteer was not installed, so that driver is `N/A`. Windows was not measured on this host.
+
+| Scenario | OSminiAI median | OSminiAI min–max | Playwright median | Playwright min–max | PNG |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Simple static page | 456.25 ms | 417.55–471.42 ms | 615.95 ms | 596.99–659.99 ms | 800×600 |
+| Page that keeps working after load | 431.88 ms | 411.54–469.52 ms | 636.33 ms | 618.25–664.37 ms | 800×600 |
+| `localStorage` set before load | 422.04 ms | 397.34–446.18 ms | 630.32 ms | 611.76–643.36 ms | 800×600 |
+| Batch of 5 screenshots | 823.45 ms | 819.82–860.06 ms | 824.09 ms | 749.60–829.00 ms | 800×600 |
+
+On this host, OSminiAI was faster than Playwright on the static, busy, and storage pages. The 5-screenshot batch medians were 823.45 ms for OSminiAI `serve` and 824.09 ms for Playwright. Reproduce with the commands above; another machine will report its own times.

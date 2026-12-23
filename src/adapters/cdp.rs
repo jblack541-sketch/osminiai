@@ -1,10 +1,14 @@
-use crate::adapters::browser::{file_url, BrowserLaunchOpts};
+use crate::adapters::browser::{
+    file_url, init_scripts_from_args, wait_until_from_args, BrowserLaunchOpts, Viewport, WaitUntil,
+    DEFAULT_NAV_TIMEOUT_MS,
+};
 use crate::error::{OsMiniError, Result};
 use crate::vfs::Vfs;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::{sleep, Instant};
@@ -12,6 +16,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+const NETWORK_IDLE_MS: u64 = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserStep {
@@ -29,9 +35,19 @@ pub struct BrowserStep {
     #[serde(default)]
     pub expression: Option<String>,
     #[serde(default)]
+    pub script: Option<String>,
+    #[serde(default)]
     pub output: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub wait_until: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub device_scale_factor: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +58,28 @@ pub struct StepResult {
     pub value: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InteractOptions {
+    pub wait_ms: u64,
+    pub wait_until: WaitUntil,
+    pub viewport: Viewport,
+    pub init_scripts: Vec<String>,
+    pub timeout_ms: u64,
+}
+
+impl InteractOptions {
+    pub fn from_args(args: &Value, timeout_ms: u64) -> Result<Self> {
+        let launch = launch_opts_from_args(args)?;
+        Ok(Self {
+            wait_ms: launch.wait_ms,
+            wait_until: wait_until_from_args(args)?,
+            viewport: Viewport::from_args(args)?,
+            init_scripts: init_scripts_from_args(args)?,
+            timeout_ms,
+        })
+    }
 }
 
 pub fn parse_steps(args: &Value) -> Result<Vec<BrowserStep>> {
@@ -73,6 +111,9 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
                     "navigate requires url or html_path".into(),
                 ));
             }
+            if let Some(wait_until) = &step.wait_until {
+                WaitUntil::parse(Some(wait_until))?;
+            }
         }
         "wait_ms" => {
             if step.ms.is_none() {
@@ -87,6 +128,13 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
                 )));
             }
         }
+        "wait_for" => {
+            if step_expression(step).is_empty() {
+                return Err(OsMiniError::Invalid(
+                    "wait_for requires expression".into(),
+                ));
+            }
+        }
         "type" => {
             if step.selector.as_deref().unwrap_or("").is_empty() || step.text.is_none() {
                 return Err(OsMiniError::Invalid(
@@ -99,6 +147,26 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
                 return Err(OsMiniError::Invalid("eval_js requires expression".into()));
             }
         }
+        "init_script" | "evaluate_on_new_document" => {
+            if step_expression(step).is_empty() {
+                return Err(OsMiniError::Invalid(format!(
+                    "{} requires expression or script",
+                    step.action
+                )));
+            }
+        }
+        "set_viewport" => {
+            if step.width.is_none() || step.height.is_none() {
+                return Err(OsMiniError::Invalid(
+                    "set_viewport requires width and height".into(),
+                ));
+            }
+            Viewport::new(
+                step.width.unwrap_or(0),
+                step.height.unwrap_or(0),
+                step.device_scale_factor.unwrap_or(1.0),
+            )?;
+        }
         "screenshot" | "dump_dom" => {}
         other => {
             return Err(OsMiniError::Invalid(format!(
@@ -107,6 +175,13 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn step_expression(step: &BrowserStep) -> String {
+    step.expression
+        .clone()
+        .or_else(|| step.script.clone())
+        .unwrap_or_default()
 }
 
 pub async fn wait_for_debug_port(user_data_dir: &Path, timeout_ms: u64) -> Result<u16> {
@@ -131,6 +206,26 @@ pub async fn wait_for_debug_port(user_data_dir: &Path, timeout_ms: u64) -> Resul
 }
 
 pub async fn discover_page_ws(port: u16) -> Result<String> {
+    discover_ws(port, None).await
+}
+
+pub async fn discover_browser_ws(port: u16) -> Result<String> {
+    let version = fetch_json(&format!("http://127.0.0.1:{port}/json/version")).await?;
+    if let Some(url) = version.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
+        if is_local_ws(url) {
+            return Ok(url.to_string());
+        }
+    }
+    Err(OsMiniError::Other(
+        "Chrome DevTools did not advertise a local browser websocket".into(),
+    ))
+}
+
+pub async fn discover_target_ws(port: u16, target_id: &str) -> Result<String> {
+    discover_ws(port, Some(target_id)).await
+}
+
+async fn discover_ws(port: u16, target_id: Option<&str>) -> Result<String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
@@ -144,31 +239,36 @@ pub async fn discover_page_ws(port: u16) -> Result<String> {
         .json()
         .await
         .map_err(|e| OsMiniError::Other(format!("CDP version JSON failed: {e}")))?;
-    if let Some(url) = version.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
-        if url.starts_with("ws://127.0.0.1") || url.starts_with("ws://localhost") {
-            // Prefer a page target when one is listed.
-            if let Ok(list) = client
-                .get(format!("http://127.0.0.1:{port}/json/list"))
-                .send()
-                .await
-            {
-                if let Ok(targets) = list.json::<Vec<Value>>().await {
-                    for target in targets {
-                        let kind = target.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        if kind == "page" {
-                            if let Some(ws) =
-                                target.get("webSocketDebuggerUrl").and_then(|v| v.as_str())
-                            {
-                                if ws.starts_with("ws://127.0.0.1") || ws.starts_with("ws://localhost")
-                                {
-                                    return Ok(ws.to_string());
-                                }
-                            }
-                        }
+    if let Ok(list) = client
+        .get(format!("http://127.0.0.1:{port}/json/list"))
+        .send()
+        .await
+    {
+        if let Ok(targets) = list.json::<Vec<Value>>().await {
+            for target in targets {
+                let kind = target.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if kind != "page" {
+                    continue;
+                }
+                if let Some(wanted) = target_id {
+                    let id = target.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    if id != wanted {
+                        continue;
+                    }
+                }
+                if let Some(ws) = target.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
+                    if is_local_ws(ws) {
+                        return Ok(ws.to_string());
                     }
                 }
             }
-            return Ok(url.to_string());
+        }
+    }
+    if target_id.is_none() {
+        if let Some(url) = version.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
+            if is_local_ws(url) {
+                return Ok(url.to_string());
+            }
         }
     }
     Err(OsMiniError::Other(
@@ -176,9 +276,33 @@ pub async fn discover_page_ws(port: u16) -> Result<String> {
     ))
 }
 
+fn is_local_ws(url: &str) -> bool {
+    url.starts_with("ws://127.0.0.1") || url.starts_with("ws://localhost")
+}
+
+async fn fetch_json(url: &str) -> Result<Value> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| OsMiniError::Other(e.to_string()))?;
+    client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| OsMiniError::Other(format!("CDP probe failed: {e}")))?
+        .json()
+        .await
+        .map_err(|e| OsMiniError::Other(format!("CDP JSON failed: {e}")))
+}
+
 pub struct CdpClient {
     ws: WsStream,
     next_id: u64,
+    events: VecDeque<Value>,
+    saw_dom_content: bool,
+    saw_load: bool,
+    inflight: HashSet<String>,
+    last_network_activity: Instant,
 }
 
 impl CdpClient {
@@ -186,7 +310,15 @@ impl CdpClient {
         let (ws, _) = connect_async(ws_url)
             .await
             .map_err(|e| OsMiniError::Other(format!("CDP websocket connect failed: {e}")))?;
-        Ok(Self { ws, next_id: 1 })
+        Ok(Self {
+            ws,
+            next_id: 1,
+            events: VecDeque::new(),
+            saw_dom_content: false,
+            saw_load: false,
+            inflight: HashSet::new(),
+            last_network_activity: Instant::now(),
+        })
     }
 
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -197,6 +329,19 @@ impl CdpClient {
             .send(Message::Text(payload.to_string().into()))
             .await
             .map_err(|e| OsMiniError::Other(format!("CDP send failed: {e}")))?;
+        loop {
+            let value = self.recv_value().await?;
+            if value.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                if let Some(err) = value.get("error") {
+                    return Err(OsMiniError::Other(format!("CDP {method} failed: {err}")));
+                }
+                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+            }
+            self.note_event(&value);
+        }
+    }
+
+    async fn recv_value(&mut self) -> Result<Value> {
         loop {
             let msg = self
                 .ws
@@ -212,12 +357,156 @@ impl CdpClient {
                     return Err(OsMiniError::Other("CDP websocket closed".into()));
                 }
             };
-            let value: Value = serde_json::from_str(&text)?;
-            if value.get("id").and_then(|v| v.as_u64()) == Some(id) {
-                if let Some(err) = value.get("error") {
-                    return Err(OsMiniError::Other(format!("CDP {method} failed: {err}")));
+            return Ok(serde_json::from_str(&text)?);
+        }
+    }
+
+    fn note_event(&mut self, value: &Value) {
+        let method = value.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        match method {
+            "Page.domContentEventFired" => self.saw_dom_content = true,
+            "Page.loadEventFired" => {
+                self.saw_dom_content = true;
+                self.saw_load = true;
+            }
+            "Page.lifecycleEvent" => {
+                let name = value
+                    .get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if name.eq_ignore_ascii_case("DOMContentLoaded") {
+                    self.saw_dom_content = true;
                 }
-                return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+                if name.eq_ignore_ascii_case("load") {
+                    self.saw_dom_content = true;
+                    self.saw_load = true;
+                }
+            }
+            "Network.requestWillBeSent" => {
+                if let Some(id) = value
+                    .get("params")
+                    .and_then(|p| p.get("requestId"))
+                    .and_then(|v| v.as_str())
+                {
+                    self.inflight.insert(id.to_string());
+                    self.last_network_activity = Instant::now();
+                }
+            }
+            "Network.loadingFinished" | "Network.loadingFailed" => {
+                if let Some(id) = value
+                    .get("params")
+                    .and_then(|p| p.get("requestId"))
+                    .and_then(|v| v.as_str())
+                {
+                    self.inflight.remove(id);
+                    self.last_network_activity = Instant::now();
+                }
+            }
+            _ => {}
+        }
+        if !method.is_empty() {
+            self.events.push_back(value.clone());
+            if self.events.len() > 256 {
+                self.events.pop_front();
+            }
+        }
+    }
+
+    fn reset_lifecycle(&mut self) {
+        self.saw_dom_content = false;
+        self.saw_load = false;
+        self.inflight.clear();
+        self.last_network_activity = Instant::now();
+        self.events.clear();
+    }
+
+    pub async fn prepare_page(&mut self, viewport: Viewport, init_scripts: &[String]) -> Result<()> {
+        self.call("Page.enable", json!({})).await?;
+        self.call("Runtime.enable", json!({})).await?;
+        self.call("Network.enable", json!({})).await?;
+        let _ = self
+            .call("Page.setLifecycleEventsEnabled", json!({"enabled": true}))
+            .await;
+        self.set_viewport(viewport).await?;
+        for script in init_scripts {
+            self.add_init_script(script).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn set_viewport(&mut self, viewport: Viewport) -> Result<()> {
+        self.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": viewport.width,
+                "height": viewport.height,
+                "deviceScaleFactor": viewport.device_scale_factor,
+                "mobile": false
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn add_init_script(&mut self, source: &str) -> Result<Value> {
+        self.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": source }),
+        )
+        .await
+    }
+
+    pub async fn navigate_and_wait(
+        &mut self,
+        url: &str,
+        wait_until: WaitUntil,
+        timeout_ms: u64,
+    ) -> Result<Value> {
+        self.reset_lifecycle();
+        let result = self.call("Page.navigate", json!({"url": url})).await?;
+        if let Some(error) = result.get("errorText").and_then(|v| v.as_str()) {
+            if !error.is_empty() {
+                return Err(OsMiniError::Other(format!("navigation failed: {error}")));
+            }
+        }
+        self.wait_until(wait_until, timeout_ms).await?;
+        Ok(result)
+    }
+
+    pub async fn wait_until(&mut self, wait_until: WaitUntil, timeout_ms: u64) -> Result<()> {
+        let timeout_ms = timeout_ms.max(1);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        loop {
+            if self.lifecycle_ready(wait_until) {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(OsMiniError::Timeout(timeout_ms));
+            }
+            let slice = remaining.min(Duration::from_millis(50));
+            match tokio::time::timeout(slice, self.recv_value()).await {
+                Ok(Ok(value)) => {
+                    if value.get("id").is_some() {
+                        continue;
+                    }
+                    self.note_event(&value);
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn lifecycle_ready(&self, wait_until: WaitUntil) -> bool {
+        match wait_until {
+            WaitUntil::DomContentLoaded => self.saw_dom_content,
+            WaitUntil::Load => self.saw_load,
+            WaitUntil::NetworkIdle => {
+                self.saw_load
+                    && self.inflight.is_empty()
+                    && self.last_network_activity.elapsed() >= Duration::from_millis(NETWORK_IDLE_MS)
             }
         }
     }
@@ -242,6 +531,35 @@ impl CdpClient {
             .cloned()
             .unwrap_or(Value::Null))
     }
+
+    pub async fn capture_png(&mut self) -> Result<Vec<u8>> {
+        let shot = self
+            .call("Page.captureScreenshot", json!({"format": "png"}))
+            .await?;
+        let data = shot
+            .get("data")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| OsMiniError::Other("screenshot missing data".into()))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| OsMiniError::Invalid(format!("screenshot decode failed: {e}")))
+    }
+
+    pub async fn print_pdf(&mut self) -> Result<Vec<u8>> {
+        let pdf = self
+            .call(
+                "Page.printToPDF",
+                json!({"printBackground": true, "preferCSSPageSize": true}),
+            )
+            .await?;
+        let data = pdf
+            .get("data")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| OsMiniError::Other("pdf missing data".into()))?;
+        base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|e| OsMiniError::Invalid(format!("pdf decode failed: {e}")))
+    }
 }
 
 pub struct InteractContext<'a> {
@@ -253,29 +571,35 @@ pub async fn run_steps(
     client: &mut CdpClient,
     ctx: &InteractContext<'_>,
     steps: &[BrowserStep],
-    default_wait_ms: u64,
+    options: &InteractOptions,
 ) -> Result<(Vec<StepResult>, Vec<String>, String)> {
-    client.call("Page.enable", json!({})).await?;
-    client.call("Runtime.enable", json!({})).await?;
+    client
+        .prepare_page(options.viewport, &options.init_scripts)
+        .await?;
     let mut results = Vec::new();
     let mut outputs = Vec::new();
     let mut last_dom = String::new();
+    let nav_timeout = options.timeout_ms.min(DEFAULT_NAV_TIMEOUT_MS).max(1);
 
     for step in steps {
         match step.action.as_str() {
             "navigate" => {
                 let target = resolve_navigate_target(ctx, step)?;
+                let wait_until = match &step.wait_until {
+                    Some(raw) => WaitUntil::parse(Some(raw))?,
+                    None => options.wait_until,
+                };
                 client
-                    .call("Page.navigate", json!({"url": target}))
+                    .navigate_and_wait(&target, wait_until, nav_timeout)
                     .await?;
-                let wait = step.ms.unwrap_or(default_wait_ms);
+                let wait = step.ms.unwrap_or(options.wait_ms);
                 if wait > 0 {
                     sleep(Duration::from_millis(wait)).await;
                 }
                 results.push(StepResult {
                     action: step.action.clone(),
                     ok: true,
-                    value: Some(json!({"url": target})),
+                    value: Some(json!({"url": target, "wait_until": wait_until.as_str()})),
                     output: None,
                 });
             }
@@ -289,6 +613,12 @@ pub async fn run_steps(
                 let timeout = step.timeout_ms.unwrap_or(5_000);
                 wait_for_selector(client, &selector, timeout).await?;
                 results.push(ok_step(step, Some(json!({"selector": selector})), None));
+            }
+            "wait_for" => {
+                let expression = step_expression(step);
+                let timeout = step.timeout_ms.unwrap_or(5_000);
+                wait_for_expression(client, &expression, timeout).await?;
+                results.push(ok_step(step, Some(json!({"expression": expression})), None));
             }
             "click" => {
                 let selector = step.selector.clone().unwrap_or_default();
@@ -315,21 +645,35 @@ pub async fn run_steps(
                 let value = client.evaluate(&expression).await?;
                 results.push(ok_step(step, Some(value), None));
             }
+            "init_script" | "evaluate_on_new_document" => {
+                let source = step_expression(step);
+                let value = client.add_init_script(&source).await?;
+                results.push(ok_step(step, Some(value), None));
+            }
+            "set_viewport" => {
+                let viewport = Viewport::new(
+                    step.width.unwrap_or(options.viewport.width),
+                    step.height.unwrap_or(options.viewport.height),
+                    step.device_scale_factor
+                        .unwrap_or(options.viewport.device_scale_factor),
+                )?;
+                client.set_viewport(viewport).await?;
+                results.push(ok_step(
+                    step,
+                    Some(json!({
+                        "width": viewport.width,
+                        "height": viewport.height,
+                        "device_scale_factor": viewport.device_scale_factor
+                    })),
+                    None,
+                ));
+            }
             "screenshot" => {
                 let output = step
                     .output
                     .clone()
                     .unwrap_or_else(|| "screenshot.png".into());
-                let shot = client
-                    .call("Page.captureScreenshot", json!({"format": "png"}))
-                    .await?;
-                let data = shot
-                    .get("data")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| OsMiniError::Other("screenshot missing data".into()))?;
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(data)
-                    .map_err(|e| OsMiniError::Invalid(format!("screenshot decode failed: {e}")))?;
+                let bytes = client.capture_png().await?;
                 ctx.vfs.write(&output, &bytes)?;
                 outputs.push(output.clone());
                 results.push(ok_step(step, None, Some(output)));
@@ -385,20 +729,34 @@ fn resolve_navigate_target(ctx: &InteractContext<'_>, step: &BrowserStep) -> Res
 }
 
 async fn wait_for_selector(client: &mut CdpClient, selector: &str, timeout_ms: u64) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
     let expr = format!(
         "!!document.querySelector({})",
         serde_json::to_string(selector)?
     );
+    wait_for_expression(client, &expr, timeout_ms).await
+}
+
+async fn wait_for_expression(client: &mut CdpClient, expression: &str, timeout_ms: u64) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
     loop {
-        let found = client.evaluate(&expr).await?;
-        if found.as_bool() == Some(true) {
+        let found = client.evaluate(expression).await?;
+        if json_truthy(&found) {
             return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(OsMiniError::Timeout(timeout_ms));
         }
         sleep(Duration::from_millis(50)).await;
+    }
+}
+
+pub fn json_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(v) => *v,
+        Value::Number(n) => n.as_f64().map(|v| v != 0.0).unwrap_or(true),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
     }
 }
 
@@ -417,20 +775,61 @@ mod tests {
     fn parses_and_validates_steps() {
         let steps = parse_steps(&json!({
             "steps": [
-                {"action":"navigate","url":"https://example.com"},
+                {"action":"navigate","url":"https://example.com","wait_until":"load"},
                 {"action":"wait_ms","ms":10},
                 {"action":"wait_for_selector","selector":"#app"},
+                {"action":"wait_for","expression":"window.ready === true","timeout_ms":250},
                 {"action":"click","selector":"button"},
                 {"action":"type","selector":"input","text":"hi"},
                 {"action":"eval_js","expression":"1+1"},
+                {"action":"evaluate_on_new_document","expression":"window.__flag=1"},
+                {"action":"set_viewport","width":800,"height":600},
                 {"action":"screenshot","output":"shot.png"},
                 {"action":"dump_dom","output":"dom.html"}
             ]
         }))
         .unwrap();
-        assert_eq!(steps.len(), 8);
+        assert_eq!(steps.len(), 11);
         assert!(parse_steps(&json!({"steps":[{"action":"explode"}]})).is_err());
         assert!(parse_steps(&json!({"steps":[{"action":"click"}]})).is_err());
+        assert!(parse_steps(&json!({"steps":[{"action":"wait_for"}]})).is_err());
+        assert!(parse_steps(&json!({"steps":[{"action":"set_viewport","width":800}]})).is_err());
+    }
+
+    #[test]
+    fn interact_options_default_wait_until_load_and_wait_ms_zero() {
+        let opts = InteractOptions::from_args(&json!({}), 10_000).unwrap();
+        assert_eq!(opts.wait_until, WaitUntil::Load);
+        assert_eq!(opts.wait_ms, 0);
+        assert_eq!(opts.viewport.width, 1280);
+        assert_eq!(opts.viewport.height, 720);
+        let custom = InteractOptions::from_args(
+            &json!({
+                "wait_until": "domcontentloaded",
+                "wait_ms": 25,
+                "width": 800,
+                "height": 600,
+                "device_scale_factor": 2,
+                "init_script": "window.__x=1"
+            }),
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(custom.wait_until, WaitUntil::DomContentLoaded);
+        assert_eq!(custom.wait_ms, 25);
+        assert_eq!(custom.viewport.width, 800);
+        assert_eq!(custom.init_scripts, vec!["window.__x=1".to_string()]);
+    }
+
+    #[test]
+    fn json_truthy_matches_javascript_basics() {
+        assert!(!json_truthy(&json!(null)));
+        assert!(!json_truthy(&json!(false)));
+        assert!(!json_truthy(&json!(0)));
+        assert!(!json_truthy(&json!("")));
+        assert!(json_truthy(&json!(true)));
+        assert!(json_truthy(&json!(2)));
+        assert!(json_truthy(&json!("ok")));
     }
 
     #[tokio::test]
@@ -461,5 +860,28 @@ mod tests {
         client.call("Page.enable", json!({})).await.unwrap();
         let value = client.evaluate("1+1").await.unwrap();
         assert_eq!(value, json!(2));
+    }
+
+    #[tokio::test]
+    async fn wait_for_times_out_when_expression_stays_false() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(text) = msg {
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let reply = json!({"id": id, "result": {"result": {"type":"boolean","value": false}}});
+                    ws.send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let mut client = CdpClient::connect(&format!("ws://{addr}")).await.unwrap();
+        let err = wait_for_expression(&mut client, "false", 120).await.unwrap_err();
+        assert!(err.to_string().contains("timeout"));
     }
 }

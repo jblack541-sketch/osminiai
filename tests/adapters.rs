@@ -24,50 +24,6 @@ fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-fn browser_stub() -> &'static str {
-    if cfg!(windows) {
-        r#"@echo off
-setlocal enabledelayedexpansion
-set DUMP=0
-set OUT=
-:loop
-if "%~1"=="" goto done
-if "%~1"=="--dump-dom" set DUMP=1
-echo %~1 | findstr /b "--screenshot=" >nul && set OUT=%~1
-echo %~1 | findstr /b "--print-to-pdf=" >nul && set OUT=%~1
-shift
-goto loop
-:done
-if defined OUT (
-  set FILE=!OUT:*:=!
-  echo stub-bytes> "!FILE!"
-)
-if "%DUMP%"=="1" echo ^<html^>^<body^>stub-dom^</body^>^</html^>
-exit /b 0
-"#
-    } else {
-        r#"#!/bin/sh
-dump=0
-out=""
-for arg in "$@"; do
-  case "$arg" in
-    --dump-dom) dump=1 ;;
-    --screenshot=*) out="${arg#--screenshot=}" ;;
-    --print-to-pdf=*) out="${arg#--print-to-pdf=}" ;;
-  esac
-done
-if [ -n "$out" ]; then
-  mkdir -p "$(dirname "$out")"
-  printf 'stub-bytes' > "$out"
-fi
-if [ "$dump" = 1 ]; then
-  printf '%s\n' '<html><body>stub-dom</body></html>'
-fi
-exit 0
-"#
-    }
-}
-
 fn blender_stub() -> &'static str {
     if cfg!(windows) {
         r#"@echo off
@@ -143,61 +99,14 @@ fn sleeper_stub() -> &'static str {
     }
 }
 
-fn hanging_browser_stub() -> &'static str {
-    if cfg!(windows) {
-        r#"@echo off
-setlocal enabledelayedexpansion
-set DUMP=0
-set OUT=
-:loop
-if "%~1"=="" goto done
-if "%~1"=="--dump-dom" set DUMP=1
-echo %~1 | findstr /b "--screenshot=" >nul && set OUT=%~1
-echo %~1 | findstr /b "--print-to-pdf=" >nul && set OUT=%~1
-shift
-goto loop
-:done
-if defined OUT (
-  set FILE=!OUT:*:=!
-  echo stub-bytes> "!FILE!"
-)
-if "%DUMP%"=="1" echo ^<html^>^<body^>hang-dom^</body^>^</html^>
-ping -n 20 127.0.0.1 >nul
-exit /b 0
-"#
-    } else {
-        r#"#!/bin/sh
-dump=0
-out=""
-for arg in "$@"; do
-  case "$arg" in
-    --dump-dom) dump=1 ;;
-    --screenshot=*) out="${arg#--screenshot=}" ;;
-    --print-to-pdf=*) out="${arg#--print-to-pdf=}" ;;
-  esac
-done
-if [ -n "$out" ]; then
-  mkdir -p "$(dirname "$out")"
-  printf 'stub-bytes' > "$out"
-fi
-if [ "$dump" = 1 ]; then
-  printf '%s\n' '<html><body>hang-dom</body></html>'
-fi
-sleep 20
-exit 0
-"#
-    }
-}
-
 async fn boot_with_stubs() -> (tempfile::TempDir, Kernel, PathBuf, PathBuf) {
     let dir = tempdir().unwrap();
     let stubs = dir.path().join("stubs");
     fs::create_dir_all(&stubs).unwrap();
-    let chrome = write_stub(&stubs, "google-chrome", browser_stub());
+    let chrome = write_python_stub(&stubs, "google-chrome", interactive_browser_stub());
     let blender = write_stub(&stubs, "blender", blender_stub());
     let custom = write_stub(&stubs, "ffmpeg-stub", custom_stub());
     let sleeper = write_stub(&stubs, "sleepy-chrome", sleeper_stub());
-    let _hanging = write_stub(&stubs, "hanging-chrome", hanging_browser_stub());
 
     let mut cfg = KernelConfig::new(dir.path().join("home"));
     cfg.memory_only = true;
@@ -255,9 +164,9 @@ async fn browser_dump_screenshot_pdf_stage_outputs() {
         )
         .await
         .unwrap();
-    assert!(dump.stdout.contains("stub-dom"));
+    assert!(dump.stdout.contains("navigated") || dump.stdout.contains("<html"));
     let saved = String::from_utf8(kernel.vfs_read("default", "dom.html").unwrap()).unwrap();
-    assert!(saved.contains("stub-dom"));
+    assert!(saved.contains("navigated") || saved.contains("<html"));
 
     let shot = kernel
         .adapter_run(
@@ -270,7 +179,7 @@ async fn browser_dump_screenshot_pdf_stage_outputs() {
     assert_eq!(shot.outputs, vec!["shot.png".to_string()]);
     assert_eq!(
         kernel.vfs_read("default", "shot.png").unwrap(),
-        b"stub-bytes"
+        b"png-bytes"
     );
     assert!(shot.snapshot_id.is_some());
 
@@ -284,7 +193,7 @@ async fn browser_dump_screenshot_pdf_stage_outputs() {
         .unwrap();
     assert_eq!(
         kernel.vfs_read("default", "page.pdf").unwrap(),
-        b"stub-bytes"
+        b"pdf-bytes"
     );
 }
 
@@ -424,6 +333,7 @@ async fn mcp_registers_adapter_tools() {
         "headless_browser_screenshot",
         "headless_browser_pdf",
         "headless_browser_interact",
+        "headless_browser_close",
         "headless_blender_render",
         "headless_blender_python",
         "headless_custom_run",
@@ -445,7 +355,9 @@ async fn mcp_registers_adapter_tools() {
 
 #[tokio::test]
 async fn browser_returns_when_host_chrome_hangs_after_output() {
-    let (_dir, kernel, _, hanging) = boot_with_stubs().await;
+    let (dir, kernel, _, _) = boot_with_stubs().await;
+    let stubs = dir.path().join("stubs");
+    let hanging = write_python_stub(&stubs, "hanging-cdp-chrome", interactive_browser_stub());
     let mut overrides = HashMap::new();
     overrides.insert("browser".into(), hanging.display().to_string());
     kernel.set_adapter_config(AdapterFileConfig {
@@ -466,7 +378,7 @@ async fn browser_returns_when_host_chrome_hangs_after_output() {
         )
         .await
         .unwrap();
-    assert!(dump.stdout.contains("hang-dom"));
+    assert!(dump.stdout.contains("navigated") || dump.stdout.contains("<html"));
     assert!(dump.duration_ms < 4000);
 
     let shot = kernel
@@ -480,7 +392,7 @@ async fn browser_returns_when_host_chrome_hangs_after_output() {
     assert_eq!(shot.outputs, vec!["shot.png".to_string()]);
     assert_eq!(
         kernel.vfs_read("default", "shot.png").unwrap(),
-        b"stub-bytes"
+        b"png-bytes"
     );
     assert!(shot.duration_ms < 4000);
 }
@@ -492,13 +404,17 @@ async fn browser_gpu_and_wait_ms_are_forwarded() {
         .adapter_run(
             "default",
             "headless_browser_dump_dom",
-            json!({"url":"https://example.com","gpu":true,"wait_ms":8000}),
+            json!({"url":"https://example.com","gpu":true,"wait_ms":10}),
         )
         .await
         .unwrap();
     assert!(!dump.args.iter().any(|a| a == "--disable-gpu"));
-    assert!(dump.args.iter().any(|a| a == "--virtual-time-budget=8000"));
+    assert!(!dump
+        .args
+        .iter()
+        .any(|a| a.starts_with("--virtual-time-budget=")));
     assert!(dump.args.iter().any(|a| a == "--enable-webgl"));
+    assert!(dump.args.iter().any(|a| a == "--remote-debugging-port=0"));
 
     let safe = kernel
         .adapter_run(
@@ -509,7 +425,10 @@ async fn browser_gpu_and_wait_ms_are_forwarded() {
         .await
         .unwrap();
     assert!(safe.args.iter().any(|a| a == "--disable-gpu"));
-    assert!(safe.args.iter().any(|a| a == "--virtual-time-budget=3000"));
+    assert!(!safe
+        .args
+        .iter()
+        .any(|a| a.starts_with("--virtual-time-budget=")));
 }
 
 #[tokio::test]
@@ -616,7 +535,16 @@ import base64, hashlib, json, os, socket, struct, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-STATE = {"html": "<html><body>blank</body></html>", "value": ""}
+STATE = {
+    "html": "<html><body>blank</body></html>",
+    "value": "",
+    "init": [],
+    "width": 1280,
+    "height": 720,
+    "pages": {"1": True},
+    "next_page": 2,
+    "port": 0,
+}
 
 def user_data_dir(argv):
     for arg in argv:
@@ -631,10 +559,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         host = self.headers.get("Host", "127.0.0.1")
         if self.path.startswith("/json/version"):
-            body = json.dumps({"webSocketDebuggerUrl": f"ws://{host}/devtools/page/1"}).encode()
+            body = json.dumps({"webSocketDebuggerUrl": f"ws://{host}/devtools/browser/stub"}).encode()
             self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
         if self.path.startswith("/json/list"):
-            body = json.dumps([{"type":"page","webSocketDebuggerUrl": f"ws://{host}/devtools/page/1"}]).encode()
+            pages = []
+            for pid in STATE["pages"]:
+                pages.append({"id": pid, "type":"page","webSocketDebuggerUrl": f"ws://{host}/devtools/page/{pid}"})
+            body = json.dumps(pages).encode()
             self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
         if self.headers.get("Upgrade", "").lower() == "websocket":
             key = self.headers.get("Sec-WebSocket-Key", "")
@@ -650,17 +581,21 @@ class Handler(BaseHTTPRequestHandler):
                 if msg is None:
                     break
                 req = json.loads(msg)
-                result = handle_cdp(req)
+                result, events = handle_cdp(req)
                 ws_send(conn, json.dumps({"id": req.get("id"), "result": result}))
+                for event in events:
+                    ws_send(conn, json.dumps(event))
             return
         self.send_response(404); self.end_headers()
 
 def handle_cdp(req):
     method = req.get("method")
     params = req.get("params") or {}
+    events = []
     if method == "Runtime.evaluate":
         expr = params.get("expression", "")
         value = None
+        stripped = expr.strip()
         if "outerHTML" in expr:
             value = STATE["html"]
         elif "querySelector" in expr and "!!" in expr:
@@ -670,17 +605,48 @@ def handle_cdp(req):
             value = True
         elif "el.value" in expr:
             value = STATE["value"] or "typed"
-        elif expr.strip() in ("1+1", "1 + 1"):
+        elif stripped in ("1+1", "1 + 1"):
             value = 2
+        elif stripped in ("false", "0", "null", "undefined"):
+            value = False
+        elif stripped in ("true", "window.ready", "window.ready === true"):
+            value = True
+        elif "localStorage" in expr or "__init" in expr:
+            value = STATE["html"]
         else:
             value = expr
-        return {"result": {"type": "string" if isinstance(value, str) else "number" if isinstance(value, (int, float)) else "boolean", "value": value}}
+        kind = "string" if isinstance(value, str) else "number" if isinstance(value, (int, float)) and not isinstance(value, bool) else "boolean"
+        return {"result": {"type": kind, "value": value}}, events
     if method == "Page.navigate":
-        STATE["html"] = "<html><body>navigated</body></html>"
-        return {"frameId": "1"}
+        marker = "init" if STATE["init"] else "navigated"
+        STATE["html"] = f"<html><body>{marker}</body></html>"
+        events.append({"method": "Page.domContentEventFired", "params": {"timestamp": 1}})
+        events.append({"method": "Page.loadEventFired", "params": {"timestamp": 2}})
+        events.append({"method": "Page.lifecycleEvent", "params": {"name": "load"}})
+        return {"frameId": "1"}, events
+    if method == "Page.addScriptToEvaluateOnNewDocument":
+        STATE["init"].append(params.get("source", ""))
+        return {"identifier": "1"}, events
+    if method == "Emulation.setDeviceMetricsOverride":
+        STATE["width"] = params.get("width", STATE["width"])
+        STATE["height"] = params.get("height", STATE["height"])
+        return {}, events
     if method == "Page.captureScreenshot":
-        return {"data": base64.b64encode(b"png-bytes").decode()}
-    return {}
+        return {"data": base64.b64encode(b"png-bytes").decode()}, events
+    if method == "Page.printToPDF":
+        return {"data": base64.b64encode(b"pdf-bytes").decode()}, events
+    if method == "Target.createTarget":
+        pid = str(STATE["next_page"])
+        STATE["next_page"] += 1
+        STATE["pages"][pid] = True
+        return {"targetId": pid}, events
+    if method == "Target.closeTarget":
+        pid = str(params.get("targetId", ""))
+        STATE["pages"].pop(pid, None)
+        if not STATE["pages"]:
+            STATE["pages"]["1"] = True
+        return {"success": True}, events
+    return {}, events
 
 def ws_recv(conn):
     hdr = recvn(conn, 2)
@@ -727,7 +693,7 @@ def main():
         fh.write(f"{port}\n/devtools/browser/stub\n")
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
-    time.sleep(60)
+    time.sleep(300)
 
 if __name__ == "__main__":
     main()
@@ -798,5 +764,281 @@ async fn interactive_browser_runs_cdp_steps() {
     );
     let html = String::from_utf8(kernel.vfs_read("default", "interact.html").unwrap()).unwrap();
     assert!(html.contains("clicked") || html.contains("navigated"));
+}
+
+async fn boot_with_interactive_stub() -> (tempfile::TempDir, Kernel) {
+    let (dir, kernel, _, _) = boot_with_stubs().await;
+    let stubs = dir.path().join("stubs");
+    let chrome = write_python_stub(&stubs, "interactive-chrome", interactive_browser_stub());
+    let mut overrides = HashMap::new();
+    overrides.insert("browser".into(), chrome.display().to_string());
+    kernel.set_adapter_config(AdapterFileConfig {
+        overrides,
+        extra_paths: vec![stubs.display().to_string()],
+        ..Default::default()
+    });
+    (dir, kernel)
+}
+
+#[tokio::test]
+async fn interact_wait_for_init_script_and_viewport_steps() {
+    let (_dir, kernel) = boot_with_interactive_stub().await;
+    let result = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 15000,
+                "width": 800,
+                "height": 600,
+                "device_scale_factor": 1,
+                "wait_until": "load",
+                "init_script": "window.__init = true",
+                "steps": [
+                    {"action":"navigate","url":"https://example.com","wait_until":"domcontentloaded"},
+                    {"action":"wait_for","expression":"true","timeout_ms":1000},
+                    {"action":"evaluate_on_new_document","expression":"window.__flag=1"},
+                    {"action":"set_viewport","width":640,"height":480},
+                    {"action":"screenshot","output":"sized.png"},
+                    {"action":"dump_dom","output":"init.html"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.args.iter().any(|a| a == "--window-size=800,600"));
+    let html = String::from_utf8(kernel.vfs_read("default", "init.html").unwrap()).unwrap();
+    assert!(html.contains("init"), "{html}");
+
+    let timeout = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 15000,
+                "steps": [
+                    {"action":"navigate","url":"https://example.com"},
+                    {"action":"wait_for","expression":"false","timeout_ms":150}
+                ]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(timeout.to_string().contains("timeout"), "{timeout}");
+}
+
+#[tokio::test]
+async fn warm_browser_reuses_process_and_recovers_after_idle() {
+    let (_dir, kernel) = boot_with_interactive_stub().await;
+    kernel.enable_warm_browser();
+    kernel.set_browser_idle_ms(400);
+
+    let first = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 15000,
+                "width": 800,
+                "height": 600,
+                "steps": [
+                    {"action":"navigate","url":"https://example.com"},
+                    {"action":"screenshot","output":"warm1.png"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    let second = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 15000,
+                "steps": [
+                    {"action":"navigate","url":"https://example.com"},
+                    {"action":"screenshot","output":"warm2.png"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        kernel.vfs_read("default", "warm1.png").unwrap(),
+        b"png-bytes"
+    );
+    assert_eq!(
+        kernel.vfs_read("default", "warm2.png").unwrap(),
+        b"png-bytes"
+    );
+    assert!(first.duration_ms < 15_000);
+    assert!(second.duration_ms < first.duration_ms + 5_000);
+
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    let third = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 15000,
+                "steps": [
+                    {"action":"navigate","url":"https://example.com"},
+                    {"action":"dump_dom"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(third.stdout.contains("navigated") || third.stdout.contains("init"));
+
+    kernel.shutdown_warm_browser().await;
+    kernel
+        .adapter_run("default", "headless_browser_close", json!({}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn warm_browser_recovers_if_chrome_dies() {
+    let (_dir, kernel) = boot_with_interactive_stub().await;
+    kernel.enable_warm_browser();
+    kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 15000,
+                "steps": [{"action":"navigate","url":"https://example.com"}]
+            }),
+        )
+        .await
+        .unwrap();
+    // Simulate an unexpected death by dropping the warm process, then confirm the
+    // next call relaunches Chrome instead of hanging on a dead websocket.
+    kernel.shutdown_warm_browser().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let recovered = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 15000,
+                "steps": [
+                    {"action":"navigate","url":"https://example.com"},
+                    {"action":"screenshot","output":"recovered.png"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        kernel.vfs_read("default", "recovered.png").unwrap(),
+        b"png-bytes"
+    );
+    assert!(recovered.duration_ms < 15_000);
+    kernel.shutdown_warm_browser().await;
+}
+
+fn chrome_binary() -> Option<PathBuf> {
+    for name in [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "chrome",
+        "msedge",
+    ] {
+        if let Ok(path) = which(name) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn which(name: &str) -> std::io::Result<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{name}.exe"));
+            if exe.is_file() {
+                return Ok(exe);
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "not found",
+    ))
+}
+
+fn png_size(bytes: &[u8]) -> (u32, u32) {
+    assert!(bytes.len() >= 24, "png too small");
+    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    (width, height)
+}
+
+#[tokio::test]
+async fn live_chrome_interact_viewport_init_script_and_wait_for() {
+    let Some(chrome) = chrome_binary() else {
+        eprintln!("skipping live Chrome test: no browser on PATH");
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let mut cfg = KernelConfig::new(dir.path().join("home"));
+    cfg.memory_only = true;
+    let kernel = Kernel::boot(cfg).await.unwrap();
+    let mut overrides = HashMap::new();
+    overrides.insert("browser".into(), chrome.display().to_string());
+    kernel.set_adapter_config(AdapterFileConfig {
+        overrides,
+        ..Default::default()
+    });
+    kernel
+        .vfs_write(
+            "default",
+            "ready.html",
+            br#"<!doctype html><html><body><script>
+localStorage.setItem('seen', localStorage.getItem('theme') || 'missing');
+window.ready = true;
+document.body.setAttribute('data-theme', localStorage.getItem('theme') || '');
+</script><div id="app">ok</div></body></html>"#,
+        )
+        .unwrap();
+
+    kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "width": 800,
+                "height": 600,
+                "init_script": "localStorage.setItem('theme','dark')",
+                "steps": [
+                    {"action":"navigate","html_path":"ready.html"},
+                    {"action":"wait_for","expression":"window.ready === true","timeout_ms":5000},
+                    {"action":"eval_js","expression":"localStorage.getItem('theme')"},
+                    {"action":"screenshot","output":"live.png"},
+                    {"action":"set_viewport","width":640,"height":480},
+                    {"action":"screenshot","output":"live-small.png"},
+                    {"action":"dump_dom","output":"live.html"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+
+    let png = kernel.vfs_read("default", "live.png").unwrap();
+    assert_eq!(png_size(&png), (800, 600));
+    let small = kernel.vfs_read("default", "live-small.png").unwrap();
+    assert_eq!(png_size(&small), (640, 480));
+    let html = String::from_utf8(kernel.vfs_read("default", "live.html").unwrap()).unwrap();
+    assert!(html.contains("data-theme=\"dark\""), "{html}");
 }
 

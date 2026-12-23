@@ -3,6 +3,7 @@ pub mod browser;
 pub mod cdp;
 pub mod custom;
 pub mod discover;
+pub mod pool;
 pub mod stage;
 
 use crate::error::{OsMiniError, Result};
@@ -21,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
+use pool::BrowserPool;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
@@ -76,6 +78,7 @@ impl HeadlessAdapter for BrowserAdapter {
             "headless_browser_screenshot".into(),
             "headless_browser_pdf".into(),
             "headless_browser_interact".into(),
+            "headless_browser_close".into(),
         ]
     }
     fn discover(&self, cfg: &AdapterFileConfig) -> AdapterInfo {
@@ -142,6 +145,7 @@ pub struct AdapterRegistry {
     home: PathBuf,
     file_config: AdapterFileConfig,
     policy: AdapterPolicy,
+    pool: Arc<BrowserPool>,
 }
 
 impl AdapterRegistry {
@@ -151,6 +155,7 @@ impl AdapterRegistry {
             home,
             file_config,
             policy,
+            pool: Arc::new(BrowserPool::new()),
         }
     }
 
@@ -163,7 +168,39 @@ impl AdapterRegistry {
             home,
             file_config,
             policy,
+            pool: Arc::new(BrowserPool::new()),
         }
+    }
+
+    pub fn with_config_and_pool(
+        home: PathBuf,
+        file_config: AdapterFileConfig,
+        policy: AdapterPolicy,
+        pool: Arc<BrowserPool>,
+    ) -> Self {
+        Self {
+            home,
+            file_config,
+            policy,
+            pool,
+        }
+    }
+
+    pub fn pool(&self) -> Arc<BrowserPool> {
+        self.pool.clone()
+    }
+
+    pub fn enable_warm_browser(&self) {
+        self.pool.enable();
+        self.pool.start_idle_watcher();
+    }
+
+    pub fn set_browser_idle_ms(&self, idle_ms: u64) {
+        self.pool.set_idle_ms(idle_ms);
+    }
+
+    pub async fn shutdown_warm_browser(&self) {
+        self.pool.shutdown().await;
     }
 
     pub fn policy(&self) -> &AdapterPolicy {
@@ -201,9 +238,30 @@ impl AdapterRegistry {
         match tool {
             "headless_browser_dump_dom"
             | "headless_browser_screenshot"
-            | "headless_browser_pdf" => self.run_browser(vfs, tool, args, snapshot, mounts).await,
+            | "headless_browser_pdf" => {
+                let result = self.run_browser(vfs, tool, args, snapshot, mounts).await?;
+                self.maybe_close_browser(args).await;
+                Ok(result)
+            }
             "headless_browser_interact" => {
-                self.run_browser_interact(vfs, args, snapshot, mounts).await
+                let result = self.run_browser_interact(vfs, args, snapshot, mounts).await?;
+                self.maybe_close_browser(args).await;
+                Ok(result)
+            }
+            "headless_browser_close" => {
+                self.pool.shutdown().await;
+                Ok(AdapterRunResult {
+                    adapter: "browser".into(),
+                    tool: "headless_browser_close".into(),
+                    binary: String::new(),
+                    args: Vec::new(),
+                    status: 0,
+                    stdout: "warm browser closed".into(),
+                    stderr: String::new(),
+                    outputs: Vec::new(),
+                    snapshot_id: None,
+                    duration_ms: 0,
+                })
             }
             "headless_blender_render" | "headless_blender_python" => {
                 self.run_blender(vfs, tool, args, snapshot, mounts).await
@@ -227,120 +285,10 @@ impl AdapterRegistry {
         let binary = discover_browser(&self.file_config).ok_or_else(|| {
             OsMiniError::NotFound("no Chromium/Chrome/Edge binary discovered".into())
         })?;
-        // Chromium's process-singleton socket lives under cwd / user-data-dir
-        // and Unix paths are capped near 108 bytes, so keep both short.
-        let stage = StageDir::create_short()?;
-        let profile = stage.path.join("p");
-        std::fs::create_dir_all(&profile)?;
-        link_mounts_into_stage(&stage, mounts)?;
-        let target = resolve_browser_target(vfs, mounts, &stage, args)?;
         let timeout_ms = self.adapter_timeout(args, "browser");
         let launch = cdp::launch_opts_from_args(args)?;
-        let output = arg_str(args, "output");
-
-        let (cmd_args, capture_stdout_to) = match tool {
-            "headless_browser_dump_dom" => (
-                browser::dump_dom_args_with(&profile, &target, launch),
-                output.clone(),
-            ),
-            "headless_browser_screenshot" => {
-                let output = output.clone().unwrap_or_else(|| "screenshot.png".into());
-                let width = arg_u64(args, "width").unwrap_or(1280) as u32;
-                let height = arg_u64(args, "height").unwrap_or(720) as u32;
-                let staged_out = stage.path.join(&output);
-                if let Some(parent) = staged_out.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                (
-                    browser::screenshot_args_with(
-                        &profile, &target, &staged_out, width, height, launch,
-                    ),
-                    Some(output),
-                )
-            }
-            "headless_browser_pdf" => {
-                let output = output.clone().unwrap_or_else(|| "page.pdf".into());
-                let staged_out = stage.path.join(&output);
-                if let Some(parent) = staged_out.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                (
-                    browser::pdf_args_with(&profile, &target, &staged_out, launch),
-                    Some(output),
-                )
-            }
-            _ => unreachable!(),
-        };
-
-        let started = std::time::Instant::now();
-        let artifact = match tool {
-            "headless_browser_dump_dom" => BrowserArtifact::DumpDom,
-            "headless_browser_screenshot" => {
-                let output = output.clone().unwrap_or_else(|| "screenshot.png".into());
-                BrowserArtifact::Files(vec![
-                    stage.path.join(&output),
-                    stage.path.join("screenshot.png"),
-                ])
-            }
-            "headless_browser_pdf" => {
-                let output = output.clone().unwrap_or_else(|| "page.pdf".into());
-                BrowserArtifact::Files(vec![stage.path.join(&output)])
-            }
-            _ => unreachable!(),
-        };
-        let exec = spawn_browser(
-            &binary,
-            &cmd_args,
-            &stage.path,
-            timeout_ms,
-            self.policy.stdout_limit,
-            self.policy.stderr_limit,
-            artifact,
-        )
-        .await?;
-
-        let mut outputs = Vec::new();
-        if tool == "headless_browser_dump_dom" {
-            if let Some(path) = capture_stdout_to {
-                vfs.write(&path, exec.stdout.as_bytes())?;
-                outputs.push(path);
-            }
-        } else if let Some(path) = capture_stdout_to {
-            let staged = stage.path.join(&path);
-            if staged.exists() {
-                stage.import_file(vfs, &staged, &path, self.policy.max_output_bytes)?;
-                outputs.push(path);
-            } else if tool == "headless_browser_screenshot" {
-                // Some Chromium builds write screenshot.png in cwd.
-                let fallback = stage.path.join("screenshot.png");
-                if fallback.exists() {
-                    stage.import_file(vfs, &fallback, &path, self.policy.max_output_bytes)?;
-                    outputs.push(path);
-                } else {
-                    return Err(OsMiniError::NotFound(
-                        "browser did not produce the expected output file".into(),
-                    ));
-                }
-            } else {
-                return Err(OsMiniError::NotFound(
-                    "browser did not produce the expected output file".into(),
-                ));
-            }
-        }
-
-        let snapshot_id = maybe_snapshot(vfs, snapshot)?;
-        Ok(AdapterRunResult {
-            adapter: "browser".into(),
-            tool: tool.into(),
-            binary: binary.display().to_string(),
-            args: cmd_args,
-            status: exec.status,
-            stdout: exec.stdout,
-            stderr: exec.stderr,
-            outputs,
-            snapshot_id,
-            duration_ms: started.elapsed().as_millis() as u64,
-        })
+        self.run_browser_cdp(vfs, tool, args, snapshot, mounts, &binary, timeout_ms, launch)
+            .await
     }
 
     async fn run_browser_interact(
@@ -359,30 +307,28 @@ impl AdapterRegistry {
         let steps = cdp::parse_steps(args)?;
         let launch = cdp::launch_opts_from_args(args)?;
         let timeout_ms = self.adapter_timeout(args, "browser");
+        let options = cdp::InteractOptions::from_args(args, timeout_ms)?;
         let stage = StageDir::create_short()?;
-        let profile = stage.path.join("p");
-        std::fs::create_dir_all(&profile)?;
         link_mounts_into_stage(&stage, mounts)?;
-        let cmd_args = browser::interactive_args(&profile, launch);
         let started = std::time::Instant::now();
-        let mut child = spawn_browser_daemon(&binary, &cmd_args, &stage.path)?;
+        let session = self
+            .open_cdp_session(&binary, launch, options.viewport, timeout_ms, &stage)
+            .await?;
+        let cmd_args = session.cmd_args.clone();
         let outcome = async {
-            let port = cdp::wait_for_debug_port(&profile, timeout_ms.min(15_000)).await?;
-            let ws_url = cdp::discover_page_ws(port).await?;
-            let mut client = cdp::CdpClient::connect(&ws_url).await?;
+            let mut client = cdp::CdpClient::connect(&session.page_ws).await?;
             let resolve_html = |path: &str| resolve_input_file(vfs, mounts, &stage, path);
             let ctx = cdp::InteractContext {
                 vfs,
                 resolve_html: &resolve_html,
             };
-            let run = cdp::run_steps(&mut client, &ctx, &steps, launch.wait_ms);
+            let run = cdp::run_steps(&mut client, &ctx, &steps, &options);
             tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), run)
                 .await
                 .map_err(|_| OsMiniError::Timeout(timeout_ms))?
         }
         .await;
-        kill_process_tree(&mut child).await;
-        let _ = child.wait().await;
+        session.close().await;
         let (step_results, outputs, last_dom) = outcome?;
         let snapshot_id = maybe_snapshot(vfs, snapshot)?;
         Ok(AdapterRunResult {
@@ -400,6 +346,156 @@ impl AdapterRegistry {
             snapshot_id,
             duration_ms: started.elapsed().as_millis() as u64,
         })
+    }
+
+    async fn run_browser_cdp(
+        &self,
+        vfs: &Vfs,
+        tool: &str,
+        args: &Value,
+        snapshot: bool,
+        mounts: &MountTable,
+        binary: &Path,
+        timeout_ms: u64,
+        launch: browser::BrowserLaunchOpts,
+    ) -> Result<AdapterRunResult> {
+        let stage = StageDir::create_short()?;
+        link_mounts_into_stage(&stage, mounts)?;
+        let target = resolve_browser_target(vfs, mounts, &stage, args)?;
+        let options = cdp::InteractOptions::from_args(args, timeout_ms)?;
+        let started = std::time::Instant::now();
+        let session = self
+            .open_cdp_session(binary, launch, options.viewport, timeout_ms, &stage)
+            .await?;
+        let cmd_args = session.cmd_args.clone();
+        let work = async {
+            let mut client = cdp::CdpClient::connect(&session.page_ws).await?;
+            client
+                .prepare_page(options.viewport, &options.init_scripts)
+                .await?;
+            client
+                .navigate_and_wait(
+                    &target,
+                    options.wait_until,
+                    timeout_ms.min(browser::DEFAULT_NAV_TIMEOUT_MS).max(1),
+                )
+                .await?;
+            if options.wait_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(options.wait_ms)).await;
+            }
+            match tool {
+                "headless_browser_dump_dom" => {
+                    let html = client
+                        .evaluate(
+                            "document.documentElement ? document.documentElement.outerHTML : ''",
+                        )
+                        .await?;
+                    Ok::<_, OsMiniError>((html.as_str().unwrap_or("").to_string(), Vec::new()))
+                }
+                "headless_browser_screenshot" => {
+                    let output = arg_str(args, "output").unwrap_or_else(|| "screenshot.png".into());
+                    let bytes = client.capture_png().await?;
+                    vfs.write(&output, &bytes)?;
+                    Ok((String::new(), vec![output]))
+                }
+                "headless_browser_pdf" => {
+                    let output = arg_str(args, "output").unwrap_or_else(|| "page.pdf".into());
+                    let bytes = client.print_pdf().await?;
+                    vfs.write(&output, &bytes)?;
+                    Ok((String::new(), vec![output]))
+                }
+                _ => unreachable!(),
+            }
+        };
+        let outcome = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), work)
+            .await
+            .map_err(|_| OsMiniError::Timeout(timeout_ms))?;
+        session.close().await;
+        let (stdout, mut saved) = outcome?;
+        if tool == "headless_browser_dump_dom" {
+            if let Some(path) = arg_str(args, "output") {
+                vfs.write(&path, stdout.as_bytes())?;
+                saved.push(path);
+            }
+        }
+        let snapshot_id = maybe_snapshot(vfs, snapshot)?;
+        Ok(AdapterRunResult {
+            adapter: "browser".into(),
+            tool: tool.into(),
+            binary: binary.display().to_string(),
+            args: cmd_args,
+            status: 0,
+            stdout,
+            stderr: String::new(),
+            outputs: saved,
+            snapshot_id,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    async fn open_cdp_session(
+        &self,
+        binary: &Path,
+        launch: browser::BrowserLaunchOpts,
+        viewport: browser::Viewport,
+        timeout_ms: u64,
+        stage: &StageDir,
+    ) -> Result<CdpSession> {
+        if self.pool.is_enabled() {
+            let warm = self
+                .pool
+                .acquire(binary, launch, viewport, timeout_ms)
+                .await?;
+            let created = pool::create_page_target(warm.port).await;
+            let (target_id, page_ws) = match created {
+                Ok(pair) => pair,
+                Err(_) => {
+                    let page_ws = cdp::discover_page_ws(warm.port).await?;
+                    (String::new(), page_ws)
+                }
+            };
+            return Ok(CdpSession {
+                page_ws,
+                cmd_args: browser::interactive_args_with_viewport(&warm.profile, launch, viewport),
+                child: None,
+                pool: Some(self.pool.clone()),
+                port: Some(warm.port),
+                target_id: if target_id.is_empty() {
+                    None
+                } else {
+                    Some(target_id)
+                },
+            });
+        }
+        let profile = stage.path.join("p");
+        std::fs::create_dir_all(&profile)?;
+        let cmd_args = browser::interactive_args_with_viewport(&profile, launch, viewport);
+        let mut child = spawn_browser_daemon(binary, &cmd_args, &stage.path)?;
+        let port = match cdp::wait_for_debug_port(&profile, timeout_ms.min(15_000)).await {
+            Ok(port) => port,
+            Err(err) => {
+                kill_process_tree(&mut child).await;
+                let _ = child.wait().await;
+                return Err(err);
+            }
+        };
+        let page_ws = cdp::discover_page_ws(port).await?;
+        Ok(CdpSession {
+            page_ws,
+            cmd_args,
+            child: Some(child),
+            pool: None,
+            port: None,
+            target_id: None,
+        })
+    }
+
+    async fn maybe_close_browser(&self, args: &Value) {
+        if args.get("close_browser").and_then(|v| v.as_bool()) == Some(true) {
+            self.pool.shutdown().await;
+        } else if self.pool.is_enabled() {
+            self.pool.release().await;
+        }
     }
 
     async fn run_blender(
@@ -611,6 +707,30 @@ impl AdapterRegistry {
     }
 }
 
+struct CdpSession {
+    page_ws: String,
+    cmd_args: Vec<String>,
+    child: Option<Child>,
+    pool: Option<Arc<BrowserPool>>,
+    port: Option<u16>,
+    target_id: Option<String>,
+}
+
+impl CdpSession {
+    async fn close(mut self) {
+        if let (Some(port), Some(target_id)) = (self.port, self.target_id.as_deref()) {
+            let _ = pool::close_page_target(port, target_id).await;
+        }
+        if let Some(pool) = &self.pool {
+            pool.release().await;
+        }
+        if let Some(child) = self.child.as_mut() {
+            kill_process_tree(child).await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
 fn discover_browser(cfg: &AdapterFileConfig) -> Option<PathBuf> {
     let override_path = cfg.overrides.get("browser").map(PathBuf::from);
     let extra: Vec<PathBuf> = cfg.extra_paths.iter().map(PathBuf::from).collect();
@@ -730,11 +850,6 @@ struct ExecOut {
     stderr: String,
 }
 
-enum BrowserArtifact {
-    DumpDom,
-    Files(Vec<PathBuf>),
-}
-
 async fn spawn_headless(
     program: &Path,
     args: &[String],
@@ -743,19 +858,10 @@ async fn spawn_headless(
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> Result<ExecOut> {
-    spawn_adapter(
-        program,
-        args,
-        cwd,
-        timeout_ms,
-        stdout_limit,
-        stderr_limit,
-        None,
-    )
-    .await
+    spawn_adapter(program, args, cwd, timeout_ms, stdout_limit, stderr_limit).await
 }
 
-fn spawn_browser_daemon(program: &Path, args: &[String], cwd: &Path) -> Result<Child> {
+pub(crate) fn spawn_browser_daemon(program: &Path, args: &[String], cwd: &Path) -> Result<Child> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
@@ -773,27 +879,6 @@ fn spawn_browser_daemon(program: &Path, args: &[String], cwd: &Path) -> Result<C
         .map_err(|e| OsMiniError::Other(format!("failed to spawn '{}': {e}", program.display())))
 }
 
-async fn spawn_browser(
-    program: &Path,
-    args: &[String],
-    cwd: &Path,
-    timeout_ms: u64,
-    stdout_limit: usize,
-    stderr_limit: usize,
-    artifact: BrowserArtifact,
-) -> Result<ExecOut> {
-    spawn_adapter(
-        program,
-        args,
-        cwd,
-        timeout_ms,
-        stdout_limit,
-        stderr_limit,
-        Some(artifact),
-    )
-    .await
-}
-
 async fn spawn_adapter(
     program: &Path,
     args: &[String],
@@ -801,7 +886,6 @@ async fn spawn_adapter(
     timeout_ms: u64,
     stdout_limit: usize,
     stderr_limit: usize,
-    artifact: Option<BrowserArtifact>,
 ) -> Result<ExecOut> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -836,7 +920,6 @@ async fn spawn_adapter(
         );
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
-    let mut last_sizes: Vec<Option<u64>> = Vec::new();
     let mut wait = Box::pin(child.wait());
     let outcome = loop {
         tokio::select! {
@@ -845,16 +928,6 @@ async fn spawn_adapter(
             }
             _ = tokio::time::sleep_until(deadline) => {
                 break WaitOutcome::TimedOut;
-            }
-            _ = tokio::time::sleep(Duration::from_millis(50)), if artifact.is_some() => {
-                if let Some(kind) = artifact.as_ref() {
-                    let stdout_now = stdout_buf.lock().clone();
-                    if browser_artifact_ready(kind, &stdout_now, &mut last_sizes) {
-                        // Give Chrome a brief moment to finish flushing the artifact.
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                        break WaitOutcome::ArtifactReady;
-                    }
-                }
             }
         }
     };
@@ -879,20 +952,6 @@ async fn spawn_adapter(
             })
         }
         WaitOutcome::Exited(Err(e)) => Err(e.into()),
-        WaitOutcome::ArtifactReady => {
-            drop(wait);
-            kill_process_tree(&mut child).await;
-            let _ = child.wait().await;
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
-            let stdout = stdout_buf.lock().clone();
-            let stderr = stderr_buf.lock().clone();
-            Ok(ExecOut {
-                status: 0,
-                stdout: String::from_utf8_lossy(&stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&stderr).into_owned(),
-            })
-        }
         WaitOutcome::TimedOut => {
             drop(wait);
             kill_process_tree(&mut child).await;
@@ -906,42 +965,10 @@ async fn spawn_adapter(
 
 enum WaitOutcome {
     Exited(std::io::Result<std::process::ExitStatus>),
-    ArtifactReady,
     TimedOut,
 }
 
-fn browser_artifact_ready(
-    artifact: &BrowserArtifact,
-    stdout: &[u8],
-    last_sizes: &mut Vec<Option<u64>>,
-) -> bool {
-    match artifact {
-        BrowserArtifact::DumpDom => {
-            let lower: Vec<u8> = stdout.iter().map(|b| b.to_ascii_lowercase()).collect();
-            lower.windows(7).any(|w| w == b"</html>")
-        }
-        BrowserArtifact::Files(paths) => {
-            if last_sizes.len() != paths.len() {
-                last_sizes.resize(paths.len(), None);
-            }
-            for (idx, path) in paths.iter().enumerate() {
-                let size = std::fs::metadata(path)
-                    .ok()
-                    .filter(|m| m.is_file())
-                    .map(|m| m.len());
-                if let Some(len) = size {
-                    if len > 0 && last_sizes[idx] == Some(len) {
-                        return true;
-                    }
-                }
-                last_sizes[idx] = size;
-            }
-            false
-        }
-    }
-}
-
-async fn kill_process_tree(child: &mut Child) {
+pub(crate) async fn kill_process_tree(child: &mut Child) {
     if let Some(pid) = child.id() {
         #[cfg(unix)]
         {
@@ -1058,7 +1085,9 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
             "inputSchema": {"type":"object","properties":{
                 "session": session, "url":{"type":"string"}, "html_path":{"type":"string"},
                 "output":{"type":"string"}, "snapshot":{"type":"boolean"}, "timeout_ms":{"type":"integer"},
-                "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"}
+                "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"},
+                "wait_until":{"type":"string"}, "init_script":{"type":"string"},
+                "close_browser":{"type":"boolean"}
             }}
         }),
         json!({
@@ -1067,8 +1096,10 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
             "inputSchema": {"type":"object","properties":{
                 "session": session, "url":{"type":"string"}, "html_path":{"type":"string"},
                 "output":{"type":"string"}, "width":{"type":"integer"}, "height":{"type":"integer"},
+                "device_scale_factor":{"type":"number"},
                 "snapshot":{"type":"boolean"}, "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"},
-                "timeout_ms":{"type":"integer"}
+                "wait_until":{"type":"string"}, "init_script":{"type":"string"},
+                "timeout_ms":{"type":"integer"}, "close_browser":{"type":"boolean"}
             }}
         }),
         json!({
@@ -1077,7 +1108,9 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
             "inputSchema": {"type":"object","properties":{
                 "session": session, "url":{"type":"string"}, "html_path":{"type":"string"},
                 "output":{"type":"string"}, "snapshot":{"type":"boolean"},
-                "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"}, "timeout_ms":{"type":"integer"}
+                "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"},
+                "wait_until":{"type":"string"}, "init_script":{"type":"string"},
+                "timeout_ms":{"type":"integer"}, "close_browser":{"type":"boolean"}
             }}
         }),
         json!({
@@ -1085,8 +1118,19 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
             "description": "Drive headless Chrome over the DevTools Protocol with a JSON list of steps",
             "inputSchema": {"type":"object","properties":{
                 "session": session, "steps":{"type":"array"}, "gpu":{"type":"boolean"},
-                "wait_ms":{"type":"integer"}, "timeout_ms":{"type":"integer"}, "snapshot":{"type":"boolean"}
+                "wait_ms":{"type":"integer"}, "wait_until":{"type":"string"},
+                "width":{"type":"integer"}, "height":{"type":"integer"},
+                "device_scale_factor":{"type":"number"}, "init_script":{"type":"string"},
+                "timeout_ms":{"type":"integer"}, "snapshot":{"type":"boolean"},
+                "close_browser":{"type":"boolean"}
             }, "required":["steps"]}
+        }),
+        json!({
+            "name": "headless_browser_close",
+            "description": "Close the warm headless Chrome process kept by serve or MCP",
+            "inputSchema": {"type":"object","properties":{
+                "session": session
+            }}
         }),
         json!({
             "name": "headless_blender_render",

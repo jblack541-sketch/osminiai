@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Busy page</title>
+  <style>
+    html, body { margin: 0; height: 100%; font-family: sans-serif; background: #102030; color: #f4f1ea; }
+    main { padding: 32px; }
+    #pulse { width: 48px; height: 48px; border-radius: 50%; background: #7ad7f0; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Busy benchmark page</h1>
+    <p id="status">working</p>
+    <div id="pulse"></div>
+  </main>
+  <script>
+    let ticks = 0;
+    const pulse = document.getElementById('pulse');
+    function frame() {
+      ticks += 1;
+      pulse.style.transform = 'translateX(' + ((ticks * 3) % 120) + 'px)';
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+    setInterval(() => {
+      fetch('/busy-poll?tick=' + ticks).catch(() => {});
+      document.getElementById('status').textContent = 'tick ' + ticks;
+    }, 50);
+    const source = new EventSource('/busy-events');
+    source.onmessage = () => {};
+  </script>
+</body>
+</html>

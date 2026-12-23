@@ -416,6 +416,7 @@ impl McpServer {
             | "headless_browser_screenshot"
             | "headless_browser_pdf"
             | "headless_browser_interact"
+            | "headless_browser_close"
             | "headless_blender_render"
             | "headless_blender_python"
             | "headless_custom_run" => Ok(serde_json::to_value(

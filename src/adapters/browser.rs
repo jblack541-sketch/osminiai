@@ -1,8 +1,103 @@
 use std::path::Path;
 
-pub const DEFAULT_WAIT_MS: u64 = 3000;
+pub const DEFAULT_WAIT_MS: u64 = 0;
 pub const MIN_WAIT_MS: u64 = 0;
 pub const MAX_WAIT_MS: u64 = 120_000;
+pub const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
+pub const DEFAULT_VIEWPORT_HEIGHT: u32 = 720;
+pub const DEFAULT_DEVICE_SCALE_FACTOR: f64 = 1.0;
+pub const DEFAULT_BROWSER_IDLE_MS: u64 = 60_000;
+pub const DEFAULT_NAV_TIMEOUT_MS: u64 = 30_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitUntil {
+    DomContentLoaded,
+    Load,
+    NetworkIdle,
+}
+
+impl WaitUntil {
+    pub fn parse(raw: Option<&str>) -> crate::error::Result<Self> {
+        match raw.unwrap_or("load").trim().to_ascii_lowercase().as_str() {
+            "" | "load" => Ok(Self::Load),
+            "domcontentloaded" | "domcontentloadedevent" | "dcl" => Ok(Self::DomContentLoaded),
+            "networkidle" | "networkidle0" | "networkidle2" => Ok(Self::NetworkIdle),
+            other => Err(crate::error::OsMiniError::Invalid(format!(
+                "wait_until must be domcontentloaded, load, or networkidle (got '{other}')"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DomContentLoaded => "domcontentloaded",
+            Self::Load => "load",
+            Self::NetworkIdle => "networkidle",
+        }
+    }
+}
+
+impl Default for WaitUntil {
+    fn default() -> Self {
+        Self::Load
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Viewport {
+    pub width: u32,
+    pub height: u32,
+    pub device_scale_factor: f64,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_VIEWPORT_WIDTH,
+            height: DEFAULT_VIEWPORT_HEIGHT,
+            device_scale_factor: DEFAULT_DEVICE_SCALE_FACTOR,
+        }
+    }
+}
+
+impl Viewport {
+    pub fn new(width: u32, height: u32, device_scale_factor: f64) -> crate::error::Result<Self> {
+        if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+            return Err(crate::error::OsMiniError::Invalid(
+                "viewport width and height must be between 1 and 16384".into(),
+            ));
+        }
+        if !(device_scale_factor.is_finite()
+            && device_scale_factor > 0.0
+            && device_scale_factor <= 8.0)
+        {
+            return Err(crate::error::OsMiniError::Invalid(
+                "device_scale_factor must be between 0 and 8".into(),
+            ));
+        }
+        Ok(Self {
+            width,
+            height,
+            device_scale_factor,
+        })
+    }
+
+    pub fn from_args(args: &serde_json::Value) -> crate::error::Result<Self> {
+        let width = args
+            .get("width")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(DEFAULT_VIEWPORT_WIDTH as u64) as u32;
+        let height = args
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(DEFAULT_VIEWPORT_HEIGHT as u64) as u32;
+        let device_scale_factor = args
+            .get("device_scale_factor")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(DEFAULT_DEVICE_SCALE_FACTOR);
+        Self::new(width, height, device_scale_factor)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct BrowserLaunchOpts {
@@ -37,6 +132,50 @@ pub fn clamp_wait_ms(wait_ms: u64) -> crate::error::Result<u64> {
     Ok(wait_ms)
 }
 
+pub fn wait_until_from_args(args: &serde_json::Value) -> crate::error::Result<WaitUntil> {
+    WaitUntil::parse(args.get("wait_until").and_then(|v| v.as_str()))
+}
+
+pub fn init_scripts_from_args(args: &serde_json::Value) -> crate::error::Result<Vec<String>> {
+    let mut scripts = Vec::new();
+    if let Some(value) = args.get("init_script") {
+        push_init_script(&mut scripts, value)?;
+    }
+    if let Some(value) = args.get("evaluate_on_new_document") {
+        push_init_script(&mut scripts, value)?;
+    }
+    Ok(scripts)
+}
+
+fn push_init_script(scripts: &mut Vec<String>, value: &serde_json::Value) -> crate::error::Result<()> {
+    if let Some(text) = value.as_str() {
+        if text.trim().is_empty() {
+            return Err(crate::error::OsMiniError::Invalid(
+                "init_script cannot be empty".into(),
+            ));
+        }
+        scripts.push(text.to_string());
+        return Ok(());
+    }
+    if let Some(items) = value.as_array() {
+        for item in items {
+            let text = item.as_str().ok_or_else(|| {
+                crate::error::OsMiniError::Invalid("init_script entries must be strings".into())
+            })?;
+            if text.trim().is_empty() {
+                return Err(crate::error::OsMiniError::Invalid(
+                    "init_script cannot be empty".into(),
+                ));
+            }
+            scripts.push(text.to_string());
+        }
+        return Ok(());
+    }
+    Err(crate::error::OsMiniError::Invalid(
+        "init_script must be a string or array of strings".into(),
+    ))
+}
+
 pub fn browser_base_args(user_data_dir: &Path) -> Vec<String> {
     browser_base_args_with(user_data_dir, BrowserLaunchOpts::default())
 }
@@ -49,18 +188,11 @@ pub fn browser_base_args_with(user_data_dir: &Path, opts: BrowserLaunchOpts) -> 
         "--no-default-browser-check".into(),
         "--allow-file-access-from-files".into(),
         format!("--user-data-dir={}", user_data_dir.display()),
-        format!("--virtual-time-budget={}", opts.wait_ms),
     ];
-    if opts.gpu {
-        args.push("--ignore-gpu-blocklist".into());
-        args.push("--enable-webgl".into());
-        #[cfg(windows)]
-        {
-            args.push("--use-angle=d3d11".into());
-        }
-    } else {
-        args.push("--disable-gpu".into());
+    if opts.wait_ms > 0 {
+        args.push(format!("--virtual-time-budget={}", opts.wait_ms));
     }
+    push_gpu_args(&mut args, opts.gpu);
     if cfg!(unix) {
         args.push("--no-sandbox".into());
     }
@@ -137,6 +269,14 @@ pub fn pdf_args_with(
 }
 
 pub fn interactive_args(user_data_dir: &Path, opts: BrowserLaunchOpts) -> Vec<String> {
+    interactive_args_with_viewport(user_data_dir, opts, Viewport::default())
+}
+
+pub fn interactive_args_with_viewport(
+    user_data_dir: &Path,
+    opts: BrowserLaunchOpts,
+    viewport: Viewport,
+) -> Vec<String> {
     let mut args = vec![
         "--headless=new".into(),
         "--disable-dev-shm-usage".into(),
@@ -147,8 +287,18 @@ pub fn interactive_args(user_data_dir: &Path, opts: BrowserLaunchOpts) -> Vec<St
         "--remote-debugging-port=0".into(),
         "--remote-debugging-address=127.0.0.1".into(),
         "--remote-allow-origins=*".into(),
+        format!("--window-size={},{}", viewport.width, viewport.height),
     ];
-    if opts.gpu {
+    push_gpu_args(&mut args, opts.gpu);
+    if cfg!(unix) {
+        args.push("--no-sandbox".into());
+    }
+    args.push("about:blank".into());
+    args
+}
+
+fn push_gpu_args(args: &mut Vec<String>, gpu: bool) {
+    if gpu {
         args.push("--ignore-gpu-blocklist".into());
         args.push("--enable-webgl".into());
         #[cfg(windows)]
@@ -158,11 +308,6 @@ pub fn interactive_args(user_data_dir: &Path, opts: BrowserLaunchOpts) -> Vec<St
     } else {
         args.push("--disable-gpu".into());
     }
-    if cfg!(unix) {
-        args.push("--no-sandbox".into());
-    }
-    args.push("about:blank".into());
-    args
 }
 
 pub fn file_url(path: &Path) -> String {
@@ -172,6 +317,18 @@ pub fn file_url(path: &Path) -> String {
     } else {
         format!("file:///{raw}")
     }
+}
+
+pub fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 {
+        return None;
+    }
+    if &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    Some((width, height))
 }
 
 #[cfg(test)]
@@ -184,12 +341,34 @@ mod tests {
         let args = dump_dom_args(Path::new("/tmp/profile"), "https://example.com");
         assert!(args.iter().any(|a| a == "--headless=new"));
         assert!(args.iter().any(|a| a == "--disable-gpu"));
-        assert!(args.iter().any(|a| a == "--virtual-time-budget=3000"));
+        assert!(!args.iter().any(|a| a.starts_with("--virtual-time-budget=")));
         assert!(args.iter().any(|a| a == "--dump-dom"));
         assert_eq!(args.last().unwrap(), "https://example.com");
         if cfg!(unix) {
             assert!(args.iter().any(|a| a == "--no-sandbox"));
         }
+    }
+
+    #[test]
+    fn default_wait_ms_is_zero() {
+        assert_eq!(DEFAULT_WAIT_MS, 0);
+        assert_eq!(BrowserLaunchOpts::default().wait_ms, 0);
+        assert_eq!(BrowserLaunchOpts::new(false, None).unwrap().wait_ms, 0);
+    }
+
+    #[test]
+    fn wait_until_defaults_to_load_and_parses_aliases() {
+        assert_eq!(WaitUntil::parse(None).unwrap(), WaitUntil::Load);
+        assert_eq!(WaitUntil::parse(Some("load")).unwrap(), WaitUntil::Load);
+        assert_eq!(
+            WaitUntil::parse(Some("domcontentloaded")).unwrap(),
+            WaitUntil::DomContentLoaded
+        );
+        assert_eq!(
+            WaitUntil::parse(Some("networkidle")).unwrap(),
+            WaitUntil::NetworkIdle
+        );
+        assert!(WaitUntil::parse(Some("never")).is_err());
     }
 
     #[test]
@@ -233,6 +412,27 @@ mod tests {
             .iter()
             .any(|a| a == "--remote-debugging-address=127.0.0.1"));
         assert!(args.iter().any(|a| a == "--disable-gpu"));
+        assert!(args.iter().any(|a| a == "--window-size=1280,720"));
         assert_eq!(args.last().unwrap(), "about:blank");
+    }
+
+    #[test]
+    fn viewport_and_init_script_parse_from_args() {
+        let viewport = Viewport::from_args(&serde_json::json!({
+            "width": 800,
+            "height": 600,
+            "device_scale_factor": 2.0
+        }))
+        .unwrap();
+        assert_eq!(viewport.width, 800);
+        assert_eq!(viewport.height, 600);
+        assert_eq!(viewport.device_scale_factor, 2.0);
+        assert!(Viewport::new(0, 600, 1.0).is_err());
+        let scripts = init_scripts_from_args(&serde_json::json!({
+            "init_script": "localStorage.setItem('theme','dark')"
+        }))
+        .unwrap();
+        assert_eq!(scripts.len(), 1);
+        assert!(init_scripts_from_args(&serde_json::json!({"init_script": ""})).is_err());
     }
 }

@@ -11,7 +11,7 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.4.1:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.4.1/osminiai-v1.4.1-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.4.1/osminiai-v1.4.1-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.4.1/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.5.0:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.5.0/osminiai-v1.5.0-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.5.0/osminiai-v1.5.0-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.5.0/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
 ## Key features
 
@@ -27,7 +27,7 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 ## Quick start
 
-1. Download the v1.4.1 build for your computer from the links above and unpack it.
+1. Download the v1.5.0 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `osminiai.exe`. You do not need PowerShell. OSminiAI starts on your computer, opens the dashboard in your browser, and shows Desktop Mini with a system tray icon.
    - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
@@ -45,7 +45,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.4.1 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.5.0 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Visual dashboard
 
@@ -209,7 +209,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.4.1-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.4.1-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
+The Linux script writes `dist/releases/osminiai-v1.5.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.5.0-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
 
 ## CLI
 
@@ -239,8 +239,8 @@ osminiai run -- hostname
 osminiai adapters list
 osminiai adapters set blender "C:\AI\box_jobs\blender\blender.exe"
 osminiai adapters run headless_browser_dump_dom --html-path page.html --output dom.html
-osminiai adapters run headless_browser_screenshot --url https://example.com --output shot.png --gpu --wait-ms 8000
-osminiai adapters run headless_browser_interact --steps "[{\"action\":\"navigate\",\"url\":\"https://example.com\"},{\"action\":\"screenshot\",\"output\":\"shot.png\"}]"
+osminiai adapters run headless_browser_screenshot --url https://example.com --output shot.png --gpu --wait-ms 0 --width 1280 --height 720
+osminiai adapters run headless_browser_interact --width 1280 --height 720 --steps "[{\"action\":\"navigate\",\"url\":\"https://example.com\",\"wait_until\":\"load\"},{\"action\":\"wait_for\",\"expression\":\"document.readyState==='complete'\",\"timeout_ms\":5000},{\"action\":\"screenshot\",\"output\":\"shot.png\"}]"
 osminiai adapters run headless_blender_render --scene scene.blend --output frame.png --engine CYCLES --device OPTIX
 osminiai adapters run headless_blender_render --scene scene.blend --output frame.png --frame-start 1 --frame-end 24 --animation
 osminiai adapters run headless_custom_run --name ffmpeg -- -y -i in.mp4 out.mp4
@@ -353,7 +353,9 @@ Browser runs use a short temp directory because Chromium process-singleton socke
 
 ### Built-in adapters
 
-**Browser (`browser`)** drives Chromium, Google Chrome, or Edge with `--headless=new` and `--no-sandbox` on Unix. `--disable-gpu` stays on by default. Pass `gpu: true` or `--gpu` to keep hardware acceleration, including ANGLE/D3D11 on Windows for WebGL and Three.js pages. `wait_ms` / `--wait-ms` sets the page wait budget (default `3000`, maximum `120000`).
+**Browser (`browser`)** drives Chromium, Google Chrome, or Edge with `--headless=new` and `--no-sandbox` on Unix. `--disable-gpu` stays on by default. Pass `gpu: true` or `--gpu` to keep hardware acceleration, including ANGLE/D3D11 on Windows for WebGL and Three.js pages.
+
+Navigation finishes at a clear point in the page lifetime. The default is the `load` event, the same point Playwright and Puppeteer use. Pass `wait_until` / `--wait-until` as `domcontentloaded`, `load`, or `networkidle` when you need a different point. Later steps do not wait for the page to go idle unless you ask for that. `wait_ms` / `--wait-ms` is an optional extra pause after navigation. The default is `0`, so OSminiAI does not sleep unless you request it. The maximum is `120000`.
 
 | Tool | Result |
 | --- | --- |
@@ -361,10 +363,15 @@ Browser runs use a short temp directory because Chromium process-singleton socke
 | `headless_browser_screenshot` | PNG screenshot written into the VFS |
 | `headless_browser_pdf` | PDF export written into the VFS |
 | `headless_browser_interact` | Runs a JSON list of Chrome DevTools steps and saves screenshots or HTML into the VFS |
+| `headless_browser_close` | Closes the warm Chrome process kept by `serve`, `ui`, or `mcp` |
 
-Pass `url` (`http://`, `https://`, or `file://`) or `html_path` (a VFS file). Optional fields: `output`, `width`, `height`, `snapshot`, `timeout_ms`, `gpu`, `wait_ms`.
+Pass `url` (`http://`, `https://`, or `file://`) or `html_path` (a VFS file). Optional fields: `output`, `width`, `height`, `device_scale_factor`, `snapshot`, `timeout_ms`, `gpu`, `wait_ms`, `wait_until`, `init_script`, `close_browser`.
 
-Interactive steps: `navigate`, `wait_ms`, `wait_for_selector`, `click`, `type`, `eval_js`, `screenshot`, `dump_dom`. Chrome listens only on `127.0.0.1` and is stopped when the steps finish or time out.
+`init_script` is JavaScript that runs before any script on the page, on every navigation in that call. Use it to set `localStorage`, `sessionStorage`, or window flags without loading the page twice.
+
+Interactive steps: `navigate`, `wait_ms`, `wait_for`, `wait_for_selector`, `click`, `type`, `eval_js`, `init_script` / `evaluate_on_new_document`, `set_viewport`, `screenshot`, `dump_dom`. `wait_for` keeps checking a JavaScript expression until it is true or `timeout_ms` expires. `headless_browser_interact` accepts `width`, `height`, and `device_scale_factor`, and `set_viewport` can change the size between screenshots. Chrome listens only on `127.0.0.1`.
+
+A single command-line call starts Chrome, does the work, and shuts Chrome down so the command can exit. `osminiai serve`, `osminiai ui`, and `osminiai mcp` keep one warm Chrome process and reuse it across calls, opening a fresh tab for each call. That warm process closes when the session ends, after 60 seconds of idle time, or when you call `headless_browser_close`. If Chrome dies, the next call starts it again.
 
 **Blender (`blender`)** drives `blender -b`:
 
@@ -490,7 +497,7 @@ cargo test
 cargo build --release
 ```
 
-Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, Chrome GPU and wait flags, the DevTools step runner, read-only mount path checks, Blender frame-range and device args, `vfs write --from-file` / `--stdin`, portable `adapters.json` lookup, `adapters set`, policy and capability checks, VFS staging and output import, timeouts, hanging browser processes, MCP tool registration, skill recipe validation, template substitution, snapshot rollback, `--dry-run`, CLI/HTTP/MCP skill commands, the Skills dashboard tab, multi-tool portable installs, `.zip` / `.tar.gz` / `.tar.xz` / `.7z` extraction, and catalog resolution for `ffmpeg`, `node`, `jq`, and `yt-dlp` on Linux x86_64 and Windows x86_64.
+Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, Chrome GPU flags, default `wait_ms` of 0, `wait_until` parsing, the DevTools step runner, `wait_for`, `init_script`, interact viewport and `set_viewport`, warm Chrome reuse and idle relaunch, read-only mount path checks, Blender frame-range and device args, `vfs write --from-file` / `--stdin`, portable `adapters.json` lookup, `adapters set`, policy and capability checks, VFS staging and output import, timeouts, MCP tool registration, skill recipe validation, template substitution, snapshot rollback, `--dry-run`, CLI/HTTP/MCP skill commands, the Skills dashboard tab, multi-tool portable installs, `.zip` / `.tar.gz` / `.tar.xz` / `.7z` extraction, and catalog resolution for `ffmpeg`, `node`, `jq`, and `yt-dlp` on Linux x86_64 and Windows x86_64. When Chrome is installed, a live test also checks screenshot pixel size and `localStorage` setup before page scripts.
 
 ## Benchmarks
 
@@ -501,7 +508,7 @@ Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` pass
 | 200-file snapshot+rollback, 5 files changed, vs directory copy / Git | **3.09 ms**, **4.21×** / **9.09×** faster |
 | 50 concurrent agent sessions | **11.19 ms**, **4468 sessions/s** |
 
-`osminiai bench` runs a reproducible head-to-head suite and prints a Markdown comparison table with median, p95, speedup, and percent time saved. `--json` emits the same measurements as JSON. Public numbers from the release build on the Linux measurement host are in [BENCHMARKS.md](BENCHMARKS.md).
+`osminiai bench` runs a reproducible head-to-head suite and prints a Markdown comparison table with median, p95, speedup, and percent time saved. `--json` emits the same measurements as JSON. Public numbers from the release build on the Linux measurement host are in [BENCHMARKS.md](BENCHMARKS.md). Browser timings against Playwright on the same machine are in that file too, from `python3 scripts/browser-bench.py`.
 
 On that host, warm isolated session create was **72.8%** faster than `sh -c true` (3.67x). Cold CLI start was **107.03x** faster than Docker `alpine true` (**193.62 ms** median). A 200-file snapshot+rollback that changes 5 files was **4.21x** faster than directory copy and **9.09x** faster than Git. The same 200-file cycle with every file rewritten was **6.0%** faster than directory copy and **55.6%** faster than Git. Read [BENCHMARKS.md](BENCHMARKS.md) for the full table, including the Wasm vs `python3` subprocess comparison and the note that the Python median is dominated by interpreter startup.
 
