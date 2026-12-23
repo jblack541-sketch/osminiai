@@ -880,6 +880,9 @@
       try {
         const approvals = await api("/api/approvals");
         $("approval-toggle").checked = !!(approvals.config && approvals.config.enabled);
+        $("approval-status").textContent = (approvals.config && approvals.config.enabled)
+          ? "Approvals are on"
+          : "Approvals are off";
         const pending = approvals.pending || [];
         if (pending.length) {
           $("approval-banner").classList.add("show");
@@ -895,12 +898,6 @@
         $("local-ai-toggle").checked = !!info.enabled;
         if (info.model) $("local-ai-model").value = info.model;
         $("local-ai-status").textContent = info.message || "";
-        const summary = await api("/api/local-ai/summarize", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({})
-        });
-        if (summary.summary) $("local-ai-status").textContent = summary.summary;
       } catch (_) {}
     }
 
@@ -930,8 +927,9 @@
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ name })
         });
+        await api("/api/recorder/stop", { method: "POST" });
         toast("Skill saved");
-        await loadSkills();
+        await Promise.all([loadSkills(), loadAiSuite()]);
       } catch (err) { toast(err.message); }
     });
     $("approval-toggle").addEventListener("change", async (ev) => {
@@ -957,6 +955,7 @@
             model: $("local-ai-model").value.trim() || "llama3.2"
           })
         });
+        toast("Local AI settings saved");
         await loadAiSuite();
       } catch (err) { toast(err.message); }
     });
