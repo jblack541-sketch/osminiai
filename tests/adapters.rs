@@ -412,6 +412,10 @@ async fn browser_gpu_and_wait_ms_are_forwarded() {
     assert!(!dump
         .args
         .iter()
+        .any(|a| a == "--enable-unsafe-swiftshader"));
+    assert!(!dump
+        .args
+        .iter()
         .any(|a| a.starts_with("--virtual-time-budget=")));
     assert!(dump.args.iter().any(|a| a == "--enable-webgl"));
     assert!(dump.args.iter().any(|a| a == "--remote-debugging-port=0"));
@@ -425,6 +429,10 @@ async fn browser_gpu_and_wait_ms_are_forwarded() {
         .await
         .unwrap();
     assert!(safe.args.iter().any(|a| a == "--disable-gpu"));
+    assert!(safe
+        .args
+        .iter()
+        .any(|a| a == "--enable-unsafe-swiftshader"));
     assert!(!safe
         .args
         .iter()

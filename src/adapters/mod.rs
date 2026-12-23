@@ -1257,22 +1257,64 @@ fn apply_adapter_env(cmd: &mut Command, cwd: &Path) {
         cmd.env("PATH", path);
     }
     // Keep host GUI/session sockets out of headless adapter processes.
-    #[cfg(windows)]
-    {
-        for key in [
-            "SystemRoot",
-            "windir",
-            "PATHEXT",
-            "ComSpec",
-            "LOCALAPPDATA",
-            "PROGRAMFILES",
-            "ProgramFiles",
-            "USERPROFILE",
-        ] {
-            if let Ok(val) = std::env::var(key) {
-                cmd.env(key, val);
+    apply_windows_browser_host_env(cmd);
+}
+
+#[cfg(any(windows, test))]
+pub(crate) const WINDOWS_BROWSER_HOST_ENV_KEYS: &[&str] = &[
+    "LOCALAPPDATA",
+    "APPDATA",
+    "SystemRoot",
+    "WINDIR",
+    "PROGRAMDATA",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "CommonProgramFiles",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+];
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct WindowsBrowserHostEnv {
+    pub vars: Vec<(String, String)>,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn resolve_windows_browser_host_env(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> WindowsBrowserHostEnv {
+    let mut vars = Vec::new();
+    for key in WINDOWS_BROWSER_HOST_ENV_KEYS {
+        let value = lookup(key).or_else(|| match *key {
+            "WINDIR" => lookup("windir"),
+            "COMSPEC" => lookup("ComSpec"),
+            "ProgramFiles" => lookup("PROGRAMFILES"),
+            "CommonProgramFiles" => lookup("COMMONPROGRAMFILES"),
+            _ => None,
+        });
+        if let Some(raw) = value {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                vars.push(((*key).to_string(), trimmed.to_string()));
             }
         }
+    }
+    WindowsBrowserHostEnv { vars }
+}
+
+fn apply_windows_browser_host_env(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        let resolved = resolve_windows_browser_host_env(|key| std::env::var(key).ok());
+        for (key, value) in resolved.vars {
+            cmd.env(key, value);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
     }
 }
 
@@ -1337,7 +1379,11 @@ fn apply_browser_host_cache_env(cmd: &mut Command) {
             cmd.env("FONTCONFIG_CACHE", cache);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        apply_windows_browser_host_env(cmd);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = cmd;
     }
@@ -1595,5 +1641,94 @@ mod tests {
         assert!(!stage_path.exists());
         assert_eq!(fs::read(&marker).unwrap(), b"keep-me");
         assert!(host_cache.path().exists());
+    }
+
+    #[test]
+    fn preserves_windows_host_cache_env_without_moving_temp_profile() {
+        let resolved = resolve_windows_browser_host_env(|key| match key {
+            "LOCALAPPDATA" => Some(r"C:\Users\Ada\AppData\Local".into()),
+            "APPDATA" => Some(r"C:\Users\Ada\AppData\Roaming".into()),
+            "SystemRoot" => Some(r"C:\Windows".into()),
+            "WINDIR" => Some(r"C:\Windows".into()),
+            "PROGRAMDATA" => Some(r"C:\ProgramData".into()),
+            "ProgramFiles" => Some(r"C:\Program Files".into()),
+            "ProgramFiles(x86)" => Some(r"C:\Program Files (x86)".into()),
+            "CommonProgramFiles" => Some(r"C:\Program Files\Common Files".into()),
+            "COMSPEC" => Some(r"C:\Windows\System32\cmd.exe".into()),
+            "PATHEXT" => Some(".COM;.EXE;.BAT".into()),
+            "USERPROFILE" => Some(r"C:\Users\Ada".into()),
+            _ => None,
+        });
+        let lookup = |name: &str| {
+            resolved
+                .vars
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(lookup("LOCALAPPDATA"), Some(r"C:\Users\Ada\AppData\Local"));
+        assert_eq!(lookup("APPDATA"), Some(r"C:\Users\Ada\AppData\Roaming"));
+        assert_eq!(lookup("SystemRoot"), Some(r"C:\Windows"));
+        assert_eq!(lookup("WINDIR"), Some(r"C:\Windows"));
+        assert_eq!(lookup("PROGRAMDATA"), Some(r"C:\ProgramData"));
+        assert_eq!(lookup("ProgramFiles"), Some(r"C:\Program Files"));
+        assert_eq!(lookup("ProgramFiles(x86)"), Some(r"C:\Program Files (x86)"));
+        assert_eq!(
+            lookup("CommonProgramFiles"),
+            Some(r"C:\Program Files\Common Files")
+        );
+        assert_eq!(lookup("COMSPEC"), Some(r"C:\Windows\System32\cmd.exe"));
+        assert_eq!(lookup("USERPROFILE"), Some(r"C:\Users\Ada"));
+
+        let isolated = Path::new("/tmp/omi-isolated-profile");
+        let args = interactive_args(isolated, BrowserLaunchOpts::default());
+        let user_data = args
+            .iter()
+            .find(|a| a.starts_with("--user-data-dir="))
+            .unwrap();
+        assert_eq!(user_data, "--user-data-dir=/tmp/omi-isolated-profile");
+        assert!(!user_data.contains("AppData"));
+        assert!(!isolated.starts_with(r"C:\Users\Ada"));
+    }
+
+    #[test]
+    fn windows_host_env_accepts_common_aliases_and_skips_blank_values() {
+        let resolved = resolve_windows_browser_host_env(|key| match key {
+            "windir" => Some(r"C:\Windows".into()),
+            "ComSpec" => Some(r"C:\Windows\System32\cmd.exe".into()),
+            "PROGRAMFILES" => Some(r"C:\Program Files".into()),
+            "LOCALAPPDATA" => Some("   ".into()),
+            "APPDATA" => None,
+            _ => None,
+        });
+        let lookup = |name: &str| {
+            resolved
+                .vars
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(lookup("WINDIR"), Some(r"C:\Windows"));
+        assert_eq!(lookup("COMSPEC"), Some(r"C:\Windows\System32\cmd.exe"));
+        assert_eq!(lookup("ProgramFiles"), Some(r"C:\Program Files"));
+        assert!(lookup("LOCALAPPDATA").is_none());
+        assert!(lookup("APPDATA").is_none());
+    }
+
+    #[test]
+    fn temp_profile_cleanup_does_not_touch_host_windows_localappdata() {
+        let host_cache = tempdir().unwrap();
+        let marker = host_cache.path().join("shader-cache-marker");
+        fs::write(&marker, b"keep-windows-cache").unwrap();
+        let stage = StageDir::create_short().unwrap();
+        let profile = stage.path.join("p");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("DevToolsActivePort"), b"1\n").unwrap();
+        let stage_path = stage.path.clone();
+        drop(stage);
+        assert!(!stage_path.exists());
+        assert_eq!(fs::read(&marker).unwrap(), b"keep-windows-cache");
+        assert!(host_cache.path().exists());
+        assert!(!host_cache.path().starts_with(&stage_path));
     }
 }

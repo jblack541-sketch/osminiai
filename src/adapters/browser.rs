@@ -325,6 +325,9 @@ fn push_gpu_args(args: &mut Vec<String>, gpu: bool) {
         }
     } else {
         args.push("--disable-gpu".into());
+        // Match Playwright headless Chrome so WebGL can use SwiftShader
+        // instead of stalling on a slower fallback path.
+        args.push("--enable-unsafe-swiftshader".into());
     }
 }
 
@@ -359,6 +362,7 @@ mod tests {
         let args = dump_dom_args(Path::new("/tmp/profile"), "https://example.com");
         assert!(args.iter().any(|a| a == "--headless=new"));
         assert!(args.iter().any(|a| a == "--disable-gpu"));
+        assert!(args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
         assert_clean_headless_flags(&args);
         assert!(!args.iter().any(|a| a.starts_with("--virtual-time-budget=")));
         assert!(args.iter().any(|a| a == "--dump-dom"));
@@ -395,6 +399,7 @@ mod tests {
         let opts = BrowserLaunchOpts::new(true, Some(12_000)).unwrap();
         let args = dump_dom_args_with(Path::new("/tmp/profile"), "https://example.com", opts);
         assert!(!args.iter().any(|a| a == "--disable-gpu"));
+        assert!(!args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
         assert!(args.iter().any(|a| a == "--enable-webgl"));
         assert!(args.iter().any(|a| a == "--virtual-time-budget=12000"));
         if cfg!(windows) {
@@ -431,6 +436,7 @@ mod tests {
             .iter()
             .any(|a| a == "--remote-debugging-address=127.0.0.1"));
         assert!(args.iter().any(|a| a == "--disable-gpu"));
+        assert!(args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
         assert!(args.iter().any(|a| a == "--window-size=1280,720"));
         assert_clean_headless_flags(&args);
         assert_eq!(args.last().unwrap(), "about:blank");
@@ -460,6 +466,26 @@ mod tests {
         assert!(interactive
             .iter()
             .any(|a| a == "--user-data-dir=/tmp/profile"));
+    }
+
+    #[test]
+    fn software_webgl_uses_swiftshader_and_gpu_mode_does_not() {
+        let software = interactive_args(Path::new("/tmp/profile"), BrowserLaunchOpts::default());
+        assert!(software.iter().any(|a| a == "--disable-gpu"));
+        assert!(software.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+        assert!(!software.iter().any(|a| a == "--enable-webgl"));
+
+        let gpu = interactive_args(
+            Path::new("/tmp/profile"),
+            BrowserLaunchOpts::new(true, None).unwrap(),
+        );
+        assert!(!gpu.iter().any(|a| a == "--disable-gpu"));
+        assert!(!gpu.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+        assert!(gpu.iter().any(|a| a == "--enable-webgl"));
+        assert!(gpu.iter().any(|a| a == "--ignore-gpu-blocklist"));
+        if cfg!(windows) {
+            assert!(gpu.iter().any(|a| a == "--use-angle=d3d11"));
+        }
     }
 
     #[test]

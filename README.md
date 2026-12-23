@@ -366,7 +366,7 @@ Browser runs use a short temp directory because Chromium process-singleton socke
 
 ### Built-in adapters
 
-**Browser (`browser`)** drives Chromium, Google Chrome, or Edge with `--headless=new` and `--no-sandbox` on Unix. `--disable-gpu` stays on by default. Pass `gpu: true` or `--gpu` to keep hardware acceleration, including ANGLE/D3D11 on Windows for WebGL and Three.js pages.
+**Browser (`browser`)** drives Chromium, Google Chrome, or Edge with `--headless=new` and `--no-sandbox` on Unix. `--disable-gpu` stays on by default, together with `--enable-unsafe-swiftshader` so WebGL can still render. Pass `gpu: true` or `--gpu` to keep hardware acceleration, including ANGLE/D3D11 on Windows for WebGL and Three.js pages. On Windows, headless Chrome keeps the host `LOCALAPPDATA` and related system folders so shader caches can be reused, while the temporary profile, `TMP`, and `TEMP` stay inside OSminiAI’s isolated folder.
 
 Navigation finishes at a clear point in the page lifetime. The default is the `load` event, the same point Playwright and Puppeteer use. Pass `wait_until` / `--wait-until` as `domcontentloaded`, `load`, or `networkidle` when you need a different point. Later steps do not wait for the page to go idle unless you ask for that. `wait_ms` / `--wait-ms` is an optional extra pause after navigation. The default is `0`, so OSminiAI does not sleep unless you request it. The maximum is `120000`.
 
