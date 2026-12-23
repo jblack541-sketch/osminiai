@@ -170,12 +170,80 @@ pub fn detect_hardware_gpu() -> bool {
     }
     #[cfg(windows)]
     {
-        true
+        windows_has_hardware_gpu()
     }
     #[cfg(not(windows))]
     {
         Path::new("/dev/dri").exists()
     }
+}
+
+#[cfg(windows)]
+fn windows_has_hardware_gpu() -> bool {
+    #[repr(C)]
+    struct DisplayDeviceW {
+        cb: u32,
+        device_name: [u16; 32],
+        device_string: [u16; 128],
+        state_flags: u32,
+        device_id: [u16; 128],
+        device_key: [u16; 128],
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumDisplayDevicesW(
+            lp_device: *const u16,
+            i_dev_num: u32,
+            lp_display_device: *mut DisplayDeviceW,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 0x0000_0008;
+    let mut index = 0u32;
+    loop {
+        let mut dev: DisplayDeviceW = unsafe { std::mem::zeroed() };
+        dev.cb = std::mem::size_of::<DisplayDeviceW>() as u32;
+        let ok = unsafe { EnumDisplayDevicesW(std::ptr::null(), index, &mut dev, 0) };
+        if ok == 0 {
+            break;
+        }
+        index += 1;
+        if (dev.state_flags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0 {
+            continue;
+        }
+        let len = dev
+            .device_string
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(dev.device_string.len());
+        let name = String::from_utf16_lossy(&dev.device_string[..len]);
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !is_software_display_adapter(trimmed) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn is_software_display_adapter(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "microsoft basic display",
+        "microsoft basic render",
+        "microsoft remote display",
+        "rdpdd",
+        "hyper-v video",
+        "standard vga",
+        "swiftshader",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
 }
 
 pub fn decide_auto_launch(
@@ -193,6 +261,16 @@ pub fn decide_auto_launch(
         };
     }
     let Some(profile) = profile else {
+        // On Windows with a real hardware GPU, start on D3D11 immediately instead
+        // of burning the first shot on WARP and then restarting Chrome with an empty
+        // GPU profile on shot 2 (or trapping kept tabs on WARP for the whole session).
+        if windows && hardware_gpu && !explicit_ai_fast {
+            return AutoDecision {
+                gpu: true,
+                ai_fast: false,
+                prefer_headless_shell: false,
+            };
+        }
         return AutoDecision {
             gpu: false,
             ai_fast: explicit_ai_fast,
@@ -207,6 +285,16 @@ pub fn decide_auto_launch(
             prefer_headless_shell: false,
         };
     }
+    if windows && hardware_gpu {
+        // Keep using the warm D3D11 GPU pool on Windows for 2D sites too so we do not
+        // kill/relaunch Chrome or lose faster GPU composited screenshots, while still
+        // enabling ai_fast URL blocking and reduced motion.
+        return AutoDecision {
+            gpu: true,
+            ai_fast: true,
+            prefer_headless_shell: false,
+        };
+    }
     if explicit_ai_fast || profile.prefer_ai_fast || profile.prefer_headless_shell || !webgl_site {
         return AutoDecision {
             gpu: false,
@@ -218,6 +306,20 @@ pub fn decide_auto_launch(
         gpu: false,
         ai_fast: false,
         prefer_headless_shell: false,
+    }
+}
+
+pub fn should_collect_telemetry(home: &Path, url: &str, reused_live: bool) -> bool {
+    if reused_live {
+        return false;
+    }
+    let Some(origin) = origin_from_url(url) else {
+        return false;
+    };
+    let store = load_profiles(home);
+    match store.profiles.get(&origin) {
+        Some(existing) if existing.runs >= 1 => false,
+        _ => true,
     }
 }
 
@@ -236,6 +338,7 @@ pub fn apply_auto_to_args(home: &Path, args: &Value, url: Option<&str>) -> Value
     let profile = store.profiles.get(&origin);
     let explicit_gpu = args.get("gpu").and_then(|v| v.as_bool()) == Some(true);
     let explicit_ai_fast = args.get("ai_fast").and_then(|v| v.as_bool()) == Some(true);
+    let explicit_swiftshader = args.get("swiftshader").and_then(|v| v.as_bool()) == Some(true);
     let decision = decide_auto_launch(
         profile,
         cfg!(windows),
@@ -244,7 +347,7 @@ pub fn apply_auto_to_args(home: &Path, args: &Value, url: Option<&str>) -> Value
         explicit_ai_fast,
     );
     if let Some(obj) = next.as_object_mut() {
-        if decision.gpu && !explicit_gpu {
+        if decision.gpu && !explicit_gpu && !explicit_swiftshader {
             obj.insert("gpu".into(), Value::Bool(true));
         }
         if decision.ai_fast && !explicit_ai_fast && !explicit_gpu {
@@ -527,10 +630,30 @@ mod tests {
             prefer_headless_shell: true,
             ..SiteProfile::default()
         };
-        let fast = decide_auto_launch(Some(&plain), true, true, false, false);
-        assert!(!fast.gpu);
-        assert!(fast.ai_fast);
-        assert!(fast.prefer_headless_shell);
+        // On Windows with a hardware GPU, keep the warm D3D11 GPU pool even for 2D sites
+        // while enabling ai_fast, avoiding a Chrome restart and keeping faster GPU screenshots.
+        let fast_win_hw = decide_auto_launch(Some(&plain), true, true, false, false);
+        assert!(fast_win_hw.gpu);
+        assert!(fast_win_hw.ai_fast);
+        assert!(!fast_win_hw.prefer_headless_shell);
+
+        // On Windows without a hardware GPU (VM/CI) or on Linux, 2D sites use software + ai_fast.
+        let fast_win_vm = decide_auto_launch(Some(&plain), true, false, false, false);
+        assert!(!fast_win_vm.gpu);
+        assert!(fast_win_vm.ai_fast);
+        assert!(fast_win_vm.prefer_headless_shell);
+
+        // First visit on Windows with hardware GPU enables GPU immediately (no WARP first-shot penalty).
+        let first_win_hw = decide_auto_launch(None, true, true, false, false);
+        assert!(first_win_hw.gpu);
+        assert!(!first_win_hw.ai_fast);
+
+        // First visit on Windows without hardware GPU stays on software WARP.
+        let first_win_vm = decide_auto_launch(None, true, false, false, false);
+        assert!(!first_win_vm.gpu);
+
+        assert!(is_software_display_adapter("Microsoft Basic Display Adapter"));
+        assert!(!is_software_display_adapter("NVIDIA GeForce RTX 3050"));
 
         let override_gpu = decide_auto_launch(Some(&plain), true, true, true, false);
         assert!(override_gpu.gpu);
@@ -542,8 +665,8 @@ mod tests {
         assert!(ai_fast_webgl.ai_fast);
         assert!(!ai_fast_webgl.prefer_headless_shell);
 
-        // --ai-fast on a non-WebGL site stays software + headless_shell.
-        let ai_fast_plain = decide_auto_launch(Some(&plain), true, true, false, true);
+        // --ai-fast on a non-WebGL site without hardware GPU stays software + headless_shell.
+        let ai_fast_plain = decide_auto_launch(Some(&plain), true, false, false, true);
         assert!(!ai_fast_plain.gpu);
         assert!(ai_fast_plain.ai_fast);
         assert!(ai_fast_plain.prefer_headless_shell);
@@ -617,5 +740,37 @@ mod tests {
             ResourceKind::Media
         );
         assert!(parse_telemetry(&json!("not-an-object"), 1).is_none());
+    }
+
+    #[test]
+    fn telemetry_collection_skips_reused_live_tabs_and_known_origins() {
+        let dir = tempdir().unwrap();
+        assert!(should_collect_telemetry(
+            dir.path(),
+            "https://example.com/app",
+            false
+        ));
+        assert!(!should_collect_telemetry(
+            dir.path(),
+            "https://example.com/app",
+            true
+        ));
+        record_run(
+            dir.path(),
+            "https://example.com/app",
+            &PageTelemetry {
+                webgl2: true,
+                duration_ms: 100,
+                ..PageTelemetry::default()
+            },
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(!should_collect_telemetry(
+            dir.path(),
+            "https://example.com/other",
+            false
+        ));
     }
 }

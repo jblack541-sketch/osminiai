@@ -409,7 +409,9 @@ async fn browser_gpu_and_wait_ms_are_forwarded() {
         .await
         .unwrap();
     assert!(!dump.args.iter().any(|a| a == "--disable-gpu"));
-    assert!(!dump.args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+    if cfg!(windows) || osminiai::adapters::site_profiles::detect_hardware_gpu() {
+        assert!(!dump.args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+    }
     assert!(!dump
         .args
         .iter()
@@ -421,14 +423,17 @@ async fn browser_gpu_and_wait_ms_are_forwarded() {
         .adapter_run(
             "default",
             "headless_browser_dump_dom",
-            json!({"url":"https://example.com"}),
+            json!({"url":"https://example.com","no_auto":true}),
         )
         .await
         .unwrap();
-    assert!(safe.args.iter().any(|a| a == "--disable-gpu"));
     if cfg!(windows) {
+        assert!(safe.args.iter().any(|a| a == "--disable-gpu"));
         assert!(!safe.args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
     } else {
+        assert!(!safe.args.iter().any(|a| a == "--disable-gpu"));
+        assert!(safe.args.iter().any(|a| a == "--use-gl=angle"));
+        assert!(safe.args.iter().any(|a| a == "--use-angle=swiftshader"));
         assert!(safe.args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
     }
     assert!(safe
@@ -456,7 +461,7 @@ async fn persistent_profile_is_reused_and_fresh_profile_is_temporary() {
         .adapter_run(
             "default",
             "headless_browser_dump_dom",
-            json!({"url":"https://example.com"}),
+            json!({"url":"https://example.com","no_auto":true}),
         )
         .await
         .unwrap();
@@ -483,7 +488,7 @@ async fn persistent_profile_is_reused_and_fresh_profile_is_temporary() {
         .adapter_run(
             "default",
             "headless_browser_dump_dom",
-            json!({"url":"https://example.com"}),
+            json!({"url":"https://example.com","no_auto":true}),
         )
         .await
         .unwrap();

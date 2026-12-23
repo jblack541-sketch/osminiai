@@ -4,8 +4,10 @@ use crate::adapters::browser::{
 use crate::adapters::cdp::{self, CdpClient};
 use crate::adapters::live_tabs::{LiveTabRecord, LiveTabTable, LIVE_TAB_IDLE_MS, MAX_LIVE_TABS};
 use crate::adapters::profile::{self, ProfileLease};
+use crate::adapters::stage::StageDir;
 use crate::error::{OsMiniError, Result};
 use parking_lot::Mutex as SyncMutex;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -34,10 +36,12 @@ struct LiveCheckout {
     page_ws: String,
     url: String,
     reused: bool,
+    page: Option<CdpClient>,
 }
 
 struct PoolInner {
     child: Option<Child>,
+    stage: Option<StageDir>,
     profile_lease: Option<ProfileLease>,
     profile: Option<PathBuf>,
     port: Option<u16>,
@@ -55,6 +59,7 @@ struct PoolInner {
     viewport: Viewport,
     timeout_ms: u64,
     live_tabs: LiveTabTable,
+    live_tab_clients: HashMap<String, CdpClient>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -67,7 +72,6 @@ pub struct TabCheckout {
     pub explicit_launch_override: bool,
 }
 
-#[derive(Debug, Clone)]
 pub struct WarmTab {
     pub port: u16,
     pub profile: PathBuf,
@@ -80,6 +84,7 @@ pub struct WarmTab {
     pub live_name: Option<String>,
     pub reused_live: bool,
     pub current_url: String,
+    pub page: Option<CdpClient>,
 }
 
 impl Default for BrowserPool {
@@ -96,6 +101,7 @@ impl BrowserPool {
             home: SyncMutex::new(PathBuf::new()),
             inner: Mutex::new(PoolInner {
                 child: None,
+                stage: None,
                 profile_lease: None,
                 profile: None,
                 port: None,
@@ -113,6 +119,7 @@ impl BrowserPool {
                 viewport: Viewport::default(),
                 timeout_ms: 15_000,
                 live_tabs: LiveTabTable::new(),
+                live_tab_clients: HashMap::new(),
             }),
             watcher_started: AtomicBool::new(false),
         }
@@ -207,6 +214,8 @@ impl BrowserPool {
                 if inner.live_tabs.find_by_url(url).is_some() {
                     return true;
                 }
+            } else if inner.live_tabs.mru_idle_name().is_some() {
+                return true;
             }
         }
         false
@@ -321,11 +330,15 @@ impl BrowserPool {
             return;
         };
         if let Some(name) = live_name.filter(|n| !n.is_empty()) {
-            let current = if let Some(client) = page.as_mut() {
-                client.current_url().await.unwrap_or_default()
-            } else {
-                url.unwrap_or("").to_string()
-            };
+            let known_from_client = page
+                .as_ref()
+                .map(|c| c.last_known_url().to_string())
+                .filter(|u| !u.is_empty());
+            let current = url
+                .filter(|u| !u.is_empty())
+                .map(|u| u.to_string())
+                .or(known_from_client)
+                .unwrap_or_default();
             let page_ws = inner
                 .port
                 .map(|port| cdp::page_websocket_url(port, target_id))
@@ -334,14 +347,15 @@ impl BrowserPool {
                 name: name.to_string(),
                 target_id: target_id.to_string(),
                 page_ws,
-                url: if current.is_empty() {
-                    url.unwrap_or("").to_string()
-                } else {
-                    current
-                },
+                url: current,
                 last_used: std::time::Instant::now(),
                 busy: false,
             });
+            if let Some(client) = page.take() {
+                inner.live_tab_clients.insert(name.to_string(), client);
+            } else {
+                inner.live_tab_clients.remove(name);
+            }
             return;
         }
         if extra {
@@ -420,6 +434,7 @@ impl BrowserPool {
                 inner.idle_tab = None;
                 inner.busy_tabs = 0;
                 inner.live_tabs.clear();
+                inner.live_tab_clients.clear();
                 false
             }
         }
@@ -504,6 +519,7 @@ impl BrowserPool {
                 live_name: Some(live.name),
                 reused_live: live.reused,
                 current_url: live.url,
+                page: live.page,
             });
         }
         if inner.idle_tab.is_none() && inner.busy_tabs == 0 {
@@ -512,7 +528,6 @@ impl BrowserPool {
         if let Some(tab) = inner.idle_tab.take() {
             inner.busy_tabs += 1;
             inner.last_used = Instant::now();
-            drop(tab.page);
             return Ok(WarmTab {
                 port,
                 profile,
@@ -525,6 +540,7 @@ impl BrowserPool {
                 live_name: None,
                 reused_live: false,
                 current_url: String::new(),
+                page: tab.page,
             });
         }
         if inner.browser.is_none() {
@@ -557,6 +573,7 @@ impl BrowserPool {
             }),
             reused_live: false,
             current_url: String::new(),
+            page: None,
         })
     }
 
@@ -567,13 +584,18 @@ impl BrowserPool {
     ) -> Result<Option<LiveCheckout>> {
         let name = checkout.name.clone().or_else(|| {
             if checkout.reuse_tab {
-                checkout.url.as_ref().and_then(|url| {
+                if let Some(url) = checkout.url.as_ref().filter(|u| !u.is_empty()) {
                     inner
                         .live_tabs
                         .find_by_url(url)
                         .map(|tab| tab.name.clone())
                         .or_else(|| Some(format!("url:{url}")))
-                })
+                } else {
+                    inner
+                        .live_tabs
+                        .mru_idle_name()
+                        .or_else(|| Some("reuse".into()))
+                }
             } else {
                 None
             }
@@ -591,16 +613,19 @@ impl BrowserPool {
                 tab.busy = true;
                 tab.last_used = std::time::Instant::now();
             }
+            let cached_page = inner.live_tab_clients.remove(&name);
             return Ok(Some(LiveCheckout {
                 name,
                 target_id: existing.target_id,
                 page_ws: existing.page_ws,
                 url: existing.url,
                 reused: true,
+                page: cached_page,
             }));
         }
         if inner.live_tabs.len() >= MAX_LIVE_TABS {
             if let Some(evicted) = inner.live_tabs.evict_if_needed() {
+                inner.live_tab_clients.remove(&evicted.name);
                 if let Some(browser) = inner.browser.as_mut() {
                     let _ = browser.close_page_target(&evicted.target_id).await;
                 }
@@ -634,6 +659,7 @@ impl BrowserPool {
             page_ws,
             url: String::new(),
             reused: false,
+            page: None,
         }))
     }
 
@@ -642,6 +668,7 @@ impl BrowserPool {
             .live_tabs
             .idle_expired(Duration::from_millis(LIVE_TAB_IDLE_MS.max(self.idle_ms())));
         for name in expired {
+            inner.live_tab_clients.remove(&name);
             if let Some(tab) = inner.live_tabs.remove(&name) {
                 if let Some(browser) = inner.browser.as_mut() {
                     let _ = browser.close_page_target(&tab.target_id).await;
@@ -663,6 +690,7 @@ impl BrowserPool {
             inner.live_tabs.insert(tab);
             return Err(OsMiniError::Other(format!("live tab '{name}' is busy")));
         }
+        inner.live_tab_clients.remove(name);
         if let Some(browser) = inner.browser.as_mut() {
             let _ = browser.close_page_target(&tab.target_id).await;
         }
@@ -712,17 +740,17 @@ impl BrowserPool {
     ) -> Result<()> {
         let lease = profile::acquire_profile(&self.home_dir(), &launch)?;
         let profile = lease.dir.clone();
-        let cwd = profile
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| profile.clone());
+        // Use a short temporary directory for cwd/TMPDIR so Chromium's Unix
+        // SingletonSocket path stays well below the 108-byte sun_path limit
+        // even when --home is a long path.
+        let stage = StageDir::create_short()?;
         let args = interactive_args_for(
             &profile,
             &launch,
             viewport,
             profile::is_headless_shell_binary(binary),
         );
-        let mut child = crate::adapters::spawn_browser_daemon(binary, &args, &cwd)?;
+        let mut child = crate::adapters::spawn_browser_daemon(binary, &args, &stage.path)?;
         let ready = match crate::adapters::wait_for_browser_ready(
             &mut child,
             &profile,
@@ -734,11 +762,13 @@ impl BrowserPool {
             Err(err) => {
                 crate::adapters::kill_process_tree(&mut child).await;
                 let _ = child.wait().await;
+                drop(stage);
                 drop(lease);
                 return Err(err);
             }
         };
         inner.child = Some(child);
+        inner.stage = Some(stage);
         inner.profile_lease = Some(lease);
         inner.profile = Some(profile);
         inner.port = Some(ready.port);
@@ -752,6 +782,7 @@ impl BrowserPool {
         inner.idle_tab = None;
         inner.busy_tabs = 0;
         inner.live_tabs.clear();
+        inner.live_tab_clients.clear();
         self.connect_browser_locked(inner).await?;
         self.adopt_or_create_idle_tab(inner).await?;
         Ok(())
@@ -763,6 +794,7 @@ impl BrowserPool {
         inner.idle_tab = None;
         inner.busy_tabs = 0;
         inner.live_tabs.clear();
+        inner.live_tab_clients.clear();
         if let Some(mut child) = inner.child.take() {
             crate::adapters::kill_process_tree(&mut child).await;
             let _ = child.wait().await;
@@ -770,6 +802,7 @@ impl BrowserPool {
         // Dropping the lease releases the lock. Persistent profiles stay on
         // disk so ShaderCache / Code Cache survive the next warm launch.
         inner.profile_lease.take();
+        inner.stage.take();
         inner.profile = None;
         inner.port = None;
         inner.binary = None;
@@ -783,6 +816,7 @@ impl Drop for BrowserPool {
                 let _ = child.start_kill();
             }
             inner.profile_lease.take();
+            inner.stage.take();
         }
     }
 }
@@ -912,6 +946,58 @@ mod tests {
             Some("https://example.com"),
         )
         .await;
+        // --reuse-tab without a navigate URL should reuse the MRU idle live tab.
+        let reuse_without_url = TabCheckout {
+            name: None,
+            url: None,
+            reuse_tab: true,
+            explicit_launch_override: false,
+        };
+        let third = pool
+            .acquire_tab_for(
+                &chrome,
+                BrowserLaunchOpts::default(),
+                viewport,
+                15_000,
+                reuse_without_url,
+            )
+            .await
+            .unwrap();
+        assert!(third.reused_live);
+        assert_eq!(third.target_id, first.target_id);
+        assert!(third.page.is_some(), "cached CdpClient should be reused");
+        pool.release_live_tab(
+            Some(&third.target_id),
+            third.extra,
+            third.page,
+            third.live_name.as_deref(),
+            Some(&third.current_url),
+        )
+        .await;
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn warm_pool_handles_long_home_path_for_unix_sockets() {
+        let Some(chrome) = which_browser() else {
+            return;
+        };
+        let base = tempfile::tempdir().unwrap();
+        let long_home = base
+            .path()
+            .join("a_very_long_directory_name_to_exceed_unix_socket_limits_easily")
+            .join("nested_home_dir");
+        std::fs::create_dir_all(&long_home).unwrap();
+        let pool = BrowserPool::new();
+        pool.set_home(long_home);
+        pool.enable();
+        let tab = pool
+            .acquire_tab(&chrome, BrowserLaunchOpts::default(), Viewport::default(), 15_000)
+            .await
+            .unwrap();
+        assert!(!tab.target_id.is_empty());
+        pool.release_tab(Some(&tab.target_id), tab.extra, tab.page)
+            .await;
         pool.shutdown().await;
     }
 

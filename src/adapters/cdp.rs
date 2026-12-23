@@ -450,6 +450,15 @@ pub struct CdpClient {
     inflight: HashSet<String>,
     last_network_activity: Instant,
     init_script_ids: Vec<String>,
+    page_enabled: bool,
+    runtime_enabled: bool,
+    network_enabled: bool,
+    lifecycle_enabled: bool,
+    current_viewport: Option<Viewport>,
+    applied_init_scripts: Vec<String>,
+    applied_blocked_urls: Vec<String>,
+    reduced_motion_enabled: bool,
+    last_known_url: String,
 }
 
 impl CdpClient {
@@ -466,7 +475,24 @@ impl CdpClient {
             inflight: HashSet::new(),
             last_network_activity: Instant::now(),
             init_script_ids: Vec::new(),
+            page_enabled: false,
+            runtime_enabled: false,
+            network_enabled: false,
+            lifecycle_enabled: false,
+            current_viewport: None,
+            applied_init_scripts: Vec::new(),
+            applied_blocked_urls: Vec::new(),
+            reduced_motion_enabled: false,
+            last_known_url: String::new(),
         })
+    }
+
+    pub fn last_known_url(&self) -> &str {
+        &self.last_known_url
+    }
+
+    pub fn set_last_known_url(&mut self, url: String) {
+        self.last_known_url = url;
     }
 
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -487,6 +513,70 @@ impl CdpClient {
             }
             self.note_event(&value);
         }
+    }
+
+    /// Send a batch of independent CDP commands in a single pipelined flush and
+    /// collect all responses in order.
+    pub async fn call_batch(
+        &mut self,
+        requests: Vec<(&str, Value, bool)>,
+    ) -> Result<Vec<Option<Value>>> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let count = requests.len();
+        let start_id = self.next_id;
+        let mut meta: Vec<(u64, String, bool)> = Vec::with_capacity(count);
+        for (method, params, required) in requests {
+            let id = self.next_id;
+            self.next_id += 1;
+            let payload = json!({"id": id, "method": method, "params": params});
+            self.ws
+                .feed(Message::Text(payload.to_string().into()))
+                .await
+                .map_err(|e| OsMiniError::Other(format!("CDP send failed: {e}")))?;
+            meta.push((id, method.to_string(), required));
+        }
+        self.ws
+            .flush()
+            .await
+            .map_err(|e| OsMiniError::Other(format!("CDP flush failed: {e}")))?;
+
+        let mut results: Vec<Option<Value>> = vec![None; count];
+        let mut completed = vec![false; count];
+        let mut remaining = count;
+        let mut first_err: Option<OsMiniError> = None;
+
+        while remaining > 0 {
+            let value = self.recv_value().await?;
+            if let Some(id) = value.get("id").and_then(|v| v.as_u64()) {
+                if id >= start_id && (id - start_id) < count as u64 {
+                    let idx = (id - start_id) as usize;
+                    if !completed[idx] {
+                        completed[idx] = true;
+                        remaining -= 1;
+                        if let Some(err) = value.get("error") {
+                            if meta[idx].2 && first_err.is_none() {
+                                first_err = Some(OsMiniError::Other(format!(
+                                    "CDP {} failed: {err}",
+                                    meta[idx].1
+                                )));
+                            }
+                        } else {
+                            results[idx] =
+                                Some(value.get("result").cloned().unwrap_or(Value::Null));
+                        }
+                    }
+                }
+                continue;
+            }
+            self.note_event(&value);
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(results)
     }
 
     async fn recv_value(&mut self) -> Result<Value> {
@@ -529,6 +619,28 @@ impl CdpClient {
                 if name.eq_ignore_ascii_case("load") {
                     self.saw_dom_content = true;
                     self.saw_load = true;
+                }
+            }
+            "Page.frameNavigated" => {
+                if let Some(frame) = value.get("params").and_then(|p| p.get("frame")) {
+                    if frame.get("parentId").is_none() {
+                        if let Some(url) = frame.get("url").and_then(|v| v.as_str()) {
+                            if !url.is_empty() {
+                                self.last_known_url = url.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            "Page.navigatedWithinDocument" => {
+                if let Some(url) = value
+                    .get("params")
+                    .and_then(|p| p.get("url"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !url.is_empty() {
+                        self.last_known_url = url.to_string();
+                    }
                 }
             }
             "Network.requestWillBeSent" => {
@@ -574,7 +686,7 @@ impl CdpClient {
         viewport: Viewport,
         init_scripts: &[String],
     ) -> Result<()> {
-        self.prepare_page_with(viewport, init_scripts, &BrowserLaunchOpts::default())
+        self.prepare_page_for(viewport, init_scripts, &BrowserLaunchOpts::default(), false)
             .await
     }
 
@@ -584,31 +696,159 @@ impl CdpClient {
         init_scripts: &[String],
         launch: &BrowserLaunchOpts,
     ) -> Result<()> {
-        self.call("Page.enable", json!({})).await?;
-        self.call("Runtime.enable", json!({})).await?;
-        self.call("Network.enable", json!({})).await?;
-        let _ = self
-            .call("Page.setLifecycleEventsEnabled", json!({"enabled": true}))
-            .await;
-        if !launch.block_urls.is_empty() {
-            self.set_blocked_urls(&launch.block_urls).await?;
+        self.prepare_page_for(
+            viewport,
+            init_scripts,
+            launch,
+            !launch.block_urls.is_empty(),
+        )
+        .await
+    }
+
+    pub async fn prepare_page_for(
+        &mut self,
+        viewport: Viewport,
+        init_scripts: &[String],
+        launch: &BrowserLaunchOpts,
+        need_network: bool,
+    ) -> Result<()> {
+        let want_network = need_network || !launch.block_urls.is_empty();
+        let mut batch: Vec<(&str, Value, bool)> = Vec::new();
+        let mut enable_page = false;
+        let mut enable_runtime = false;
+        let mut enable_lifecycle = false;
+        let mut enable_network = false;
+        let mut update_blocks = false;
+        let mut update_reduced_motion = false;
+        let mut update_viewport = false;
+        let mut init_indices: Vec<(usize, String)> = Vec::new();
+
+        if !self.page_enabled {
+            batch.push(("Page.enable", json!({}), true));
+            enable_page = true;
         }
-        if launch.reduced_motion() {
-            self.enable_reduced_motion().await?;
+        if !self.runtime_enabled {
+            batch.push(("Runtime.enable", json!({}), true));
+            enable_runtime = true;
         }
-        self.set_viewport(viewport).await?;
+        if want_network && !self.network_enabled {
+            batch.push(("Network.enable", json!({}), true));
+            enable_network = true;
+        }
+        if !self.lifecycle_enabled {
+            batch.push((
+                "Page.setLifecycleEventsEnabled",
+                json!({"enabled": true}),
+                false,
+            ));
+            enable_lifecycle = true;
+        }
+        if launch.block_urls != self.applied_blocked_urls {
+            if !launch.block_urls.is_empty() || !self.applied_blocked_urls.is_empty() {
+                if !self.network_enabled && !enable_network {
+                    batch.push(("Network.enable", json!({}), true));
+                    enable_network = true;
+                }
+                batch.push((
+                    "Network.setBlockedURLs",
+                    json!({ "urls": launch.block_urls }),
+                    true,
+                ));
+                update_blocks = true;
+            }
+        }
+        let want_reduced_motion = launch.reduced_motion();
+        if want_reduced_motion != self.reduced_motion_enabled {
+            let features = if want_reduced_motion {
+                json!([{ "name": "prefers-reduced-motion", "value": "reduce" }])
+            } else {
+                json!([])
+            };
+            batch.push((
+                "Emulation.setEmulatedMedia",
+                json!({ "features": features }),
+                true,
+            ));
+            update_reduced_motion = true;
+        }
+        if self.current_viewport != Some(viewport) {
+            batch.push((
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": viewport.width,
+                    "height": viewport.height,
+                    "deviceScaleFactor": viewport.device_scale_factor,
+                    "mobile": false
+                }),
+                true,
+            ));
+            update_viewport = true;
+        }
         for script in init_scripts {
-            self.add_init_script(script).await?;
+            if !self.applied_init_scripts.iter().any(|s| s == script) {
+                let idx = batch.len();
+                batch.push((
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": script }),
+                    true,
+                ));
+                init_indices.push((idx, script.clone()));
+            }
         }
-        if launch.reduced_motion() {
-            let _ = self.evaluate(REDUCED_MOTION_SCRIPT).await;
+
+        let results = self.call_batch(batch).await?;
+
+        if enable_page {
+            self.page_enabled = true;
+        }
+        if enable_runtime {
+            self.runtime_enabled = true;
+        }
+        if enable_network {
+            self.network_enabled = true;
+        }
+        if enable_lifecycle {
+            self.lifecycle_enabled = true;
+        }
+        if update_blocks {
+            self.applied_blocked_urls = launch.block_urls.clone();
+        }
+        if update_viewport {
+            self.current_viewport = Some(viewport);
+        }
+        for (idx, script) in init_indices {
+            if let Some(id) = results
+                .get(idx)
+                .and_then(|v| v.as_ref())
+                .and_then(|v| v.get("identifier"))
+                .and_then(|v| v.as_str())
+            {
+                self.init_script_ids.push(id.to_string());
+            }
+            self.applied_init_scripts.push(script);
+        }
+        if update_reduced_motion {
+            self.reduced_motion_enabled = want_reduced_motion;
+            if want_reduced_motion {
+                let _ = self.evaluate(REDUCED_MOTION_SCRIPT).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn ensure_network_enabled(&mut self) -> Result<()> {
+        if !self.network_enabled {
+            self.call("Network.enable", json!({})).await?;
+            self.network_enabled = true;
         }
         Ok(())
     }
 
     pub async fn set_blocked_urls(&mut self, urls: &[String]) -> Result<()> {
+        self.ensure_network_enabled().await?;
         self.call("Network.setBlockedURLs", json!({ "urls": urls }))
             .await?;
+        self.applied_blocked_urls = urls.to_vec();
         Ok(())
     }
 
@@ -620,6 +860,7 @@ impl CdpClient {
             }),
         )
         .await?;
+        self.reduced_motion_enabled = true;
         Ok(())
     }
 
@@ -664,52 +905,60 @@ impl CdpClient {
     }
 
     pub async fn reset_warm_page(&mut self) -> Result<()> {
-        for id in self.init_script_ids.drain(..).collect::<Vec<_>>() {
-            let _ = self
-                .call(
-                    "Page.removeScriptToEvaluateOnNewDocument",
-                    json!({ "identifier": id }),
-                )
-                .await;
+        let prev_origin = crate::adapters::site_profiles::origin_from_url(&self.last_known_url);
+        if !self.page_enabled {
+            let _ = self.call("Page.enable", json!({})).await;
+            self.page_enabled = true;
         }
-        let _ = self.call("Page.enable", json!({})).await;
-        let _ = self.call("Runtime.enable", json!({})).await;
-        let _ = self.call("Network.enable", json!({})).await;
-        let _ = self
-            .call("Network.setBlockedURLs", json!({ "urls": [] }))
-            .await;
-        let _ = self.call("Network.clearBrowserCookies", json!({})).await;
-        if let Ok(origin) = self.evaluate("location.origin").await {
-            if let Some(origin) = origin.as_str() {
-                if !origin.is_empty() && origin != "null" {
-                    let _ = self
-                        .call(
-                            "Storage.clearDataForOrigin",
-                            json!({"origin": origin, "storageTypes": "all"}),
-                        )
-                        .await;
-                }
-            }
-        }
-        let _ = self
-            .call(
-                "Storage.clearDataForOrigin",
-                json!({"origin": "*", "storageTypes": "all"}),
-            )
-            .await;
-        let _ = self
-            .evaluate("(() => { try { localStorage.clear(); sessionStorage.clear(); } catch (e) {} return true; })()")
-            .await;
-        let _ = self
-            .call("Emulation.clearDeviceMetricsOverride", json!({}))
-            .await;
-        self.navigate_and_wait("about:blank", WaitUntil::Load, 5_000)
+        // Navigate to about:blank FIRST so any heavy animation/WebGL render loop
+        // is torn down immediately before we clear cookies/storage/overrides.
+        self.navigate_and_wait("about:blank", WaitUntil::DomContentLoaded, 5_000)
             .await?;
+
+        let mut batch: Vec<(&str, Value, bool)> = Vec::new();
+        for id in self.init_script_ids.drain(..).collect::<Vec<_>>() {
+            batch.push((
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({ "identifier": id }),
+                false,
+            ));
+        }
+        if !self.applied_blocked_urls.is_empty() {
+            batch.push(("Network.setBlockedURLs", json!({ "urls": [] }), false));
+        }
+        batch.push(("Network.clearBrowserCookies", json!({}), false));
+        // Clear site state WITHOUT clearing shader_cache (which "all" includes),
+        // so compiled GPU/WebGL shader pipelines survive between warm shots.
+        const SITE_STORAGE_TYPES: &str =
+            "cookies,file_systems,indexeddb,local_storage,websql,service_workers,cache_storage";
+        if let Some(origin) = prev_origin {
+            batch.push((
+                "Storage.clearDataForOrigin",
+                json!({"origin": origin, "storageTypes": SITE_STORAGE_TYPES}),
+                false,
+            ));
+        }
+        if self.current_viewport.is_some() {
+            batch.push(("Emulation.clearDeviceMetricsOverride", json!({}), false));
+        }
+        if self.reduced_motion_enabled {
+            batch.push(("Emulation.setEmulatedMedia", json!({"features": []}), false));
+        }
+        let _ = self.call_batch(batch).await?;
+
+        self.applied_init_scripts.clear();
+        self.applied_blocked_urls.clear();
+        self.current_viewport = None;
+        self.reduced_motion_enabled = false;
+        self.last_known_url = "about:blank".into();
         self.reset_lifecycle();
         Ok(())
     }
 
     pub async fn set_viewport(&mut self, viewport: Viewport) -> Result<()> {
+        if self.current_viewport == Some(viewport) {
+            return Ok(());
+        }
         self.call(
             "Emulation.setDeviceMetricsOverride",
             json!({
@@ -720,6 +969,7 @@ impl CdpClient {
             }),
         )
         .await?;
+        self.current_viewport = Some(viewport);
         Ok(())
     }
 
@@ -733,6 +983,9 @@ impl CdpClient {
         if let Some(id) = result.get("identifier").and_then(|v| v.as_str()) {
             self.init_script_ids.push(id.to_string());
         }
+        if !self.applied_init_scripts.iter().any(|s| s == source) {
+            self.applied_init_scripts.push(source.to_string());
+        }
         Ok(result)
     }
 
@@ -742,6 +995,9 @@ impl CdpClient {
         wait_until: WaitUntil,
         timeout_ms: u64,
     ) -> Result<Value> {
+        if wait_until == WaitUntil::NetworkIdle {
+            self.ensure_network_enabled().await?;
+        }
         self.reset_lifecycle();
         let result = self.call("Page.navigate", json!({"url": url})).await?;
         if let Some(error) = result.get("errorText").and_then(|v| v.as_str()) {
@@ -750,6 +1006,7 @@ impl CdpClient {
             }
         }
         self.wait_until(wait_until, timeout_ms).await?;
+        self.last_known_url = url.to_string();
         Ok(result)
     }
 
@@ -825,7 +1082,24 @@ impl CdpClient {
         if let Some(quality) = quality {
             params["quality"] = json!(quality);
         }
-        let shot = self.call("Page.captureScreenshot", params).await?;
+        // On ultra-fast local loads, the GPU compositor surface may not have committed
+        // its very first frame yet when Page.captureScreenshot arrives right after load.
+        // Retry transient "Unable to capture screenshot" errors with a short backoff.
+        let backoffs_ms = [20u64, 40, 80, 150, 250];
+        let mut attempt = 0usize;
+        let shot = loop {
+            match self.call("Page.captureScreenshot", params.clone()).await {
+                Ok(shot) => break shot,
+                Err(err)
+                    if attempt < backoffs_ms.len()
+                        && err.to_string().contains("Unable to capture screenshot") =>
+                {
+                    sleep(Duration::from_millis(backoffs_ms[attempt])).await;
+                    attempt += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        };
         let data = shot
             .get("data")
             .and_then(|v| v.as_str())
@@ -868,8 +1142,23 @@ pub async fn run_steps(
     steps: &[BrowserStep],
     options: &InteractOptions,
 ) -> Result<(Vec<StepResult>, Vec<String>, String)> {
+    let need_network = options.wait_until == WaitUntil::NetworkIdle
+        || !options.launch.block_urls.is_empty()
+        || steps.iter().any(|step| {
+            step.action == "navigate"
+                && step
+                    .wait_until
+                    .as_deref()
+                    .and_then(|raw| WaitUntil::parse(Some(raw)).ok())
+                    == Some(WaitUntil::NetworkIdle)
+        });
     client
-        .prepare_page_with(options.viewport, &options.init_scripts, &options.launch)
+        .prepare_page_for(
+            options.viewport,
+            &options.init_scripts,
+            &options.launch,
+            need_network,
+        )
         .await?;
     let mut results = Vec::new();
     let mut outputs = Vec::new();
@@ -886,9 +1175,17 @@ pub async fn run_steps(
                     None => options.wait_until,
                 };
                 let force_reload = step.force_reload.unwrap_or(options.force_reload);
-                let current = client.current_url().await.unwrap_or_default();
-                let skipped =
-                    should_skip_navigate(options.live_tab, force_reload, &current, &target);
+                let skipped = if options.live_tab && !force_reload {
+                    let known = client.last_known_url().to_string();
+                    let current = if !known.is_empty() && known != "about:blank" {
+                        known
+                    } else {
+                        client.current_url().await.unwrap_or_default()
+                    };
+                    should_skip_navigate(options.live_tab, force_reload, &current, &target)
+                } else {
+                    false
+                };
                 if !skipped {
                     client
                         .navigate_and_wait(&target, wait_until, nav_timeout)
@@ -1415,16 +1712,26 @@ async fn wait_for_expression(
     expression: &str,
     timeout_ms: u64,
 ) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(timeout_ms.max(1));
     loop {
         let found = client.evaluate(expression).await?;
         if json_truthy(&found) {
             return Ok(());
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(OsMiniError::Timeout(timeout_ms));
         }
-        sleep(Duration::from_millis(50)).await;
+        let elapsed_ms = started.elapsed().as_millis();
+        let poll_ms = if elapsed_ms < 200 {
+            20
+        } else if elapsed_ms < 1_000 {
+            50
+        } else {
+            100
+        };
+        sleep(Duration::from_millis(poll_ms).min(remaining)).await;
     }
 }
 

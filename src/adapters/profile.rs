@@ -69,10 +69,10 @@ impl Drop for ProfileLock {
 }
 
 pub fn profile_mode_key(opts: &BrowserLaunchOpts) -> &'static str {
-    if opts.ai_fast {
-        "ai-fast"
-    } else if opts.gpu {
+    if opts.gpu {
         "gpu"
+    } else if opts.ai_fast {
+        "ai-fast"
     } else {
         "software"
     }

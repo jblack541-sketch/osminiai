@@ -219,7 +219,7 @@ pub async fn spawn_daemon(home: &Path, idle_timeout_secs: u64) -> Result<DaemonM
                 "browser daemon did not become healthy".into(),
             ));
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
 }
 
@@ -237,7 +237,7 @@ async fn wait_for_meta(
         if tokio::time::Instant::now() >= deadline {
             return load_daemon_meta(home);
         }
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
 }
 
@@ -299,9 +299,15 @@ pub async fn forward_adapter_run(
     tool: &str,
     args: Value,
 ) -> Result<crate::adapters::AdapterRunResult> {
+    let req_timeout_ms = args
+        .get("timeout_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(120_000)
+        .saturating_add(30_000)
+        .max(120_000);
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_millis(req_timeout_ms))
         .build()
         .map_err(|e| OsMiniError::Other(e.to_string()))?;
     let body = json!({
@@ -396,25 +402,161 @@ async fn health_ok(bind: &str) -> bool {
 }
 
 fn spawn_detached(exe: &Path, home: &Path, args: &[String]) -> Result<()> {
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(args)
-        .current_dir(home)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        spawn_detached_windows(exe, home, args)
     }
-    cmd.spawn()
-        .map_err(|e| OsMiniError::Other(format!("failed to spawn browser daemon: {e}")))?;
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(args)
+            .current_dir(home)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        cmd.spawn()
+            .map_err(|e| OsMiniError::Other(format!("failed to spawn browser daemon: {e}")))?;
+        Ok(())
+    }
+}
+
+/// Spawn the daemon on Windows with `bInheritHandles = FALSE` so the background
+/// process NEVER inherits the parent CLI's stdout/stderr pipes (which would
+/// otherwise keep piped callers blocked until the daemon's idle timeout expires).
+#[cfg(windows)]
+fn spawn_detached_windows(exe: &Path, home: &Path, args: &[String]) -> Result<()> {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut c_void,
+        h_std_output: *mut c_void,
+        h_std_error: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: *mut c_void,
+        h_thread: *mut c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+    }
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fn quote_arg(arg: &str) -> String {
+        if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+            return arg.to_string();
+        }
+        let mut out = String::from("\"");
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            match ch {
+                '\\' => backslashes += 1,
+                '"' => {
+                    for _ in 0..(backslashes * 2 + 1) {
+                        out.push('\\');
+                    }
+                    out.push('"');
+                    backslashes = 0;
+                }
+                _ => {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                    backslashes = 0;
+                    out.push(ch);
+                }
+            }
+        }
+        for _ in 0..(backslashes * 2) {
+            out.push('\\');
+        }
+        out.push('"');
+        out
+    }
+
+    let mut cmdline = quote_arg(&exe.display().to_string());
+    for arg in args {
+        cmdline.push(' ');
+        cmdline.push_str(&quote_arg(arg));
+    }
+    let mut cmdline_w: Vec<u16> = OsStr::new(&cmdline).encode_wide().chain(Some(0)).collect();
+    let app_w: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let cwd_w: Vec<u16> = home.as_os_str().encode_wide().chain(Some(0)).collect();
+
+    let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+    let flags = CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    let ok = unsafe {
+        CreateProcessW(
+            app_w.as_ptr(),
+            cmdline_w.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0, // bInheritHandles = FALSE: do not inherit parent stdout/stderr pipes
+            flags,
+            std::ptr::null(),
+            cwd_w.as_ptr(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(OsMiniError::Other(format!(
+            "failed to spawn browser daemon: {err}"
+        )));
+    }
+    unsafe {
+        if !pi.h_thread.is_null() {
+            CloseHandle(pi.h_thread);
+        }
+        if !pi.h_process.is_null() {
+            CloseHandle(pi.h_process);
+        }
+    }
     Ok(())
 }
 

@@ -43,7 +43,7 @@ impl Default for WaitUntil {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Viewport {
     pub width: u32,
     pub height: u32,
@@ -225,8 +225,10 @@ impl BrowserLaunchOpts {
         self.ai_fast
     }
 
-    pub fn process_key(&self) -> (bool, bool, bool, bool) {
-        (self.gpu, self.ai_fast, self.swiftshader, self.fresh_profile)
+    pub fn process_key(&self) -> (bool, bool, bool) {
+        // ai_fast only toggles per-page CDP settings (URL blocking, reduced motion)
+        // and binary selection (checked separately by BrowserPool), not Chrome flags.
+        (self.gpu, self.swiftshader, self.fresh_profile)
     }
 }
 
@@ -516,6 +518,21 @@ pub const CLEAN_HEADLESS_FLAGS: &[&str] = &[
     "--disable-background-timer-throttling",
     "--disable-backgrounding-occluded-windows",
     "--disable-renderer-backgrounding",
+    "--disable-field-trial-config",
+    "--disable-hang-monitor",
+    "--disable-ipc-flooding-protection",
+    "--disable-back-forward-cache",
+    "--disable-popup-blocking",
+    "--disable-prompt-on-repost",
+    "--force-color-profile=srgb",
+    "--metrics-recording-only",
+    "--password-store=basic",
+    "--use-mock-keychain",
+    "--no-service-autorun",
+    "--disable-search-engine-choice-screen",
+    "--noerrdialogs",
+    "--disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,LensOverlay,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,OptimizationHints,NetworkTimeServiceQuerying,PreconnectToSearch",
+    "--enable-features=CDPScreenshotNewSurface",
     "--hide-scrollbars",
     "--mute-audio",
 ];
@@ -527,18 +544,44 @@ fn push_clean_headless_args(args: &mut Vec<String>) {
 }
 
 pub fn gpu_launch_flags(opts: &BrowserLaunchOpts, windows: bool) -> Vec<String> {
+    let hardware_gpu = if windows {
+        true
+    } else {
+        crate::adapters::site_profiles::detect_hardware_gpu()
+    };
+    gpu_launch_flags_with_hw(opts, windows, hardware_gpu)
+}
+
+pub fn gpu_launch_flags_with_hw(
+    opts: &BrowserLaunchOpts,
+    windows: bool,
+    hardware_gpu: bool,
+) -> Vec<String> {
     let mut args = Vec::new();
     if opts.gpu {
         args.push("--ignore-gpu-blocklist".into());
         args.push("--enable-webgl".into());
         if windows {
             args.push("--use-angle=d3d11".into());
-        }
-    } else {
-        args.push("--disable-gpu".into());
-        if uses_swiftshader(opts.swiftshader, windows, opts.gpu) {
+        } else if !hardware_gpu {
+            // Headless Linux without a hardware GPU (/dev/dri): use ANGLE Vulkan
+            // SwiftShader with GPU compositing rather than falling back to slow
+            // swiftshader-webgl software compositing.
+            args.push("--use-gl=angle".into());
+            args.push("--use-angle=swiftshader".into());
             args.push("--enable-unsafe-swiftshader".into());
         }
+    } else if uses_swiftshader(opts.swiftshader, windows, opts.gpu) {
+        // Use ANGLE Vulkan SwiftShader without --disable-gpu: keeping the GPU
+        // compositing pipeline avoids CPU readback stalls on WebGL/canvas pages.
+        args.push("--use-gl=angle".into());
+        args.push("--use-angle=swiftshader".into());
+        args.push("--enable-unsafe-swiftshader".into());
+        args.push("--enable-webgl".into());
+        args.push("--ignore-gpu-blocklist".into());
+    } else {
+        // Windows software fallback uses plain --disable-gpu (d3d11-warp-webgl).
+        args.push("--disable-gpu".into());
     }
     args
 }
@@ -577,7 +620,6 @@ mod tests {
     fn dump_dom_args_are_headless() {
         let args = dump_dom_args(Path::new("/tmp/profile"), "https://example.com");
         assert!(args.iter().any(|a| a == "--headless=new"));
-        assert!(args.iter().any(|a| a == "--disable-gpu"));
         assert_software_swiftshader_default(&args);
         assert_clean_headless_flags(&args);
         assert!(!args.iter().any(|a| a.starts_with("--virtual-time-budget=")));
@@ -615,7 +657,9 @@ mod tests {
         let opts = BrowserLaunchOpts::new(true, Some(12_000)).unwrap();
         let args = dump_dom_args_with(Path::new("/tmp/profile"), "https://example.com", opts);
         assert!(!args.iter().any(|a| a == "--disable-gpu"));
-        assert!(!args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+        if cfg!(windows) || crate::adapters::site_profiles::detect_hardware_gpu() {
+            assert!(!args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+        }
         assert!(args.iter().any(|a| a == "--enable-webgl"));
         assert!(args.iter().any(|a| a == "--virtual-time-budget=12000"));
         if cfg!(windows) {
@@ -651,7 +695,6 @@ mod tests {
         assert!(args
             .iter()
             .any(|a| a == "--remote-debugging-address=127.0.0.1"));
-        assert!(args.iter().any(|a| a == "--disable-gpu"));
         assert_software_swiftshader_default(&args);
         assert!(args.iter().any(|a| a == "--window-size=1280,720"));
         assert_clean_headless_flags(&args);
@@ -687,30 +730,45 @@ mod tests {
     #[test]
     fn software_webgl_uses_swiftshader_and_gpu_mode_does_not() {
         let software = interactive_args(Path::new("/tmp/profile"), BrowserLaunchOpts::default());
-        assert!(software.iter().any(|a| a == "--disable-gpu"));
         assert_software_swiftshader_default(&software);
-        assert!(!software.iter().any(|a| a == "--enable-webgl"));
 
         let gpu = interactive_args(
             Path::new("/tmp/profile"),
             BrowserLaunchOpts::new(true, None).unwrap(),
         );
         assert!(!gpu.iter().any(|a| a == "--disable-gpu"));
-        assert!(!gpu.iter().any(|a| a == "--enable-unsafe-swiftshader"));
         assert!(gpu.iter().any(|a| a == "--enable-webgl"));
         assert!(gpu.iter().any(|a| a == "--ignore-gpu-blocklist"));
         if cfg!(windows) {
+            assert!(!gpu.iter().any(|a| a == "--enable-unsafe-swiftshader"));
             assert!(gpu.iter().any(|a| a == "--use-angle=d3d11"));
         }
+
+        let linux_hw_gpu =
+            gpu_launch_flags_with_hw(&BrowserLaunchOpts::new(true, None).unwrap(), false, true);
+        assert!(!linux_hw_gpu.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+        assert!(linux_hw_gpu.iter().any(|a| a == "--enable-webgl"));
+
+        let linux_no_gpu =
+            gpu_launch_flags_with_hw(&BrowserLaunchOpts::new(true, None).unwrap(), false, false);
+        assert!(linux_no_gpu.iter().any(|a| a == "--use-angle=swiftshader"));
+        assert!(linux_no_gpu.iter().any(|a| a == "--enable-unsafe-swiftshader"));
     }
 
     fn assert_software_swiftshader_default(args: &[String]) {
         if cfg!(windows) {
             assert!(
+                args.iter().any(|a| a == "--disable-gpu"),
+                "Windows software mode must use plain --disable-gpu"
+            );
+            assert!(
                 !args.iter().any(|a| a == "--enable-unsafe-swiftshader"),
                 "Windows software mode must use plain --disable-gpu"
             );
         } else {
+            assert!(!args.iter().any(|a| a == "--disable-gpu"));
+            assert!(args.iter().any(|a| a == "--use-gl=angle"));
+            assert!(args.iter().any(|a| a == "--use-angle=swiftshader"));
             assert!(args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
         }
     }
@@ -724,7 +782,11 @@ mod tests {
             .any(|a| a == "--enable-unsafe-swiftshader"));
 
         let linux_software = gpu_launch_flags(&BrowserLaunchOpts::default(), false);
-        assert!(linux_software.iter().any(|a| a == "--disable-gpu"));
+        assert!(!linux_software.iter().any(|a| a == "--disable-gpu"));
+        assert!(linux_software.iter().any(|a| a == "--use-gl=angle"));
+        assert!(linux_software
+            .iter()
+            .any(|a| a == "--use-angle=swiftshader"));
         assert!(linux_software
             .iter()
             .any(|a| a == "--enable-unsafe-swiftshader"));
@@ -734,6 +796,9 @@ mod tests {
             ..BrowserLaunchOpts::default()
         };
         let windows_forced = gpu_launch_flags(&forced, true);
+        assert!(windows_forced
+            .iter()
+            .any(|a| a == "--use-angle=swiftshader"));
         assert!(windows_forced
             .iter()
             .any(|a| a == "--enable-unsafe-swiftshader"));

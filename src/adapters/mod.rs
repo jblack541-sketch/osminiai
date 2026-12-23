@@ -395,7 +395,7 @@ impl AdapterRegistry {
         let url_hint = arg_str(args, "url");
         let explicit_gpu = args.get("gpu").and_then(|v| v.as_bool()) == Some(true);
         let checkout = pool::TabCheckout {
-            name: live_tabs::tab_name_from_args(args, url_hint.as_deref()),
+            name: arg_str(args, "tab").filter(|s| !s.trim().is_empty()),
             url: url_hint.clone(),
             reuse_tab: args.get("reuse_tab").and_then(|v| v.as_bool()) == Some(true),
             explicit_launch_override: explicit_gpu,
@@ -449,7 +449,7 @@ impl AdapterRegistry {
             .or_else(|| arg_str(args, "url"));
         let explicit_gpu = args.get("gpu").and_then(|v| v.as_bool()) == Some(true);
         let checkout = pool::TabCheckout {
-            name: live_tabs::tab_name_from_args(args, url_hint.as_deref()),
+            name: arg_str(args, "tab").filter(|s| !s.trim().is_empty()),
             url: url_hint.clone(),
             reuse_tab: args.get("reuse_tab").and_then(|v| v.as_bool()) == Some(true),
             explicit_launch_override: explicit_gpu,
@@ -518,23 +518,36 @@ impl AdapterRegistry {
                 .map_err(|_| OsMiniError::Timeout(timeout_ms))?;
             if site_profiles::auto_enabled(args) {
                 if let Some(url) = url_hint.as_deref() {
-                    if let Ok(value) = client.evaluate(site_profiles::telemetry_script()).await {
-                        if let Some(telemetry) = site_profiles::parse_telemetry(
-                            &value,
-                            started.elapsed().as_millis() as u64,
-                        ) {
-                            let _ = site_profiles::record_run(
-                                &self.home,
-                                url,
-                                &telemetry,
-                                cfg!(windows),
-                                site_profiles::detect_hardware_gpu(),
-                            );
+                    if site_profiles::should_collect_telemetry(&self.home, url, session.reused_live)
+                    {
+                        if let Ok(value) = client.evaluate(site_profiles::telemetry_script()).await
+                        {
+                            if let Some(telemetry) = site_profiles::parse_telemetry(
+                                &value,
+                                started.elapsed().as_millis() as u64,
+                            ) {
+                                let _ = site_profiles::record_run(
+                                    &self.home,
+                                    url,
+                                    &telemetry,
+                                    cfg!(windows),
+                                    site_profiles::detect_hardware_gpu(),
+                                );
+                            }
                         }
                     }
                 }
             }
-            session.current_url = client.current_url().await.unwrap_or_default();
+            let known_url = client.last_known_url().to_string();
+            session.current_url = if !known_url.is_empty() && known_url != "about:blank" {
+                known_url
+            } else if !session.current_url.is_empty() {
+                session.current_url.clone()
+            } else if session.live {
+                client.current_url().await.unwrap_or_default()
+            } else {
+                known_url
+            };
             session.page = Some(client);
             Ok::<_, OsMiniError>((result?, connect_ms))
         }
@@ -631,25 +644,31 @@ impl AdapterRegistry {
             let connect_started = std::time::Instant::now();
             let mut client = session.connect_page().await?;
             let connect_ms = connect_started.elapsed().as_millis() as u64;
+            let need_network = options.wait_until == browser::WaitUntil::NetworkIdle
+                || !options.launch.block_urls.is_empty();
             client
-                .prepare_page_with(options.viewport, &options.init_scripts, &options.launch)
+                .prepare_page_for(
+                    options.viewport,
+                    &options.init_scripts,
+                    &options.launch,
+                    need_network,
+                )
                 .await?;
             let nav_started = std::time::Instant::now();
-            let current = client.current_url().await.unwrap_or_default();
-            let skipped = live_tabs::should_skip_navigate(
-                session.live,
-                live_tabs::force_reload(args),
-                if session.reused_live {
-                    if current.is_empty() {
-                        session.current_url.as_str()
-                    } else {
-                        current.as_str()
-                    }
+            let skipped = if session.live && !live_tabs::force_reload(args) {
+                let current = if !client.last_known_url().is_empty()
+                    && client.last_known_url() != "about:blank"
+                {
+                    client.last_known_url().to_string()
+                } else if session.reused_live && !session.current_url.is_empty() {
+                    session.current_url.clone()
                 } else {
-                    current.as_str()
-                },
-                &target,
-            );
+                    client.current_url().await.unwrap_or_default()
+                };
+                live_tabs::should_skip_navigate(session.live, false, &current, &target)
+            } else {
+                false
+            };
             if !skipped {
                 client
                     .navigate_and_wait(
@@ -726,7 +745,9 @@ impl AdapterRegistry {
             } else {
                 0
             };
-            if site_profiles::auto_enabled(args) {
+            if site_profiles::auto_enabled(args)
+                && site_profiles::should_collect_telemetry(&self.home, &target, session.reused_live)
+            {
                 if let Ok(value) = client.evaluate(site_profiles::telemetry_script()).await {
                     if let Some(telemetry) =
                         site_profiles::parse_telemetry(&value, started.elapsed().as_millis() as u64)
@@ -741,7 +762,12 @@ impl AdapterRegistry {
                     }
                 }
             }
-            session.current_url = client.current_url().await.unwrap_or(target.clone());
+            let known_url = client.last_known_url().to_string();
+            session.current_url = if !known_url.is_empty() && known_url != "about:blank" {
+                known_url
+            } else {
+                target.clone()
+            };
             session.page = Some(client);
             Ok::<_, OsMiniError>((
                 captured,
@@ -805,7 +831,7 @@ impl AdapterRegistry {
         if self.pool.is_enabled() && !launch.fresh_profile {
             let url = arg_str(args, "url");
             let checkout = pool::TabCheckout {
-                name: live_tabs::tab_name_from_args(args, url.as_deref()),
+                name: arg_str(args, "tab").filter(|s| !s.trim().is_empty()),
                 url,
                 reuse_tab: args.get("reuse_tab").and_then(|v| v.as_bool()) == Some(true),
                 explicit_launch_override: args
@@ -813,10 +839,15 @@ impl AdapterRegistry {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
             };
-            let warm = self
+            let mut warm = self
                 .pool
                 .acquire_tab_for(binary, launch.clone(), viewport, timeout_ms, checkout)
                 .await?;
+            if let Some(client) = warm.page.as_mut() {
+                if client.last_known_url().is_empty() && !warm.current_url.is_empty() {
+                    client.set_last_known_url(warm.current_url.clone());
+                }
+            }
             return Ok(CdpSession {
                 page_ws: warm.page_ws,
                 cmd_args: browser::interactive_args_for(
@@ -830,7 +861,7 @@ impl AdapterRegistry {
                 port: Some(warm.port),
                 target_id: Some(warm.target_id),
                 extra_tab: warm.extra,
-                page: None,
+                page: warm.page,
                 tab_checked_out: true,
                 profile_lease: None,
                 profile_mode: format!("warm-{}", browser_profile_mode(&launch)),
@@ -1214,6 +1245,29 @@ pub(crate) async fn wait_for_browser_ready(
         if Instant::now() >= deadline {
             spawn_stderr_drain(stderr);
             return Err(OsMiniError::Timeout(timeout_ms));
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            if let Some(mut pipe) = stderr.take() {
+                let mut rest = Vec::new();
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(50),
+                    pipe.read_to_end(&mut rest),
+                )
+                .await;
+                stderr_acc.push_str(&String::from_utf8_lossy(&rest));
+            }
+            if let Some(ready) = cdp::parse_devtools_listening(&stderr_acc) {
+                return Ok(ready);
+            }
+            let tail = stderr_acc.trim();
+            let detail = if tail.len() > 400 {
+                &tail[tail.len() - 400..]
+            } else {
+                tail
+            };
+            return Err(OsMiniError::Other(format!(
+                "browser exited before DevTools became ready ({status}): {detail}"
+            )));
         }
         if let Some(pipe) = stderr.as_mut() {
             tokio::select! {

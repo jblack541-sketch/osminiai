@@ -94,6 +94,14 @@ impl LiveTabTable {
             .map(|tab| tab.name.clone())
     }
 
+    pub fn mru_idle_name(&self) -> Option<String> {
+        self.tabs
+            .values()
+            .filter(|tab| !tab.busy)
+            .max_by_key(|tab| tab.last_used)
+            .map(|tab| tab.name.clone())
+    }
+
     pub fn evict_if_needed(&mut self) -> Option<LiveTabRecord> {
         if self.tabs.len() < MAX_LIVE_TABS {
             return None;
@@ -237,6 +245,7 @@ mod tests {
         let evicted = table.evict_if_needed().expect("lru tab");
         assert_eq!(evicted.name, "tab-0");
         assert_eq!(table.len(), MAX_LIVE_TABS - 1);
+        assert_eq!(table.mru_idle_name().as_deref(), Some("tab-7"));
 
         let mut stale = record("old", "https://example.com/old");
         stale.last_used = Instant::now() - Duration::from_secs(400);
