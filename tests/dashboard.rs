@@ -80,6 +80,9 @@ async fn ui_serves_html_dashboard() {
     assert!(body.contains("Install custom tool"));
     assert!(body.contains(">Tools<"));
     assert!(body.contains("escapeHtml"));
+    assert!(body.contains("Auto-update"));
+    assert!(body.contains("Check / Install Update"));
+    assert!(body.contains("/api/update/status"));
 }
 
 #[tokio::test]
@@ -253,6 +256,7 @@ async fn cli_ui_help_and_dashboard_boot() {
     assert!(stdout.contains("--bind"));
     assert!(stdout.contains("--no-open"));
     assert!(stdout.contains("--no-mini"));
+    assert!(stdout.contains("--no-update-check"));
     assert!(stdout.contains("--memory-only") || stdout.contains("memory-only"));
 
     let serve_help = Command::new(env!("CARGO_BIN_EXE_osminiai"))
@@ -282,6 +286,8 @@ async fn cli_ui_help_and_dashboard_boot() {
             "--bind",
             "127.0.0.1",
             "--no-open",
+            "--no-mini",
+            "--no-update-check",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -313,7 +319,13 @@ async fn cli_ui_help_and_dashboard_boot() {
 async fn cli_no_args_starts_dashboard() {
     let dir = tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
-        .args(["--home", dir.path().to_str().unwrap(), "--memory-only"])
+        .args([
+            "--home",
+            dir.path().to_str().unwrap(),
+            "--memory-only",
+            "--no-update-check",
+            "--no-mini",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -428,6 +440,21 @@ async fn companion_and_shutdown_endpoints_are_localhost_controls() {
     assert_eq!(status, 200);
     assert_eq!(shown["visible"], true);
     assert_eq!(shown["bubble"], true);
+
+    let (status, _, body) = get(&format!("{base}/api/update/status")).await;
+    assert_eq!(status, 200);
+    let update: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(update["ok"], true);
+    assert_eq!(update["current_version"], "1.4.1");
+    assert_eq!(update["auto_update"], true);
+
+    let (status, configured) = post_json(
+        &format!("{base}/api/update/config"),
+        json!({"auto_update": false}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(configured["auto_update"], false);
 }
 
 #[tokio::test]
@@ -449,6 +476,7 @@ async fn shutdown_endpoint_stops_ui_server() {
             "127.0.0.1",
             "--no-open",
             "--no-mini",
+            "--no-update-check",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

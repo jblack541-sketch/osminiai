@@ -11,7 +11,7 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.4.0:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.4.0/osminiai-v1.4.0-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.4.0/osminiai-v1.4.0-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.4.0/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.4.1:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.4.1/osminiai-v1.4.1-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.4.1/osminiai-v1.4.1-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.4.1/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
 ## Key features
 
@@ -23,10 +23,11 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 - **Built-in MCP server**: connect AI apps such as Cursor or Claude Desktop over MCP (stdio or HTTP).
 - **No Docker or VM needed**: runs directly on Windows and Linux.
 - **Desktop Mini on Windows**: an animated companion floats on the desktop, shows live status, and can open the dashboard or quit OSminiAI.
+- **Safe automatic updates**: when you open the dashboard, OSminiAI can check for a newer version, confirm the download with SHA-256, install it, and restart.
 
 ## Quick start
 
-1. Download the v1.4.0 build for your computer from the links above and unpack it.
+1. Download the v1.4.1 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `osminiai.exe`. You do not need PowerShell. OSminiAI starts on your computer, opens the dashboard in your browser, and shows Desktop Mini with a system tray icon.
    - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
@@ -44,7 +45,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.4.0 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.4.1 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Visual dashboard
 
@@ -73,6 +74,7 @@ On the dashboard you can:
 - Watch live activity as assistants write files, run tasks, and share memory
 - See detected tools such as Chrome or Blender, and copy MCP setup snippets for Cursor and Claude Desktop
 - Open **Skills**, fill in the inputs, and click **Run Skill** to watch a saved recipe run
+- See the current version, turn **Auto-update** on or off, and click **Check / Install Update**
 
 The dashboard stays on `127.0.0.1` unless you explicitly pass another `--bind` address. `osminiai serve --open` starts the usual headless daemon and also opens `/ui`.
 
@@ -86,7 +88,7 @@ You can:
 
 - **Drag** Mini anywhere on the desktop. OSminiAI remembers where you left her.
 - **Click** Mini to open or focus the dashboard at `http://127.0.0.1:7777/ui` (or the port OSminiAI printed).
-- **Right-click** Mini, or right-click the OSminiAI icon in the Windows system tray, to open a menu with live status, **Open Dashboard**, **Show Status Bubble** / **Hide Status Bubble**, **Hide Mini** / **Show Mini**, and **Quit OSminiAI**.
+- **Right-click** Mini, or right-click the OSminiAI icon in the Windows system tray, to open a menu with live status, **Open Dashboard**, **Show Status Bubble** / **Hide Status Bubble**, **Hide Mini** / **Show Mini**, **Check for Updates**, **Auto-update**, and **Quit OSminiAI**.
 
 The tray icon stays visible even if Mini is hidden, so you can bring her back or quit. **Quit OSminiAI** stops the local server, removes the tray icon, and closes Mini.
 
@@ -100,6 +102,42 @@ To start without Mini:
 You can also set `OSMINIAI_NO_MINI=1`. Headless commands such as `osminiai mcp`, `osminiai serve`, `osminiai demo`, `osminiai vfs`, `osminiai skills`, and `osminiai tools` never open Mini or a tray icon, so scripts and AI apps stay in the background.
 
 On the dashboard, use **Hide Mini** / **Show Mini** and **Stop OSminiAI**. Those controls stay on this computer.
+
+## Automatic updates
+
+When you open the dashboard by double-clicking OSminiAI, or by running `osminiai` / `osminiai ui`, the program waits until the dashboard is up and then checks GitHub for a newer published release. The check uses a short timeout, so a missing internet connection does not slow startup.
+
+If a newer version is found and **Auto-update** is on (the default), OSminiAI:
+
+1. Downloads the matching file for your computer (`osminiai-vX.Y.Z-win64.zip` on Windows, `osminiai-vX.Y.Z-linux-x86_64.tar.gz` on Linux) and `SHA256SUMS.txt`
+2. Checks that the download matches the SHA-256 fingerprint in `SHA256SUMS.txt`
+3. Installs the new program in place
+4. Restarts the dashboard on the new version
+
+Mini’s status bubble and the dashboard show plain messages such as `Checking for updates...`, `Updating to vX.Y.Z...`, or `Update vX.Y.Z available!`.
+
+If **Auto-update** is off, OSminiAI still tells you when a newer version is ready. Click **Update Now** on the dashboard, or run:
+
+```bash
+osminiai update
+```
+
+To see whether a newer version exists without installing it:
+
+```bash
+osminiai update --check
+```
+
+Turn automatic updates off from the dashboard **Auto-update** checkbox, or from Mini’s right-click menu. You can also skip the startup check for one launch:
+
+```bash
+osminiai --no-update-check
+osminiai ui --no-update-check
+```
+
+Or set `OSMINIAI_NO_UPDATE=1`. Headless commands such as `osminiai mcp`, `osminiai demo`, `osminiai vfs`, `osminiai skills`, and `osminiai tools` never update themselves in the background. Use `osminiai update` when you want those copies refreshed.
+
+If OSminiAI lives in a read-only folder, it will not crash. It will tell you to download the new version from the [releases page](https://github.com/jblack541-sketch/osminiai/releases/latest).
 
 ## Architecture
 
@@ -171,7 +209,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.4.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.4.0-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
+The Linux script writes `dist/releases/osminiai-v1.4.1-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.4.1-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
 
 ## CLI
 
@@ -184,6 +222,10 @@ osminiai serve --bind 127.0.0.1:7420 --open
 osminiai ui
 osminiai ui --port 7777 --no-open
 osminiai ui --no-mini
+osminiai ui --no-update-check
+
+osminiai update
+osminiai update --check
 
 osminiai vfs write notes.txt "hello"
 osminiai vfs write script.py --from-file ./script.py
@@ -225,7 +267,7 @@ osminiai bench
 osminiai bench --json
 ```
 
-Global flags: `--home <dir>`, `--session <id>`, `--memory-only`, `--no-mini`.
+Global flags: `--home <dir>`, `--session <id>`, `--memory-only`, `--no-mini`, `--no-update-check`.
 
 ## MCP
 

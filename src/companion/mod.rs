@@ -24,11 +24,16 @@ pub struct CompanionRuntime {
 }
 
 impl CompanionRuntime {
-    pub fn start(hub: CompanionHub, kernel: Kernel, launch_desktop: bool) -> crate::error::Result<Self> {
+    pub fn start(
+        hub: CompanionHub,
+        kernel: Kernel,
+        launch_desktop: bool,
+        updater: crate::updater::UpdateHub,
+    ) -> crate::error::Result<Self> {
         #[cfg(windows)]
         {
             let host = if launch_desktop {
-                Some(windows::DesktopHost::start(hub.clone(), kernel)?)
+                Some(windows::DesktopHost::start(hub.clone(), kernel, updater)?)
             } else {
                 None
             };
@@ -36,7 +41,7 @@ impl CompanionRuntime {
         }
         #[cfg(not(windows))]
         {
-            let _ = (kernel, launch_desktop);
+            let _ = (kernel, launch_desktop, updater);
             Ok(Self { hub })
         }
     }
@@ -68,7 +73,10 @@ mod tests {
         assert_eq!(assets.layers.len(), 9);
         for (meta, image) in &assets.layers {
             assert!(image.width > 8 && image.height > 8, "{}", meta.name);
-            assert_eq!(image.pixels.len(), (image.width * image.height * 4) as usize);
+            assert_eq!(
+                image.pixels.len(),
+                (image.width * image.height * 4) as usize
+            );
         }
         let bytes = MiniAssets::embedded_png_bytes();
         assert!(
@@ -141,6 +149,21 @@ mod tests {
         assert!(!loaded.visible);
         assert_eq!(loaded.x, Some(40));
         assert_eq!(loaded.y, Some(80));
+    }
+
+    #[test]
+    fn update_message_overrides_mini_status_bubble() {
+        let (hub, _) = CompanionHub::new(std::path::PathBuf::from("."), false);
+        hub.set_port(7777);
+        hub.set_update_message(Some("Checking for updates...".into()));
+        assert_eq!(hub.snapshot_status().bubble_text, "Checking for updates...");
+        hub.set_update_message(Some("Update v1.4.1 available!".into()));
+        assert_eq!(
+            hub.snapshot_status().bubble_text,
+            "Update v1.4.1 available!"
+        );
+        hub.set_update_message(None);
+        assert!(hub.snapshot_status().bubble_text.contains("Ready"));
     }
 
     #[test]

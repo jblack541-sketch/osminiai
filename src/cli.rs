@@ -35,6 +35,10 @@ struct Cli {
     #[arg(long = "no-mini", global = true, alias = "no-companion")]
     no_mini: bool,
 
+    /// Do not check for a newer OSminiAI version when the dashboard starts
+    #[arg(long = "no-update-check", global = true)]
+    no_update_check: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -65,6 +69,9 @@ enum Commands {
         /// Do not show the Windows desktop Mini companion or tray icon
         #[arg(long = "no-mini", alias = "no-companion")]
         no_mini: bool,
+        /// Do not check for a newer OSminiAI version after the dashboard starts
+        #[arg(long = "no-update-check")]
+        no_update_check: bool,
     },
     /// Inspect or mutate a session workspace
     Vfs {
@@ -124,6 +131,12 @@ enum Commands {
     Tools {
         #[command(subcommand)]
         action: ToolCmd,
+    },
+    /// Check for a newer OSminiAI release and install it
+    Update {
+        /// Only check whether a newer version is available
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -364,6 +377,7 @@ fn resolved_command(command: Option<Commands>) -> Commands {
         bind: "127.0.0.1".to_string(),
         no_open: false,
         no_mini: false,
+        no_update_check: false,
     })
 }
 
@@ -376,6 +390,7 @@ async fn run_ui(
     bind: String,
     no_open: bool,
     no_mini: bool,
+    no_update_check: bool,
 ) -> osminiai::Result<()> {
     let kernel = boot(home, memory_only, session, mount_ro).await?;
     let bind = ui_bind(&bind, port)?;
@@ -387,12 +402,14 @@ async fn run_ui(
             fallback_ports: true,
             dashboard_banner: true,
             launch_mini: osminiai::companion::should_launch_desktop(no_mini),
+            check_updates: !no_update_check && !osminiai::updater::env_disables_update(),
         },
     )
     .await
 }
 
 pub async fn run() -> osminiai::Result<()> {
+    osminiai::updater::cleanup_leftover_old_binary();
     let cli = Cli::parse();
     let home = cli.home.unwrap_or_else(default_home);
     match resolved_command(cli.command) {
@@ -410,6 +427,7 @@ pub async fn run() -> osminiai::Result<()> {
                     fallback_ports: false,
                     dashboard_banner: open,
                     launch_mini: false,
+                    check_updates: false,
                 },
             )
             .await
@@ -419,6 +437,7 @@ pub async fn run() -> osminiai::Result<()> {
             bind,
             no_open,
             no_mini,
+            no_update_check,
         } => {
             run_ui(
                 &home,
@@ -429,6 +448,7 @@ pub async fn run() -> osminiai::Result<()> {
                 bind,
                 no_open,
                 no_mini || cli.no_mini,
+                no_update_check || cli.no_update_check,
             )
             .await
         }
@@ -531,6 +551,7 @@ pub async fn run() -> osminiai::Result<()> {
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             handle_tools(&kernel, action).await
         }
+        Commands::Update { check } => osminiai::updater::run_cli_update(&home, check).await,
         Commands::Demo { interactive } => {
             let demo_home = if home.ends_with(".osminiai") {
                 home.join("demo")
@@ -1011,11 +1032,13 @@ mod tests {
                 bind,
                 no_open,
                 no_mini,
+                no_update_check,
             } => {
                 assert_eq!(port, 7777);
                 assert_eq!(bind, "127.0.0.1");
                 assert!(!no_open);
                 assert!(!no_mini);
+                assert!(!no_update_check);
             }
             other => panic!("expected ui default, got {other:?}"),
         }
@@ -1042,11 +1065,13 @@ mod tests {
                 bind,
                 no_open,
                 no_mini,
+                no_update_check,
             }) => {
                 assert_eq!(port, 7777);
                 assert_eq!(bind, "127.0.0.1");
                 assert!(no_open);
                 assert!(!no_mini);
+                assert!(!no_update_check);
             }
             other => panic!("expected ui, got {other:?}"),
         }
@@ -1076,5 +1101,32 @@ mod tests {
             other => panic!("expected ui, got {other:?}"),
         }
         assert!(!osminiai::companion::should_launch_desktop(true));
+    }
+
+    #[test]
+    fn update_command_and_no_update_check_flag_parse() {
+        let check = Cli::try_parse_from(["osminiai", "update", "--check"]).unwrap();
+        match check.command {
+            Some(Commands::Update { check }) => assert!(check),
+            other => panic!("expected update --check, got {other:?}"),
+        }
+
+        let install = Cli::try_parse_from(["osminiai", "update"]).unwrap();
+        match install.command {
+            Some(Commands::Update { check }) => assert!(!check),
+            other => panic!("expected update, got {other:?}"),
+        }
+
+        let ui = Cli::try_parse_from(["osminiai", "ui", "--no-update-check", "--no-open"]).unwrap();
+        match ui.command {
+            Some(Commands::Ui {
+                no_update_check, ..
+            }) => assert!(no_update_check),
+            other => panic!("expected ui, got {other:?}"),
+        }
+
+        let root = Cli::try_parse_from(["osminiai", "--no-update-check"]).unwrap();
+        assert!(root.no_update_check);
+        assert!(root.command.is_none());
     }
 }
