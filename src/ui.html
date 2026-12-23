@@ -124,6 +124,16 @@
             <span id="demo-status" class="muted"></span>
           </div>
         </div>
+        <div class="card" style="margin-top:14px">
+          <h2>Desktop Mini</h2>
+          <p class="muted">On Windows, Mini floats on the desktop while OSminiAI is running. You can hide her, bring her back, or stop the program from here.</p>
+          <div class="row">
+            <button class="ghost" id="toggle-mini">Hide Mini</button>
+            <button class="ghost" id="toggle-bubble">Hide Status Bubble</button>
+            <button class="danger" id="stop-osminiai">Stop OSminiAI</button>
+            <span id="mini-status" class="muted"></span>
+          </div>
+        </div>
       </section>
 
       <section id="files" class="panel">
@@ -368,6 +378,21 @@
         state.session = current;
       }
       select.value = state.session;
+    }
+
+    async function loadCompanion() {
+      const data = await api("/api/companion");
+      const miniBtn = $("toggle-mini");
+      const bubbleBtn = $("toggle-bubble");
+      miniBtn.textContent = data.visible ? "Hide Mini" : "Show Mini";
+      bubbleBtn.textContent = data.bubble ? "Hide Status Bubble" : "Show Status Bubble";
+      if (!data.desktop_available) {
+        $("mini-status").textContent = "Desktop Mini appears on Windows. Stop still works here.";
+      } else if (!data.launched) {
+        $("mini-status").textContent = "Mini is off for this launch.";
+      } else {
+        $("mini-status").textContent = data.status || "Ready";
+      }
     }
 
     async function loadStatus() {
@@ -724,7 +749,7 @@
     async function refreshAll() {
       try {
         await loadSessions();
-        await Promise.all([loadStatus(), loadFiles(), loadSnapshots(), loadActivity(), loadSkills(), loadTools(), loadAdapters()]);
+        await Promise.all([loadStatus(), loadCompanion(), loadFiles(), loadSnapshots(), loadActivity(), loadSkills(), loadTools(), loadAdapters()]);
       } catch (err) {
         $("live").textContent = "Offline";
         $("live").className = "pill off";
@@ -750,6 +775,44 @@
       $("current-file").textContent = "No file selected";
       $("file-body").value = "";
       await refreshAll();
+    });
+
+    $("toggle-mini").addEventListener("click", async () => {
+      try {
+        const current = await api("/api/companion");
+        await api("/api/companion", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ visible: !current.visible })
+        });
+        await loadCompanion();
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+    $("toggle-bubble").addEventListener("click", async () => {
+      try {
+        const current = await api("/api/companion");
+        await api("/api/companion", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ bubble: !current.bubble })
+        });
+        await loadCompanion();
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+    $("stop-osminiai").addEventListener("click", async () => {
+      if (!confirm("Stop OSminiAI on this computer?")) return;
+      try {
+        await api("/api/shutdown", { method: "POST" });
+        $("live").textContent = "Stopping…";
+        $("live").className = "pill off";
+        $("mini-status").textContent = "OSminiAI is stopping.";
+      } catch (err) {
+        toast(err.message);
+      }
     });
 
     $("run-demo").addEventListener("click", async () => {

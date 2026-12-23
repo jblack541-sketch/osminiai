@@ -1,0 +1,16 @@
+{
+  "scale": 0.36,
+  "sourceCanvasW": 1024,
+  "sourceCanvasH": 1024,
+  "layers": {
+    "hair_back": { "file": "hair_back.png", "x": 337, "y": 146, "w": 329, "h": 151, "px": 505, "py": 215 },
+    "legs": { "file": "legs.png", "x": 213, "y": 534, "w": 450, "h": 490, "px": 470, "py": 1024 },
+    "cube": { "file": "cube.png", "x": 78, "y": 143, "w": 304, "h": 297, "px": 238, "py": 290 },
+    "arm_right": { "file": "arm_right.png", "x": 137, "y": 301, "w": 232, "h": 253, "px": 342, "py": 465 },
+    "torso": { "file": "torso.png", "x": 319, "y": 211, "w": 352, "h": 410, "px": 475, "py": 585 },
+    "arm_left": { "file": "arm_left.png", "x": 577, "y": 256, "w": 436, "h": 567, "px": 638, "py": 326 },
+    "head_open": { "file": "head_open.png", "x": 337, "y": 7, "w": 329, "h": 264, "px": 505, "py": 255 },
+    "head_blink": { "file": "head_blink.png", "x": 337, "y": 7, "w": 329, "h": 264, "px": 505, "py": 255 },
+    "head_wink": { "file": "head_wink.png", "x": 337, "y": 7, "w": 329, "h": 264, "px": 505, "py": 255 }
+  }
+}

@@ -1,6 +1,7 @@
 pub mod activity;
 pub mod adapters;
 pub mod bench;
+pub mod companion;
 pub mod config;
 pub mod dashboard;
 pub mod demo;

@@ -1,3 +1,4 @@
+use crate::companion::CompanionHub;
 use crate::demo::run_dashboard_demo;
 use crate::error::OsMiniError;
 use crate::kernel::Kernel;
@@ -19,6 +20,7 @@ const DASHBOARD_HTML: &str = include_str!("ui.html");
 #[derive(Clone)]
 pub struct DashboardState {
     pub kernel: Kernel,
+    pub companion: CompanionHub,
 }
 
 #[derive(Debug, Deserialize)]
@@ -483,6 +485,71 @@ pub async fn tools_remove(
         Ok(tool) => Json(json!({ "ok": true, "tool": tool })).into_response(),
         Err(err) => api_error(err),
     }
+}
+
+pub async fn companion_get(State(state): State<DashboardState>) -> Json<Value> {
+    state.companion.refresh_from_kernel(&state.kernel);
+    Json(state.companion.api_value())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CompanionBody {
+    pub visible: Option<bool>,
+    pub bubble: Option<bool>,
+}
+
+pub async fn companion_set(
+    State(state): State<DashboardState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<CompanionBody>,
+) -> Response {
+    if !localhost_request(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "companion controls are localhost-only" })),
+        )
+            .into_response();
+    }
+    if let Some(visible) = body.visible {
+        state.companion.set_visible(visible);
+    }
+    if let Some(bubble) = body.bubble {
+        state.companion.set_bubble(bubble);
+    }
+    state.companion.refresh_from_kernel(&state.kernel);
+    Json(state.companion.api_value()).into_response()
+}
+
+pub async fn shutdown(
+    State(state): State<DashboardState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if !localhost_request(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "shutdown is localhost-only" })),
+        )
+            .into_response();
+    }
+    state.companion.request_shutdown();
+    Json(json!({ "ok": true, "stopping": true })).into_response()
+}
+
+fn localhost_request(headers: &axum::http::HeaderMap) -> bool {
+    let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let host_only = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        host.rsplit_once(':').map(|(name, _)| name).unwrap_or(host)
+    };
+    host_only.eq_ignore_ascii_case("localhost")
+        || host_only == "127.0.0.1"
+        || host_only == "::1"
 }
 
 pub async fn connect(State(_state): State<DashboardState>) -> Json<Value> {
