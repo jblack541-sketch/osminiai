@@ -283,9 +283,24 @@ enum AdapterCmd {
         /// Use Chrome GPU / hardware acceleration
         #[arg(long)]
         gpu: bool,
-        /// Browser wait / virtual-time budget in milliseconds
+        /// Extra fixed wait after navigation, in milliseconds (default 0)
         #[arg(long)]
         wait_ms: Option<u64>,
+        /// Navigation completion point: domcontentloaded, load, or networkidle
+        #[arg(long)]
+        wait_until: Option<String>,
+        /// Screenshot or interact viewport width
+        #[arg(long)]
+        width: Option<u32>,
+        /// Screenshot or interact viewport height
+        #[arg(long)]
+        height: Option<u32>,
+        /// Device scale factor for screenshots
+        #[arg(long)]
+        device_scale_factor: Option<f64>,
+        /// JavaScript to run before page scripts on every navigation
+        #[arg(long)]
+        init_script: Option<String>,
         /// JSON array of interactive browser steps
         #[arg(long)]
         steps: Option<String>,
@@ -393,8 +408,10 @@ async fn run_ui(
     no_update_check: bool,
 ) -> osminiai::Result<()> {
     let kernel = boot(home, memory_only, session, mount_ro).await?;
+    kernel.enable_warm_browser();
+    let shutdown = kernel.clone();
     let bind = ui_bind(&bind, port)?;
-    serve_with(
+    let result = serve_with(
         kernel,
         ServeOptions {
             bind,
@@ -405,7 +422,9 @@ async fn run_ui(
             check_updates: !no_update_check && !osminiai::updater::env_disables_update(),
         },
     )
-    .await
+    .await;
+    shutdown.shutdown_warm_browser().await;
+    result
 }
 
 pub async fn run() -> osminiai::Result<()> {
@@ -415,11 +434,16 @@ pub async fn run() -> osminiai::Result<()> {
     match resolved_command(cli.command) {
         Commands::Mcp => {
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
-            McpServer::new(kernel).serve_stdio().await
+            kernel.enable_warm_browser();
+            let result = McpServer::new(kernel.clone()).serve_stdio().await;
+            kernel.shutdown_warm_browser().await;
+            result
         }
         Commands::Serve { bind, open } => {
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
-            serve_with(
+            kernel.enable_warm_browser();
+            let shutdown = kernel.clone();
+            let result = serve_with(
                 kernel,
                 ServeOptions {
                     bind,
@@ -430,7 +454,9 @@ pub async fn run() -> osminiai::Result<()> {
                     check_updates: false,
                 },
             )
-            .await
+            .await;
+            shutdown.shutdown_warm_browser().await;
+            result
         }
         Commands::Ui {
             port,
@@ -671,6 +697,11 @@ async fn handle_adapters(
             timeout_ms,
             gpu,
             wait_ms,
+            wait_until,
+            width,
+            height,
+            device_scale_factor,
+            init_script,
             steps,
             frame,
             frame_start,
@@ -715,6 +746,24 @@ async fn handle_adapters(
                 }
                 if let Some(wait_ms) = wait_ms {
                     obj.insert("wait_ms".into(), serde_json::json!(wait_ms));
+                }
+                if let Some(wait_until) = wait_until {
+                    obj.insert("wait_until".into(), serde_json::Value::String(wait_until));
+                }
+                if let Some(width) = width {
+                    obj.insert("width".into(), serde_json::json!(width));
+                }
+                if let Some(height) = height {
+                    obj.insert("height".into(), serde_json::json!(height));
+                }
+                if let Some(device_scale_factor) = device_scale_factor {
+                    obj.insert(
+                        "device_scale_factor".into(),
+                        serde_json::json!(device_scale_factor),
+                    );
+                }
+                if let Some(init_script) = init_script {
+                    obj.insert("init_script".into(), serde_json::Value::String(init_script));
                 }
                 if let Some(steps) = steps {
                     obj.insert("steps".into(), serde_json::from_str(&steps)?);

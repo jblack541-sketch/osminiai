@@ -180,9 +180,39 @@ impl Kernel {
     }
 
     pub fn set_adapter_config(&self, config: AdapterFileConfig) {
-        let policy = self.inner.adapters.read().policy().clone();
-        *self.inner.adapters.write() =
-            AdapterRegistry::with_config(self.inner.config.home.clone(), config, policy);
+        let adapters = self.inner.adapters.read();
+        let policy = adapters.policy().clone();
+        let pool = adapters.pool();
+        let warm = pool.is_enabled();
+        let idle_ms = pool.idle_ms();
+        drop(adapters);
+        let next = AdapterRegistry::with_config_and_pool(
+            self.inner.config.home.clone(),
+            config,
+            policy,
+            pool,
+        );
+        if warm {
+            next.enable_warm_browser();
+            next.set_browser_idle_ms(idle_ms);
+        }
+        *self.inner.adapters.write() = next;
+    }
+
+    pub fn enable_warm_browser(&self) {
+        self.inner.adapters.read().enable_warm_browser();
+    }
+
+    pub fn set_browser_idle_ms(&self, idle_ms: u64) {
+        self.inner.adapters.read().set_browser_idle_ms(idle_ms);
+    }
+
+    pub async fn shutdown_warm_browser(&self) {
+        self.inner.adapters.read().shutdown_warm_browser().await;
+    }
+
+    pub fn warm_browser_enabled(&self) -> bool {
+        self.inner.adapters.read().pool().is_enabled()
     }
 
     pub fn adapters_list(&self) -> Vec<AdapterInfo> {
@@ -229,6 +259,7 @@ impl Kernel {
         Self::require(&session, session.caps.allow_adapters, "allow_adapters")?;
         Self::require(&session, session.caps.allow_exec, "allow_exec")?;
         let writes_output = tool != "headless_browser_dump_dom"
+            && tool != "headless_browser_close"
             || args.get("output").and_then(|v| v.as_str()).is_some();
         if writes_output {
             Self::require(&session, session.caps.vfs_write, "vfs_write")?;
