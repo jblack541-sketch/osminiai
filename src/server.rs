@@ -115,6 +115,26 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
             "/v1/tools/{name}",
             axum::routing::delete(dashboard::tools_remove),
         )
+        .route("/api/recorder/status", get(dashboard::recorder_status))
+        .route("/api/recorder/start", post(dashboard::recorder_start))
+        .route("/api/recorder/stop", post(dashboard::recorder_stop))
+        .route("/api/recorder/save", post(dashboard::recorder_save))
+        .route("/api/recorder/export", post(dashboard::recorder_save))
+        .route(
+            "/api/approvals",
+            get(dashboard::approvals_list).post(dashboard::approvals_config),
+        )
+        .route(
+            "/api/approvals/{id}/decide",
+            post(dashboard::approvals_decide),
+        )
+        .route(
+            "/api/local-ai/status",
+            get(dashboard::local_ai_status).post(dashboard::local_ai_config),
+        )
+        .route("/api/local-ai/summarize", post(dashboard::local_ai_summarize))
+        .route("/api/local-ai/config", post(dashboard::local_ai_config))
+        .route("/v1/browser/page-map", post(dashboard::browser_page_map))
         .with_state(dashboard_state);
 
     Router::new()
@@ -138,6 +158,9 @@ async fn track_activity(State(hub): State<CompanionHub>, request: Request, next:
         || path == "/v1/events"
         || path.starts_with("/api/companion")
         || path.starts_with("/api/update")
+        || path.starts_with("/api/recorder")
+        || path.starts_with("/api/approvals")
+        || path.starts_with("/api/local-ai")
         || path == "/api/shutdown");
     if track {
         hub.begin_request();

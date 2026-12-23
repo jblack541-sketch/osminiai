@@ -226,7 +226,11 @@ pub async fn snapshots_create(
     Json(body): Json<SnapshotCreateBody>,
 ) -> Response {
     let session = session_id(&state.kernel, body.session.as_deref());
-    match state.kernel.snapshot_create(&session, body.name.as_deref()) {
+    match state
+        .kernel
+        .snapshot_create_named(&session, body.name.as_deref())
+        .await
+    {
         Ok(meta) => {
             Json(json!({ "ok": true, "session": session, "snapshot": meta })).into_response()
         }
@@ -716,6 +720,209 @@ fn sse_event(event: &crate::activity::ActivityEvent) -> Event {
         .event("activity")
         .json_data(event)
         .unwrap_or_else(|_| Event::default().data("{}"))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecorderSaveBody {
+    pub name: String,
+    pub path: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApprovalDecideBody {
+    pub decision: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApprovalConfigBody {
+    pub enabled: Option<bool>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LocalAiConfigBody {
+    pub enabled: Option<bool>,
+    pub auto_detect: Option<bool>,
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LocalAiSummarizeBody {
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PageMapBody {
+    pub session: Option<String>,
+    pub url: Option<String>,
+    pub html_path: Option<String>,
+    pub timeout_ms: Option<u64>,
+}
+
+pub async fn recorder_status(State(state): State<DashboardState>) -> Json<Value> {
+    Json(json!({ "ok": true, "recorder": state.kernel.recorder().status() }))
+}
+
+pub async fn recorder_start(State(state): State<DashboardState>) -> Json<Value> {
+    Json(json!({ "ok": true, "recorder": state.kernel.recorder().start() }))
+}
+
+pub async fn recorder_stop(State(state): State<DashboardState>) -> Json<Value> {
+    Json(json!({ "ok": true, "recorder": state.kernel.recorder().stop() }))
+}
+
+pub async fn recorder_save(
+    State(state): State<DashboardState>,
+    Json(body): Json<RecorderSaveBody>,
+) -> Response {
+    let path = body
+        .path
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            crate::recorder::SessionRecorder::default_skill_path(
+                &state.kernel.config().home,
+                &body.name,
+            )
+        });
+    match state.kernel.recorder().export_to_path(
+        &body.name,
+        &path,
+        body.description.as_deref(),
+    ) {
+        Ok(skill) => {
+            let _ = state.kernel.skills_save(skill.clone());
+            Json(json!({ "ok": true, "path": path, "skill": skill })).into_response()
+        }
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn approvals_list(State(state): State<DashboardState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "config": state.kernel.approvals().config(),
+        "pending": state.kernel.approvals().pending(),
+        "items": state.kernel.approvals().list(),
+        "alert": state.kernel.approval_alert(),
+    }))
+}
+
+pub async fn approvals_config(
+    State(state): State<DashboardState>,
+    Json(body): Json<ApprovalConfigBody>,
+) -> Response {
+    if let Some(enabled) = body.enabled {
+        if let Err(err) = state.kernel.approvals().set_enabled(enabled) {
+            return api_error(err);
+        }
+    }
+    if let Some(timeout_ms) = body.timeout_ms {
+        if let Err(err) = state.kernel.approvals().set_timeout_ms(timeout_ms) {
+            return api_error(err);
+        }
+    }
+    Json(json!({ "ok": true, "config": state.kernel.approvals().config() })).into_response()
+}
+
+pub async fn approvals_decide(
+    State(state): State<DashboardState>,
+    Path(id): Path<String>,
+    Json(body): Json<ApprovalDecideBody>,
+) -> Response {
+    let decision = match body.decision.as_str() {
+        "allow" | "approve" => crate::approvals::ApprovalDecision::Allow,
+        "undo" => crate::approvals::ApprovalDecision::Undo,
+        _ => crate::approvals::ApprovalDecision::Deny,
+    };
+    match state.kernel.approvals().decide(&id, decision) {
+        Ok(item) => {
+            if decision == crate::approvals::ApprovalDecision::Undo {
+                if let Some((session, snap)) = state.kernel.approvals().last_snapshot() {
+                    let _ = state.kernel.snapshot_rollback(&session, &snap);
+                }
+            }
+            Json(json!({ "ok": true, "item": item })).into_response()
+        }
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn local_ai_status(State(state): State<DashboardState>) -> Json<Value> {
+    Json(json!({ "ok": true, "local_ai": state.kernel.local_ai().status().await }))
+}
+
+pub async fn local_ai_config(
+    State(state): State<DashboardState>,
+    Json(body): Json<LocalAiConfigBody>,
+) -> Response {
+    let mut config = state.kernel.local_ai().config();
+    if let Some(enabled) = body.enabled {
+        config.enabled = enabled;
+    }
+    if let Some(auto_detect) = body.auto_detect {
+        config.auto_detect = auto_detect;
+    }
+    if let Some(endpoint) = body.endpoint {
+        config.endpoint = endpoint;
+    }
+    if let Some(model) = body.model {
+        config.model = model;
+    }
+    if let Some(timeout_ms) = body.timeout_ms {
+        config.timeout_ms = timeout_ms.max(200);
+    }
+    match state.kernel.local_ai().save_config(&config) {
+        Ok(()) => Json(json!({ "ok": true, "config": config })).into_response(),
+        Err(err) => api_error(err),
+    }
+}
+
+pub async fn local_ai_summarize(
+    State(state): State<DashboardState>,
+    Json(body): Json<LocalAiSummarizeBody>,
+) -> Json<Value> {
+    let text = body.text.unwrap_or_else(|| {
+        state
+            .kernel
+            .activity_recent(8)
+            .into_iter()
+            .map(|event| event.message)
+            .collect::<Vec<_>>()
+            .join("; ")
+    });
+    Json(json!({
+        "ok": true,
+        "summary": state.kernel.local_ai().summarize(&text).await
+    }))
+}
+
+pub async fn browser_page_map(
+    State(state): State<DashboardState>,
+    Json(body): Json<PageMapBody>,
+) -> Response {
+    let session = session_id(&state.kernel, body.session.as_deref());
+    let mut args = json!({});
+    if let Some(url) = body.url {
+        args["url"] = json!(url);
+    }
+    if let Some(html_path) = body.html_path {
+        args["html_path"] = json!(html_path);
+    }
+    if let Some(timeout_ms) = body.timeout_ms {
+        args["timeout_ms"] = json!(timeout_ms);
+    }
+    match state
+        .kernel
+        .adapter_run(&session, "headless_browser_page_map", args)
+        .await
+    {
+        Ok(result) => Json(json!({ "ok": true, "result": result })).into_response(),
+        Err(err) => api_error(err),
+    }
 }
 
 fn api_error(err: OsMiniError) -> Response {

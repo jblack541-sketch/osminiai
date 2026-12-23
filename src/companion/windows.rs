@@ -69,6 +69,10 @@ const MENU_MINI: usize = 1003;
 const MENU_QUIT: usize = 1004;
 const MENU_CHECK_UPDATE: usize = 1005;
 const MENU_AUTO_UPDATE: usize = 1006;
+const MENU_APPROVE: usize = 1007;
+const MENU_DENY: usize = 1008;
+const MENU_UNDO: usize = 1009;
+const MENU_APPROVALS: usize = 1010;
 const DRAG_THRESHOLD: i32 = 4;
 
 static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -347,6 +351,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 MENU_MINI => state.hub.set_visible(!state.hub.visible()),
                 MENU_CHECK_UPDATE => state.updater.request_check_from_ui(),
                 MENU_AUTO_UPDATE => state.updater.set_auto_update(!state.updater.auto_update()),
+                MENU_APPROVE => {
+                    let _ = state
+                        .kernel
+                        .approvals()
+                        .decide_latest(crate::approvals::ApprovalDecision::Allow);
+                }
+                MENU_DENY => {
+                    let _ = state
+                        .kernel
+                        .approvals()
+                        .decide_latest(crate::approvals::ApprovalDecision::Deny);
+                }
+                MENU_UNDO => {
+                    let _ = state
+                        .kernel
+                        .approvals()
+                        .decide_latest(crate::approvals::ApprovalDecision::Undo);
+                    if let Some((session, snap)) = state.kernel.approvals().last_snapshot() {
+                        let _ = state.kernel.snapshot_rollback(&session, &snap);
+                    }
+                }
+                MENU_APPROVALS => {
+                    let enabled = !state.kernel.approvals().config().enabled;
+                    let _ = state.kernel.approvals().set_enabled(enabled);
+                }
                 MENU_QUIT => {
                     state.hub.request_shutdown();
                     DestroyWindow(hwnd);
@@ -546,6 +575,21 @@ unsafe fn show_menu(hwnd: HWND, state: &mut HostState) {
         MF_STRING
     };
     append_menu(menu, auto_flags, MENU_AUTO_UPDATE, "Auto-update");
+    AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    if !state.kernel.approvals().pending().is_empty() {
+        append_menu(menu, MF_STRING, MENU_APPROVE, "Approve Latest");
+        append_menu(menu, MF_STRING, MENU_DENY, "Deny Latest");
+        append_menu(menu, MF_STRING, MENU_UNDO, "Undo Last Snapshot");
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+    } else {
+        append_menu(menu, MF_STRING, MENU_UNDO, "Undo Last Snapshot");
+    }
+    let approval_flags = if state.kernel.approvals().config().enabled {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    append_menu(menu, approval_flags, MENU_APPROVALS, "Ask before risky actions");
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     append_menu(menu, MF_STRING, MENU_QUIT, "Quit OSminiAI");
     let mut pt = POINT { x: 0, y: 0 };

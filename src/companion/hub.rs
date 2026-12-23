@@ -243,11 +243,16 @@ impl CompanionHub {
             .map(|items| items.len())
             .unwrap_or(0);
         let last_event = kernel
-            .activity_recent(1)
-            .into_iter()
-            .next()
-            .map(|event: ActivityEvent| event.message)
-            .unwrap_or_default();
+            .approval_alert()
+            .or_else(|| kernel.ai_summary())
+            .unwrap_or_else(|| {
+                kernel
+                    .activity_recent(1)
+                    .into_iter()
+                    .next()
+                    .map(|event: ActivityEvent| event.message)
+                    .unwrap_or_default()
+            });
         {
             let mut status = self.inner.status.lock();
             status.workspaces = workspaces;
@@ -266,7 +271,9 @@ impl CompanionHub {
         status.working = working;
         status.port = port;
         let update_message = self.inner.update_message.lock().clone();
-        status.bubble_text = if let Some(message) = update_message {
+        status.bubble_text = if status.last_event.starts_with("Approve?") {
+            truncate(&status.last_event, 28)
+        } else if let Some(message) = update_message {
             message
         } else if working {
             if status.last_event.is_empty() {

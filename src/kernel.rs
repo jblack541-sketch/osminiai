@@ -47,6 +47,10 @@ struct KernelInner {
     boot_us: RwLock<u64>,
     activity: ActivityLog,
     started: Instant,
+    recorder: crate::recorder::SessionRecorder,
+    approvals: Arc<crate::approvals::ApprovalGate>,
+    local_ai: crate::local_ai::LocalAiClient,
+    ai_summary: parking_lot::Mutex<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +93,10 @@ impl Kernel {
                 boot_us: RwLock::new(0),
                 activity: ActivityLog::new(),
                 started: Instant::now(),
+                recorder: crate::recorder::SessionRecorder::open(config.home.clone()),
+                approvals: Arc::new(crate::approvals::ApprovalGate::new(config.home.clone())),
+                local_ai: crate::local_ai::LocalAiClient::new(config.home.clone()),
+                ai_summary: parking_lot::Mutex::new(None),
                 config,
             }),
         };
@@ -123,9 +131,38 @@ impl Kernel {
         message: impl Into<String>,
         detail: Value,
     ) -> ActivityEvent {
-        self.inner
-            .activity
-            .record(kind, session.map(|s| s.to_string()), message, detail)
+        let event = self.inner.activity.record(
+            kind,
+            session.map(|s| s.to_string()),
+            message,
+            detail,
+        );
+        self.maybe_refresh_ai_summary();
+        event
+    }
+
+    pub fn ai_summary(&self) -> Option<String> {
+        self.inner.ai_summary.lock().clone()
+    }
+
+    fn maybe_refresh_ai_summary(&self) {
+        if !self.inner.local_ai.config().enabled {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let kernel = self.clone();
+        handle.spawn(async move {
+            let text = kernel
+                .activity_recent(8)
+                .into_iter()
+                .map(|event| event.message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            let summary = kernel.local_ai().summarize(&text).await;
+            *kernel.inner.ai_summary.lock() = Some(summary);
+        });
     }
 
     pub fn activity_recent(&self, limit: usize) -> Vec<ActivityEvent> {
@@ -270,8 +307,12 @@ impl Kernel {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.allow_adapters, "allow_adapters")?;
         Self::require(&session, session.caps.allow_exec, "allow_exec")?;
-        let writes_output = tool != "headless_browser_dump_dom" && tool != "headless_browser_close"
-            || args.get("output").and_then(|v| v.as_str()).is_some();
+        let writes_output = tool != "headless_browser_dump_dom"
+            && tool != "headless_browser_close"
+            && tool != "headless_browser_page_map"
+            && tool != "headless_browser_observe"
+            || args.get("output").and_then(|v| v.as_str()).is_some()
+            || args.get("save_screenshot").and_then(|v| v.as_bool()) == Some(true);
         if writes_output {
             Self::require(&session, session.caps.vfs_write, "vfs_write")?;
         } else {
@@ -295,7 +336,24 @@ impl Kernel {
             format!("Ran adapter tool {tool}"),
             json!({"tool": tool, "status": result.status, "outputs": result.outputs}),
         );
+        self.inner.recorder.record(tool, args);
         Ok(result)
+    }
+
+    pub fn recorder(&self) -> &crate::recorder::SessionRecorder {
+        &self.inner.recorder
+    }
+
+    pub fn approvals(&self) -> Arc<crate::approvals::ApprovalGate> {
+        self.inner.approvals.clone()
+    }
+
+    pub fn local_ai(&self) -> &crate::local_ai::LocalAiClient {
+        &self.inner.local_ai
+    }
+
+    pub fn approval_alert(&self) -> Option<String> {
+        self.inner.approvals.pending_alert()
     }
 
     fn start_workers(&self) {
@@ -465,13 +523,25 @@ impl Kernel {
         if MountTable::is_mount_path(path) {
             return self.inner.mounts.read().read(path);
         }
-        session.vfs.read(path)
+        let bytes = session.vfs.read(path)?;
+        self.inner
+            .recorder
+            .record("vfs_read", json!({"path": path}));
+        Ok(bytes)
     }
 
     pub fn vfs_write(&self, session_id: &str, path: &str, data: &[u8]) -> Result<()> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_write, "vfs_write")?;
         crate::mounts::reject_mount_write(path)?;
+        if crate::approvals::path_looks_outside_workspace(path) {
+            self.inner.approvals.require(
+                "write",
+                &format!("Write outside the workspace: {path}"),
+                Some(session_id),
+                json!({"path": path}),
+            )?;
+        }
         session.vfs.write(path, data)?;
         self.record(
             "vfs",
@@ -479,6 +549,9 @@ impl Kernel {
             format!("Wrote {path}"),
             json!({"op": "write", "path": path, "bytes": data.len()}),
         );
+        self.inner
+            .recorder
+            .record("vfs_write", json!({"path": path, "content": String::from_utf8_lossy(data)}));
         Ok(())
     }
 
@@ -486,12 +559,24 @@ impl Kernel {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_write, "vfs_write")?;
         crate::mounts::reject_mount_write(path)?;
+        if crate::approvals::path_looks_outside_workspace(path) {
+            self.inner.approvals.require(
+                "write",
+                &format!("Write outside the workspace: {path}"),
+                Some(session_id),
+                json!({"path": path}),
+            )?;
+        }
         session.vfs.append(path, data)?;
         self.record(
             "vfs",
             Some(session_id),
             format!("Updated {path}"),
             json!({"op": "append", "path": path, "bytes": data.len()}),
+        );
+        self.inner.recorder.record(
+            "vfs_append",
+            json!({"path": path, "content": String::from_utf8_lossy(data)}),
         );
         Ok(())
     }
@@ -500,6 +585,23 @@ impl Kernel {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_write, "vfs_write")?;
         crate::mounts::reject_mount_write(path)?;
+        match self.inner.approvals.require(
+            "delete",
+            &format!("Delete {path}"),
+            Some(session_id),
+            json!({"path": path}),
+        )? {
+            crate::approvals::ApprovalDecision::Undo => {
+                if let Some((_, id)) = self.inner.approvals.last_snapshot() {
+                    let _ = self.snapshot_rollback(session_id, &id);
+                }
+                return Err(OsMiniError::Cancelled);
+            }
+            crate::approvals::ApprovalDecision::Deny => {
+                return Err(OsMiniError::Permission("this delete was denied".into()));
+            }
+            crate::approvals::ApprovalDecision::Allow => {}
+        }
         session.vfs.delete(path)?;
         self.record(
             "vfs",
@@ -570,13 +672,37 @@ impl Kernel {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.allow_snapshot, "allow_snapshot")?;
         let meta = session.vfs.snapshot_create(name)?;
+        self.inner
+            .approvals
+            .remember_snapshot(session_id, &meta.id);
         self.record(
             "snapshot",
             Some(session_id),
             format!("Saved snapshot '{}'", meta.name),
             json!({"op": "create", "id": meta.id, "files": meta.file_count}),
         );
+        self.inner
+            .recorder
+            .record("snapshot_create", json!({"name": meta.name}));
         Ok(meta)
+    }
+
+    pub async fn snapshot_create_named(
+        &self,
+        session_id: &str,
+        name: Option<&str>,
+    ) -> Result<crate::vfs::SnapshotMeta> {
+        if name.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            return self.snapshot_create(session_id, name);
+        }
+        let hint = self
+            .activity_recent(6)
+            .into_iter()
+            .map(|event| event.message)
+            .collect::<Vec<_>>()
+            .join("; ");
+        let generated = self.local_ai().snapshot_name(&hint).await;
+        self.snapshot_create(session_id, Some(&generated))
     }
 
     pub fn snapshot_list(&self, session_id: &str) -> Result<Vec<SnapshotMeta>> {

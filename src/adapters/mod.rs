@@ -3,8 +3,10 @@ pub mod browser;
 pub mod cdp;
 pub mod custom;
 pub mod discover;
+pub mod page_map;
 pub mod pool;
 pub mod stage;
+pub mod visual;
 
 use crate::error::{OsMiniError, Result};
 use crate::mounts::MountTable;
@@ -78,6 +80,8 @@ impl HeadlessAdapter for BrowserAdapter {
             "headless_browser_screenshot".into(),
             "headless_browser_pdf".into(),
             "headless_browser_interact".into(),
+            "headless_browser_page_map".into(),
+            "headless_browser_observe".into(),
             "headless_browser_close".into(),
         ]
     }
@@ -238,7 +242,9 @@ impl AdapterRegistry {
         match tool {
             "headless_browser_dump_dom"
             | "headless_browser_screenshot"
-            | "headless_browser_pdf" => {
+            | "headless_browser_pdf"
+            | "headless_browser_page_map"
+            | "headless_browser_observe" => {
                 let result = self.run_browser(vfs, tool, args, snapshot, mounts).await?;
                 self.maybe_close_browser(args).await;
                 Ok(result)
@@ -269,8 +275,55 @@ impl AdapterRegistry {
                 self.run_blender(vfs, tool, args, snapshot, mounts).await
             }
             "headless_custom_run" => self.run_custom(vfs, args, snapshot, mounts).await,
+            "visual_diff" => self.run_visual_diff(vfs, args),
             other => Err(OsMiniError::NotFound(format!("adapter tool {other}"))),
         }
+    }
+
+    fn run_visual_diff(&self, vfs: &Vfs, args: &Value) -> Result<AdapterRunResult> {
+        let started = std::time::Instant::now();
+        if let Some(image) = arg_str(args, "image") {
+            let bytes = vfs.read(&image)?;
+            let report = visual::blank_frame_check(&bytes)?;
+            return Ok(AdapterRunResult {
+                adapter: "visual".into(),
+                tool: "visual_diff".into(),
+                binary: String::new(),
+                args: Vec::new(),
+                status: 0,
+                stdout: serde_json::to_string_pretty(&report)?,
+                stderr: String::new(),
+                outputs: Vec::new(),
+                snapshot_id: None,
+                duration_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+        let before = arg_str(args, "before")
+            .ok_or_else(|| OsMiniError::Invalid("visual_diff needs before and after PNG paths, or image for a blank check".into()))?;
+        let after = arg_str(args, "after")
+            .ok_or_else(|| OsMiniError::Invalid("visual_diff needs an after PNG path".into()))?;
+        let overlay = args.get("overlay").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut report = visual::visual_diff(&vfs.read(&before)?, &vfs.read(&after)?, overlay)?;
+        let mut outputs = Vec::new();
+        if overlay {
+            if let Some(png) = report.overlay_png.take() {
+                let output = arg_str(args, "output").unwrap_or_else(|| "diff-overlay.png".into());
+                vfs.write(&output, &png)?;
+                outputs.push(output);
+            }
+        }
+        Ok(AdapterRunResult {
+            adapter: "visual".into(),
+            tool: "visual_diff".into(),
+            binary: String::new(),
+            args: Vec::new(),
+            status: 0,
+            stdout: serde_json::to_string_pretty(&report)?,
+            stderr: String::new(),
+            outputs,
+            snapshot_id: None,
+            duration_ms: started.elapsed().as_millis() as u64,
+        })
     }
 
     async fn run_browser(
@@ -402,7 +455,39 @@ impl AdapterRegistry {
                     let output = arg_str(args, "output").unwrap_or_else(|| "screenshot.png".into());
                     let bytes = client.capture_png().await?;
                     vfs.write(&output, &bytes)?;
-                    Ok((String::new(), vec![output]))
+                    let stdout = screenshot_extras(vfs, args, &bytes)?;
+                    Ok((stdout, vec![output]))
+                }
+                "headless_browser_page_map" | "headless_browser_observe" => {
+                    let elements = cdp::extract_page_map(&mut client).await?;
+                    let mut payload = page_map::page_map_payload(&elements);
+                    if tool == "headless_browser_observe"
+                        || args.get("check_blank").and_then(|v| v.as_bool()) == Some(true)
+                    {
+                        let png = client.capture_png().await?;
+                        let blank = visual::blank_frame_check(&png)?;
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert("blank".into(), serde_json::to_value(blank)?);
+                        }
+                        if args.get("save_screenshot").and_then(|v| v.as_bool()) == Some(true) {
+                            let output =
+                                arg_str(args, "output").unwrap_or_else(|| "observe.png".into());
+                            vfs.write(&output, &png)?;
+                            return Ok((
+                                serde_json::to_string_pretty(&payload)?,
+                                vec![output],
+                            ));
+                        }
+                    }
+                    if let Some(path) = arg_str(args, "output") {
+                        vfs.write(&path, serde_json::to_string_pretty(&payload)?.as_bytes())?;
+                        Ok((
+                            serde_json::to_string_pretty(&payload)?,
+                            vec![path],
+                        ))
+                    } else {
+                        Ok((serde_json::to_string_pretty(&payload)?, Vec::new()))
+                    }
                 }
                 "headless_browser_pdf" => {
                     let output = arg_str(args, "output").unwrap_or_else(|| "page.pdf".into());
@@ -1172,22 +1257,64 @@ fn apply_adapter_env(cmd: &mut Command, cwd: &Path) {
         cmd.env("PATH", path);
     }
     // Keep host GUI/session sockets out of headless adapter processes.
-    #[cfg(windows)]
-    {
-        for key in [
-            "SystemRoot",
-            "windir",
-            "PATHEXT",
-            "ComSpec",
-            "LOCALAPPDATA",
-            "PROGRAMFILES",
-            "ProgramFiles",
-            "USERPROFILE",
-        ] {
-            if let Ok(val) = std::env::var(key) {
-                cmd.env(key, val);
+    apply_windows_browser_host_env(cmd);
+}
+
+#[cfg(any(windows, test))]
+pub(crate) const WINDOWS_BROWSER_HOST_ENV_KEYS: &[&str] = &[
+    "LOCALAPPDATA",
+    "APPDATA",
+    "SystemRoot",
+    "WINDIR",
+    "PROGRAMDATA",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "CommonProgramFiles",
+    "COMSPEC",
+    "PATHEXT",
+    "USERPROFILE",
+];
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct WindowsBrowserHostEnv {
+    pub vars: Vec<(String, String)>,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn resolve_windows_browser_host_env(
+    lookup: impl Fn(&str) -> Option<String>,
+) -> WindowsBrowserHostEnv {
+    let mut vars = Vec::new();
+    for key in WINDOWS_BROWSER_HOST_ENV_KEYS {
+        let value = lookup(key).or_else(|| match *key {
+            "WINDIR" => lookup("windir"),
+            "COMSPEC" => lookup("ComSpec"),
+            "ProgramFiles" => lookup("PROGRAMFILES"),
+            "CommonProgramFiles" => lookup("COMMONPROGRAMFILES"),
+            _ => None,
+        });
+        if let Some(raw) = value {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                vars.push(((*key).to_string(), trimmed.to_string()));
             }
         }
+    }
+    WindowsBrowserHostEnv { vars }
+}
+
+fn apply_windows_browser_host_env(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        let resolved = resolve_windows_browser_host_env(|key| std::env::var(key).ok());
+        for (key, value) in resolved.vars {
+            cmd.env(key, value);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
     }
 }
 
@@ -1252,9 +1379,40 @@ fn apply_browser_host_cache_env(cmd: &mut Command) {
             cmd.env("FONTCONFIG_CACHE", cache);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        apply_windows_browser_host_env(cmd);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = cmd;
+    }
+}
+
+fn screenshot_extras(vfs: &Vfs, args: &Value, bytes: &[u8]) -> Result<String> {
+    let mut payload = json!({});
+    if args.get("check_blank").and_then(|v| v.as_bool()) == Some(true) {
+        payload["blank"] = serde_json::to_value(visual::blank_frame_check(bytes)?)?;
+    }
+    if let Some(previous) = arg_str(args, "diff_against") {
+        if let Ok(before) = vfs.read(&previous) {
+            let overlay = args.get("overlay").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut diff = visual::visual_diff(&before, bytes, overlay)?;
+            if overlay {
+                if let Some(png) = diff.overlay_png.take() {
+                    let overlay_path =
+                        arg_str(args, "overlay_output").unwrap_or_else(|| "diff-overlay.png".into());
+                    vfs.write(&overlay_path, &png)?;
+                    payload["overlay"] = json!(overlay_path);
+                }
+            }
+            payload["diff"] = serde_json::to_value(&diff)?;
+        }
+    }
+    if payload.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+        Ok(String::new())
+    } else {
+        Ok(serde_json::to_string_pretty(&payload)?)
     }
 }
 
@@ -1307,7 +1465,32 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "device_scale_factor":{"type":"number"},
                 "snapshot":{"type":"boolean"}, "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"},
                 "wait_until":{"type":"string"}, "init_script":{"type":"string"},
+                "timeout_ms":{"type":"integer"}, "close_browser":{"type":"boolean"},
+                "check_blank":{"type":"boolean"}, "diff_against":{"type":"string"},
+                "overlay":{"type":"boolean"}
+            }}
+        }),
+        json!({
+            "name": "headless_browser_page_map",
+            "description": "List visible buttons, links, and fields as a compact numbered page map",
+            "inputSchema": {"type":"object","properties":{
+                "session": session, "url":{"type":"string"}, "html_path":{"type":"string"},
+                "output":{"type":"string"}, "width":{"type":"integer"}, "height":{"type":"integer"},
+                "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"},
+                "wait_until":{"type":"string"}, "init_script":{"type":"string"},
                 "timeout_ms":{"type":"integer"}, "close_browser":{"type":"boolean"}
+            }}
+        }),
+        json!({
+            "name": "headless_browser_observe",
+            "description": "Return a compact page map and a blank-frame check without sending a full screenshot unless asked",
+            "inputSchema": {"type":"object","properties":{
+                "session": session, "url":{"type":"string"}, "html_path":{"type":"string"},
+                "output":{"type":"string"}, "save_screenshot":{"type":"boolean"},
+                "check_blank":{"type":"boolean"}, "width":{"type":"integer"}, "height":{"type":"integer"},
+                "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"},
+                "wait_until":{"type":"string"}, "timeout_ms":{"type":"integer"},
+                "close_browser":{"type":"boolean"}
             }}
         }),
         json!({
@@ -1330,8 +1513,17 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "width":{"type":"integer"}, "height":{"type":"integer"},
                 "device_scale_factor":{"type":"number"}, "init_script":{"type":"string"},
                 "timeout_ms":{"type":"integer"}, "snapshot":{"type":"boolean"},
-                "close_browser":{"type":"boolean"}
+                "close_browser":{"type":"boolean"},
+                "check_blank":{"type":"boolean"}, "diff_against":{"type":"string"}
             }, "required":["steps"]}
+        }),
+        json!({
+            "name": "visual_diff",
+            "description": "Compare two PNG pictures, or check whether one picture looks blank",
+            "inputSchema": {"type":"object","properties":{
+                "session": session, "before":{"type":"string"}, "after":{"type":"string"},
+                "image":{"type":"string"}, "overlay":{"type":"boolean"}, "output":{"type":"string"}
+            }}
         }),
         json!({
             "name": "headless_browser_close",
@@ -1449,5 +1641,94 @@ mod tests {
         assert!(!stage_path.exists());
         assert_eq!(fs::read(&marker).unwrap(), b"keep-me");
         assert!(host_cache.path().exists());
+    }
+
+    #[test]
+    fn preserves_windows_host_cache_env_without_moving_temp_profile() {
+        let resolved = resolve_windows_browser_host_env(|key| match key {
+            "LOCALAPPDATA" => Some(r"C:\Users\Ada\AppData\Local".into()),
+            "APPDATA" => Some(r"C:\Users\Ada\AppData\Roaming".into()),
+            "SystemRoot" => Some(r"C:\Windows".into()),
+            "WINDIR" => Some(r"C:\Windows".into()),
+            "PROGRAMDATA" => Some(r"C:\ProgramData".into()),
+            "ProgramFiles" => Some(r"C:\Program Files".into()),
+            "ProgramFiles(x86)" => Some(r"C:\Program Files (x86)".into()),
+            "CommonProgramFiles" => Some(r"C:\Program Files\Common Files".into()),
+            "COMSPEC" => Some(r"C:\Windows\System32\cmd.exe".into()),
+            "PATHEXT" => Some(".COM;.EXE;.BAT".into()),
+            "USERPROFILE" => Some(r"C:\Users\Ada".into()),
+            _ => None,
+        });
+        let lookup = |name: &str| {
+            resolved
+                .vars
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(lookup("LOCALAPPDATA"), Some(r"C:\Users\Ada\AppData\Local"));
+        assert_eq!(lookup("APPDATA"), Some(r"C:\Users\Ada\AppData\Roaming"));
+        assert_eq!(lookup("SystemRoot"), Some(r"C:\Windows"));
+        assert_eq!(lookup("WINDIR"), Some(r"C:\Windows"));
+        assert_eq!(lookup("PROGRAMDATA"), Some(r"C:\ProgramData"));
+        assert_eq!(lookup("ProgramFiles"), Some(r"C:\Program Files"));
+        assert_eq!(lookup("ProgramFiles(x86)"), Some(r"C:\Program Files (x86)"));
+        assert_eq!(
+            lookup("CommonProgramFiles"),
+            Some(r"C:\Program Files\Common Files")
+        );
+        assert_eq!(lookup("COMSPEC"), Some(r"C:\Windows\System32\cmd.exe"));
+        assert_eq!(lookup("USERPROFILE"), Some(r"C:\Users\Ada"));
+
+        let isolated = Path::new("/tmp/omi-isolated-profile");
+        let args = interactive_args(isolated, BrowserLaunchOpts::default());
+        let user_data = args
+            .iter()
+            .find(|a| a.starts_with("--user-data-dir="))
+            .unwrap();
+        assert_eq!(user_data, "--user-data-dir=/tmp/omi-isolated-profile");
+        assert!(!user_data.contains("AppData"));
+        assert!(!isolated.starts_with(r"C:\Users\Ada"));
+    }
+
+    #[test]
+    fn windows_host_env_accepts_common_aliases_and_skips_blank_values() {
+        let resolved = resolve_windows_browser_host_env(|key| match key {
+            "windir" => Some(r"C:\Windows".into()),
+            "ComSpec" => Some(r"C:\Windows\System32\cmd.exe".into()),
+            "PROGRAMFILES" => Some(r"C:\Program Files".into()),
+            "LOCALAPPDATA" => Some("   ".into()),
+            "APPDATA" => None,
+            _ => None,
+        });
+        let lookup = |name: &str| {
+            resolved
+                .vars
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(lookup("WINDIR"), Some(r"C:\Windows"));
+        assert_eq!(lookup("COMSPEC"), Some(r"C:\Windows\System32\cmd.exe"));
+        assert_eq!(lookup("ProgramFiles"), Some(r"C:\Program Files"));
+        assert!(lookup("LOCALAPPDATA").is_none());
+        assert!(lookup("APPDATA").is_none());
+    }
+
+    #[test]
+    fn temp_profile_cleanup_does_not_touch_host_windows_localappdata() {
+        let host_cache = tempdir().unwrap();
+        let marker = host_cache.path().join("shader-cache-marker");
+        fs::write(&marker, b"keep-windows-cache").unwrap();
+        let stage = StageDir::create_short().unwrap();
+        let profile = stage.path.join("p");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("DevToolsActivePort"), b"1\n").unwrap();
+        let stage_path = stage.path.clone();
+        drop(stage);
+        assert!(!stage_path.exists());
+        assert_eq!(fs::read(&marker).unwrap(), b"keep-windows-cache");
+        assert!(host_cache.path().exists());
+        assert!(!host_cache.path().starts_with(&stage_path));
     }
 }

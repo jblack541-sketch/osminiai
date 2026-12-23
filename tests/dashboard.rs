@@ -83,6 +83,9 @@ async fn ui_serves_html_dashboard() {
     assert!(body.contains("Auto-update"));
     assert!(body.contains("Check / Install Update"));
     assert!(body.contains("/api/update/status"));
+    assert!(body.contains("Record as Skill"));
+    assert!(body.contains("Ask before risky actions"));
+    assert!(body.contains("Optional local AI"));
 }
 
 #[tokio::test]
@@ -445,7 +448,7 @@ async fn companion_and_shutdown_endpoints_are_localhost_controls() {
     assert_eq!(status, 200);
     let update: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(update["ok"], true);
-    assert_eq!(update["current_version"], "1.5.1");
+    assert_eq!(update["current_version"], "1.6.0");
     assert_eq!(update["auto_update"], true);
 
     let (status, configured) = post_json(

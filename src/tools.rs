@@ -1307,6 +1307,14 @@ impl Kernel {
     }
 
     pub async fn tools_install(&self, req: InstallRequest) -> Result<InstallPreview> {
+        if !req.dry_run {
+            self.approvals().require(
+                "install",
+                &format!("Install {}", req.name),
+                None,
+                serde_json::json!({"name": req.name, "system": req.system}),
+            )?;
+        }
         let result = preview_or_install(&self.config().home, req).await?;
         if !result.dry_run {
             self.reload_adapters();
