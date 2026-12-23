@@ -8,6 +8,35 @@ fn bin() -> &'static str {
 }
 
 #[test]
+fn help_and_version_exit_cleanly_without_starting_the_server() {
+    for flag in ["--help", "-h", "--version", "-V"] {
+        let output = Command::new(bin()).arg(flag).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{flag} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stdout.contains("OSminiAI dashboard:") && !stderr.contains("OSminiAI dashboard:"),
+            "{flag} started the dashboard"
+        );
+        if flag.contains('h') {
+            assert!(
+                stdout.contains("Usage:") || stdout.contains("osminiai"),
+                "{stdout}"
+            );
+        } else {
+            assert!(
+                stdout.contains("1.3.2") || stdout.contains("osminiai"),
+                "{stdout}"
+            );
+        }
+    }
+}
+
+#[test]
 fn vfs_write_from_file_and_stdin() {
     let dir = tempdir().unwrap();
     let home = dir.path().join("home");
@@ -29,13 +58,7 @@ fn vfs_write_from_file_and_stdin() {
     assert!(status.success());
 
     let output = Command::new(bin())
-        .args([
-            "--home",
-            home.to_str().unwrap(),
-            "vfs",
-            "read",
-            "script.py",
-        ])
+        .args(["--home", home.to_str().unwrap(), "vfs", "read", "script.py"])
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&output.stdout).contains("hello from file"));

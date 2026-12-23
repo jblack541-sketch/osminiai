@@ -11,7 +11,7 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.3.1:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.1/osminiai-v1.3.1-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.1/osminiai-v1.3.1-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.1/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.3.2:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.2/osminiai-v1.3.2-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.2/osminiai-v1.3.2-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.2/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
 ## Key features
 
@@ -25,8 +25,11 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 ## Quick start
 
-1. Download the v1.3.1 build for your computer from the links above and unpack it.
-2. Open a terminal in that folder and run:
+1. Download the v1.3.2 build for your computer from the links above and unpack it.
+2. Open the visual dashboard:
+   - **Windows:** double-click `osminiai.exe`. You do not need PowerShell. OSminiAI starts on your computer and opens the dashboard in your browser.
+   - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
+3. Developers and scripts can still use the command line. For a short self-check, run:
 
 ```bash
 osminiai demo
@@ -38,20 +41,27 @@ On Windows PowerShell:
 .\osminiai.exe demo
 ```
 
-3. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below).
-4. To watch OSminiAI in a browser, run `osminiai ui` (see [Visual dashboard](#visual-dashboard) below).
+4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.3.1 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.3.2 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Visual dashboard
 
 OSminiAI includes a local web dashboard inside the same program. No extra app, Electron window, or internet connection is required.
 
+On Windows, double-click `osminiai.exe`. On Linux, run:
+
+```bash
+osminiai
+```
+
+You can also start the same dashboard with:
+
 ```bash
 osminiai ui
 ```
 
-That starts a small server on your computer (default `http://127.0.0.1:7777/ui`), prints the address, and opens the dashboard in your browser. Use `--no-open` if you want to open the page yourself. If port 7777 is busy, OSminiAI picks the next free port.
+That starts a small server on your computer (default `http://127.0.0.1:7777/ui`), prints the address, and opens the dashboard in your browser. Use `osminiai ui --no-open` if you want to open the page yourself. If port 7777 is busy, OSminiAI picks the next free port. `--help` and `--version` still print help or the version and exit.
 
 On the dashboard you can:
 
@@ -135,11 +145,12 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.3.1-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.3.1-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
+The Linux script writes `dist/releases/osminiai-v1.3.2-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.3.2-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
 
 ## CLI
 
 ```bash
+osminiai
 osminiai demo
 osminiai mcp
 osminiai serve --bind 127.0.0.1:7420
