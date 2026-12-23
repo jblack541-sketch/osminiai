@@ -648,8 +648,12 @@ pub async fn run() -> osminiai::Result<()> {
             kernel.enable_warm_browser();
             if let Some(secs) = idle_timeout_secs {
                 kernel.set_browser_idle_ms(secs.saturating_mul(1000).max(1));
-                let _ = osminiai::adapters::daemon::write_running_meta(&home, &bind, secs);
             }
+            let _ = osminiai::adapters::daemon::write_running_meta(
+                &home,
+                &bind,
+                idle_timeout_secs.unwrap_or(0),
+            );
             let shutdown = kernel.clone();
             let result = serve_with(
                 kernel,
@@ -666,7 +670,12 @@ pub async fn run() -> osminiai::Result<()> {
                 },
             )
             .await;
-            let _ = std::fs::remove_file(osminiai::adapters::daemon::daemon_path(&home));
+            if osminiai::adapters::daemon::load_daemon_meta(&home)
+                .map(|m| m.pid)
+                == Some(std::process::id())
+            {
+                let _ = std::fs::remove_file(osminiai::adapters::daemon::daemon_path(&home));
+            }
             shutdown.shutdown_warm_browser().await;
             result
         }
@@ -758,8 +767,7 @@ pub async fn run() -> osminiai::Result<()> {
                 Ok(())
             }
             other => {
-                let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
-                handle_adapters(&kernel, &cli.session, other).await
+                handle_adapters(&home, cli.memory_only, &cli.session, &cli.mount_ro, other).await
             }
         },
         Commands::Mounts { action } => {
@@ -793,8 +801,7 @@ pub async fn run() -> osminiai::Result<()> {
         }
         Commands::Update { check } => osminiai::updater::run_cli_update(&home, check).await,
         Commands::Browser { action } => {
-            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
-            handle_browser(&kernel, &cli.session, action).await
+            handle_browser(&home, cli.memory_only, &cli.session, &cli.mount_ro, action).await
         }
         Commands::Visual { action } => handle_visual(action),
         Commands::Record { action } => {
@@ -915,12 +922,15 @@ fn handle_vfs(kernel: &Kernel, session: &str, action: VfsCmd) -> osminiai::Resul
 }
 
 async fn handle_adapters(
-    kernel: &Kernel,
+    home: &std::path::Path,
+    memory_only: bool,
     session: &str,
+    mount_ro: &[String],
     action: AdapterCmd,
 ) -> osminiai::Result<()> {
     match action {
         AdapterCmd::List => {
+            let kernel = boot(home, memory_only, session, mount_ro).await?;
             println!("{}", serde_json::to_string_pretty(&kernel.adapters_list())?);
         }
         AdapterCmd::Set { .. } | AdapterCmd::Unset { .. } => {
@@ -1098,11 +1108,10 @@ async fn handle_adapters(
                     );
                 }
             }
-            let home = kernel.config().home.clone();
-            if is_browser_tool(&tool) && osminiai::adapters::daemon::daemon_requested(&args, &home)
+            if is_browser_tool(&tool) && osminiai::adapters::daemon::daemon_requested(&args, home)
             {
                 let meta = osminiai::adapters::daemon::ensure_daemon(
-                    &home,
+                    home,
                     osminiai::adapters::daemon::DEFAULT_DAEMON_IDLE_SECS,
                 )
                 .await?;
@@ -1111,6 +1120,7 @@ async fn handle_adapters(
                         .await?;
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
+                let kernel = boot(home, memory_only, session, mount_ro).await?;
                 let result = kernel.adapter_run(session, &tool, args).await?;
                 println!("{}", serde_json::to_string_pretty(&result)?);
             }
@@ -1358,8 +1368,10 @@ fn read_skill_payload(
 }
 
 async fn handle_browser(
-    kernel: &Kernel,
+    home: &std::path::Path,
+    memory_only: bool,
     session: &str,
+    mount_ro: &[String],
     action: BrowserCmd,
 ) -> osminiai::Result<()> {
     match action {
@@ -1406,10 +1418,9 @@ async fn handle_browser(
             if daemon {
                 args["daemon"] = serde_json::Value::Bool(true);
             }
-            let home = kernel.config().home.clone();
-            let result = if osminiai::adapters::daemon::daemon_requested(&args, &home) {
+            let result = if osminiai::adapters::daemon::daemon_requested(&args, home) {
                 let meta = osminiai::adapters::daemon::ensure_daemon(
-                    &home,
+                    home,
                     osminiai::adapters::daemon::DEFAULT_DAEMON_IDLE_SECS,
                 )
                 .await?;
@@ -1421,6 +1432,7 @@ async fn handle_browser(
                 )
                 .await?
             } else {
+                let kernel = boot(home, memory_only, session, mount_ro).await?;
                 kernel
                     .adapter_run(session, "headless_browser_page_map", args)
                     .await?
@@ -1431,11 +1443,10 @@ async fn handle_browser(
             }
         }
         BrowserCmd::Profiles { clear, origin } => {
-            let home = kernel.config().home.clone();
             let store = if clear || origin.is_some() {
-                osminiai::adapters::site_profiles::clear_profiles(&home, origin.as_deref())?
+                osminiai::adapters::site_profiles::clear_profiles(home, origin.as_deref())?
             } else {
-                osminiai::adapters::site_profiles::load_profiles(&home)
+                osminiai::adapters::site_profiles::load_profiles(home)
             };
             println!(
                 "{}",
@@ -1445,8 +1456,7 @@ async fn handle_browser(
             );
         }
         BrowserCmd::Tabs { close } => {
-            let home = kernel.config().home.clone();
-            let daemon_meta = osminiai::adapters::daemon::load_daemon_meta(&home);
+            let daemon_meta = osminiai::adapters::daemon::load_daemon_meta(home);
             let use_daemon = if let Some(meta) = daemon_meta.as_ref() {
                 osminiai::adapters::daemon::daemon_healthy(meta).await
             } else {
@@ -1463,6 +1473,7 @@ async fn handle_browser(
                     )
                     .await?
                 } else {
+                    let kernel = boot(home, memory_only, session, mount_ro).await?;
                     kernel
                         .adapter_run(session, "headless_browser_close_tab", args)
                         .await?
@@ -1478,6 +1489,7 @@ async fn handle_browser(
                     )
                     .await?
                 } else {
+                    let kernel = boot(home, memory_only, session, mount_ro).await?;
                     kernel
                         .adapter_run(session, "headless_browser_list_tabs", serde_json::json!({}))
                         .await?
@@ -1485,44 +1497,41 @@ async fn handle_browser(
                 println!("{}", result.stdout);
             }
         }
-        BrowserCmd::Daemon { action } => {
-            let home = kernel.config().home.clone();
-            match action {
-                DaemonCmd::Start => {
-                    let meta = osminiai::adapters::daemon::ensure_daemon(
-                        &home,
-                        osminiai::adapters::daemon::DEFAULT_DAEMON_IDLE_SECS,
-                    )
-                    .await?;
-                    println!("{}", serde_json::to_string_pretty(&meta)?);
+        BrowserCmd::Daemon { action } => match action {
+            DaemonCmd::Start => {
+                let meta = osminiai::adapters::daemon::ensure_daemon(
+                    home,
+                    osminiai::adapters::daemon::DEFAULT_DAEMON_IDLE_SECS,
+                )
+                .await?;
+                println!("{}", serde_json::to_string_pretty(&meta)?);
+            }
+            DaemonCmd::Stop => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &osminiai::adapters::daemon::stop_daemon(home).await?
+                    )?
+                );
+            }
+            DaemonCmd::Status => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(
+                        &osminiai::adapters::daemon::daemon_status(home).await
+                    )?
+                );
+            }
+            DaemonCmd::Auto { enable, disable } => {
+                let mut settings = osminiai::adapters::daemon::load_settings(home);
+                if enable {
+                    settings.auto_daemon = true;
                 }
-                DaemonCmd::Stop => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(
-                            &osminiai::adapters::daemon::stop_daemon(&home).await?
-                        )?
-                    );
+                if disable {
+                    settings.auto_daemon = false;
                 }
-                DaemonCmd::Status => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(
-                            &osminiai::adapters::daemon::daemon_status(&home).await
-                        )?
-                    );
-                }
-                DaemonCmd::Auto { enable, disable } => {
-                    let mut settings = osminiai::adapters::daemon::load_settings(&home);
-                    if enable {
-                        settings.auto_daemon = true;
-                    }
-                    if disable {
-                        settings.auto_daemon = false;
-                    }
-                    osminiai::adapters::daemon::save_settings(&home, &settings)?;
-                    println!("{}", serde_json::to_string_pretty(&settings)?);
-                }
+                osminiai::adapters::daemon::save_settings(home, &settings)?;
+                println!("{}", serde_json::to_string_pretty(&settings)?);
             }
         }
     }

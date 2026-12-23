@@ -62,6 +62,9 @@ pub struct TabCheckout {
     pub name: Option<String>,
     pub url: Option<String>,
     pub reuse_tab: bool,
+    /// True when the caller explicitly passed a launch override (e.g. --gpu),
+    /// false when launch settings came from --auto.
+    pub explicit_launch_override: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +196,42 @@ impl BrowserPool {
             .await
     }
 
+    fn matching_live_tab_locked(&self, inner: &PoolInner, checkout: &TabCheckout) -> bool {
+        if let Some(name) = checkout.name.as_deref().filter(|n| !n.is_empty()) {
+            if inner.live_tabs.get(name).is_some() {
+                return true;
+            }
+        }
+        if checkout.reuse_tab {
+            if let Some(url) = checkout.url.as_deref() {
+                if inner.live_tabs.find_by_url(url).is_some() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// If the requested live tab already exists in the currently running browser pool,
+    /// return that pool's binary and launch options so --auto does not restart Chrome
+    /// and orphan the live page mid-session.
+    pub async fn live_tab_launch_state(
+        &self,
+        checkout: &TabCheckout,
+    ) -> Option<(PathBuf, BrowserLaunchOpts)> {
+        let mut inner = self.inner.lock().await;
+        if !self.process_alive(&mut inner).await {
+            return None;
+        }
+        if !self.matching_live_tab_locked(&inner, checkout) {
+            return None;
+        }
+        inner
+            .binary
+            .clone()
+            .map(|binary| (binary, inner.launch_key.clone()))
+    }
+
     pub async fn acquire_tab_for(
         &self,
         binary: &Path,
@@ -202,9 +241,19 @@ impl BrowserPool {
         checkout: TabCheckout,
     ) -> Result<WarmTab> {
         let mut inner = self.inner.lock().await;
-        inner.launch = launch.clone();
         inner.viewport = viewport;
         inner.timeout_ms = timeout_ms;
+        // Keep an already-open live tab on its existing browser pool when --auto
+        // changes launch options (e.g. WARP -> GPU) mid-session.
+        if !checkout.explicit_launch_override
+            && self.matching_live_tab_locked(&inner, &checkout)
+            && self.process_alive(&mut inner).await
+            && self.browser_healthy(&mut inner).await
+        {
+            inner.last_used = Instant::now();
+            return self.checkout_tab_locked(&mut inner, true, checkout).await;
+        }
+        inner.launch = launch.clone();
         let reused_process = self
             .ensure_browser_locked(&mut inner, binary, launch, viewport, timeout_ms)
             .await?;
@@ -801,6 +850,66 @@ mod tests {
             Some(&recovered.target_id),
             recovered.extra,
             Some(recovered_page),
+        )
+        .await;
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_tab_stays_on_existing_pool_when_auto_flips_gpu() {
+        let Some(chrome) = which_browser() else {
+            return;
+        };
+        let pool = BrowserPool::new();
+        pool.enable();
+        let viewport = Viewport::default();
+        let checkout = TabCheckout {
+            name: Some("sweatsuit".into()),
+            url: Some("https://example.com".into()),
+            reuse_tab: false,
+            explicit_launch_override: false,
+        };
+        let first_launch = BrowserLaunchOpts {
+            gpu: false,
+            ..BrowserLaunchOpts::default()
+        };
+        let first = pool
+            .acquire_tab_for(&chrome, first_launch, viewport, 15_000, checkout.clone())
+            .await
+            .unwrap();
+        assert!(!first.reused_live);
+        assert_eq!(pool.launches().await, 1);
+        let first_page = CdpClient::connect(&first.page_ws).await.unwrap();
+        pool.release_live_tab(
+            Some(&first.target_id),
+            first.extra,
+            Some(first_page),
+            Some("sweatsuit"),
+            Some("https://example.com"),
+        )
+        .await;
+
+        // Simulate --auto switching prefer_gpu=true after shot 1.
+        assert!(pool.live_tab_launch_state(&checkout).await.is_some());
+        let auto_gpu_launch = BrowserLaunchOpts {
+            gpu: true,
+            ..BrowserLaunchOpts::default()
+        };
+        let second = pool
+            .acquire_tab_for(&chrome, auto_gpu_launch, viewport, 15_000, checkout)
+            .await
+            .unwrap();
+        assert!(second.reused);
+        assert!(second.reused_live);
+        assert_eq!(second.target_id, first.target_id);
+        assert_eq!(pool.launches().await, 1);
+        let second_page = CdpClient::connect(&second.page_ws).await.unwrap();
+        pool.release_live_tab(
+            Some(&second.target_id),
+            second.extra,
+            Some(second_page),
+            Some("sweatsuit"),
+            Some("https://example.com"),
         )
         .await;
         pool.shutdown().await;

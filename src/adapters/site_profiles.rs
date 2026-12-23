@@ -185,29 +185,29 @@ pub fn decide_auto_launch(
     explicit_gpu: bool,
     explicit_ai_fast: bool,
 ) -> AutoDecision {
-    if explicit_gpu || explicit_ai_fast {
+    if explicit_gpu {
         return AutoDecision {
-            gpu: explicit_gpu,
+            gpu: true,
             ai_fast: explicit_ai_fast,
-            prefer_headless_shell: explicit_ai_fast && !explicit_gpu,
+            prefer_headless_shell: false,
         };
     }
     let Some(profile) = profile else {
         return AutoDecision {
             gpu: false,
-            ai_fast: false,
-            prefer_headless_shell: false,
+            ai_fast: explicit_ai_fast,
+            prefer_headless_shell: explicit_ai_fast,
         };
     };
     let webgl_site = profile.webgl || profile.webgl2 || profile.webgpu || profile.prefer_gpu;
     if windows && hardware_gpu && webgl_site {
         return AutoDecision {
             gpu: true,
-            ai_fast: false,
+            ai_fast: explicit_ai_fast,
             prefer_headless_shell: false,
         };
     }
-    if profile.prefer_ai_fast || profile.prefer_headless_shell || !webgl_site {
+    if explicit_ai_fast || profile.prefer_ai_fast || profile.prefer_headless_shell || !webgl_site {
         return AutoDecision {
             gpu: false,
             ai_fast: true,
@@ -535,6 +535,24 @@ mod tests {
         let override_gpu = decide_auto_launch(Some(&plain), true, true, true, false);
         assert!(override_gpu.gpu);
         assert!(!override_gpu.ai_fast);
+
+        // --ai-fast with --auto must still apply prefer_gpu on Windows WebGL sites.
+        let ai_fast_webgl = decide_auto_launch(Some(&webgl), true, true, false, true);
+        assert!(ai_fast_webgl.gpu);
+        assert!(ai_fast_webgl.ai_fast);
+        assert!(!ai_fast_webgl.prefer_headless_shell);
+
+        // --ai-fast on a non-WebGL site stays software + headless_shell.
+        let ai_fast_plain = decide_auto_launch(Some(&plain), true, true, false, true);
+        assert!(!ai_fast_plain.gpu);
+        assert!(ai_fast_plain.ai_fast);
+        assert!(ai_fast_plain.prefer_headless_shell);
+
+        // --ai-fast with no saved profile yet keeps ai_fast + software.
+        let ai_fast_none = decide_auto_launch(None, true, true, false, true);
+        assert!(!ai_fast_none.gpu);
+        assert!(ai_fast_none.ai_fast);
+        assert!(ai_fast_none.prefer_headless_shell);
     }
 
     #[test]

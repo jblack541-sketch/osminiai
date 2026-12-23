@@ -29,7 +29,7 @@ fn help_and_version_exit_cleanly_without_starting_the_server() {
             );
         } else {
             assert!(
-                stdout.contains("1.7.0") || stdout.contains("osminiai"),
+                stdout.contains("1.7.1") || stdout.contains("osminiai"),
                 "{stdout}"
             );
         }
@@ -235,4 +235,73 @@ fn mounts_cli_registers_read_only_folder() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&read.stdout), "hero");
+}
+
+#[test]
+fn browser_daemon_auto_spawns_and_forwards_without_db_lock() {
+    let dir = tempdir().unwrap();
+    let home = dir.path().join("daemon-home");
+
+    // 1. Start daemon via CLI (must not hold redb lock while spawning serve).
+    let start = Command::new(bin())
+        .args(["--home", home.to_str().unwrap(), "browser", "daemon", "start"])
+        .output()
+        .unwrap();
+    assert!(
+        start.status.success(),
+        "daemon start failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&start.stdout),
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let meta: serde_json::Value =
+        serde_json::from_slice(&start.stdout).expect("daemon start JSON");
+    let pid = meta["pid"].as_u64().unwrap_or(0);
+    assert!(pid > 0, "expected nonzero daemon pid: {meta}");
+
+    // 2. Status while running must not fail with DB lock.
+    let status = Command::new(bin())
+        .args(["--home", home.to_str().unwrap(), "browser", "daemon", "status"])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "daemon status failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status.stdout).expect("daemon status JSON");
+    assert_eq!(status_json["running"], serde_json::Value::Bool(true));
+
+    // 3. Forwarding a browser adapter call with --daemon to the already-running daemon
+    // must succeed without hitting 'Database already open. Cannot acquire lock.'
+    let list_tabs = Command::new(bin())
+        .args([
+            "--home",
+            home.to_str().unwrap(),
+            "adapters",
+            "run",
+            "headless_browser_list_tabs",
+            "--daemon",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        list_tabs.status.success(),
+        "--daemon forward failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&list_tabs.stdout),
+        String::from_utf8_lossy(&list_tabs.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&list_tabs.stderr);
+    assert!(!stderr.contains("Database already open"), "{stderr}");
+
+    // 4. Stop daemon cleanly.
+    let stop = Command::new(bin())
+        .args(["--home", home.to_str().unwrap(), "browser", "daemon", "stop"])
+        .output()
+        .unwrap();
+    assert!(
+        stop.status.success(),
+        "daemon stop failed: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
 }

@@ -393,11 +393,39 @@ impl AdapterRegistry {
         }
         let timeout_ms = self.adapter_timeout(args, "browser");
         let url_hint = arg_str(args, "url");
-        let args = site_profiles::apply_auto_to_args(&self.home, args, url_hint.as_deref());
-        let launch = cdp::launch_opts_from_args(&args)?;
-        let binary = discover_browser_for_launch(&self.file_config, &launch).ok_or_else(|| {
-            OsMiniError::NotFound("no Chromium/Chrome/Edge binary discovered".into())
-        })?;
+        let explicit_gpu = args.get("gpu").and_then(|v| v.as_bool()) == Some(true);
+        let checkout = pool::TabCheckout {
+            name: live_tabs::tab_name_from_args(args, url_hint.as_deref()),
+            url: url_hint.clone(),
+            reuse_tab: args.get("reuse_tab").and_then(|v| v.as_bool()) == Some(true),
+            explicit_launch_override: explicit_gpu,
+        };
+        let pinned = if !explicit_gpu && self.pool.is_enabled() {
+            self.pool.live_tab_launch_state(&checkout).await
+        } else {
+            None
+        };
+        let mut args = if pinned.is_some() {
+            args.clone()
+        } else {
+            site_profiles::apply_auto_to_args(&self.home, args, url_hint.as_deref())
+        };
+        if explicit_gpu {
+            if let Some(obj) = args.as_object_mut() {
+                obj.insert("_explicit_gpu".into(), Value::Bool(true));
+            }
+        }
+        let mut launch = cdp::launch_opts_from_args(&args)?;
+        let binary = if let Some((pinned_binary, pinned_launch)) = pinned {
+            launch.gpu = pinned_launch.gpu;
+            launch.ai_fast = pinned_launch.ai_fast;
+            launch.swiftshader = pinned_launch.swiftshader;
+            pinned_binary
+        } else {
+            discover_browser_for_launch(&self.file_config, &launch).ok_or_else(|| {
+                OsMiniError::NotFound("no Chromium/Chrome/Edge binary discovered".into())
+            })?
+        };
         self.run_browser_cdp(
             vfs, tool, &args, snapshot, mounts, &binary, timeout_ms, launch,
         )
@@ -419,17 +447,44 @@ impl AdapterRegistry {
             .iter()
             .find_map(|step| step.url.clone())
             .or_else(|| arg_str(args, "url"));
-        let mut args_owned =
-            site_profiles::apply_auto_to_args(&self.home, args, url_hint.as_deref());
+        let explicit_gpu = args.get("gpu").and_then(|v| v.as_bool()) == Some(true);
+        let checkout = pool::TabCheckout {
+            name: live_tabs::tab_name_from_args(args, url_hint.as_deref()),
+            url: url_hint.clone(),
+            reuse_tab: args.get("reuse_tab").and_then(|v| v.as_bool()) == Some(true),
+            explicit_launch_override: explicit_gpu,
+        };
+        let pinned = if !explicit_gpu && self.pool.is_enabled() {
+            self.pool.live_tab_launch_state(&checkout).await
+        } else {
+            None
+        };
+        let mut args_owned = if pinned.is_some() {
+            args.clone()
+        } else {
+            site_profiles::apply_auto_to_args(&self.home, args, url_hint.as_deref())
+        };
         if let (Some(url), Some(obj)) = (url_hint.as_ref(), args_owned.as_object_mut()) {
             obj.entry("url")
                 .or_insert_with(|| Value::String(url.clone()));
         }
+        if explicit_gpu {
+            if let Some(obj) = args_owned.as_object_mut() {
+                obj.insert("_explicit_gpu".into(), Value::Bool(true));
+            }
+        }
         let args = &args_owned;
-        let launch = cdp::launch_opts_from_args(args)?;
-        let binary = discover_browser_for_launch(&self.file_config, &launch).ok_or_else(|| {
-            OsMiniError::NotFound("no Chromium/Chrome/Edge binary discovered".into())
-        })?;
+        let mut launch = cdp::launch_opts_from_args(args)?;
+        let binary = if let Some((pinned_binary, pinned_launch)) = pinned {
+            launch.gpu = pinned_launch.gpu;
+            launch.ai_fast = pinned_launch.ai_fast;
+            launch.swiftshader = pinned_launch.swiftshader;
+            pinned_binary
+        } else {
+            discover_browser_for_launch(&self.file_config, &launch).ok_or_else(|| {
+                OsMiniError::NotFound("no Chromium/Chrome/Edge binary discovered".into())
+            })?
+        };
         let timeout_ms = self.adapter_timeout(args, "browser");
         let options = cdp::InteractOptions::from_args(args, timeout_ms)?;
         let stage = StageDir::create_short()?;
@@ -753,6 +808,10 @@ impl AdapterRegistry {
                 name: live_tabs::tab_name_from_args(args, url.as_deref()),
                 url,
                 reuse_tab: args.get("reuse_tab").and_then(|v| v.as_bool()) == Some(true),
+                explicit_launch_override: args
+                    .get("_explicit_gpu")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
             };
             let warm = self
                 .pool

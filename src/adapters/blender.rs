@@ -72,8 +72,13 @@ pub fn render_args_with(
 ) -> Vec<String> {
     let mut args = vec!["-b".into(), scene.display().to_string()];
     if let Some(engine) = &opts.engine {
-        args.push("-E".into());
-        args.push(engine_flag(engine));
+        // Blender 4.2-4.5 renamed BLENDER_EEVEE -> BLENDER_EEVEE_NEXT, while 3.x/4.0-4.1/5.x
+        // use BLENDER_EEVEE. When our bootstrap script is attached, let it pick the supported
+        // EEVEE enum id instead of passing -E BLENDER_EEVEE which fails before --python runs.
+        if engine != "EEVEE" || bootstrap.is_none() {
+            args.push("-E".into());
+            args.push(engine_flag(engine));
+        }
     }
     if let Some(script) = bootstrap {
         args.push("--python".into());
@@ -131,17 +136,33 @@ def set_engine(name):
     if not name:
         return
     mapping = {{
-        "EEVEE": ["BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"],
+        "EEVEE": ["BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"],
         "CYCLES": ["CYCLES"],
         "WORKBENCH": ["BLENDER_WORKBENCH"],
     }}
-    scene = bpy.context.scene
-    for candidate in mapping.get(name, [name]):
-        try:
-            scene.render.engine = candidate
-            return
-        except Exception:
+    scenes = list(bpy.data.scenes) if getattr(bpy.data, "scenes", None) else [bpy.context.scene]
+    candidates = mapping.get(name, [name])
+    applied = False
+    for scene in scenes:
+        available = [item.identifier for item in scene.render.bl_rna.properties["engine"].enum_items]
+        picked = None
+        for candidate in candidates:
+            if candidate in available:
+                picked = candidate
+                break
+        if picked is not None:
+            scene.render.engine = picked
+            applied = True
             continue
+        for candidate in candidates:
+            try:
+                scene.render.engine = candidate
+                applied = True
+                break
+            except Exception:
+                continue
+    if not applied:
+        raise RuntimeError(f"Blender render engine {{name}} is not available (tried {{candidates}})")
 
 def set_device(name):
     if not name:
@@ -238,6 +259,28 @@ mod tests {
         let script = bootstrap_script(&opts);
         assert!(script.contains("CYCLES"));
         assert!(script.contains("OPTIX"));
+    }
+
+    #[test]
+    fn eevee_with_bootstrap_omits_cli_engine_flag_for_blender_42_compat() {
+        let opts = BlenderRenderOpts {
+            engine: Some("EEVEE".into()),
+            ..BlenderRenderOpts::default()
+        };
+        let args = render_args_with(
+            Path::new("scene.blend"),
+            Path::new("out.png"),
+            &opts,
+            Some(Path::new("osminiai_blender_bootstrap.py")),
+        );
+        assert!(!args.iter().any(|a| a == "-E" || a == "BLENDER_EEVEE"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--python" && w[1] == "osminiai_blender_bootstrap.py"));
+        let script = bootstrap_script(&opts);
+        assert!(script.contains("BLENDER_EEVEE_NEXT"));
+        assert!(script.contains("BLENDER_EEVEE"));
+        assert!(script.contains("enum_items"));
     }
 
     #[test]

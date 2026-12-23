@@ -130,6 +130,7 @@ pub async fn daemon_healthy(meta: &DaemonMeta) -> bool {
     }
     let url = format!("http://{}/health", meta.bind);
     let client = match reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_millis(800))
         .build()
     {
@@ -152,17 +153,28 @@ pub async fn ensure_daemon(home: &Path, idle_timeout_secs: u64) -> Result<Daemon
     spawn_daemon(home, idle_timeout_secs).await
 }
 
+fn absolute_home(home: &Path) -> PathBuf {
+    if home.is_absolute() {
+        home.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(home))
+            .unwrap_or_else(|_| home.to_path_buf())
+    }
+}
+
 pub async fn spawn_daemon(home: &Path, idle_timeout_secs: u64) -> Result<DaemonMeta> {
-    std::fs::create_dir_all(home)?;
+    let abs_home = absolute_home(home);
+    std::fs::create_dir_all(&abs_home)?;
     let bind = pick_bind().await?;
     let exe = std::env::current_exe()
         .map_err(|e| OsMiniError::Other(format!("cannot find osminiai binary: {e}")))?;
     spawn_detached(
         &exe,
-        home,
+        &abs_home,
         &[
             "--home".into(),
-            home.display().to_string(),
+            abs_home.display().to_string(),
             "--no-mini".into(),
             "--no-update-check".into(),
             "serve".into(),
@@ -172,7 +184,7 @@ pub async fn spawn_daemon(home: &Path, idle_timeout_secs: u64) -> Result<DaemonM
             idle_timeout_secs.max(1).to_string(),
         ],
     )?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(18);
     loop {
         if health_ok(&bind).await {
             let pid = load_daemon_meta(home)
@@ -247,6 +259,7 @@ pub async fn stop_daemon(home: &Path) -> Result<Value> {
         );
     };
     let _ = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(2))
         .build()
         .map_err(|e| OsMiniError::Other(e.to_string()))?
@@ -287,6 +300,7 @@ pub async fn forward_adapter_run(
     args: Value,
 ) -> Result<crate::adapters::AdapterRunResult> {
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(120))
         .build()
         .map_err(|e| OsMiniError::Other(e.to_string()))?;
@@ -368,6 +382,7 @@ async fn pick_bind() -> Result<String> {
 
 async fn health_ok(bind: &str) -> bool {
     let client = match reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_millis(400))
         .build()
     {
@@ -396,8 +411,7 @@ fn spawn_detached(exe: &Path, home: &Path, args: &[String]) -> Result<()> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd.spawn()
         .map_err(|e| OsMiniError::Other(format!("failed to spawn browser daemon: {e}")))?;
