@@ -1215,3 +1215,144 @@ document.body.setAttribute('data-theme', localStorage.getItem('theme') || '');
     let html = String::from_utf8(kernel.vfs_read("default", "live.html").unwrap()).unwrap();
     assert!(html.contains("data-theme=\"dark\""), "{html}");
 }
+
+#[tokio::test]
+async fn live_chrome_wait_for_polling_modes_errors_and_navigation() {
+    let Some(chrome) = chrome_binary() else {
+        eprintln!("skipping live Chrome wait_for test: no browser on PATH");
+        return;
+    };
+    let dir = tempdir().unwrap();
+    let mut cfg = KernelConfig::new(dir.path().join("home"));
+    cfg.memory_only = true;
+    let kernel = Kernel::boot(cfg).await.unwrap();
+    let mut overrides = HashMap::new();
+    overrides.insert("browser".into(), chrome.display().to_string());
+    kernel.set_adapter_config(AdapterFileConfig {
+        overrides,
+        ..Default::default()
+    });
+    kernel
+        .vfs_write(
+            "default",
+            "poll.html",
+            br#"<!doctype html><html><body><div id="status">init</div><script>
+setTimeout(() => { window.__rafReady = true; }, 40);
+setTimeout(() => {
+  const el = document.createElement('div');
+  el.id = 'late-node';
+  el.textContent = 'arrived';
+  document.body.appendChild(el);
+}, 70);
+</script></body></html>"#,
+        )
+        .unwrap();
+
+    // 1. Test default raf, mutation, interval, wait_for_selector, and multi-statement fallback.
+    let res = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "steps": [
+                    {"action":"navigate","html_path":"poll.html"},
+                    {"action":"wait_for","expression":"window.__rafReady === true","timeout_ms":5000},
+                    {"action":"wait_for_selector","selector":"#late-node","polling":"mutation","timeout_ms":5000},
+                    {"action":"wait_for","expression":"document.querySelector('#late-node')?.textContent === 'arrived'","polling":"interval","interval_ms":20,"timeout_ms":5000},
+                    {"action":"wait_for","expression":"const v = 2 + 2; v === 4","timeout_ms":5000}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(res.stdout.contains("\"polling\": \"raf\""), "{}", res.stdout);
+    assert!(
+        res.stdout.contains("\"polling\": \"mutation\""),
+        "{}",
+        res.stdout
+    );
+    assert!(
+        res.stdout.contains("\"polling\": \"interval\""),
+        "{}",
+        res.stdout
+    );
+
+    // 2. Throwing expression fails fast with the JS error message (not timeout).
+    let err = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "steps": [
+                    {"action":"navigate","html_path":"poll.html"},
+                    {"action":"wait_for","expression":"(() => { throw new Error('wait-boom'); })()","timeout_ms":5000}
+                ]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("wait-boom"), "{err}");
+
+    // 3. False expression times out cleanly.
+    let err = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "steps": [
+                    {"action":"navigate","html_path":"poll.html"},
+                    {"action":"wait_for","expression":"window.__never === true","timeout_ms":150}
+                ]
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("timeout"), "{err}");
+
+    // 4. Navigation during wait_for survives execution context destruction.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("GET /nav2") {
+                    "<!doctype html><html><body><div id=\"landed\">yes</div><script>window.__navLanded = true;</script></body></html>"
+                } else {
+                    "<!doctype html><html><body><script>setTimeout(() => { window.location.href = '/nav2'; }, 40);</script></body></html>"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "steps": [
+                    {"action":"navigate","url":format!("http://{addr}/nav1")},
+                    {"action":"wait_for","expression":"window.__navLanded === true","timeout_ms":5000},
+                    {"action":"wait_for_selector","selector":"#landed","timeout_ms":5000}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    server.abort();
+}

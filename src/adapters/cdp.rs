@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::time::{sleep, Instant};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
 
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -75,6 +76,57 @@ pub struct BrowserStep {
     pub force_reload: Option<bool>,
     #[serde(default)]
     pub interval_ms: Option<u64>,
+    #[serde(default)]
+    pub polling: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitPolling {
+    Raf,
+    Mutation,
+    Interval(Option<u64>),
+}
+
+impl WaitPolling {
+    pub fn parse(raw: Option<&Value>, interval_ms: Option<u64>) -> Result<Self> {
+        let fixed_interval = interval_ms.map(|ms| ms.max(1));
+        match raw {
+            None => {
+                if let Some(ms) = fixed_interval {
+                    Ok(Self::Interval(Some(ms)))
+                } else {
+                    Ok(Self::Raf)
+                }
+            }
+            Some(Value::Null) => Ok(Self::Raf),
+            Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+                "" | "raf" | "animationframe" | "requestanimationframe" => Ok(Self::Raf),
+                "mutation" | "mutationobserver" | "dom" => Ok(Self::Mutation),
+                "interval" | "host" | "poll" => Ok(Self::Interval(fixed_interval)),
+                other => Err(OsMiniError::Invalid(format!(
+                    "polling must be 'raf', 'mutation', 'interval', or a positive millisecond number (got '{other}')"
+                ))),
+            },
+            Some(Value::Number(num)) => match num.as_u64() {
+                Some(ms) if ms > 0 => Ok(Self::Interval(Some(ms))),
+                _ => Err(OsMiniError::Invalid(
+                    "polling interval must be a positive integer in milliseconds".into(),
+                )),
+            },
+            Some(_) => Err(OsMiniError::Invalid(
+                "polling must be 'raf', 'mutation', 'interval', or a positive millisecond number"
+                    .into(),
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Raf => "raf",
+            Self::Mutation => "mutation",
+            Self::Interval(_) => "interval",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,6 +219,7 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
                     "wait_for_selector requires selector".into(),
                 ));
             }
+            WaitPolling::parse(step.polling.as_ref(), step.interval_ms)?;
         }
         "click" => {
             if step.selector.as_deref().unwrap_or("").is_empty() && step_ref(step).is_none() {
@@ -200,6 +253,7 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
             if step_expression(step).is_empty() {
                 return Err(OsMiniError::Invalid("wait_for requires expression".into()));
             }
+            WaitPolling::parse(step.polling.as_ref(), step.interval_ms)?;
         }
         "type" => {
             let has_target =
@@ -371,11 +425,22 @@ pub async fn discover_target_ws(port: u16, target_id: &str) -> Result<String> {
     discover_ws(port, Some(target_id)).await
 }
 
+fn local_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| OsMiniError::Other(e.clone()))
+}
+
 async fn discover_ws(port: u16, target_id: Option<&str>) -> Result<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| OsMiniError::Other(e.to_string()))?;
+    let client = local_http_client()?;
     let version_url = format!("http://127.0.0.1:{port}/json/version");
     let version: Value = client
         .get(&version_url)
@@ -427,10 +492,7 @@ fn is_local_ws(url: &str) -> bool {
 }
 
 async fn fetch_json(url: &str) -> Result<Value> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| OsMiniError::Other(e.to_string()))?;
+    let client = local_http_client()?;
     client
         .get(url)
         .send()
@@ -444,6 +506,7 @@ async fn fetch_json(url: &str) -> Result<Value> {
 pub struct CdpClient {
     ws: WsStream,
     next_id: u64,
+    session_id: Option<String>,
     events: VecDeque<Value>,
     saw_dom_content: bool,
     saw_load: bool,
@@ -463,12 +526,13 @@ pub struct CdpClient {
 
 impl CdpClient {
     pub async fn connect(ws_url: &str) -> Result<Self> {
-        let (ws, _) = connect_async(ws_url)
+        let (ws, _) = connect_async_with_config(ws_url, None, true)
             .await
             .map_err(|e| OsMiniError::Other(format!("CDP websocket connect failed: {e}")))?;
         Ok(Self {
             ws,
             next_id: 1,
+            session_id: None,
             events: VecDeque::new(),
             saw_dom_content: false,
             saw_load: false,
@@ -487,6 +551,25 @@ impl CdpClient {
         })
     }
 
+    pub async fn attach_page_target(&mut self, target_id: &str) -> Result<bool> {
+        let result = self
+            .call(
+                "Target.attachToTarget",
+                json!({"targetId": target_id, "flatten": true}),
+            )
+            .await?;
+        if let Some(sid) = result
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            self.session_id = Some(sid.to_string());
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub fn last_known_url(&self) -> &str {
         &self.last_known_url
     }
@@ -498,7 +581,11 @@ impl CdpClient {
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        let payload = json!({"id": id, "method": method, "params": params});
+        let payload = if let Some(sid) = self.session_id.as_deref() {
+            json!({"id": id, "method": method, "params": params, "sessionId": sid})
+        } else {
+            json!({"id": id, "method": method, "params": params})
+        };
         self.ws
             .send(Message::Text(payload.to_string().into()))
             .await
@@ -530,7 +617,11 @@ impl CdpClient {
         for (method, params, required) in requests {
             let id = self.next_id;
             self.next_id += 1;
-            let payload = json!({"id": id, "method": method, "params": params});
+            let payload = if let Some(sid) = self.session_id.as_deref() {
+                json!({"id": id, "method": method, "params": params, "sessionId": sid})
+            } else {
+                json!({"id": id, "method": method, "params": params})
+            };
             self.ws
                 .feed(Message::Text(payload.to_string().into()))
                 .await
@@ -600,6 +691,13 @@ impl CdpClient {
     }
 
     fn note_event(&mut self, value: &Value) {
+        if let Some(expected_sid) = self.session_id.as_deref() {
+            if let Some(event_sid) = value.get("sessionId").and_then(|v| v.as_str()) {
+                if event_sid != expected_sid {
+                    return;
+                }
+            }
+        }
         let method = value.get("method").and_then(|v| v.as_str()).unwrap_or("");
         match method {
             "Page.domContentEventFired" => self.saw_dom_content = true,
@@ -938,17 +1036,16 @@ impl CdpClient {
                 false,
             ));
         }
-        if self.current_viewport.is_some() {
-            batch.push(("Emulation.clearDeviceMetricsOverride", json!({}), false));
-        }
         if self.reduced_motion_enabled {
             batch.push(("Emulation.setEmulatedMedia", json!({"features": []}), false));
         }
+        // Keep current_viewport set on the page so the next warm call with the
+        // same viewport skips Emulation.setDeviceMetricsOverride completely; if
+        // the next call requests a different viewport, prepare_page_for updates it.
         let _ = self.call_batch(batch).await?;
 
         self.applied_init_scripts.clear();
         self.applied_blocked_urls.clear();
-        self.current_viewport = None;
         self.reduced_motion_enabled = false;
         self.last_known_url = "about:blank".into();
         self.reset_lifecycle();
@@ -1239,14 +1336,24 @@ pub async fn run_steps(
             "wait_for_selector" => {
                 let selector = step.selector.clone().unwrap_or_default();
                 let timeout = step.timeout_ms.unwrap_or(5_000);
-                wait_for_selector(client, &selector, timeout).await?;
-                results.push(ok_step(step, Some(json!({"selector": selector})), None));
+                let polling = WaitPolling::parse(step.polling.as_ref(), step.interval_ms)?;
+                wait_for_selector_with(client, &selector, timeout, polling).await?;
+                results.push(ok_step(
+                    step,
+                    Some(json!({"selector": selector, "polling": polling.as_str()})),
+                    None,
+                ));
             }
             "wait_for" => {
                 let expression = step_expression(step);
                 let timeout = step.timeout_ms.unwrap_or(5_000);
-                wait_for_expression(client, &expression, timeout).await?;
-                results.push(ok_step(step, Some(json!({"expression": expression})), None));
+                let polling = WaitPolling::parse(step.polling.as_ref(), step.interval_ms)?;
+                wait_for_expression_with(client, &expression, timeout, polling).await?;
+                results.push(ok_step(
+                    step,
+                    Some(json!({"expression": expression, "polling": polling.as_str()})),
+                    None,
+                ));
             }
             "page_map" | "observe" => {
                 let map = capture_page_map(client).await?;
@@ -1699,37 +1806,307 @@ fn resolve_navigate_target(ctx: &InteractContext<'_>, step: &BrowserStep) -> Res
     ))
 }
 
-async fn wait_for_selector(client: &mut CdpClient, selector: &str, timeout_ms: u64) -> Result<()> {
+async fn wait_for_selector_with(
+    client: &mut CdpClient,
+    selector: &str,
+    timeout_ms: u64,
+    polling: WaitPolling,
+) -> Result<()> {
     let expr = format!(
         "!!document.querySelector({})",
         serde_json::to_string(selector)?
     );
-    wait_for_expression(client, &expr, timeout_ms).await
+    wait_for_expression_with(client, &expr, timeout_ms, polling).await
 }
 
+pub(crate) fn is_recoverable_wait_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("execution context was destroyed")
+        || lower.contains("cannot find context with specified id")
+        || lower.contains("cannot find default execution context")
+        || lower.contains("inspected target navigated or closed")
+        || lower.contains("promise was collected")
+}
+
+pub(crate) fn build_inpage_wait_script(
+    expression: &str,
+    polling: WaitPolling,
+    timeout_ms: u64,
+) -> String {
+    let cleaned = expression.trim();
+    let cleaned = cleaned.strip_suffix(';').unwrap_or(cleaned).trim();
+    let use_mutation = matches!(polling, WaitPolling::Mutation);
+    format!(
+        r#"(async () => {{
+  const __osminiai_eval = () => (
+{cleaned}
+  );
+  const __osminiai_start = performance.now();
+  const __osminiai_timeout = {timeout_ms};
+  const __osminiai_deadline = __osminiai_start + __osminiai_timeout;
+  const __osminiai_err = (__e) => ({{
+    __osminiaiWait: true,
+    status: 'error',
+    message: (__e && (__e.stack || __e.message)) ? String(__e.stack || __e.message) : String(__e)
+  }});
+  let __osminiai_initial_async = false;
+  try {{
+    const __raw0 = __osminiai_eval();
+    if (__raw0 && typeof __raw0.then === 'function') {{
+      __osminiai_initial_async = true;
+      if (await __raw0) return {{ __osminiaiWait: true, status: 'ok' }};
+    }} else if (__raw0) {{
+      return {{ __osminiaiWait: true, status: 'ok' }};
+    }}
+  }} catch (__e) {{
+    return __osminiai_err(__e);
+  }}
+  if (__osminiai_timeout <= 0 || performance.now() >= __osminiai_deadline) {{
+    return {{ __osminiaiWait: true, status: 'timeout' }};
+  }}
+  return await new Promise((__resolve) => {{
+    let __done = false;
+    let __checking = false;
+    let __rafId = 0;
+    let __timerId = 0;
+    let __pollTimerId = 0;
+    let __observer = null;
+    const __finish = (__res) => {{
+      if (__done) return;
+      __done = true;
+      if (__timerId) clearTimeout(__timerId);
+      if (__pollTimerId) clearTimeout(__pollTimerId);
+      if (__rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(__rafId);
+      if (__observer) {{ try {{ __observer.disconnect(); }} catch (_) {{}} }}
+      __resolve(__res);
+    }};
+    const __scheduleNext = () => {{
+      if (__done || {use_mutation}) return;
+      if (typeof requestAnimationFrame === 'function') {{
+        __rafId = requestAnimationFrame(__step);
+      }} else {{
+        __pollTimerId = setTimeout(__step, 16);
+      }}
+    }};
+    const __step = () => {{
+      if (__done || __checking) return;
+      __checking = true;
+      try {{
+        const __raw = __osminiai_eval();
+        if (__raw && typeof __raw.then === 'function') {{
+          __raw.then(
+            (__ok) => {{
+              __checking = false;
+              if (__done) return;
+              if (__ok) return __finish({{ __osminiaiWait: true, status: 'ok' }});
+              if (performance.now() >= __osminiai_deadline) {{
+                return __finish({{ __osminiaiWait: true, status: 'timeout' }});
+              }}
+              __scheduleNext();
+            }},
+            (__e) => {{
+              __checking = false;
+              __finish(__osminiai_err(__e));
+            }}
+          );
+          return;
+        }}
+        __checking = false;
+        if (__raw) return __finish({{ __osminiaiWait: true, status: 'ok' }});
+      }} catch (__e) {{
+        __checking = false;
+        return __finish(__osminiai_err(__e));
+      }}
+      if (performance.now() >= __osminiai_deadline) {{
+        return __finish({{ __osminiaiWait: true, status: 'timeout' }});
+      }}
+      __scheduleNext();
+    }};
+    const __remaining = Math.max(1, Math.ceil(__osminiai_deadline - performance.now()));
+    __timerId = setTimeout(() => {{
+      if (__done) return;
+      try {{
+        const __raw = __osminiai_eval();
+        if (__raw && typeof __raw.then === 'function') {{
+          __raw.then(
+            (__ok) => __finish(__ok ? {{ __osminiaiWait: true, status: 'ok' }} : {{ __osminiaiWait: true, status: 'timeout' }}),
+            (__e) => __finish(__osminiai_err(__e))
+          );
+        }} else {{
+          __finish(__raw ? {{ __osminiaiWait: true, status: 'ok' }} : {{ __osminiaiWait: true, status: 'timeout' }});
+        }}
+      }} catch (__e) {{
+        __finish(__osminiai_err(__e));
+      }}
+    }}, __remaining);
+    if ({use_mutation} && typeof MutationObserver === 'function' && typeof document !== 'undefined') {{
+      __observer = new MutationObserver(() => __step());
+      __observer.observe(document, {{
+        childList: true,
+        subtree: true,
+        attributes: true,
+        characterData: true
+      }});
+      if (__osminiai_initial_async) __step();
+    }} else if (typeof requestAnimationFrame === 'function') {{
+      __rafId = requestAnimationFrame(__step);
+    }} else {{
+      __pollTimerId = setTimeout(__step, 16);
+    }}
+  }});
+}})()"#
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 async fn wait_for_expression(
     client: &mut CdpClient,
     expression: &str,
     timeout_ms: u64,
 ) -> Result<()> {
+    wait_for_expression_with(client, expression, timeout_ms, WaitPolling::Raf).await
+}
+
+async fn wait_for_expression_with(
+    client: &mut CdpClient,
+    expression: &str,
+    timeout_ms: u64,
+    polling: WaitPolling,
+) -> Result<()> {
+    if let WaitPolling::Interval(fixed_ms) = polling {
+        return wait_for_expression_interval(client, expression, timeout_ms, fixed_ms).await;
+    }
+    let effective_timeout = timeout_ms.max(1);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(effective_timeout);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(OsMiniError::Timeout(timeout_ms));
+        }
+        let remaining_ms = remaining.as_millis().max(1) as u64;
+        let script = build_inpage_wait_script(expression, polling, remaining_ms);
+        // Host-side safety net in case the renderer main thread is completely
+        // wedged past timeout_ms and cannot fire the in-page timer.
+        let host_budget = remaining + Duration::from_millis(250);
+        let eval_outcome = tokio::time::timeout(
+            host_budget,
+            client.call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": script,
+                    "returnByValue": true,
+                    "awaitPromise": true
+                }),
+            ),
+        )
+        .await;
+        match eval_outcome {
+            Err(_) => return Err(OsMiniError::Timeout(timeout_ms)),
+            Ok(Err(err)) => {
+                let msg = err.to_string();
+                if is_recoverable_wait_error(&msg) {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(OsMiniError::Timeout(timeout_ms));
+                    }
+                    sleep(Duration::from_millis(25).min(left)).await;
+                    continue;
+                }
+                return Err(err);
+            }
+            Ok(Ok(result)) => {
+                if let Some(exc) = result.get("exceptionDetails") {
+                    let exc_str = exc.to_string();
+                    if is_recoverable_wait_error(&exc_str) {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(OsMiniError::Timeout(timeout_ms));
+                        }
+                        sleep(Duration::from_millis(25).min(left)).await;
+                        continue;
+                    }
+                    // If the user supplied a multi-statement script (e.g.
+                    // `const x = ...; !!x`) that is valid as a top-level Script
+                    // but not inside `() => (...)`, fall back to host interval
+                    // polling (which will also surface genuine SyntaxErrors).
+                    if exc_str.contains("SyntaxError") {
+                        let left_ms = deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .max(1) as u64;
+                        return wait_for_expression_interval(client, expression, left_ms, None)
+                            .await;
+                    }
+                    return Err(OsMiniError::Other(format!("JavaScript error: {exc}")));
+                }
+                let value = result
+                    .get("result")
+                    .and_then(|r| r.get("value"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if value.get("__osminiaiWait").and_then(|v| v.as_bool()) == Some(true) {
+                    match value.get("status").and_then(|v| v.as_str()) {
+                        Some("ok") => return Ok(()),
+                        Some("timeout") => return Err(OsMiniError::Timeout(timeout_ms)),
+                        Some("error") => {
+                            let msg = value
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("wait_for expression threw");
+                            return Err(OsMiniError::Other(format!("JavaScript error: {msg}")));
+                        }
+                        _ => return Err(OsMiniError::Timeout(timeout_ms)),
+                    }
+                }
+                // Non-JS stub/mock CDP server: fall back cleanly to host-side
+                // interval polling so raw expression matching still works.
+                let left_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .max(1) as u64;
+                return wait_for_expression_interval(client, expression, left_ms, None).await;
+            }
+        }
+    }
+}
+
+async fn wait_for_expression_interval(
+    client: &mut CdpClient,
+    expression: &str,
+    timeout_ms: u64,
+    fixed_interval_ms: Option<u64>,
+) -> Result<()> {
     let started = Instant::now();
     let deadline = started + Duration::from_millis(timeout_ms.max(1));
     loop {
-        let found = client.evaluate(expression).await?;
-        if json_truthy(&found) {
-            return Ok(());
+        match client.evaluate(expression).await {
+            Ok(found) => {
+                if json_truthy(&found) {
+                    return Ok(());
+                }
+            }
+            Err(err) => {
+                if !is_recoverable_wait_error(&err.to_string()) {
+                    return Err(err);
+                }
+            }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(OsMiniError::Timeout(timeout_ms));
         }
-        let elapsed_ms = started.elapsed().as_millis();
-        let poll_ms = if elapsed_ms < 200 {
-            20
-        } else if elapsed_ms < 1_000 {
-            50
+        let poll_ms = if let Some(ms) = fixed_interval_ms {
+            ms.max(1)
         } else {
-            100
+            let elapsed_ms = started.elapsed().as_millis();
+            if elapsed_ms < 200 {
+                20
+            } else if elapsed_ms < 1_000 {
+                50
+            } else {
+                100
+            }
         };
         sleep(Duration::from_millis(poll_ms).min(remaining)).await;
     }
@@ -2000,5 +2377,170 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("timeout"));
+    }
+
+    #[test]
+    fn wait_polling_parses_modes_and_validates_steps() {
+        assert_eq!(WaitPolling::parse(None, None).unwrap(), WaitPolling::Raf);
+        assert_eq!(
+            WaitPolling::parse(Some(&json!("raf")), None).unwrap(),
+            WaitPolling::Raf
+        );
+        assert_eq!(
+            WaitPolling::parse(Some(&json!("mutation")), None).unwrap(),
+            WaitPolling::Mutation
+        );
+        assert_eq!(
+            WaitPolling::parse(Some(&json!("interval")), None).unwrap(),
+            WaitPolling::Interval(None)
+        );
+        assert_eq!(
+            WaitPolling::parse(Some(&json!("interval")), Some(25)).unwrap(),
+            WaitPolling::Interval(Some(25))
+        );
+        assert_eq!(
+            WaitPolling::parse(None, Some(50)).unwrap(),
+            WaitPolling::Interval(Some(50))
+        );
+        assert_eq!(
+            WaitPolling::parse(Some(&json!(75)), None).unwrap(),
+            WaitPolling::Interval(Some(75))
+        );
+        assert!(WaitPolling::parse(Some(&json!("bogus")), None).is_err());
+        assert!(WaitPolling::parse(Some(&json!(0)), None).is_err());
+
+        let script_raf = build_inpage_wait_script("window.ready === true;", WaitPolling::Raf, 5000);
+        assert!(script_raf.contains("requestAnimationFrame"));
+        assert!(script_raf.contains("window.ready === true"));
+        assert!(!script_raf.contains("window.ready === true;"));
+        assert!(!script_raf.contains("new Function"));
+
+        let script_mut =
+            build_inpage_wait_script("!!document.querySelector('#ok')", WaitPolling::Mutation, 5000);
+        assert!(script_mut.contains("MutationObserver"));
+
+        assert!(parse_steps(&json!({"steps":[
+            {"action":"wait_for","expression":"window.ok","polling":"raf"},
+            {"action":"wait_for","expression":"window.ok","polling":"mutation"},
+            {"action":"wait_for","expression":"window.ok","polling":"interval","interval_ms":25},
+            {"action":"wait_for_selector","selector":"#ok","polling":"mutation"}
+        ]}))
+        .is_ok());
+        assert!(parse_steps(&json!({"steps":[
+            {"action":"wait_for","expression":"window.ok","polling":"unknown"}
+        ]}))
+        .is_err());
+        assert!(parse_steps(&json!({"steps":[
+            {"action":"wait_for_selector","selector":"#ok","polling":0}
+        ]}))
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_for_inpage_handles_ok_error_and_navigation_retry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut nav_calls = 0u32;
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(text) = msg {
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let expr = req
+                        .get("params")
+                        .and_then(|p| p.get("expression"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let reply = if expr.contains("THROW_ME") {
+                        json!({"id": id, "result": {"result": {"type":"object","value": {
+                            "__osminiaiWait": true,
+                            "status": "error",
+                            "message": "ReferenceError: THROW_ME is not defined"
+                        }}}})
+                    } else if expr.contains("NAV_RETRY") {
+                        nav_calls += 1;
+                        if nav_calls == 1 {
+                            json!({"id": id, "error": {"code": -32000, "message": "Execution context was destroyed."}})
+                        } else {
+                            json!({"id": id, "result": {"result": {"type":"object","value": {
+                                "__osminiaiWait": true,
+                                "status": "ok"
+                            }}}})
+                        }
+                    } else if expr.contains("RAW_INTERVAL") {
+                        // Must receive the raw expression without in-page wrapper
+                        assert!(!expr.contains("__osminiaiWait"));
+                        json!({"id": id, "result": {"result": {"type":"boolean","value": true}}})
+                    } else {
+                        json!({"id": id, "result": {"result": {"type":"object","value": {
+                            "__osminiaiWait": true,
+                            "status": "timeout"
+                        }}}})
+                    };
+                    ws.send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let mut client = CdpClient::connect(&format!("ws://{addr}")).await.unwrap();
+
+        let err = wait_for_expression_with(&mut client, "THROW_ME", 2000, WaitPolling::Raf)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("ReferenceError: THROW_ME"), "{err}");
+
+        wait_for_expression_with(&mut client, "NAV_RETRY", 2000, WaitPolling::Raf)
+            .await
+            .unwrap();
+
+        wait_for_expression_with(
+            &mut client,
+            "RAW_INTERVAL",
+            2000,
+            WaitPolling::Interval(Some(10)),
+        )
+        .await
+        .unwrap();
+
+        let timeout = wait_for_expression_with(&mut client, "NEVER", 150, WaitPolling::Raf)
+            .await
+            .unwrap_err();
+        assert!(timeout.to_string().contains("timeout"), "{timeout}");
+    }
+
+    #[tokio::test]
+    async fn cdp_client_flattened_session_attaches_and_tags_commands() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Text(text) = msg {
+                    let req: Value = serde_json::from_str(&text).unwrap();
+                    let id = req.get("id").cloned().unwrap_or(json!(1));
+                    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    let reply = if method == "Target.attachToTarget" {
+                        json!({"id": id, "result": {"sessionId": "sess-42"}})
+                    } else {
+                        assert_eq!(
+                            req.get("sessionId").and_then(|v| v.as_str()),
+                            Some("sess-42")
+                        );
+                        json!({"id": id, "sessionId": "sess-42", "result": {"result": {"type":"number","value": 7}}})
+                    };
+                    ws.send(Message::Text(reply.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        let mut client = CdpClient::connect(&format!("ws://{addr}")).await.unwrap();
+        assert!(client.attach_page_target("target-1").await.unwrap());
+        let val = client.evaluate("3+4").await.unwrap();
+        assert_eq!(val, json!(7));
     }
 }

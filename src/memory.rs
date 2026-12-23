@@ -1,10 +1,10 @@
 use crate::error::{OsMiniError, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
@@ -58,7 +58,10 @@ impl Default for EventBus {
 
 enum Persist {
     Memory,
-    Disk(Database),
+    Disk {
+        path: PathBuf,
+        db: Mutex<Option<Database>>,
+    },
 }
 
 pub struct MemoryStore {
@@ -71,12 +74,17 @@ impl MemoryStore {
     pub fn open(path: Option<&Path>) -> Result<Self> {
         let persist = match path {
             Some(path) => {
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
+                // Open lazily if the database file does not exist yet so short-lived
+                // CLI commands that never touch memory avoid creating/fsyncing redb.
+                let db = if path.exists() {
+                    Some(Database::create(path).map_err(|e| OsMiniError::Other(e.to_string()))?)
+                } else {
+                    None
+                };
+                Persist::Disk {
+                    path: path.to_path_buf(),
+                    db: Mutex::new(db),
                 }
-                Persist::Disk(
-                    Database::create(path).map_err(|e| OsMiniError::Other(e.to_string()))?,
-                )
             }
             None => Persist::Memory,
         };
@@ -216,7 +224,17 @@ impl MemoryStore {
     }
 
     fn persist_entry(&self, id: &str, entry: &MemoryEntry) -> Result<()> {
-        if let Persist::Disk(db) = &self.persist {
+        if let Persist::Disk { path, db } = &self.persist {
+            let mut guard = db.lock();
+            if guard.is_none() {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                *guard = Some(
+                    Database::create(path).map_err(|e| OsMiniError::Other(e.to_string()))?,
+                );
+            }
+            let db = guard.as_ref().expect("initialized");
             let bytes = serde_json::to_vec(entry)?;
             let txn = db
                 .begin_write()
@@ -236,7 +254,11 @@ impl MemoryStore {
     }
 
     fn delete_persisted(&self, id: &str) -> Result<()> {
-        if let Persist::Disk(db) = &self.persist {
+        if let Persist::Disk { db, .. } = &self.persist {
+            let guard = db.lock();
+            let Some(db) = guard.as_ref() else {
+                return Ok(());
+            };
             let txn = db
                 .begin_write()
                 .map_err(|e| OsMiniError::Other(e.to_string()))?;
@@ -255,7 +277,11 @@ impl MemoryStore {
     }
 
     fn load(&self) -> Result<()> {
-        if let Persist::Disk(db) = &self.persist {
+        if let Persist::Disk { db, .. } = &self.persist {
+            let guard = db.lock();
+            let Some(db) = guard.as_ref() else {
+                return Ok(());
+            };
             let txn = db
                 .begin_read()
                 .map_err(|e| OsMiniError::Other(e.to_string()))?;
@@ -328,5 +354,22 @@ mod tests {
         store.publish("coord", json!({"hello": true}), Some("a1".into()));
         let event = rx.recv().await.unwrap();
         assert_eq!(event.topic, "coord");
+    }
+
+    #[test]
+    fn lazy_disk_open_defers_file_creation_until_first_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("memory.redb");
+        let store = MemoryStore::open(Some(&db_path)).unwrap();
+        assert!(!db_path.exists(), "should not create redb before any write");
+        assert!(store.get("ns", "k").is_err());
+        store
+            .set("ns", "k", json!({"ok": true}), vec![], None)
+            .unwrap();
+        assert!(db_path.exists(), "redb should be created on first write");
+        drop(store);
+
+        let reopened = MemoryStore::open(Some(&db_path)).unwrap();
+        assert_eq!(reopened.get("ns", "k").unwrap().value["ok"], true);
     }
 }

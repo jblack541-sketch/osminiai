@@ -2,6 +2,7 @@ use crate::config::HttpPolicy;
 use crate::error::{OsMiniError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,24 +26,39 @@ pub struct HttpResponse {
 
 #[derive(Clone)]
 pub struct HttpTool {
-    client: reqwest::Client,
+    timeout_ms: u64,
+    max_redirects: usize,
+    client: Arc<OnceLock<std::result::Result<reqwest::Client, String>>>,
 }
 
 impl HttpTool {
     pub fn new(policy: &HttpPolicy) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(policy.timeout_ms.max(1)))
-            .redirect(reqwest::redirect::Policy::limited(policy.max_redirects))
-            .user_agent("osminiai/1.0")
-            .build()?;
-        Ok(Self { client })
+        Ok(Self {
+            timeout_ms: policy.timeout_ms.max(1),
+            max_redirects: policy.max_redirects,
+            client: Arc::new(OnceLock::new()),
+        })
+    }
+
+    fn client(&self) -> Result<&reqwest::Client> {
+        self.client
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    .timeout(Duration::from_millis(self.timeout_ms))
+                    .redirect(reqwest::redirect::Policy::limited(self.max_redirects))
+                    .user_agent("osminiai/1.0")
+                    .build()
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(|e| OsMiniError::Other(e.clone()))
     }
 
     pub async fn fetch(&self, policy: &HttpPolicy, req: HttpRequest) -> Result<HttpResponse> {
         check_url_policy(policy, &req.url)?;
         let method = reqwest::Method::from_bytes(req.method.to_ascii_uppercase().as_bytes())
             .map_err(|e| OsMiniError::Invalid(e.to_string()))?;
-        let mut builder = self.client.request(method, &req.url);
+        let mut builder = self.client()?.request(method, &req.url);
         for (k, v) in &req.headers {
             builder = builder.header(k, v);
         }

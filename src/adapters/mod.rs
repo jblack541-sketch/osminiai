@@ -520,7 +520,17 @@ impl AdapterRegistry {
                 if let Some(url) = url_hint.as_deref() {
                     if site_profiles::should_collect_telemetry(&self.home, url, session.reused_live)
                     {
-                        if let Ok(value) = client.evaluate(site_profiles::telemetry_script()).await
+                        if session.can_defer_telemetry() {
+                            session.deferred_telemetry = Some(pool::BackgroundTelemetry {
+                                home: self.home.clone(),
+                                url: url.to_string(),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            });
+                        } else if let Ok(Ok(value)) = tokio::time::timeout(
+                            Duration::from_millis(120),
+                            client.evaluate(site_profiles::telemetry_script()),
+                        )
+                        .await
                         {
                             if let Some(telemetry) = site_profiles::parse_telemetry(
                                 &value,
@@ -748,7 +758,18 @@ impl AdapterRegistry {
             if site_profiles::auto_enabled(args)
                 && site_profiles::should_collect_telemetry(&self.home, &target, session.reused_live)
             {
-                if let Ok(value) = client.evaluate(site_profiles::telemetry_script()).await {
+                if session.can_defer_telemetry() {
+                    session.deferred_telemetry = Some(pool::BackgroundTelemetry {
+                        home: self.home.clone(),
+                        url: target.clone(),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                    });
+                } else if let Ok(Ok(value)) = tokio::time::timeout(
+                    Duration::from_millis(120),
+                    client.evaluate(site_profiles::telemetry_script()),
+                )
+                .await
+                {
                     if let Some(telemetry) =
                         site_profiles::parse_telemetry(&value, started.elapsed().as_millis() as u64)
                     {
@@ -870,6 +891,7 @@ impl AdapterRegistry {
                 live_name: warm.live_name,
                 reused_live: warm.reused_live,
                 current_url: warm.current_url,
+                deferred_telemetry: None,
             });
         }
         let lease = profile::acquire_profile(&self.home, &launch)?;
@@ -892,8 +914,8 @@ impl AdapterRegistry {
                 return Err(err);
             }
         };
-        let page_ws = match discover_one_shot_page_ws(&ready).await {
-            Ok(ws) => ws,
+        let (page_ws, attached_page) = match connect_one_shot_page(&ready).await {
+            Ok(pair) => pair,
             Err(err) => {
                 kill_process_tree(&mut child).await;
                 let _ = child.wait().await;
@@ -909,7 +931,7 @@ impl AdapterRegistry {
             port: None,
             target_id: None,
             extra_tab: false,
-            page: None,
+            page: attached_page,
             tab_checked_out: false,
             profile_lease: Some(lease),
             profile_mode,
@@ -918,6 +940,7 @@ impl AdapterRegistry {
             live_name: None,
             reused_live: false,
             current_url: String::new(),
+            deferred_telemetry: None,
         })
     }
 
@@ -1155,9 +1178,14 @@ struct CdpSession {
     live_name: Option<String>,
     reused_live: bool,
     current_url: String,
+    deferred_telemetry: Option<pool::BackgroundTelemetry>,
 }
 
 impl CdpSession {
+    fn can_defer_telemetry(&self) -> bool {
+        self.tab_checked_out && self.pool.is_some() && !self.live && !self.extra_tab
+    }
+
     async fn connect_page(&mut self) -> Result<cdp::CdpClient> {
         if let Some(client) = self.page.take() {
             return Ok(client);
@@ -1186,12 +1214,13 @@ impl CdpSession {
     async fn close(mut self) {
         if self.tab_checked_out {
             if let Some(pool) = &self.pool {
-                pool.release_live_tab(
+                pool.release_live_tab_with_telemetry(
                     self.target_id.as_deref(),
                     self.extra_tab,
                     self.page.take(),
                     self.live_name.as_deref(),
                     Some(self.current_url.as_str()),
+                    self.deferred_telemetry.take(),
                 )
                 .await;
             }
@@ -1204,17 +1233,24 @@ impl CdpSession {
     }
 }
 
-async fn discover_one_shot_page_ws(ready: &cdp::BrowserReady) -> Result<String> {
+async fn connect_one_shot_page(ready: &cdp::BrowserReady) -> Result<(String, Option<cdp::CdpClient>)> {
     if let Some(browser_ws) = ready.browser_ws.as_deref() {
         if let Ok(mut browser) = cdp::CdpClient::connect(browser_ws).await {
-            if let Ok(ids) = browser.page_targets().await {
-                if let Some(id) = ids.first() {
-                    return Ok(cdp::page_websocket_url(ready.port, id));
+            let target_id = match browser.page_targets().await {
+                Ok(ids) if !ids.is_empty() => Some(ids[0].clone()),
+                _ => browser.create_page_target().await.ok(),
+            };
+            if let Some(id) = target_id {
+                let page_ws = cdp::page_websocket_url(ready.port, &id);
+                if browser.attach_page_target(&id).await.unwrap_or(false) {
+                    return Ok((page_ws, Some(browser)));
                 }
+                return Ok((page_ws, None));
             }
         }
     }
-    cdp::discover_page_ws(ready.port).await
+    let page_ws = cdp::discover_page_ws(ready.port).await?;
+    Ok((page_ws, None))
 }
 
 pub(crate) async fn wait_for_browser_ready(
@@ -1641,6 +1677,7 @@ fn kill_pid_tree(pid: u32) {
 
 #[cfg(windows)]
 fn windows_kill_process_tree(pid: u32) {
+    use std::collections::{HashMap, HashSet, VecDeque};
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32, TH32CS_SNAPPROCESS,
@@ -1648,15 +1685,20 @@ fn windows_kill_process_tree(pid: u32) {
     use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 
     unsafe {
+        // Take a single system process snapshot and walk all descendants via BFS
+        // instead of taking a new full-system snapshot per child process.
+        let mut by_parent: HashMap<u32, Vec<u32>> = HashMap::new();
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snapshot != INVALID_HANDLE_VALUE {
             let mut entry: PROCESSENTRY32 = std::mem::zeroed();
             entry.dwSize = std::mem::size_of::<PROCESSENTRY32>() as u32;
-            let mut children = Vec::new();
             if Process32First(snapshot, &mut entry) != 0 {
                 loop {
-                    if entry.th32ParentProcessID == pid && entry.th32ProcessID != pid {
-                        children.push(entry.th32ProcessID);
+                    if entry.th32ProcessID != entry.th32ParentProcessID {
+                        by_parent
+                            .entry(entry.th32ParentProcessID)
+                            .or_default()
+                            .push(entry.th32ProcessID);
                     }
                     if Process32Next(snapshot, &mut entry) == 0 {
                         break;
@@ -1664,14 +1706,29 @@ fn windows_kill_process_tree(pid: u32) {
                 }
             }
             CloseHandle(snapshot);
-            for child_pid in children {
-                windows_kill_process_tree(child_pid);
+        }
+        let mut order = Vec::new();
+        let mut seen = HashSet::new();
+        let mut queue = VecDeque::new();
+        seen.insert(pid);
+        queue.push_back(pid);
+        while let Some(curr) = queue.pop_front() {
+            order.push(curr);
+            if let Some(children) = by_parent.get(&curr) {
+                for &child in children {
+                    if seen.insert(child) {
+                        queue.push_back(child);
+                    }
+                }
             }
         }
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !handle.is_null() {
-            TerminateProcess(handle, 1);
-            CloseHandle(handle);
+        // Terminate children before parent.
+        for target_pid in order.into_iter().rev() {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, target_pid);
+            if !handle.is_null() {
+                TerminateProcess(handle, 1);
+                CloseHandle(handle);
+            }
         }
     }
 }
@@ -1717,13 +1774,19 @@ pub(crate) const WINDOWS_BROWSER_HOST_ENV_KEYS: &[&str] = &[
     "APPDATA",
     "SystemRoot",
     "WINDIR",
+    "SYSTEMDRIVE",
     "PROGRAMDATA",
+    "ALLUSERSPROFILE",
     "ProgramFiles",
     "ProgramFiles(x86)",
     "CommonProgramFiles",
     "COMSPEC",
     "PATHEXT",
     "USERPROFILE",
+    "USERNAME",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
 ];
 
 #[cfg(any(windows, test))]
@@ -1740,6 +1803,7 @@ pub(crate) fn resolve_windows_browser_host_env(
     for key in WINDOWS_BROWSER_HOST_ENV_KEYS {
         let value = lookup(key).or_else(|| match *key {
             "WINDIR" => lookup("windir"),
+            "SYSTEMDRIVE" => lookup("SystemDrive"),
             "COMSPEC" => lookup("ComSpec"),
             "ProgramFiles" => lookup("PROGRAMFILES"),
             "CommonProgramFiles" => lookup("COMMONPROGRAMFILES"),
@@ -1832,7 +1896,8 @@ fn apply_browser_host_cache_env(cmd: &mut Command) {
     }
     #[cfg(windows)]
     {
-        apply_windows_browser_host_env(cmd);
+        // apply_adapter_env already applied Windows host environment keys.
+        let _ = cmd;
     }
     #[cfg(not(any(unix, windows)))]
     {

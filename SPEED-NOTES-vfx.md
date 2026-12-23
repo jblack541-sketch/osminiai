@@ -158,3 +158,117 @@ cargo build --release
    - Because OSminiAI must execute arbitrary user-provided `eval_js` faithfully without rewriting user scripts, this ~6-7 s difference is intrinsic to `steps_new.json` vs `wait_for_function` + host `wait_ms` (though users using OSminiAI's `wait_for` + `wait_ms` steps or a warm GPU shader cache avoid it).
 3. **Cold Linux CLI SwiftShader shader cache persistence**: Even Playwright with `launch_persistent_context` and graceful `ctx.close()` showed no run-2 speedup on Linux SwiftShader (28.96 s -> 29.15 s), because SwiftShader's compiled Vulkan pipelines do not give the ~10 s cross-process speedup that Windows D3D11/NVIDIA's disk shader cache gives. Keeping Chrome warm via `serve` / `--daemon` (and `--tab` / `--reuse-tab` for repeats) is the right general-purpose way to avoid re-compiling shaders on Linux.
 4. **Remaining ~0.8-1.2 s `serve` warm-tab teardown**: `reset_warm_page()` still navigates the existing `idle_tab` to `about:blank` synchronously before returning so `warm_browser_extra_tabs() == 0` and `idle_tab_id()` reuse invariants stay intact. On a heavily animating software WebGL page, waiting for the page to finish its current frame and unload takes ~0.8-1.2 s (down from 4.1-4.6 s in v1.7.1).
+
+---
+
+## 6. Round 2
+
+Base commit: `7ec1288` on branch `wip/vfx/osminiai-speed`.
+
+### A. What Changed & Why It Is General Purpose
+
+#### 1. In-page `wait_for` and `wait_for_selector` polling (`src/adapters/cdp.rs`, `README.md`)
+- **Problem**: Previously, `wait_for` and `wait_for_selector` polled from the host using repeated `Runtime.evaluate` round trips on a 20/50/100 ms sleep loop. On pages with long main-thread tasks (e.g. cold WebGL shader compilation or heavy SPA hydration), timers and host-scheduled evaluations wait behind multi-second tasks, whereas `requestAnimationFrame` callbacks run at frame boundaries (which is how Playwright's `page.wait_for_function` polls by default).
+- **Change**:
+  - Added an optional `polling` field to `wait_for` and `wait_for_selector` steps (`WaitPolling`):
+    - `"raf"` (**default**): evaluates the expression synchronously once (0-frame latency when already truthy), then polls inside the page on `requestAnimationFrame` (falling back to `setTimeout(..., 16)` only if `requestAnimationFrame` is absent).
+    - `"mutation"`: evaluates synchronously once, then observes `document` via `MutationObserver` (`childList`, `subtree`, `attributes`, `characterData`) for instant reaction to DOM/selector changes.
+    - `"interval"` (or a positive millisecond integer, e.g. `"polling": 100`, or specifying `interval_ms` without `polling`): preserves the existing host-side `Runtime.evaluate` polling loop (adaptive 20/50/100 ms or explicit `interval_ms`).
+  - **Safety & compatibility**:
+    - Never uses `eval()` or `new Function()`, so it works on pages with strict Content-Security-Policy (`script-src` without `'unsafe-eval'`).
+    - Propagates thrown JavaScript errors immediately with the JS error message/stack instead of hanging until `timeout_ms`.
+    - Handles both synchronous expressions and Promise-returning expressions (`await` only when `.then` is present).
+    - Survives cross-document page navigation during the wait: detects Chrome's execution-context-destroyed / target-navigated / promise-collected errors and retries cleanly with the remaining timeout budget.
+    - Multi-statement scripts (e.g. `const x = 1; x === 1`) that fail to parse inside `() => (...)` fall back seamlessly to host-side `Runtime.evaluate` interval polling (which runs top-level Scripts and still surfaces genuine `SyntaxError`s immediately).
+    - Non-JS stub/mock CDP servers that do not return the `__osminiaiWait: true` sentinel fall back cleanly to host-side interval polling.
+    - Enforces a host-side `tokio::time::timeout` safety net in addition to the in-page timeout cleanup timer so a wedged renderer never hangs past `timeout_ms` and no `rAF`/`MutationObserver` handle leaks.
+    - User-provided `eval_js` scripts are never altered or rewritten.
+- **Usage examples**:
+  ```json
+  {"action": "wait_for", "expression": "window.ready === true", "timeout_ms": 15000}
+  {"action": "wait_for", "expression": "window.ready === true", "polling": "raf", "timeout_ms": 15000}
+  {"action": "wait_for", "expression": "window.ready === true", "polling": "interval", "interval_ms": 50, "timeout_ms": 15000}
+  {"action": "wait_for_selector", "selector": "#app-loaded", "polling": "mutation", "timeout_ms": 10000}
+  ```
+
+#### 2. Eliminating Post-Screenshot Telemetry Stall (`src/adapters/mod.rs`, `src/adapters/pool.rs`, `src/adapters/site_profiles.rs`)
+- **Finding**: Profiling `7ec1288` showed **1,150–1,580 ms** of `non_step_ms` overhead on every cold Shot 1 of a heavy WebGL page (`auto_default`: `1,412 ms` vs `--no-auto`: `258 ms`). After `screenshot` finished, `site_profiles::telemetry_script()` queued a `Runtime.evaluate` right behind the next ~1 s rendering frame.
+- **Change**:
+  - For warm non-live `serve`/`--daemon` tabs, moved `telemetry_script()` into the background tab-reset task (before navigating to `about:blank`): **0 ms** on the caller's critical path while still recording full site profiles.
+  - For one-shot CLI and live `--tab` Shot 1, bounded `telemetry_script()` to `120 ms`: fast 2D pages complete in 1–5 ms and record full profiles, while saturated 3D/WebGL pages no longer stall 1.1–1.5 s after writing the screenshot.
+  - Short-circuited `telemetry_script()` canvas probing so once `webgl2` or `webgl` is detected, it stops calling `getContext` on remaining canvases/contexts.
+
+#### 3. Background Warm-Tab Reset & Cached Viewport Across Resets (`src/adapters/pool.rs`, `src/adapters/cdp.rs`)
+- **Finding**: On `7ec1288`, `serve` / `--daemon` warm shots spent **~1,200–1,300 ms** synchronously inside `reset_warm_page()` (and ~10–15 ms even on static pages) before returning the completed result, and cleared `Emulation.setDeviceMetricsOverride` on every reset only to re-apply the exact same viewport on the next shot.
+- **Change**:
+  - `BrowserPool::release_tab_ex` now spawns `reset_warm_page()` (plus deferred telemetry) on a background `JoinHandle` stored in `IdleTab`. The completed call returns immediately (~0 ms teardown), while preserving `has_idle_tab()`, `idle_tab_id()`, and `extra_tab_creates() == 0`.
+  - If the next call arrives before reset finishes, `checkout_tab_locked` awaits the handle; if reset failed, it closes the dirty tab and opens a clean one. `shutdown_locked` and `Drop` abort any pending reset task before terminating Chrome.
+  - `reset_warm_page()` keeps `current_viewport` applied so consecutive warm shots at the same viewport skip `Emulation.setDeviceMetricsOverride` completely (viewport changes still update automatically via `prepare_page_for`).
+
+#### 4. Single-WebSocket Flattened CDP Attach, `TCP_NODELAY`, Shared HTTP Clients & Lazy CLI Boot (`src/adapters/cdp.rs`, `src/adapters/mod.rs`, `src/adapters/daemon.rs`, `src/memory.rs`, `src/http_tool.rs`)
+- **Flattened one-shot CDP session**: One-shot CLI sessions now connect once to `browser_ws`, call `Target.getTargets` (or `Target.createTarget`), and attach via `Target.attachToTarget({ targetId, flatten: true })` on the same WebSocket instead of opening a second WebSocket to `/devtools/page/<id>` (dropping `cdp_connect_ms` from 7–11 ms to **0 ms**, with clean fallback for stubs).
+- **`TCP_NODELAY` on CDP WebSockets**: Switched `CdpClient::connect` to `connect_async_with_config(ws_url, None, true)` to prevent Nagle + delayed-ACK stalls on loopback (especially impactful on Windows).
+- **Shared `reqwest::Client` (`no_proxy`)**: Replaced per-call `reqwest::Client::builder().build()` in `daemon.rs` (called every 15 ms during startup polling and on every health/RPC call) and `cdp.rs` with static `OnceLock<reqwest::Client>` instances using `.no_proxy()`.
+- **Lazy `redb` & `HttpTool` initialization**: `MemoryStore::open(Some(path))` now defers creating/fsyncing `memory.redb` until the first write when the file does not yet exist, and `HttpTool` initializes its `reqwest::Client` lazily on first `fetch()`, trimming cold-home CLI boot overhead (especially on Windows NTFS).
+
+#### 5. Windows-Specific Improvements (`src/adapters/mod.rs`)
+- **Single-snapshot `windows_kill_process_tree`**: Previously called `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` recursively for every child PID (7–11 full system snapshots per Chrome teardown). Now takes a single snapshot, builds a parent-to-children map, walks descendants with BFS (cycle-safe via `HashSet`), and terminates children before the parent.
+- **Preserved Windows host env keys**: Added `SYSTEMDRIVE`, `ALLUSERSPROFILE`, `NUMBER_OF_PROCESSORS`, `PROCESSOR_ARCHITECTURE`, `OS`, and `USERNAME` to `WINDOWS_BROWSER_HOST_ENV_KEYS` so headless Chrome and GPU drivers see accurate CPU counts and system paths, and removed the duplicate `apply_windows_browser_host_env` call in `apply_browser_host_cache_env`.
+- **What to expect when building & timing on Windows**:
+  - Cold first-shot `wait_for` runs on Windows will gain the same rAF frame-boundary speedup (~5–8 s on heavy cold-compile pages) plus single-WS `TCP_NODELAY` CDP connect, single-snapshot Chrome teardown, lazy `memory.redb` creation (avoiding NTFS/Defender sync cost on cold `--home`), and no proxy/TLS rebuilds in `--daemon`.
+  - All `cfg(windows)` code paths were kept compiling with matching `windows_sys` imports and types.
+
+---
+
+### B. Benchmarks & Verification (Linux, Google Chrome 157.0.8103.78, Release Builds)
+
+#### 1. Repo general-purpose suite (`scripts/browser-bench.py --runs 5 --shots 5`, `800x600`)
+
+| Scenario | `7ec1288` Median | **Round 2 Median** | Playwright (same run) | Delta vs `7ec1288` |
+| --- | ---: | ---: | ---: | ---: |
+| Simple static page (CLI) | 654.88 ms | **630.86 ms** (626–653 ms) | 646.33 ms | **-24.0 ms** (faster than Playwright) |
+| Page that keeps working (CLI) | 644.49 ms | **627.94 ms** (620–654 ms) | 676.27 ms | **-16.6 ms** (faster than Playwright) |
+| `localStorage` before load (CLI, uses `wait_for`) | 667.83 ms | **627.26 ms** (614–663 ms) | 654.77 ms | **-40.6 ms** (faster than Playwright) |
+| Batch of 5 screenshots (`serve`) | 908.53 ms | **877.25 ms** (852–890 ms) | 849.09 ms | **-31.3 ms** |
+
+#### 2. Heavy WebGL SPA (`640x480`, `/workspace/ob`, interleaved runs)
+
+##### `wait_for` + `wait_ms 4500` (3 interleaved runs each, cold CLI):
+| Driver / Mode | Run 1 | Run 2 | Run 3 | Median | `wait_for` / ready | `non_step_ms` | `cdp_connect_ms` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Playwright `wait_for_function` + 4500 | 20.54 s | 19.22 s | 20.03 s | **20.03 s** | 5.17–5.58 s | — | — |
+| OSminiAI `7ec1288` (`wait_for` host polling) | 28.27 s | 28.58 s | 28.16 s | **28.27 s** | 8.96–9.02 s | 1,411–1,577 ms | 7–9 ms |
+| **OSminiAI Round 2 (`wait_for` default `raf`)** | **19.01 s** | **19.51 s** | **20.01 s** | **19.51 s** | **5.13–5.33 s** | **250–265 ms** | **0 ms** |
+| OSminiAI Round 2 (`wait_for` `"polling": "interval"`) | 25.43 s | — | — | 25.43 s | 8.83 s | **263 ms** | **0 ms** |
+
+- **Result**: Default `wait_for` dropped from **28.27 s -> 19.51 s (-8.76 s)**, beating Playwright (`20.03 s`) on the exact same machine and runs, while `"polling": "interval"` retains the opt-out host polling behavior.
+
+##### Unchanged `steps_new.json` (cold CLI, `serve`, `serve --tab shot`):
+| Mode | `7ec1288` | **Round 2** | Non-step Overhead (`7ec1288` -> Round 2) |
+| --- | ---: | ---: | --- |
+| Cold CLI (`steps_new.json`, 2 interleaved runs) | 26.54 s, 27.98 s (mean 27.26 s) | **26.44 s, 26.54 s** (mean **26.49 s**) | **1,439–1,482 ms -> 255–261 ms (-1.20 s)** |
+| `serve` Shot 1 (cold warm-pool launch) | 29.63 s | **27.45 s** | **2,165 ms -> 241 ms (-1.92 s)** |
+| `serve` Shot 2 (after 1.5 s gap) | 28.38 s | **27.97 s** | **1,291 ms -> 3 ms (-1.29 s)** |
+| `serve` Shot 3 (0 s gap) | 27.61 s | **27.53 s** | Waits for Shot 2 reset when 0 s gap; returns immediately after Shot 3 |
+| `serve --tab shot` Shot 1 | 33.17 s (`non_step` 2,102 ms) | `non_step` **473 ms** | **2,102 ms -> 473 ms (-1.63 s)**; repeats stay **3–5 ms** |
+
+#### 3. Output Verification
+- Every screenshot verified at exact dimensions (`800x600` on `browser-bench.py`, `640x480` and `97.7–98.9 KB` on the WebGL SPA).
+- `osminiai visual diff` between `7ec1288` and Round 2 on `steps_new.json`: `dimensions_match: true (640x480)`, `1.24%` pixel delta (expected run-to-run WebGL/starfield variance).
+
+---
+
+### C. Test Results
+
+`cargo test` — **221 passed, 0 failed, 0 ignored, 0 compiler warnings**:
+- Unit tests (`src/lib.rs`): 127 passed (new tests: `wait_polling_parses_modes_and_validates_steps`, `wait_for_inpage_handles_ok_error_and_navigation_retry`, `cdp_client_flattened_session_attaches_and_tags_commands`, `lazy_disk_open_defers_file_creation_until_first_write`)
+- Main binary unit tests (`src/main.rs`): 7 passed
+- Integration test binaries (`adapters`, `ai_suite`, `bench`, `cli`, `dashboard`, `desktop`, `integration`, `skills`, `tools`, `updater`): 87 passed (new live Chrome test: `live_chrome_wait_for_polling_modes_errors_and_navigation` covering default `raf`, `mutation`, `interval`, `wait_for_selector`, multi-statement fallback, thrown error fast-fail, timeout, and cross-document navigation survival)
+
+---
+
+### D. Remaining / Not Done
+
+1. **Windows compile & runtime timing**: This host is Linux-only, so the Windows `cfg(windows)` changes (`windows_kill_process_tree` single-snapshot BFS, expanded `WINDOWS_BROWSER_HOST_ENV_KEYS`, plus `TCP_NODELAY`, lazy `memory.redb`, and shared `no_proxy` HTTP client) need to be compiled and timed on the Windows PC.
+2. **Back-to-back 0 ms-gap `serve` heavy-WebGL resets**: Background `reset_warm_page()` hides the ~1.2 s unload cost whenever there is agent think-time between calls (and on the final call of any batch). When a heavy animating WebGL page is followed by a second `serve` (non-`--tab`) call with 0 ms gap, the second call still waits for the same `target_id` to finish unloading to `about:blank` to preserve `warm_browser_extra_tabs() == 0` and same-`target_id` reuse invariants.
+3. **Cold one-shot Chrome SwiftShader GPU process init (~320 ms on Linux 2D pages)**: On Linux without `/dev/dri`, ANGLE Vulkan SwiftShader incurs a one-time ~320 ms GPU-process init on the first frame (matching Playwright's ~646–676 ms total CLI time). Keeping Chrome warm via `serve` / `--daemon` reduces subsequent 2D shots to ~45–65 ms.

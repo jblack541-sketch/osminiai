@@ -2,7 +2,21 @@ use crate::error::{OsMiniError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn daemon_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| OsMiniError::Other(e.clone()))
+}
 
 pub const DAEMON_FILE: &str = "browser-daemon.json";
 pub const DAEMON_SETTINGS_FILE: &str = "browser-settings.json";
@@ -129,15 +143,15 @@ pub async fn daemon_healthy(meta: &DaemonMeta) -> bool {
         return false;
     }
     let url = format!("http://{}/health", meta.bind);
-    let client = match reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_millis(800))
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return false,
+    let Ok(client) = daemon_http_client() else {
+        return false;
     };
-    match client.get(url).send().await {
+    match client
+        .get(url)
+        .timeout(Duration::from_millis(800))
+        .send()
+        .await
+    {
         Ok(resp) => resp.status().is_success(),
         Err(_) => false,
     }
@@ -258,12 +272,9 @@ pub async fn stop_daemon(home: &Path) -> Result<Value> {
             json!({"ok": true, "running": false, "message": "browser daemon is not running"}),
         );
     };
-    let _ = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .map_err(|e| OsMiniError::Other(e.to_string()))?
+    let _ = daemon_http_client()?
         .post(format!("http://{}/api/shutdown", meta.bind))
+        .timeout(Duration::from_secs(2))
         .send()
         .await;
     if pid_is_alive(meta.pid) {
@@ -305,11 +316,7 @@ pub async fn forward_adapter_run(
         .unwrap_or(120_000)
         .saturating_add(30_000)
         .max(120_000);
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_millis(req_timeout_ms))
-        .build()
-        .map_err(|e| OsMiniError::Other(e.to_string()))?;
+    let client = daemon_http_client()?;
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -321,6 +328,7 @@ pub async fn forward_adapter_run(
     });
     let response = client
         .post(format!("http://{}/rpc", meta.bind))
+        .timeout(Duration::from_millis(req_timeout_ms))
         .json(&body)
         .send()
         .await
@@ -387,15 +395,15 @@ async fn pick_bind() -> Result<String> {
 }
 
 async fn health_ok(bind: &str) -> bool {
-    let client = match reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_millis(400))
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return false,
+    let Ok(client) = daemon_http_client() else {
+        return false;
     };
-    match client.get(format!("http://{bind}/health")).send().await {
+    match client
+        .get(format!("http://{bind}/health"))
+        .timeout(Duration::from_millis(400))
+        .send()
+        .await
+    {
         Ok(resp) => resp.status().is_success(),
         Err(_) => false,
     }

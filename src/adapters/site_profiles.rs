@@ -388,9 +388,10 @@ pub fn telemetry_script() -> &'static str {
   const canvases = Array.from(document.querySelectorAll('canvas'));
   let webgl = false, webgl2 = false, webgpu = false;
   for (const canvas of canvases) {
-    try { if (canvas.getContext('webgl2')) webgl2 = true; } catch (e) {}
-    try { if (canvas.getContext('webgl') || canvas.getContext('experimental-webgl')) webgl = true; } catch (e) {}
-    try { if (canvas.getContext('webgpu')) webgpu = true; } catch (e) {}
+    if (!webgl2) { try { if (canvas.getContext('webgl2')) webgl2 = true; } catch (e) {} }
+    if (!webgl2 && !webgl) { try { if (canvas.getContext('webgl') || canvas.getContext('experimental-webgl')) webgl = true; } catch (e) {} }
+    if (!webgl2 && !webgl && !webgpu) { try { if (canvas.getContext('webgpu')) webgpu = true; } catch (e) {} }
+    if (webgl2 || webgl || webgpu) break;
   }
   const resources = [];
   try {
