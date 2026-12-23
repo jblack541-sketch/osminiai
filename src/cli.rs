@@ -31,6 +31,10 @@ struct Cli {
     #[arg(long = "mount-ro", global = true)]
     mount_ro: Vec<String>,
 
+    /// Do not show the Windows desktop Mini companion or tray icon
+    #[arg(long = "no-mini", global = true, alias = "no-companion")]
+    no_mini: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -58,6 +62,9 @@ enum Commands {
         /// Do not open a browser window automatically
         #[arg(long)]
         no_open: bool,
+        /// Do not show the Windows desktop Mini companion or tray icon
+        #[arg(long = "no-mini", alias = "no-companion")]
+        no_mini: bool,
     },
     /// Inspect or mutate a session workspace
     Vfs {
@@ -356,6 +363,7 @@ fn resolved_command(command: Option<Commands>) -> Commands {
         port: 7777,
         bind: "127.0.0.1".to_string(),
         no_open: false,
+        no_mini: false,
     })
 }
 
@@ -367,6 +375,7 @@ async fn run_ui(
     port: u16,
     bind: String,
     no_open: bool,
+    no_mini: bool,
 ) -> osminiai::Result<()> {
     let kernel = boot(home, memory_only, session, mount_ro).await?;
     let bind = ui_bind(&bind, port)?;
@@ -377,6 +386,7 @@ async fn run_ui(
             open_browser: !no_open,
             fallback_ports: true,
             dashboard_banner: true,
+            launch_mini: osminiai::companion::should_launch_desktop(no_mini),
         },
     )
     .await
@@ -399,6 +409,7 @@ pub async fn run() -> osminiai::Result<()> {
                     open_browser: open,
                     fallback_ports: false,
                     dashboard_banner: open,
+                    launch_mini: false,
                 },
             )
             .await
@@ -407,6 +418,7 @@ pub async fn run() -> osminiai::Result<()> {
             port,
             bind,
             no_open,
+            no_mini,
         } => {
             run_ui(
                 &home,
@@ -416,6 +428,7 @@ pub async fn run() -> osminiai::Result<()> {
                 port,
                 bind,
                 no_open,
+                no_mini || cli.no_mini,
             )
             .await
         }
@@ -997,10 +1010,12 @@ mod tests {
                 port,
                 bind,
                 no_open,
+                no_mini,
             } => {
                 assert_eq!(port, 7777);
                 assert_eq!(bind, "127.0.0.1");
                 assert!(!no_open);
+                assert!(!no_mini);
             }
             other => panic!("expected ui default, got {other:?}"),
         }
@@ -1026,10 +1041,12 @@ mod tests {
                 port,
                 bind,
                 no_open,
+                no_mini,
             }) => {
                 assert_eq!(port, 7777);
                 assert_eq!(bind, "127.0.0.1");
                 assert!(no_open);
+                assert!(!no_mini);
             }
             other => panic!("expected ui, got {other:?}"),
         }
@@ -1042,5 +1059,22 @@ mod tests {
 
         let mcp = Cli::try_parse_from(["osminiai", "mcp"]).unwrap();
         assert!(matches!(mcp.command, Some(Commands::Mcp)));
+    }
+
+    #[test]
+    fn no_mini_flag_parses_on_ui_and_root() {
+        let ui = Cli::try_parse_from(["osminiai", "ui", "--no-mini", "--no-open"]).unwrap();
+        match ui.command {
+            Some(Commands::Ui { no_mini, .. }) => assert!(no_mini),
+            other => panic!("expected ui, got {other:?}"),
+        }
+        let root = Cli::try_parse_from(["osminiai", "--no-mini"]).unwrap();
+        assert!(root.no_mini);
+        let alias = Cli::try_parse_from(["osminiai", "ui", "--no-companion"]).unwrap();
+        match alias.command {
+            Some(Commands::Ui { no_mini, .. }) => assert!(no_mini),
+            other => panic!("expected ui, got {other:?}"),
+        }
+        assert!(!osminiai::companion::should_launch_desktop(true));
     }
 }

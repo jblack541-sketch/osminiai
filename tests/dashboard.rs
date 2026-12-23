@@ -72,6 +72,8 @@ async fn ui_serves_html_dashboard() {
     );
     assert!(body.contains("OSminiAI"));
     assert!(body.contains("Run Quick Demo"));
+    assert!(body.contains("Desktop Mini"));
+    assert!(body.contains("Stop OSminiAI"));
     assert!(body.contains("Run Skill"));
     assert!(body.contains("Import Workflow / Pipeline"));
     assert!(body.contains("Choose JSON file"));
@@ -250,6 +252,7 @@ async fn cli_ui_help_and_dashboard_boot() {
     assert!(stdout.contains("--port"));
     assert!(stdout.contains("--bind"));
     assert!(stdout.contains("--no-open"));
+    assert!(stdout.contains("--no-mini"));
     assert!(stdout.contains("--memory-only") || stdout.contains("memory-only"));
 
     let serve_help = Command::new(env!("CARGO_BIN_EXE_osminiai"))
@@ -393,4 +396,117 @@ async fn headless_serve_still_exposes_health() {
     }
     let _ = child.kill().await;
     assert!(ok, "headless serve /health failed");
+}
+
+#[tokio::test]
+async fn companion_and_shutdown_endpoints_are_localhost_controls() {
+    let (_dir, kernel) = boot().await;
+    let base = spawn_server(kernel).await;
+
+    let (status, _, body) = get(&format!("{base}/api/companion")).await;
+    assert_eq!(status, 200);
+    let companion: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(companion["ok"], true);
+    assert_eq!(companion["visible"], true);
+    assert_eq!(companion["bubble"], true);
+    assert!(companion["status"].as_str().unwrap().contains("Ready"));
+
+    let (status, updated) = post_json(
+        &format!("{base}/api/companion"),
+        json!({"visible": false, "bubble": false}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(updated["visible"], false);
+    assert_eq!(updated["bubble"], false);
+
+    let (status, shown) = post_json(
+        &format!("{base}/api/companion"),
+        json!({"visible": true, "bubble": true}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(shown["visible"], true);
+    assert_eq!(shown["bubble"], true);
+}
+
+#[tokio::test]
+async fn shutdown_endpoint_stops_ui_server() {
+    let dir = tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .args([
+            "--home",
+            dir.path().to_str().unwrap(),
+            "--memory-only",
+            "ui",
+            "--port",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.1",
+            "--no-open",
+            "--no-mini",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let health = format!("http://127.0.0.1:{port}/health");
+    let mut ready = false;
+    for _ in 0..40 {
+        if let Ok(resp) = reqwest::get(&health).await {
+            if resp.status().as_u16() == 200 {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "ui server did not start");
+
+    let stopped = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/api/shutdown"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stopped.status().as_u16(), 200);
+
+    let mut exited = false;
+    for _ in 0..40 {
+        if child.try_wait().unwrap().is_some() {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !exited {
+        let _ = child.kill().await;
+    }
+    assert!(exited, "shutdown endpoint did not stop osminiai");
+}
+
+#[tokio::test]
+async fn cli_help_lists_no_mini_and_headless_commands_stay_headless() {
+    let help = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .args(["--help"])
+        .output()
+        .await
+        .unwrap();
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.contains("--no-mini") || stdout.contains("no-mini"));
+
+    let serve_help = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .args(["serve", "--help"])
+        .output()
+        .await
+        .unwrap();
+    assert!(serve_help.status.success());
+    let serve_out = String::from_utf8_lossy(&serve_help.stdout);
+    assert!(!serve_out.contains("dashboard:"));
 }

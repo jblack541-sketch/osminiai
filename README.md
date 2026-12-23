@@ -11,7 +11,7 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.3.2:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.2/osminiai-v1.3.2-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.2/osminiai-v1.3.2-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.3.2/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.4.0:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.4.0/osminiai-v1.4.0-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.4.0/osminiai-v1.4.0-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.4.0/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
 ## Key features
 
@@ -22,12 +22,13 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 - **Reusable skills**: save a multi-step recipe once, then run it from the CLI, dashboard, HTTP API, or an AI app. Skills can take a snapshot first and undo the work if a step fails.
 - **Built-in MCP server**: connect AI apps such as Cursor or Claude Desktop over MCP (stdio or HTTP).
 - **No Docker or VM needed**: runs directly on Windows and Linux.
+- **Desktop Mini on Windows**: an animated companion floats on the desktop, shows live status, and can open the dashboard or quit OSminiAI.
 
 ## Quick start
 
-1. Download the v1.3.2 build for your computer from the links above and unpack it.
+1. Download the v1.4.0 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
-   - **Windows:** double-click `osminiai.exe`. You do not need PowerShell. OSminiAI starts on your computer and opens the dashboard in your browser.
+   - **Windows:** double-click `osminiai.exe`. You do not need PowerShell. OSminiAI starts on your computer, opens the dashboard in your browser, and shows Desktop Mini with a system tray icon.
    - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
 3. Developers and scripts can still use the command line. For a short self-check, run:
 
@@ -43,7 +44,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.3.2 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.4.0 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Visual dashboard
 
@@ -74,6 +75,31 @@ On the dashboard you can:
 - Open **Skills**, fill in the inputs, and click **Run Skill** to watch a saved recipe run
 
 The dashboard stays on `127.0.0.1` unless you explicitly pass another `--bind` address. `osminiai serve --open` starts the usual headless daemon and also opens `/ui`.
+
+## Desktop Mini (Windows)
+
+When you start OSminiAI on Windows by double-clicking `osminiai.exe`, or by running `osminiai ui`, an animated Desktop Mini companion appears above the taskbar. She is part of the same `osminiai.exe` program. There is no extra app to install.
+
+Mini stays gently animated while OSminiAI is ready: she breathes, her hair and arms sway a little, the glowing cube floats, and she blinks. When OSminiAI is busy with a request, skill, or job, the cube moves more and a small status bubble can show that she is working.
+
+You can:
+
+- **Drag** Mini anywhere on the desktop. OSminiAI remembers where you left her.
+- **Click** Mini to open or focus the dashboard at `http://127.0.0.1:7777/ui` (or the port OSminiAI printed).
+- **Right-click** Mini, or right-click the OSminiAI icon in the Windows system tray, to open a menu with live status, **Open Dashboard**, **Show Status Bubble** / **Hide Status Bubble**, **Hide Mini** / **Show Mini**, and **Quit OSminiAI**.
+
+The tray icon stays visible even if Mini is hidden, so you can bring her back or quit. **Quit OSminiAI** stops the local server, removes the tray icon, and closes Mini.
+
+To start without Mini:
+
+```powershell
+.\osminiai.exe ui --no-mini
+.\osminiai.exe --no-mini
+```
+
+You can also set `OSMINIAI_NO_MINI=1`. Headless commands such as `osminiai mcp`, `osminiai serve`, `osminiai demo`, `osminiai vfs`, `osminiai skills`, and `osminiai tools` never open Mini or a tray icon, so scripts and AI apps stay in the background.
+
+On the dashboard, use **Hide Mini** / **Show Mini** and **Stop OSminiAI**. Those controls stay on this computer.
 
 ## Architecture
 
@@ -145,7 +171,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.3.2-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.3.2-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
+The Linux script writes `dist/releases/osminiai-v1.4.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.4.0-win64.zip`. Each archive contains the binary, `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
 
 ## CLI
 
@@ -157,6 +183,7 @@ osminiai serve --bind 127.0.0.1:7420
 osminiai serve --bind 127.0.0.1:7420 --open
 osminiai ui
 osminiai ui --port 7777 --no-open
+osminiai ui --no-mini
 
 osminiai vfs write notes.txt "hello"
 osminiai vfs write script.py --from-file ./script.py
@@ -198,7 +225,7 @@ osminiai bench
 osminiai bench --json
 ```
 
-Global flags: `--home <dir>`, `--session <id>`, `--memory-only`.
+Global flags: `--home <dir>`, `--session <id>`, `--memory-only`, `--no-mini`.
 
 ## MCP
 
@@ -227,6 +254,7 @@ osminiai serve --bind 127.0.0.1:7420
 - Tools JSON: `GET /v1/tools/catalog`, `GET /v1/tools`, `POST /v1/tools/install`, `DELETE /v1/tools/:name`
 - `GET /ui` serves the local visual dashboard
 - Dashboard JSON: `/v1/status`, `/v1/sessions`, `/v1/vfs`, `/v1/vfs/tree`, `/v1/vfs/file`, `/v1/snapshots`, `/v1/activity`, `/v1/events`, `/v1/demo`, `/v1/connect`
+- Desktop Mini JSON (localhost): `GET /api/companion`, `POST /api/companion`, `POST /api/shutdown`
 
 Example tool call:
 

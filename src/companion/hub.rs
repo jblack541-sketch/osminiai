@@ -1,0 +1,332 @@
+use crate::activity::ActivityEvent;
+use crate::kernel::Kernel;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::Arc;
+use tokio::sync::watch;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompanionPrefs {
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default = "default_true")]
+    pub bubble: bool,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for CompanionPrefs {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            bubble: true,
+            x: None,
+            y: None,
+        }
+    }
+}
+
+impl CompanionPrefs {
+    pub fn load(home: &Path) -> Self {
+        let path = prefs_path(home);
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, home: &Path) {
+        let path = prefs_path(home);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(raw) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, raw + "\n");
+        }
+    }
+}
+
+fn prefs_path(home: &Path) -> PathBuf {
+    home.join("companion.json")
+}
+
+#[derive(Debug, Clone)]
+pub struct CompanionStatus {
+    pub working: bool,
+    pub port: u16,
+    pub workspaces: usize,
+    pub snapshots: usize,
+    pub last_event: String,
+    pub bubble_text: String,
+    pub header_text: String,
+}
+
+impl CompanionStatus {
+    pub fn idle(port: u16) -> Self {
+        let bubble = format!("Ready · :{port}");
+        Self {
+            working: false,
+            port,
+            workspaces: 1,
+            snapshots: 0,
+            last_event: String::new(),
+            header_text: format!("OSminiAI v{} — Ready (:{port})", env!("CARGO_PKG_VERSION")),
+            bubble_text: bubble,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct CompanionHub {
+    inner: Arc<CompanionInner>,
+}
+
+struct CompanionInner {
+    home: PathBuf,
+    desktop_available: bool,
+    launched: AtomicBool,
+    visible: AtomicBool,
+    bubble: AtomicBool,
+    highlight_until_ms: AtomicU32,
+    port: AtomicU16,
+    active: AtomicU32,
+    prefs: Mutex<CompanionPrefs>,
+    status: Mutex<CompanionStatus>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl CompanionHub {
+    pub fn new(home: PathBuf, desktop_available: bool) -> (Self, watch::Receiver<bool>) {
+        let prefs = CompanionPrefs::load(&home);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let hub = Self {
+            inner: Arc::new(CompanionInner {
+                home,
+                desktop_available,
+                launched: AtomicBool::new(false),
+                visible: AtomicBool::new(prefs.visible),
+                bubble: AtomicBool::new(prefs.bubble),
+                highlight_until_ms: AtomicU32::new(0),
+                port: AtomicU16::new(7777),
+                active: AtomicU32::new(0),
+                prefs: Mutex::new(prefs),
+                status: Mutex::new(CompanionStatus::idle(7777)),
+                shutdown_tx,
+            }),
+        };
+        (hub, shutdown_rx)
+    }
+
+    pub fn disabled() -> Self {
+        Self::new(PathBuf::from("."), false).0
+    }
+
+    pub fn mark_launched(&self) {
+        self.inner.launched.store(true, Ordering::SeqCst);
+    }
+
+    pub fn desktop_available(&self) -> bool {
+        self.inner.desktop_available
+    }
+
+    pub fn launched(&self) -> bool {
+        self.inner.launched.load(Ordering::SeqCst)
+    }
+
+    pub fn visible(&self) -> bool {
+        self.inner.visible.load(Ordering::SeqCst)
+    }
+
+    pub fn bubble(&self) -> bool {
+        self.inner.bubble.load(Ordering::SeqCst)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.inner.port.load(Ordering::SeqCst)
+    }
+
+    pub fn set_port(&self, port: u16) {
+        self.inner.port.store(port, Ordering::SeqCst);
+        self.refresh_status_text();
+    }
+
+    pub fn begin_request(&self) {
+        self.inner.active.fetch_add(1, Ordering::SeqCst);
+        self.refresh_status_text();
+    }
+
+    pub fn end_request(&self) {
+        self.inner.active.fetch_sub(1, Ordering::SeqCst);
+        self.refresh_status_text();
+    }
+
+    pub fn active_count(&self) -> u32 {
+        self.inner.active.load(Ordering::SeqCst)
+    }
+
+    pub fn position(&self) -> (Option<i32>, Option<i32>) {
+        let prefs = self.inner.prefs.lock();
+        (prefs.x, prefs.y)
+    }
+
+    pub fn set_position(&self, x: i32, y: i32) {
+        let mut prefs = self.inner.prefs.lock();
+        prefs.x = Some(x);
+        prefs.y = Some(y);
+        prefs.save(&self.inner.home);
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        self.inner.visible.store(visible, Ordering::SeqCst);
+        let mut prefs = self.inner.prefs.lock();
+        prefs.visible = visible;
+        prefs.save(&self.inner.home);
+        self.pulse_highlight();
+    }
+
+    pub fn set_bubble(&self, bubble: bool) {
+        self.inner.bubble.store(bubble, Ordering::SeqCst);
+        let mut prefs = self.inner.prefs.lock();
+        prefs.bubble = bubble;
+        prefs.save(&self.inner.home);
+        self.pulse_highlight();
+    }
+
+    pub fn pulse_highlight(&self) {
+        let until = now_ms().saturating_add(1400) as u32;
+        self.inner.highlight_until_ms.store(until, Ordering::SeqCst);
+    }
+
+    pub fn highlighted(&self) -> bool {
+        now_ms() as u32 <= self.inner.highlight_until_ms.load(Ordering::SeqCst)
+    }
+
+    pub fn request_shutdown(&self) {
+        let _ = self.inner.shutdown_tx.send(true);
+    }
+
+    pub fn shutdown_requested(&self) -> bool {
+        *self.inner.shutdown_tx.borrow()
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.inner.shutdown_tx.subscribe()
+    }
+
+    pub fn snapshot_status(&self) -> CompanionStatus {
+        self.inner.status.lock().clone()
+    }
+
+    pub fn refresh_from_kernel(&self, kernel: &Kernel) {
+        let session = kernel.default_session().to_string();
+        let workspaces = kernel.list_sessions().len();
+        let snapshots = kernel
+            .snapshot_list(&session)
+            .map(|items| items.len())
+            .unwrap_or(0);
+        let last_event = kernel
+            .activity_recent(1)
+            .into_iter()
+            .next()
+            .map(|event: ActivityEvent| event.message)
+            .unwrap_or_default();
+        {
+            let mut status = self.inner.status.lock();
+            status.workspaces = workspaces;
+            status.snapshots = snapshots;
+            status.last_event = last_event;
+            status.port = self.port();
+        }
+        self.refresh_status_text();
+    }
+
+    fn refresh_status_text(&self) {
+        let working = self.active_count() > 0;
+        let port = self.port();
+        let mut status = self.inner.status.lock();
+        let was_working = status.working;
+        status.working = working;
+        status.port = port;
+        status.bubble_text = if working {
+            if status.last_event.is_empty() {
+                "Working...".into()
+            } else {
+                truncate(&format!("Working · {}", status.last_event), 28)
+            }
+        } else if status.snapshots > 0 {
+            format!(
+                "Ready · :{port} · {}/{}",
+                status.workspaces, status.snapshots
+            )
+        } else {
+            format!("Ready · :{port}")
+        };
+        status.header_text = if working {
+            format!(
+                "OSminiAI v{} — Working (:{port})",
+                env!("CARGO_PKG_VERSION")
+            )
+        } else {
+            format!("OSminiAI v{} — Ready (:{port})", env!("CARGO_PKG_VERSION"))
+        };
+        if was_working != working {
+            drop(status);
+            self.pulse_highlight();
+        }
+    }
+
+    pub fn api_value(&self) -> serde_json::Value {
+        let status = self.snapshot_status();
+        json!({
+            "ok": true,
+            "desktop_available": self.desktop_available(),
+            "launched": self.launched(),
+            "visible": self.visible(),
+            "bubble": self.bubble(),
+            "working": status.working,
+            "active": self.active_count(),
+            "port": status.port,
+            "status": status.bubble_text,
+            "header": status.header_text,
+            "workspaces": status.workspaces,
+            "snapshots": status.snapshots,
+        })
+    }
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in text.chars().enumerate() {
+        if i >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn env_disables_mini() -> bool {
+    matches!(
+        std::env::var("OSMINIAI_NO_MINI").ok().as_deref(),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    )
+}
+
+pub fn should_launch_desktop(no_mini: bool) -> bool {
+    cfg!(windows) && !no_mini && !env_disables_mini()
+}
