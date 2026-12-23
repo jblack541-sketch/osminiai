@@ -15,6 +15,7 @@ use discover::{
     CustomAdapterConfig,
 };
 use parking_lot::Mutex;
+use pool::BrowserPool;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use stage::StageDir;
@@ -22,7 +23,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use pool::BrowserPool;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
@@ -244,7 +244,9 @@ impl AdapterRegistry {
                 Ok(result)
             }
             "headless_browser_interact" => {
-                let result = self.run_browser_interact(vfs, args, snapshot, mounts).await?;
+                let result = self
+                    .run_browser_interact(vfs, args, snapshot, mounts)
+                    .await?;
                 self.maybe_close_browser(args).await;
                 Ok(result)
             }
@@ -287,8 +289,10 @@ impl AdapterRegistry {
         })?;
         let timeout_ms = self.adapter_timeout(args, "browser");
         let launch = cdp::launch_opts_from_args(args)?;
-        self.run_browser_cdp(vfs, tool, args, snapshot, mounts, &binary, timeout_ms, launch)
-            .await
+        self.run_browser_cdp(
+            vfs, tool, args, snapshot, mounts, &binary, timeout_ms, launch,
+        )
+        .await
     }
 
     async fn run_browser_interact(
@@ -311,21 +315,23 @@ impl AdapterRegistry {
         let stage = StageDir::create_short()?;
         link_mounts_into_stage(&stage, mounts)?;
         let started = std::time::Instant::now();
-        let session = self
+        let mut session = self
             .open_cdp_session(&binary, launch, options.viewport, timeout_ms, &stage)
             .await?;
         let cmd_args = session.cmd_args.clone();
         let outcome = async {
-            let mut client = cdp::CdpClient::connect(&session.page_ws).await?;
+            let mut client = session.connect_page().await?;
             let resolve_html = |path: &str| resolve_input_file(vfs, mounts, &stage, path);
             let ctx = cdp::InteractContext {
                 vfs,
                 resolve_html: &resolve_html,
             };
             let run = cdp::run_steps(&mut client, &ctx, &steps, &options);
-            tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), run)
+            let result = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), run)
                 .await
-                .map_err(|_| OsMiniError::Timeout(timeout_ms))?
+                .map_err(|_| OsMiniError::Timeout(timeout_ms))?;
+            session.page = Some(client);
+            result
         }
         .await;
         session.close().await;
@@ -364,12 +370,12 @@ impl AdapterRegistry {
         let target = resolve_browser_target(vfs, mounts, &stage, args)?;
         let options = cdp::InteractOptions::from_args(args, timeout_ms)?;
         let started = std::time::Instant::now();
-        let session = self
+        let mut session = self
             .open_cdp_session(binary, launch, options.viewport, timeout_ms, &stage)
             .await?;
         let cmd_args = session.cmd_args.clone();
         let work = async {
-            let mut client = cdp::CdpClient::connect(&session.page_ws).await?;
+            let mut client = session.connect_page().await?;
             client
                 .prepare_page(options.viewport, &options.init_scripts)
                 .await?;
@@ -383,7 +389,7 @@ impl AdapterRegistry {
             if options.wait_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(options.wait_ms)).await;
             }
-            match tool {
+            let result = match tool {
                 "headless_browser_dump_dom" => {
                     let html = client
                         .evaluate(
@@ -405,7 +411,9 @@ impl AdapterRegistry {
                     Ok((String::new(), vec![output]))
                 }
                 _ => unreachable!(),
-            }
+            };
+            session.page = Some(client);
+            result
         };
         let outcome = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), work)
             .await
@@ -444,42 +452,41 @@ impl AdapterRegistry {
         if self.pool.is_enabled() {
             let warm = self
                 .pool
-                .acquire(binary, launch, viewport, timeout_ms)
+                .acquire_tab(binary, launch, viewport, timeout_ms)
                 .await?;
-            let created = pool::create_page_target(warm.port).await;
-            let (target_id, page_ws) = match created {
-                Ok(pair) => pair,
-                Err(_) => {
-                    let page_ws = cdp::discover_page_ws(warm.port).await?;
-                    (String::new(), page_ws)
-                }
-            };
             return Ok(CdpSession {
-                page_ws,
+                page_ws: warm.page_ws,
                 cmd_args: browser::interactive_args_with_viewport(&warm.profile, launch, viewport),
                 child: None,
                 pool: Some(self.pool.clone()),
                 port: Some(warm.port),
-                target_id: if target_id.is_empty() {
-                    None
-                } else {
-                    Some(target_id)
-                },
+                target_id: Some(warm.target_id),
+                extra_tab: warm.extra,
+                page: None,
+                tab_checked_out: true,
             });
         }
         let profile = stage.path.join("p");
         std::fs::create_dir_all(&profile)?;
         let cmd_args = browser::interactive_args_with_viewport(&profile, launch, viewport);
         let mut child = spawn_browser_daemon(binary, &cmd_args, &stage.path)?;
-        let port = match cdp::wait_for_debug_port(&profile, timeout_ms.min(15_000)).await {
-            Ok(port) => port,
+        let ready = match wait_for_browser_ready(&mut child, &profile, timeout_ms.min(15_000)).await
+        {
+            Ok(ready) => ready,
             Err(err) => {
                 kill_process_tree(&mut child).await;
                 let _ = child.wait().await;
                 return Err(err);
             }
         };
-        let page_ws = cdp::discover_page_ws(port).await?;
+        let page_ws = match discover_one_shot_page_ws(&ready).await {
+            Ok(ws) => ws,
+            Err(err) => {
+                kill_process_tree(&mut child).await;
+                let _ = child.wait().await;
+                return Err(err);
+            }
+        };
         Ok(CdpSession {
             page_ws,
             cmd_args,
@@ -487,6 +494,9 @@ impl AdapterRegistry {
             pool: None,
             port: None,
             target_id: None,
+            extra_tab: false,
+            page: None,
+            tab_checked_out: false,
         })
     }
 
@@ -714,20 +724,123 @@ struct CdpSession {
     pool: Option<Arc<BrowserPool>>,
     port: Option<u16>,
     target_id: Option<String>,
+    extra_tab: bool,
+    page: Option<cdp::CdpClient>,
+    tab_checked_out: bool,
 }
 
 impl CdpSession {
-    async fn close(mut self) {
-        if let (Some(port), Some(target_id)) = (self.port, self.target_id.as_deref()) {
-            let _ = pool::close_page_target(port, target_id).await;
+    async fn connect_page(&mut self) -> Result<cdp::CdpClient> {
+        if let Some(client) = self.page.take() {
+            return Ok(client);
         }
-        if let Some(pool) = &self.pool {
-            pool.release().await;
+        match cdp::CdpClient::connect(&self.page_ws).await {
+            Ok(client) => Ok(client),
+            Err(err) => {
+                if let Some(pool) = &self.pool {
+                    pool.release_tab(self.target_id.as_deref(), self.extra_tab, None)
+                        .await;
+                    self.tab_checked_out = false;
+                    if let Ok(warm) = pool.recover_tab().await {
+                        self.page_ws = warm.page_ws;
+                        self.port = Some(warm.port);
+                        self.target_id = Some(warm.target_id);
+                        self.extra_tab = warm.extra;
+                        self.tab_checked_out = true;
+                        return cdp::CdpClient::connect(&self.page_ws).await;
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn close(mut self) {
+        if self.tab_checked_out {
+            if let Some(pool) = &self.pool {
+                pool.release_tab(self.target_id.as_deref(), self.extra_tab, self.page.take())
+                    .await;
+            }
         }
         if let Some(child) = self.child.as_mut() {
             kill_process_tree(child).await;
             let _ = child.wait().await;
         }
+    }
+}
+
+async fn discover_one_shot_page_ws(ready: &cdp::BrowserReady) -> Result<String> {
+    if let Some(browser_ws) = ready.browser_ws.as_deref() {
+        if let Ok(mut browser) = cdp::CdpClient::connect(browser_ws).await {
+            if let Ok(ids) = browser.page_targets().await {
+                if let Some(id) = ids.first() {
+                    return Ok(cdp::page_websocket_url(ready.port, id));
+                }
+            }
+        }
+    }
+    cdp::discover_page_ws(ready.port).await
+}
+
+pub(crate) async fn wait_for_browser_ready(
+    child: &mut Child,
+    user_data_dir: &Path,
+    timeout_ms: u64,
+) -> Result<cdp::BrowserReady> {
+    if let Some(stdout) = child.stdout.take() {
+        tokio::spawn(drain_pipe(stdout));
+    }
+    let mut stderr = child.stderr.take();
+    let path = user_data_dir.join("DevToolsActivePort");
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+    let mut stderr_acc = String::new();
+    let mut buf = [0u8; 1024];
+    loop {
+        if let Some(ready) = cdp::parse_devtools_listening(&stderr_acc) {
+            spawn_stderr_drain(stderr);
+            return Ok(ready);
+        }
+        if path.exists() {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            if let Some(ready) = cdp::parse_devtools_active_port(&text) {
+                spawn_stderr_drain(stderr);
+                return Ok(ready);
+            }
+        }
+        if Instant::now() >= deadline {
+            spawn_stderr_drain(stderr);
+            return Err(OsMiniError::Timeout(timeout_ms));
+        }
+        if let Some(pipe) = stderr.as_mut() {
+            tokio::select! {
+                read = pipe.read(&mut buf) => {
+                    match read {
+                        Ok(0) => stderr = None,
+                        Ok(n) => stderr_acc.push_str(&String::from_utf8_lossy(&buf[..n])),
+                        Err(_) => stderr = None,
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(cdp::DEBUG_PORT_POLL_MS)) => {}
+            }
+        } else {
+            tokio::time::sleep(Duration::from_millis(cdp::DEBUG_PORT_POLL_MS)).await;
+        }
+    }
+}
+
+async fn drain_pipe<R: AsyncReadExt + Unpin>(mut reader: R) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
+fn spawn_stderr_drain(stderr: Option<tokio::process::ChildStderr>) {
+    if let Some(stderr) = stderr {
+        tokio::spawn(drain_pipe(stderr));
     }
 }
 
@@ -871,6 +984,7 @@ pub(crate) fn spawn_browser_daemon(program: &Path, args: &[String], cwd: &Path) 
         .env_clear()
         .kill_on_drop(true);
     apply_adapter_env(&mut cmd, cwd);
+    apply_browser_host_cache_env(&mut cmd);
     #[cfg(unix)]
     {
         cmd.process_group(0);
@@ -970,33 +1084,60 @@ enum WaitOutcome {
 
 pub(crate) async fn kill_process_tree(child: &mut Child) {
     if let Some(pid) = child.id() {
-        #[cfg(unix)]
-        {
-            // procps `kill -KILL -PID` does not signal the group; `--` is required.
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", "--", &format!("-{pid}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        #[cfg(windows)]
-        {
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
+        kill_pid_tree(pid);
     }
     let _ = child.start_kill();
+}
+
+fn kill_pid_tree(pid: u32) {
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+    #[cfg(windows)]
+    {
+        windows_kill_process_tree(pid);
+    }
+}
+
+#[cfg(windows)]
+fn windows_kill_process_tree(pid: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32First, Process32Next, PROCESSENTRY32, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot != INVALID_HANDLE_VALUE {
+            let mut entry: PROCESSENTRY32 = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32>() as u32;
+            let mut children = Vec::new();
+            if Process32First(snapshot, &mut entry) != 0 {
+                loop {
+                    if entry.th32ParentProcessID == pid && entry.th32ProcessID != pid {
+                        children.push(entry.th32ProcessID);
+                    }
+                    if Process32Next(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snapshot);
+            for child_pid in children {
+                windows_kill_process_tree(child_pid);
+            }
+        }
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !handle.is_null() {
+            TerminateProcess(handle, 1);
+            CloseHandle(handle);
+        }
+    }
 }
 
 async fn read_capped_shared<R: AsyncReadExt + Unpin>(
@@ -1047,6 +1188,73 @@ fn apply_adapter_env(cmd: &mut Command, cwd: &Path) {
                 cmd.env(key, val);
             }
         }
+    }
+}
+
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct BrowserHostCacheEnv {
+    pub xdg_cache_home: Option<PathBuf>,
+    pub fontconfig_path: Option<String>,
+    pub fontconfig_file: Option<String>,
+    pub fontconfig_cache: Option<String>,
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn resolve_browser_host_cache_env(
+    xdg_cache_home: Option<&str>,
+    real_home: Option<&str>,
+    fontconfig_path: Option<&str>,
+    fontconfig_file: Option<&str>,
+    fontconfig_cache: Option<&str>,
+    cache_exists: impl Fn(&Path) -> bool,
+) -> BrowserHostCacheEnv {
+    let nonempty = |value: Option<&str>| {
+        value
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    };
+    let xdg_cache_home = nonempty(xdg_cache_home).map(PathBuf::from).or_else(|| {
+        let home = nonempty(real_home)?;
+        let cache = PathBuf::from(home).join(".cache");
+        cache_exists(&cache).then_some(cache)
+    });
+    BrowserHostCacheEnv {
+        xdg_cache_home,
+        fontconfig_path: nonempty(fontconfig_path),
+        fontconfig_file: nonempty(fontconfig_file),
+        fontconfig_cache: nonempty(fontconfig_cache),
+    }
+}
+
+fn apply_browser_host_cache_env(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        let resolved = resolve_browser_host_cache_env(
+            std::env::var("XDG_CACHE_HOME").ok().as_deref(),
+            std::env::var("HOME").ok().as_deref(),
+            std::env::var("FONTCONFIG_PATH").ok().as_deref(),
+            std::env::var("FONTCONFIG_FILE").ok().as_deref(),
+            std::env::var("FONTCONFIG_CACHE").ok().as_deref(),
+            |path| path.exists(),
+        );
+        if let Some(cache) = resolved.xdg_cache_home {
+            cmd.env("XDG_CACHE_HOME", cache);
+        }
+        if let Some(path) = resolved.fontconfig_path {
+            cmd.env("FONTCONFIG_PATH", path);
+        }
+        if let Some(file) = resolved.fontconfig_file {
+            cmd.env("FONTCONFIG_FILE", file);
+        }
+        if let Some(cache) = resolved.fontconfig_cache {
+            cmd.env("FONTCONFIG_CACHE", cache);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
     }
 }
 
@@ -1158,7 +1366,88 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "session": session, "name":{"type":"string"}, "args":{"type":"array"},
                 "inputs":{"type":"array"}, "outputs":{"type":"array"},
                 "stage_workspace":{"type":"boolean"}, "snapshot":{"type":"boolean"}
-            }, "required":["name"]}
+            },             "required":["name"]}
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::browser::{interactive_args, BrowserLaunchOpts};
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn preserves_xdg_cache_home_without_moving_user_data_dir() {
+        let resolved = resolve_browser_host_cache_env(
+            Some("/var/cache/osminiai-host"),
+            Some("/home/real-user"),
+            Some("/etc/fonts"),
+            Some("/etc/fonts/fonts.conf"),
+            Some("/var/cache/fontconfig"),
+            |_| false,
+        );
+        assert_eq!(
+            resolved.xdg_cache_home.as_deref(),
+            Some(Path::new("/var/cache/osminiai-host"))
+        );
+        assert_eq!(resolved.fontconfig_path.as_deref(), Some("/etc/fonts"));
+        assert_eq!(
+            resolved.fontconfig_file.as_deref(),
+            Some("/etc/fonts/fonts.conf")
+        );
+        assert_eq!(
+            resolved.fontconfig_cache.as_deref(),
+            Some("/var/cache/fontconfig")
+        );
+
+        let isolated = Path::new("/tmp/omi-isolated-profile");
+        let args = interactive_args(isolated, BrowserLaunchOpts::default());
+        let user_data = args
+            .iter()
+            .find(|a| a.starts_with("--user-data-dir="))
+            .unwrap();
+        assert_eq!(user_data, "--user-data-dir=/tmp/omi-isolated-profile");
+        assert!(!user_data.contains("/var/cache/osminiai-host"));
+        assert!(!isolated.starts_with("/var/cache/osminiai-host"));
+    }
+
+    #[test]
+    fn defaults_xdg_cache_home_to_real_home_dot_cache_when_present() {
+        let resolved = resolve_browser_host_cache_env(
+            None,
+            Some("/home/real-user"),
+            None,
+            None,
+            None,
+            |path| path == Path::new("/home/real-user/.cache"),
+        );
+        assert_eq!(
+            resolved.xdg_cache_home.as_deref(),
+            Some(Path::new("/home/real-user/.cache"))
+        );
+
+        let missing =
+            resolve_browser_host_cache_env(None, Some("/home/real-user"), None, None, None, |_| {
+                false
+            });
+        assert!(missing.xdg_cache_home.is_none());
+    }
+
+    #[test]
+    fn temp_profile_cleanup_does_not_touch_host_xdg_cache() {
+        let host_cache = tempdir().unwrap();
+        let marker = host_cache.path().join("fontconfig-marker");
+        fs::write(&marker, b"keep-me").unwrap();
+        let stage = StageDir::create_short().unwrap();
+        let profile = stage.path.join("p");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join("DevToolsActivePort"), b"1\n").unwrap();
+        let stage_path = stage.path.clone();
+        drop(stage);
+        assert!(!stage_path.exists());
+        assert_eq!(fs::read(&marker).unwrap(), b"keep-me");
+        assert!(host_cache.path().exists());
+    }
 }

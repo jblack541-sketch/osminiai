@@ -1,6 +1,7 @@
 use crate::adapters::browser::{
     interactive_args_with_viewport, BrowserLaunchOpts, Viewport, DEFAULT_BROWSER_IDLE_MS,
 };
+use crate::adapters::cdp::{self, CdpClient};
 use crate::error::{OsMiniError, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,6 +18,12 @@ pub struct BrowserPool {
     watcher_started: AtomicBool,
 }
 
+struct IdleTab {
+    target_id: String,
+    page_ws: String,
+    page: Option<CdpClient>,
+}
+
 struct PoolInner {
     child: Option<Child>,
     profile_root: Option<PathBuf>,
@@ -26,13 +33,24 @@ struct PoolInner {
     gpu: bool,
     last_used: Instant,
     launches: u64,
+    extra_creates: u64,
+    browser: Option<CdpClient>,
+    browser_ws: Option<String>,
+    idle_tab: Option<IdleTab>,
+    busy_tabs: u32,
+    launch: BrowserLaunchOpts,
+    viewport: Viewport,
+    timeout_ms: u64,
 }
 
 #[derive(Debug, Clone)]
-pub struct WarmBrowser {
+pub struct WarmTab {
     pub port: u16,
     pub profile: PathBuf,
+    pub target_id: String,
+    pub page_ws: String,
     pub reused: bool,
+    pub extra: bool,
     pub launches: u64,
 }
 
@@ -56,6 +74,14 @@ impl BrowserPool {
                 gpu: false,
                 last_used: Instant::now(),
                 launches: 0,
+                extra_creates: 0,
+                browser: None,
+                browser_ws: None,
+                idle_tab: None,
+                busy_tabs: 0,
+                launch: BrowserLaunchOpts::default(),
+                viewport: Viewport::default(),
+                timeout_ms: 15_000,
             }),
             watcher_started: AtomicBool::new(false),
         }
@@ -97,47 +123,96 @@ impl BrowserPool {
                 if inner.child.is_none() {
                     continue;
                 }
-                if inner.last_used.elapsed() >= Duration::from_millis(idle_ms) {
+                if inner.busy_tabs == 0
+                    && inner.last_used.elapsed() >= Duration::from_millis(idle_ms)
+                {
                     pool.shutdown_locked(&mut inner).await;
                 }
             }
         });
     }
 
-    pub async fn acquire(
+    pub async fn acquire_tab(
         &self,
         binary: &Path,
         launch: BrowserLaunchOpts,
         viewport: Viewport,
         timeout_ms: u64,
-    ) -> Result<WarmBrowser> {
+    ) -> Result<WarmTab> {
         let mut inner = self.inner.lock().await;
-        if self.process_alive(&mut inner).await
-            && inner.binary.as_deref() == Some(binary)
-            && inner.gpu == launch.gpu
-        {
-            if let (Some(port), Some(profile)) = (inner.port, inner.profile.clone()) {
-                if crate::adapters::cdp::discover_browser_ws(port).await.is_ok()
-                    || crate::adapters::cdp::discover_page_ws(port).await.is_ok()
-                {
-                    inner.last_used = Instant::now();
-                    return Ok(WarmBrowser {
-                        port,
-                        profile,
-                        reused: true,
-                        launches: inner.launches,
-                    });
-                }
-            }
-        }
-        self.shutdown_locked(&mut inner).await;
-        self.launch_locked(&mut inner, binary, launch, viewport, timeout_ms)
-            .await
+        inner.launch = launch;
+        inner.viewport = viewport;
+        inner.timeout_ms = timeout_ms;
+        let reused_process = self
+            .ensure_browser_locked(&mut inner, binary, launch, viewport, timeout_ms)
+            .await?;
+        self.checkout_tab_locked(&mut inner, reused_process).await
+    }
+
+    pub async fn recover_tab(&self) -> Result<WarmTab> {
+        let mut inner = self.inner.lock().await;
+        let binary = inner
+            .binary
+            .clone()
+            .ok_or_else(|| OsMiniError::Other("warm browser is not running".into()))?;
+        let launch = inner.launch;
+        let viewport = inner.viewport;
+        let timeout_ms = inner.timeout_ms;
+        inner.idle_tab = None;
+        inner.browser = None;
+        let reused = self
+            .ensure_browser_locked(&mut inner, &binary, launch, viewport, timeout_ms)
+            .await?;
+        self.checkout_tab_locked(&mut inner, reused).await
     }
 
     pub async fn release(&self) {
         let mut inner = self.inner.lock().await;
         inner.last_used = Instant::now();
+    }
+
+    pub async fn release_tab(
+        &self,
+        target_id: Option<&str>,
+        extra: bool,
+        mut page: Option<CdpClient>,
+    ) {
+        let mut inner = self.inner.lock().await;
+        inner.busy_tabs = inner.busy_tabs.saturating_sub(1);
+        inner.last_used = Instant::now();
+        let Some(target_id) = target_id.filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if extra {
+            if let Some(browser) = inner.browser.as_mut() {
+                let _ = browser.close_page_target(target_id).await;
+            }
+            return;
+        }
+        let port = match inner.port {
+            Some(port) => port,
+            None => return,
+        };
+        let page_ws = cdp::page_websocket_url(port, target_id);
+        // Init-script identifiers live on the page client used for the call.
+        // If that client is gone, close the tab instead of reusing a dirty page.
+        let reset_ok = if let Some(client) = page.as_mut() {
+            client.reset_warm_page().await.is_ok()
+        } else {
+            false
+        };
+        if reset_ok {
+            inner.idle_tab = Some(IdleTab {
+                target_id: target_id.to_string(),
+                page_ws,
+                page,
+            });
+        } else {
+            if let Some(browser) = inner.browser.as_mut() {
+                let _ = browser.close_page_target(target_id).await;
+            }
+            inner.idle_tab = None;
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -147,6 +222,23 @@ impl BrowserPool {
 
     pub async fn launches(&self) -> u64 {
         self.inner.lock().await.launches
+    }
+
+    pub async fn extra_tab_creates(&self) -> u64 {
+        self.inner.lock().await.extra_creates
+    }
+
+    pub async fn has_idle_tab(&self) -> bool {
+        self.inner.lock().await.idle_tab.is_some()
+    }
+
+    pub async fn idle_tab_id(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .await
+            .idle_tab
+            .as_ref()
+            .map(|tab| tab.target_id.clone())
     }
 
     pub async fn is_running(&self) -> bool {
@@ -163,9 +255,146 @@ impl BrowserPool {
             Ok(Some(_)) | Err(_) => {
                 inner.child = None;
                 inner.port = None;
+                inner.browser = None;
+                inner.idle_tab = None;
+                inner.busy_tabs = 0;
                 false
             }
         }
+    }
+
+    async fn ensure_browser_locked(
+        &self,
+        inner: &mut PoolInner,
+        binary: &Path,
+        launch: BrowserLaunchOpts,
+        viewport: Viewport,
+        timeout_ms: u64,
+    ) -> Result<bool> {
+        if self.process_alive(inner).await
+            && inner.binary.as_deref() == Some(binary)
+            && inner.gpu == launch.gpu
+        {
+            if self.browser_healthy(inner).await {
+                inner.last_used = Instant::now();
+                return Ok(true);
+            }
+        }
+        self.shutdown_locked(inner).await;
+        self.launch_locked(inner, binary, launch, viewport, timeout_ms)
+            .await?;
+        Ok(false)
+    }
+
+    async fn browser_healthy(&self, inner: &mut PoolInner) -> bool {
+        if inner.browser.is_none() {
+            if let Err(_) = self.connect_browser_locked(inner).await {
+                return false;
+            }
+        }
+        if let Some(browser) = inner.browser.as_mut() {
+            browser.ping().await.is_ok()
+        } else {
+            false
+        }
+    }
+
+    async fn connect_browser_locked(&self, inner: &mut PoolInner) -> Result<()> {
+        let ws = if let Some(ws) = inner.browser_ws.clone() {
+            ws
+        } else if let Some(port) = inner.port {
+            cdp::discover_browser_ws(port).await?
+        } else {
+            return Err(OsMiniError::Other("warm browser has no debug port".into()));
+        };
+        let client = CdpClient::connect(&ws).await?;
+        inner.browser_ws = Some(ws);
+        inner.browser = Some(client);
+        Ok(())
+    }
+
+    async fn checkout_tab_locked(
+        &self,
+        inner: &mut PoolInner,
+        reused_process: bool,
+    ) -> Result<WarmTab> {
+        let port = inner
+            .port
+            .ok_or_else(|| OsMiniError::Other("warm browser has no debug port".into()))?;
+        let profile = inner
+            .profile
+            .clone()
+            .ok_or_else(|| OsMiniError::Other("warm browser has no profile".into()))?;
+        if inner.idle_tab.is_none() && inner.busy_tabs == 0 {
+            self.adopt_or_create_idle_tab(inner).await?;
+        }
+        if let Some(tab) = inner.idle_tab.take() {
+            inner.busy_tabs += 1;
+            inner.last_used = Instant::now();
+            drop(tab.page);
+            return Ok(WarmTab {
+                port,
+                profile,
+                target_id: tab.target_id,
+                page_ws: tab.page_ws,
+                reused: reused_process,
+                extra: false,
+                launches: inner.launches,
+            });
+        }
+        if inner.browser.is_none() {
+            self.connect_browser_locked(inner).await?;
+        }
+        let target_id = inner
+            .browser
+            .as_mut()
+            .ok_or_else(|| OsMiniError::Other("warm browser CDP connection missing".into()))?
+            .create_page_target()
+            .await?;
+        inner.extra_creates += 1;
+        inner.busy_tabs += 1;
+        inner.last_used = Instant::now();
+        Ok(WarmTab {
+            port,
+            profile,
+            page_ws: cdp::page_websocket_url(port, &target_id),
+            target_id,
+            reused: reused_process,
+            extra: true,
+            launches: inner.launches,
+        })
+    }
+
+    async fn adopt_or_create_idle_tab(&self, inner: &mut PoolInner) -> Result<()> {
+        if inner.browser.is_none() {
+            self.connect_browser_locked(inner).await?;
+        }
+        let port = inner
+            .port
+            .ok_or_else(|| OsMiniError::Other("warm browser has no debug port".into()))?;
+        let ids = inner
+            .browser
+            .as_mut()
+            .ok_or_else(|| OsMiniError::Other("warm browser CDP connection missing".into()))?
+            .page_targets()
+            .await
+            .unwrap_or_default();
+        let target_id = if let Some(id) = ids.into_iter().next() {
+            id
+        } else {
+            inner
+                .browser
+                .as_mut()
+                .ok_or_else(|| OsMiniError::Other("warm browser CDP connection missing".into()))?
+                .create_page_target()
+                .await?
+        };
+        inner.idle_tab = Some(IdleTab {
+            page_ws: cdp::page_websocket_url(port, &target_id),
+            target_id,
+            page: None,
+        });
+        Ok(())
     }
 
     async fn launch_locked(
@@ -175,16 +404,21 @@ impl BrowserPool {
         launch: BrowserLaunchOpts,
         viewport: Viewport,
         timeout_ms: u64,
-    ) -> Result<WarmBrowser> {
+    ) -> Result<()> {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let root = std::env::temp_dir().join(format!("omiw{}", &id[..10]));
         let profile = root.join("p");
         std::fs::create_dir_all(&profile)?;
         let args = interactive_args_with_viewport(&profile, launch, viewport);
         let mut child = crate::adapters::spawn_browser_daemon(binary, &args, &root)?;
-        let port = match crate::adapters::cdp::wait_for_debug_port(&profile, timeout_ms.min(15_000)).await
+        let ready = match crate::adapters::wait_for_browser_ready(
+            &mut child,
+            &profile,
+            timeout_ms.min(15_000),
+        )
+        .await
         {
-            Ok(port) => port,
+            Ok(ready) => ready,
             Err(err) => {
                 crate::adapters::kill_process_tree(&mut child).await;
                 let _ = child.wait().await;
@@ -194,26 +428,33 @@ impl BrowserPool {
         };
         inner.child = Some(child);
         inner.profile_root = Some(root);
-        inner.profile = Some(profile.clone());
-        inner.port = Some(port);
+        inner.profile = Some(profile);
+        inner.port = Some(ready.port);
+        inner.browser_ws = ready.browser_ws;
         inner.binary = Some(binary.to_path_buf());
         inner.gpu = launch.gpu;
         inner.last_used = Instant::now();
         inner.launches += 1;
-        Ok(WarmBrowser {
-            port,
-            profile,
-            reused: false,
-            launches: inner.launches,
-        })
+        inner.browser = None;
+        inner.idle_tab = None;
+        inner.busy_tabs = 0;
+        self.connect_browser_locked(inner).await?;
+        self.adopt_or_create_idle_tab(inner).await?;
+        Ok(())
     }
 
     async fn shutdown_locked(&self, inner: &mut PoolInner) {
+        inner.browser = None;
+        inner.browser_ws = None;
+        inner.idle_tab = None;
+        inner.busy_tabs = 0;
         if let Some(mut child) = inner.child.take() {
             crate::adapters::kill_process_tree(&mut child).await;
             let _ = child.wait().await;
         }
         if let Some(root) = inner.profile_root.take() {
+            // Only the isolated warm-profile directory is removed. Host cache
+            // paths such as XDG_CACHE_HOME live outside this tree.
             let _ = std::fs::remove_dir_all(root);
         }
         inner.profile = None;
@@ -235,36 +476,6 @@ impl Drop for BrowserPool {
     }
 }
 
-pub async fn create_page_target(port: u16) -> Result<(String, String)> {
-    let browser_ws = crate::adapters::cdp::discover_browser_ws(port).await?;
-    let mut browser = crate::adapters::cdp::CdpClient::connect(&browser_ws).await?;
-    let created = browser
-        .call(
-            "Target.createTarget",
-            serde_json::json!({"url": "about:blank"}),
-        )
-        .await?;
-    let target_id = created
-        .get("targetId")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| OsMiniError::Other("Chrome did not create a page target".into()))?
-        .to_string();
-    let page_ws = crate::adapters::cdp::discover_target_ws(port, &target_id).await?;
-    Ok((target_id, page_ws))
-}
-
-pub async fn close_page_target(port: u16, target_id: &str) -> Result<()> {
-    let browser_ws = crate::adapters::cdp::discover_browser_ws(port).await?;
-    let mut browser = crate::adapters::cdp::CdpClient::connect(&browser_ws).await?;
-    let _ = browser
-        .call(
-            "Target.closeTarget",
-            serde_json::json!({"targetId": target_id}),
-        )
-        .await;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +489,95 @@ mod tests {
         assert_eq!(pool.idle_ms(), 250);
         pool.enable();
         assert!(pool.is_enabled());
+    }
+
+    #[tokio::test]
+    async fn warm_pool_reuses_idle_tab_and_recovers_after_shutdown() {
+        let Some(chrome) = which_browser() else {
+            eprintln!("skipping warm pool reuse test: no browser on PATH");
+            return;
+        };
+        let pool = BrowserPool::new();
+        pool.enable();
+        let launch = BrowserLaunchOpts::default();
+        let viewport = Viewport::default();
+        let first = pool
+            .acquire_tab(&chrome, launch, viewport, 15_000)
+            .await
+            .unwrap();
+        assert!(!first.target_id.is_empty());
+        assert!(!first.extra);
+        let first_page = CdpClient::connect(&first.page_ws).await.unwrap();
+        pool.release_tab(Some(&first.target_id), first.extra, Some(first_page))
+            .await;
+        assert!(pool.has_idle_tab().await);
+        let idle_id = pool.idle_tab_id().await;
+        assert_eq!(idle_id.as_deref(), Some(first.target_id.as_str()));
+
+        let second = pool
+            .acquire_tab(&chrome, launch, viewport, 15_000)
+            .await
+            .unwrap();
+        assert!(second.reused);
+        assert_eq!(second.target_id, first.target_id);
+        assert_eq!(pool.launches().await, 1);
+        assert_eq!(pool.extra_tab_creates().await, 0);
+        let second_page = CdpClient::connect(&second.page_ws).await.unwrap();
+        pool.release_tab(Some(&second.target_id), second.extra, Some(second_page))
+            .await;
+
+        pool.shutdown().await;
+        assert!(!pool.is_running().await);
+        let recovered = pool
+            .acquire_tab(&chrome, launch, viewport, 15_000)
+            .await
+            .unwrap();
+        assert!(!recovered.reused);
+        assert_eq!(pool.launches().await, 2);
+        let recovered_page = CdpClient::connect(&recovered.page_ws).await.unwrap();
+        pool.release_tab(
+            Some(&recovered.target_id),
+            recovered.extra,
+            Some(recovered_page),
+        )
+        .await;
+        pool.shutdown().await;
+    }
+
+    fn which_browser() -> Option<PathBuf> {
+        for name in [
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+            "chrome",
+            "msedge",
+        ] {
+            if let Ok(path) = which(name) {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn which(name: &str) -> std::io::Result<PathBuf> {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+            #[cfg(windows)]
+            {
+                let exe = dir.join(format!("{name}.exe"));
+                if exe.is_file() {
+                    return Ok(exe);
+                }
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "not found",
+        ))
     }
 }

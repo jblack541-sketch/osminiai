@@ -215,6 +215,18 @@ impl Kernel {
         self.inner.adapters.read().pool().is_enabled()
     }
 
+    pub async fn warm_browser_launches(&self) -> u64 {
+        self.inner.adapters.read().pool().launches().await
+    }
+
+    pub async fn warm_browser_extra_tabs(&self) -> u64 {
+        self.inner.adapters.read().pool().extra_tab_creates().await
+    }
+
+    pub async fn warm_browser_idle_tab(&self) -> Option<String> {
+        self.inner.adapters.read().pool().idle_tab_id().await
+    }
+
     pub fn adapters_list(&self) -> Vec<AdapterInfo> {
         self.inner.adapters.read().list()
     }
@@ -258,8 +270,7 @@ impl Kernel {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.allow_adapters, "allow_adapters")?;
         Self::require(&session, session.caps.allow_exec, "allow_exec")?;
-        let writes_output = tool != "headless_browser_dump_dom"
-            && tool != "headless_browser_close"
+        let writes_output = tool != "headless_browser_dump_dom" && tool != "headless_browser_close"
             || args.get("output").and_then(|v| v.as_str()).is_some();
         if writes_output {
             Self::require(&session, session.caps.vfs_write, "vfs_write")?;
@@ -506,8 +517,7 @@ impl Kernel {
             return self.inner.mounts.read().list_dir(path);
         }
         let mut entries = session.vfs.list(path)?;
-        if (path.is_empty() || path == "." || path == "/") && !self.inner.mounts.read().is_empty()
-        {
+        if (path.is_empty() || path == "." || path == "/") && !self.inner.mounts.read().is_empty() {
             entries.push(crate::vfs::FileStat {
                 path: "mounts".into(),
                 is_dir: true,

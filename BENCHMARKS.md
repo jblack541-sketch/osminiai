@@ -158,3 +158,11 @@ Every timed screenshot is checked to be exactly 800×600 pixels. Playwright was 
 | Batch of 5 screenshots | 823.45 ms | 819.82–860.06 ms | 824.09 ms | 749.60–829.00 ms | 800×600 |
 
 On this host, OSminiAI was faster than Playwright on the static, busy, and storage pages. The 5-screenshot batch medians were 823.45 ms for OSminiAI `serve` and 824.09 ms for Playwright. Reproduce with the commands above; another machine will report its own times.
+
+### Font-cache environment
+
+Headless Chrome on Linux rebuilds its fontconfig cache when the process cannot see the host cache. That rebuild is expensive on machines with many installed fonts, and it shows up in cold-start browser timings.
+
+OSminiAI still isolates each Chrome profile: `HOME`, `TMPDIR`/`TEMP`, and `--user-data-dir` stay inside a fresh temporary profile. On Linux/Unix the Chrome child also receives the host `XDG_CACHE_HOME` (or `<real HOME>/.cache` when that directory exists) plus any host `FONTCONFIG_PATH`, `FONTCONFIG_FILE`, and `FONTCONFIG_CACHE`. Chrome can then read the existing fontconfig cache instead of rebuilding it on every cold start. Temporary profile cleanup deletes only OSminiAI's isolated profile directory and never deletes or rewrites the host cache.
+
+The tables above are the previously recorded official run on this host. They were not re-measured for this note. Reproduce with the commands above; another machine will report its own times. If a machine has no host font cache yet, or `HOME/.cache` is missing, Chrome still builds the cache on first launch. A container without fonts, or a Windows host, will also report its own times.
