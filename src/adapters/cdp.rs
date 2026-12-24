@@ -22,6 +22,12 @@ type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 const NETWORK_IDLE_MS: u64 = 500;
 pub const DEBUG_PORT_POLL_MS: u64 = 4;
+pub const BLANK_RESET_URL: &str = "data:text/html,";
+
+pub fn is_blank_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.is_empty() || trimmed == "about:blank" || trimmed == BLANK_RESET_URL
+}
 
 #[derive(Debug, Clone)]
 pub struct BrowserReady {
@@ -519,9 +525,11 @@ pub struct CdpClient {
     lifecycle_enabled: bool,
     current_viewport: Option<Viewport>,
     applied_init_scripts: Vec<String>,
+    init_scripts_dirty: bool,
     applied_blocked_urls: Vec<String>,
     reduced_motion_enabled: bool,
     last_known_url: String,
+    visited_origins: HashSet<String>,
 }
 
 impl CdpClient {
@@ -545,9 +553,11 @@ impl CdpClient {
             lifecycle_enabled: false,
             current_viewport: None,
             applied_init_scripts: Vec::new(),
+            init_scripts_dirty: false,
             applied_blocked_urls: Vec::new(),
             reduced_motion_enabled: false,
             last_known_url: String::new(),
+            visited_origins: HashSet::new(),
         })
     }
 
@@ -575,6 +585,9 @@ impl CdpClient {
     }
 
     pub fn set_last_known_url(&mut self, url: String) {
+        if let Some(origin) = crate::adapters::site_profiles::origin_from_url(&url) {
+            self.visited_origins.insert(origin);
+        }
         self.last_known_url = url;
     }
 
@@ -724,6 +737,11 @@ impl CdpClient {
                     if frame.get("parentId").is_none() {
                         if let Some(url) = frame.get("url").and_then(|v| v.as_str()) {
                             if !url.is_empty() {
+                                if let Some(origin) =
+                                    crate::adapters::site_profiles::origin_from_url(url)
+                                {
+                                    self.visited_origins.insert(origin);
+                                }
                                 self.last_known_url = url.to_string();
                             }
                         }
@@ -737,6 +755,9 @@ impl CdpClient {
                     .and_then(|v| v.as_str())
                 {
                     if !url.is_empty() {
+                        if let Some(origin) = crate::adapters::site_profiles::origin_from_url(url) {
+                            self.visited_origins.insert(origin);
+                        }
                         self.last_known_url = url.to_string();
                     }
                 }
@@ -882,8 +903,22 @@ impl CdpClient {
             ));
             update_viewport = true;
         }
+        let replace_init_scripts = self.init_scripts_dirty
+            && (self.applied_init_scripts != init_scripts
+                || self.init_script_ids.len() != self.applied_init_scripts.len());
+        if replace_init_scripts {
+            for id in &self.init_script_ids {
+                batch.push((
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    json!({ "identifier": id }),
+                    false,
+                ));
+            }
+        }
         for script in init_scripts {
-            if !self.applied_init_scripts.iter().any(|s| s == script) {
+            let already_applied =
+                !replace_init_scripts && self.applied_init_scripts.iter().any(|s| s == script);
+            if !already_applied {
                 let idx = batch.len();
                 batch.push((
                     "Page.addScriptToEvaluateOnNewDocument",
@@ -908,6 +943,11 @@ impl CdpClient {
         if enable_lifecycle {
             self.lifecycle_enabled = true;
         }
+        if replace_init_scripts {
+            self.init_script_ids.clear();
+            self.applied_init_scripts.clear();
+        }
+        self.init_scripts_dirty = false;
         if update_blocks {
             self.applied_blocked_urls = launch.block_urls.clone();
         }
@@ -1003,24 +1043,29 @@ impl CdpClient {
     }
 
     pub async fn reset_warm_page(&mut self) -> Result<()> {
-        let prev_origin = crate::adapters::site_profiles::origin_from_url(&self.last_known_url);
+        let mut origins: Vec<String> = self.visited_origins.iter().cloned().collect();
+        if let Some(origin) = crate::adapters::site_profiles::origin_from_url(&self.last_known_url)
+        {
+            if !origins.iter().any(|o| o == &origin) {
+                origins.push(origin);
+            }
+        }
         if !self.page_enabled {
             let _ = self.call("Page.enable", json!({})).await;
             self.page_enabled = true;
         }
-        // Navigate to about:blank FIRST so any heavy animation/WebGL render loop
-        // is torn down immediately before we clear cookies/storage/overrides.
-        self.navigate_and_wait("about:blank", WaitUntil::DomContentLoaded, 5_000)
+        // Navigate to an opaque-origin blank data URL so Chromium's site
+        // isolation immediately swaps away from any busy WebGL/JS renderer
+        // (~20-35 ms) instead of blocking ~1.2-1.7 s on same-process about:blank
+        // teardown while tearing down the old renderer in the background.
+        // Registered init scripts are marked dirty and reconciled lazily in
+        // prepare_page_for: identical init_scripts across back-to-back calls
+        // avoid a ~350 ms post-swap renderer IPC round trip, while differing or
+        // empty init_scripts remove all stale scripts before navigation.
+        self.navigate_and_wait(BLANK_RESET_URL, WaitUntil::Load, 5_000)
             .await?;
 
         let mut batch: Vec<(&str, Value, bool)> = Vec::new();
-        for id in self.init_script_ids.drain(..).collect::<Vec<_>>() {
-            batch.push((
-                "Page.removeScriptToEvaluateOnNewDocument",
-                json!({ "identifier": id }),
-                false,
-            ));
-        }
         if !self.applied_blocked_urls.is_empty() {
             batch.push(("Network.setBlockedURLs", json!({ "urls": [] }), false));
         }
@@ -1029,7 +1074,7 @@ impl CdpClient {
         // so compiled GPU/WebGL shader pipelines survive between warm shots.
         const SITE_STORAGE_TYPES: &str =
             "cookies,file_systems,indexeddb,local_storage,websql,service_workers,cache_storage";
-        if let Some(origin) = prev_origin {
+        for origin in origins {
             batch.push((
                 "Storage.clearDataForOrigin",
                 json!({"origin": origin, "storageTypes": SITE_STORAGE_TYPES}),
@@ -1044,10 +1089,11 @@ impl CdpClient {
         // the next call requests a different viewport, prepare_page_for updates it.
         let _ = self.call_batch(batch).await?;
 
-        self.applied_init_scripts.clear();
+        self.init_scripts_dirty = !self.init_script_ids.is_empty() || !self.applied_init_scripts.is_empty();
         self.applied_blocked_urls.clear();
         self.reduced_motion_enabled = false;
-        self.last_known_url = "about:blank".into();
+        self.visited_origins.clear();
+        self.last_known_url = BLANK_RESET_URL.into();
         self.reset_lifecycle();
         Ok(())
     }
@@ -1103,7 +1149,7 @@ impl CdpClient {
             }
         }
         self.wait_until(wait_until, timeout_ms).await?;
-        self.last_known_url = url.to_string();
+        self.set_last_known_url(url.to_string());
         Ok(result)
     }
 
@@ -1233,6 +1279,24 @@ pub struct InteractContext<'a> {
     pub resolve_html: &'a (dyn Fn(&str) -> Result<PathBuf> + Send + Sync),
 }
 
+fn first_navigation_before_dom_access(
+    ctx: &InteractContext<'_>,
+    steps: &[BrowserStep],
+) -> Result<Option<String>> {
+    for step in steps {
+        match step.action.as_str() {
+            "navigate" => return Ok(Some(resolve_navigate_target(ctx, step)?)),
+            "set_viewport"
+            | "init_script"
+            | "evaluate_on_new_document"
+            | "list_tabs"
+            | "close_tab" => continue,
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
 pub async fn run_steps(
     client: &mut CdpClient,
     ctx: &InteractContext<'_>,
@@ -1249,6 +1313,8 @@ pub async fn run_steps(
                     .and_then(|raw| WaitUntil::parse(Some(raw)).ok())
                     == Some(WaitUntil::NetworkIdle)
         });
+    let need_about_blank = client.last_known_url() == BLANK_RESET_URL
+        && first_navigation_before_dom_access(ctx, steps)?.is_none();
     client
         .prepare_page_for(
             options.viewport,
@@ -1257,6 +1323,14 @@ pub async fn run_steps(
             need_network,
         )
         .await?;
+    // If the warm tab was reset via BLANK_RESET_URL and the caller executes
+    // steps without a leading navigate, land on about:blank AFTER prepare_page_for
+    // reconciles stale init scripts so prior call scripts do not run on about:blank.
+    if need_about_blank {
+        client
+            .navigate_and_wait("about:blank", WaitUntil::DomContentLoaded, 5_000)
+            .await?;
+    }
     let mut results = Vec::new();
     let mut outputs = Vec::new();
     let mut last_dom = String::new();
@@ -1274,7 +1348,7 @@ pub async fn run_steps(
                 let force_reload = step.force_reload.unwrap_or(options.force_reload);
                 let skipped = if options.live_tab && !force_reload {
                     let known = client.last_known_url().to_string();
-                    let current = if !known.is_empty() && known != "about:blank" {
+                    let current = if !is_blank_url(&known) {
                         known
                     } else {
                         client.current_url().await.unwrap_or_default()
@@ -2542,5 +2616,48 @@ mod tests {
         assert!(client.attach_page_target("target-1").await.unwrap());
         let val = client.evaluate("3+4").await.unwrap();
         assert_eq!(val, json!(7));
+    }
+
+    #[test]
+    fn blank_reset_helpers_handle_blank_urls_and_step_order() {
+        assert!(is_blank_url(""));
+        assert!(is_blank_url("about:blank"));
+        assert!(is_blank_url(BLANK_RESET_URL));
+        assert!(!is_blank_url("http://127.0.0.1:8765/index.html"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = Vfs::open(dir.path()).unwrap();
+        let resolve = |p: &str| Ok(dir.path().join(p));
+        let ctx = InteractContext {
+            vfs: &vfs,
+            resolve_html: &resolve,
+        };
+
+        let nav_first = parse_steps(&json!({
+            "steps": [
+                {"action": "set_viewport", "width": 640, "height": 480},
+                {"action": "init_script", "expression": "window.__x = 1"},
+                {"action": "navigate", "url": "http://127.0.0.1:8765/index.html"},
+                {"action": "screenshot", "output": "shot.png"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            first_navigation_before_dom_access(&ctx, &nav_first)
+                .unwrap()
+                .as_deref(),
+            Some("http://127.0.0.1:8765/index.html")
+        );
+
+        let eval_first = parse_steps(&json!({
+            "steps": [
+                {"action": "eval_js", "expression": "location.href"},
+                {"action": "navigate", "url": "http://127.0.0.1:8765/index.html"}
+            ]
+        }))
+        .unwrap();
+        assert!(first_navigation_before_dom_access(&ctx, &eval_first)
+            .unwrap()
+            .is_none());
     }
 }

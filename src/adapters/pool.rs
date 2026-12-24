@@ -28,7 +28,16 @@ struct IdleTab {
     target_id: String,
     page_ws: String,
     page: Option<CdpClient>,
+    reset_cancel: Option<tokio::sync::oneshot::Sender<()>>,
     reset_task: Option<tokio::task::JoinHandle<Option<CdpClient>>>,
+}
+
+impl IdleTab {
+    fn abort(self) {
+        if let Some(handle) = self.reset_task {
+            handle.abort();
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -287,7 +296,9 @@ impl BrowserPool {
         let launch = inner.launch.clone();
         let viewport = inner.viewport;
         let timeout_ms = inner.timeout_ms;
-        inner.idle_tab = None;
+        if let Some(tab) = inner.idle_tab.take() {
+            tab.abort();
+        }
         inner.browser = None;
         let reused = self
             .ensure_browser_locked(&mut inner, &binary, launch, viewport, timeout_ms)
@@ -394,26 +405,33 @@ impl BrowserPool {
         // Init-script identifiers live on the page client used for the call.
         // If that client is gone, close the tab instead of reusing a dirty page.
         // Run optional telemetry + reset_warm_page() in the background so the
-        // completed call returns immediately instead of waiting on page unload.
+        // completed call returns immediately. If a back-to-back call arrives
+        // while telemetry is still waiting on a busy renderer, cancel telemetry
+        // immediately so the fast cross-origin blank reset proceeds right away.
         if let Some(mut client) = page.take() {
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
             let handle = tokio::spawn(async move {
                 if let Some(job) = telemetry {
-                    if let Ok(Ok(value)) = tokio::time::timeout(
-                        Duration::from_millis(200),
-                        client.evaluate(crate::adapters::site_profiles::telemetry_script()),
-                    )
-                    .await
-                    {
-                        if let Some(parsed) =
-                            crate::adapters::site_profiles::parse_telemetry(&value, job.elapsed_ms)
-                        {
-                            let _ = crate::adapters::site_profiles::record_run(
-                                &job.home,
-                                &job.url,
-                                &parsed,
-                                cfg!(windows),
-                                crate::adapters::site_profiles::detect_hardware_gpu(),
-                            );
+                    tokio::select! {
+                        biased;
+                        _ = cancel_rx => {}
+                        res = tokio::time::timeout(
+                            Duration::from_millis(150),
+                            client.evaluate(crate::adapters::site_profiles::telemetry_script()),
+                        ) => {
+                            if let Ok(Ok(value)) = res {
+                                if let Some(parsed) =
+                                    crate::adapters::site_profiles::parse_telemetry(&value, job.elapsed_ms)
+                                {
+                                    let _ = crate::adapters::site_profiles::record_run(
+                                        &job.home,
+                                        &job.url,
+                                        &parsed,
+                                        cfg!(windows),
+                                        crate::adapters::site_profiles::detect_hardware_gpu(),
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -424,21 +442,22 @@ impl BrowserPool {
                 }
             });
             if let Some(prev) = inner.idle_tab.take() {
-                if let Some(prev_handle) = prev.reset_task {
-                    prev_handle.abort();
-                }
+                prev.abort();
             }
             inner.idle_tab = Some(IdleTab {
                 target_id: target_id.to_string(),
                 page_ws,
                 page: None,
+                reset_cancel: Some(cancel_tx),
                 reset_task: Some(handle),
             });
         } else {
             if let Some(browser) = inner.browser.as_mut() {
                 let _ = browser.close_page_target(target_id).await;
             }
-            inner.idle_tab = None;
+            if let Some(prev) = inner.idle_tab.take() {
+                prev.abort();
+            }
         }
     }
 
@@ -483,7 +502,9 @@ impl BrowserPool {
                 inner.child = None;
                 inner.port = None;
                 inner.browser = None;
-                inner.idle_tab = None;
+                if let Some(tab) = inner.idle_tab.take() {
+                    tab.abort();
+                }
                 inner.busy_tabs = 0;
                 inner.live_tabs.clear();
                 inner.live_tab_clients.clear();
@@ -579,6 +600,9 @@ impl BrowserPool {
         }
         if let Some(mut tab) = inner.idle_tab.take() {
             let ready_page = if let Some(handle) = tab.reset_task.take() {
+                if let Some(cancel) = tab.reset_cancel.take() {
+                    let _ = cancel.send(());
+                }
                 match handle.await {
                     Ok(Some(client)) => Some(Some(client)),
                     _ => {
@@ -793,6 +817,7 @@ impl BrowserPool {
             page_ws: cdp::page_websocket_url(port, &target_id),
             target_id,
             page: None,
+            reset_cancel: None,
             reset_task: None,
         });
         Ok(())
@@ -860,9 +885,7 @@ impl BrowserPool {
         inner.browser = None;
         inner.browser_ws = None;
         if let Some(tab) = inner.idle_tab.take() {
-            if let Some(handle) = tab.reset_task {
-                handle.abort();
-            }
+            tab.abort();
         }
         inner.busy_tabs = 0;
         inner.live_tabs.clear();
@@ -885,9 +908,7 @@ impl Drop for BrowserPool {
     fn drop(&mut self) {
         if let Ok(mut inner) = self.inner.try_lock() {
             if let Some(tab) = inner.idle_tab.take() {
-                if let Some(handle) = tab.reset_task {
-                    handle.abort();
-                }
+                tab.abort();
             }
             if let Some(child) = inner.child.as_mut() {
                 let _ = child.start_kill();

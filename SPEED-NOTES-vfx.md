@@ -272,3 +272,85 @@ Base commit: `7ec1288` on branch `wip/vfx/osminiai-speed`.
 1. **Windows compile & runtime timing**: This host is Linux-only, so the Windows `cfg(windows)` changes (`windows_kill_process_tree` single-snapshot BFS, expanded `WINDOWS_BROWSER_HOST_ENV_KEYS`, plus `TCP_NODELAY`, lazy `memory.redb`, and shared `no_proxy` HTTP client) need to be compiled and timed on the Windows PC.
 2. **Back-to-back 0 ms-gap `serve` heavy-WebGL resets**: Background `reset_warm_page()` hides the ~1.2 s unload cost whenever there is agent think-time between calls (and on the final call of any batch). When a heavy animating WebGL page is followed by a second `serve` (non-`--tab`) call with 0 ms gap, the second call still waits for the same `target_id` to finish unloading to `about:blank` to preserve `warm_browser_extra_tabs() == 0` and same-`target_id` reuse invariants.
 3. **Cold one-shot Chrome SwiftShader GPU process init (~320 ms on Linux 2D pages)**: On Linux without `/dev/dri`, ANGLE Vulkan SwiftShader incurs a one-time ~320 ms GPU-process init on the first frame (matching Playwright's ~646–676 ms total CLI time). Keeping Chrome warm via `serve` / `--daemon` reduces subsequent 2D shots to ~45–65 ms.
+
+---
+
+## 7. Round 3
+
+Base commit: `cbbf92c` (Round 2) on branch `wip/vfx/osminiai-speed` (compared against both `7ec1288` and `cbbf92c`).
+
+### A. Root Cause & What Changed
+
+- **Problem**: Round 2 moved `reset_warm_page()` (`about:blank` + state cleanup) and deferred telemetry into a background task so calls return immediately. On a heavily animating WebGL page, navigating to `about:blank` stays in the **same Chromium SiteInstance / renderer process**, so `Page.navigate("about:blank")` blocks ~1.2–1.9 s waiting for the active software WebGL frame to finish before unloading. When a second `serve` (non-`--tab`) call arrives back-to-back with 0 ms gap, `BrowserPool::checkout_tab_locked()` awaited that background task (`browser_launch_ms` 1.27–1.99 s), making follow-up shots slower than `7ec1288`.
+- **What we tested & found**:
+  - Skipping blank unload completely and navigating directly from the live WebGL page to the next URL eliminated `browser_launch_ms` (0 ms), *but* direct same-origin `Page.navigate` still blocked ~1.45–1.67 s on the busy renderer and left the old WebGL2 context alive during reload, slowing `eval_js` step 1 by ~1.4 s.
+  - Navigating to an **opaque-origin blank data URL (`data:text/html,`)** triggers Chromium's site isolation to swap the same `target_id` immediately into a fresh blank renderer process in **~20–35 ms** while Chromium tears down the busy old renderer asynchronously in the background.
+- **General-purpose changes (`src/adapters/cdp.rs`, `src/adapters/pool.rs`, `src/adapters/mod.rs`, `src/adapters/live_tabs.rs`)**:
+  1. **Site-isolated warm-tab reset (`BLANK_RESET_URL = "data:text/html,"`)**: `CdpClient::reset_warm_page()` now navigates to `data:text/html,` (`WaitUntil::Load`), clears cookies (`Network.clearBrowserCookies`), clears origin storage for all visited HTTP(S) origins on the client (`visited_origins`, preserving `shader_cache`), and clears blocked URLs / reduced motion while keeping `current_viewport` cached. `extra_tab_creates() == 0` and same-`target_id` reuse invariants are unchanged.
+  2. **Lazy `init_scripts` reconciliation across warm resets**: Instead of calling `Page.removeScriptToEvaluateOnNewDocument` and `Page.addScriptToEvaluateOnNewDocument` on every warm shot (which paid ~350–400 ms on the newly swapped renderer immediately after `data:text/html,`), `reset_warm_page()` marks registered `init_scripts` dirty and `prepare_page_for()` reconciles them lazily: identical `init_scripts` across consecutive shots reuse the existing registration with 0 CDP calls, while differing or empty `init_scripts` remove all stale script IDs before navigation.
+  3. **Clean `about:blank` fallback for non-navigating calls**: If a warm tab is on `data:text/html,` and the next call runs steps without a leading `navigate` (e.g. direct `eval_js` or `dump_dom`), `run_steps()` reconciles stale `init_scripts` first and then navigates to `about:blank` so `location.href` matches a fresh tab with zero leaked globals or init scripts.
+  4. **Preemptible background telemetry**: `BrowserPool::release_tab_ex()` pairs the background task with a cancellation channel (`oneshot`). If a back-to-back call checks out the idle tab while deferred `telemetry_script()` (bounded to 150 ms) is still waiting on a busy renderer, checkout cancels telemetry immediately so `reset_warm_page()` runs right away (~21–39 ms). Calls with a gap still collect full `site-profiles.json` telemetry in the background.
+  5. **Untouched paths**: Live `--tab` / `--reuse-tab` pages, cold CLI, and user-provided scripts are untouched. `is_blank_url()` treats `""`, `"about:blank"`, and `"data:text/html,"` uniformly.
+
+---
+
+### B. Benchmarks & Verification (Linux, Google Chrome 157.0.8103.78, Release Builds)
+
+All WebGL SPA benchmarks ran interleaved (`R1: 7ec -> r2 -> r3`, `R2: r3 -> r2 -> 7ec`) at `640x480` against `http://127.0.0.1:8765/index.html?start=creator` with unchanged `steps_new.json` (and `wait_for` variant for CLI).
+
+#### 1. `serve` 0-gap (no `--tab`, `steps_new.json`, 3 shots x 2 rounds)
+
+| Build | Round 1 (s1 / s2 / s3) | Round 2 (s1 / s2 / s3) | Follow-up (s2–s3) Median / Mean | Follow-up `launch_ms` | Follow-up `non_step_ms` | Follow-up `nav_ms` | Follow-up `non_step + nav` |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| `7ec1288` | 27.81 / 27.64 / 26.51 s | 29.73 / 27.80 / 26.45 s | 27.08 s / 27.10 s | 0 ms | 1,205–1,250 ms | 145–155 ms | 1,353–1,399 ms (mean 1,377 ms) |
+| `cbbf92c` (R2) | 26.80 / 30.07 / 30.85 s | 26.88 / 27.82 / 27.21 s | 28.95 s / 28.99 s | 1,267–1,989 ms | 1,272–1,996 ms | 111–162 ms | 1,383–2,158 ms (mean 1,665 ms) |
+| **Round 3** | **29.30 / 27.39 / 27.28 s** | **28.83 / 27.10 / 28.21 s** | **27.34 s / 27.50 s** | **21–39 ms** | **26–44 ms** | **295–365 ms** | **323–391 ms (mean 350 ms)** |
+
+- Follow-up `browser_launch_ms` dropped from **1,267–1,989 ms** (`cbbf92c`) to **21–39 ms** (`-98%`), and total follow-up transition overhead (`non_step_ms + navigate_ms`) dropped from **1,377 ms** (`7ec1288`) and **1,665 ms** (`cbbf92c`) to **350 ms** (**-1.03 s** vs `7ec1288`, **-1.32 s** vs `cbbf92c`).
+- Note on wall-time variance: on these 4 follow-up shots, `eval_js` step 2 (`HIDE_UI`) happened to land on a ~1.4 s WebGL `rAF` frame boundary in 4/4 `r3` shots (1,338–1,582 ms) vs 1/4 `7ec` shots (45, 71, 1,474, 98 ms), which accounts for ~1.0 s of in-page variance while `r3` still beat `cbbf92c` by **-1.61 s** median and beat `7ec1288` on both Shot 2 runs (27.39 / 27.10 s vs 27.64 / 27.80 s).
+
+#### 2. `serve` 1.5 s gap (no `--tab`, `steps_new.json`, 3 shots x 2 rounds)
+
+| Build | Round 1 (s1 / s2 / s3) | Round 2 (s1 / s2 / s3) | Follow-up (s2–s3) Median / Mean | Follow-up `non_step_ms` | Follow-up `nav_ms` |
+| --- | --- | --- | --- | ---: | ---: |
+| `7ec1288` | 30.01 / 27.03 / 28.89 s | 27.70 / 27.83 / 26.77 s | 27.43 s / 27.63 s | 1,211–1,700 ms | 138–168 ms |
+| `cbbf92c` (R2) | 27.51 / 25.61 / 26.41 s | 26.18 / 25.29 / 25.20 s | 25.45 s / 25.63 s | 4–6 ms | 103–113 ms |
+| **Round 3** | **26.23 / 26.51 / 26.27 s** | **30.70 / 26.29 / 24.82 s** | **26.28 s / 25.97 s** | **4–5 ms** | **169–397 ms** |
+
+#### 3. `serve --tab shot` (`steps_new.json`, 4 shots x 2 rounds)
+
+| Build | Shot 1 R1 / R2 | Shot 1 `non_step_ms` | Repeats (s2–s4) R1 | Repeats (s2–s4) R2 | Repeat `non_step_ms` |
+| --- | --- | ---: | --- | --- | ---: |
+| `7ec1288` | 27.73 / 26.91 s | 1,438–1,447 ms | 8.14 / 7.64 / 8.08 s | 8.42 / 7.51 / 7.87 s | 2–5 ms |
+| `cbbf92c` (R2) | 27.72 / 26.54 s | 260–290 ms | 7.95 / 7.95 / 7.96 s | 7.75 / 7.71 / 7.85 s | 4–7 ms |
+| **Round 3** | **26.64 / 26.22 s** | **270–290 ms** | **8.01 / 9.15 / 8.04 s** | **7.94 / 8.16 / 7.98 s** | **3–5 ms** |
+
+#### 4. Cold CLI (`steps_new.json` and `wait_for`, 2 rounds each)
+
+| Build | Cold CLI `steps` (R1 / R2) | `steps` `non_step_ms` | Cold CLI `wait_for` (R1 / R2) | `wait_for` `non_step_ms` | `cdp_connect_ms` |
+| --- | --- | ---: | --- | ---: | ---: |
+| `7ec1288` | 26.63 / 28.86 s (mean 27.75 s) | 1,552–1,701 ms | 29.61 / 26.82 s (mean 28.22 s) | 1,385–1,612 ms | 3–14 ms |
+| `cbbf92c` (R2) | 27.99 / 26.85 s (mean 27.42 s) | 253–260 ms | 20.87 / 19.04 s (mean 19.96 s) | 266–271 ms | 0 ms |
+| **Round 3** | **27.26 / 27.25 s (mean 27.26 s)** | **257–280 ms** | **18.88 / 18.99 s (mean 18.94 s)** | **258–274 ms** | **0 ms** |
+
+#### 5. General-purpose 2D suite (`scripts/browser-bench.py --runs 5 --shots 5`, `800x600`)
+
+| Scenario | `7ec1288` Median | `cbbf92c` (R2) Median | **Round 3 Median** |
+| --- | ---: | ---: | ---: |
+| Simple static page (CLI) | 668.85 ms | 641.51 ms | **663.25 ms** (min 630.99 ms) |
+| Page that keeps working (CLI) | 666.02 ms | 635.07 ms | **645.46 ms** (min 619.32 ms) |
+| `localStorage` before load (CLI, `wait_for`) | 705.68 ms | 672.64 ms | **635.19 ms** (min 626.91 ms) |
+| Batch of 5 screenshots (`serve`) | 989.13 ms | 892.55 ms | **923.23 ms** (min 866.17 ms) |
+
+#### 6. Output Verification
+- Every WebGL SPA screenshot verified at `640x480` (`97.6–99.0 KB`); every `browser-bench.py` screenshot verified at `800x600`.
+- `osminiai visual diff` (`7ec1288` vs Round 3 `serve` 0-gap Shot 2): `dimensions_match: true (640x480)`, `0.88%` pixel delta (`"0.9% changed (nearly identical)"`, expected WebGL starfield variance).
+
+---
+
+### C. Test Results
+
+`cargo test` — **223 passed, 0 failed, 0 ignored, 0 compiler warnings**:
+- Unit tests (`src/lib.rs`): 128 passed (new: `blank_reset_helpers_handle_blank_urls_and_step_order`)
+- Main binary unit tests (`src/main.rs`): 7 passed
+- Integration tests (`adapters`, `ai_suite`, `bench`, `cli`, `dashboard`, `desktop`, `integration`, `skills`, `tools`, `updater`): 88 passed (new live Chrome test: `live_chrome_warm_pool_back_to_back_isolation_and_gap_reset` verifying 0-gap back-to-back reuse, `localStorage`/`sessionStorage`/cookie/global isolation, differing and identical `init_script` handling, non-navigate `about:blank` fallback, same-document `#hash` reload isolation, post-gap reset completion, `warm_browser_launches() == 1`, `warm_browser_extra_tabs() == 0`, same `idle_tab_id()`, and live `--tab` preservation).

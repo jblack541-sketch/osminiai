@@ -167,7 +167,11 @@ pub fn urls_match(left: &str, right: &str) -> bool {
     if left.is_empty() || right.is_empty() {
         return false;
     }
-    if left == "about:blank" || right == "about:blank" {
+    if left == "about:blank"
+        || right == "about:blank"
+        || left == "data:text/html,"
+        || right == "data:text/html,"
+    {
         return left == right;
     }
     normalize_url(left) == normalize_url(right)

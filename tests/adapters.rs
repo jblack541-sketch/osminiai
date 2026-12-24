@@ -1356,3 +1356,245 @@ setTimeout(() => {
         .unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn live_chrome_warm_pool_back_to_back_isolation_and_gap_reset() {
+    use serde_json::Value;
+    let Some(chrome) = chrome_binary() else {
+        eprintln!("skipping live Chrome warm-pool isolation test: no browser on PATH");
+        return;
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = "<!doctype html><html><body><div id=\"ok\">hello</div></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let mut cfg = KernelConfig::new(dir.path().join("home"));
+    cfg.memory_only = true;
+    let kernel = Kernel::boot(cfg).await.unwrap();
+    let mut overrides = HashMap::new();
+    overrides.insert("browser".into(), chrome.display().to_string());
+    kernel.set_adapter_config(AdapterFileConfig {
+        overrides,
+        ..Default::default()
+    });
+    kernel.enable_warm_browser();
+
+    let url = format!("http://{addr}/page");
+    let hash_url = format!("http://{addr}/page#sec1");
+
+    // Shot 1: populate localStorage, sessionStorage, cookie, window global, and init_script.
+    kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "init_script": "window.__initTag = 'init1';",
+                "steps": [
+                    {"action":"navigate","url": url},
+                    {"action":"eval_js","expression":"localStorage.setItem('k','dirty'); sessionStorage.setItem('s','dirty_ss'); document.cookie='c=dirty'; window.__leaked='shot1'; true"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    let idle_id = kernel.warm_browser_idle_tab().await;
+    assert!(idle_id.is_some());
+
+    // Shot 2 (0 ms gap): preempts about:blank, cleans state in-place, replaces init_script,
+    // and navigates directly to the same URL. All state from Shot 1 must be gone.
+    let shot2 = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "init_script": "window.__initTag = 'init2';",
+                "steps": [
+                    {"action":"navigate","url": url},
+                    {"action":"eval_js","expression":"({ls: localStorage.getItem('k'), ss: sessionStorage.getItem('s'), ck: document.cookie, leaked: window.__leaked || null, initTag: window.__initTag || null})"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    let out2: Value = serde_json::from_str(&shot2.stdout).unwrap();
+    let val2 = &out2["steps"][1]["value"];
+    assert_eq!(val2["ls"], Value::Null, "{val2}");
+    assert_eq!(val2["ss"], Value::Null, "{val2}");
+    assert_eq!(val2["ck"], json!(""), "{val2}");
+    assert_eq!(val2["leaked"], Value::Null, "{val2}");
+    assert_eq!(val2["initTag"], json!("init2"), "{val2}");
+    assert_eq!(kernel.warm_browser_launches().await, 1);
+    assert_eq!(kernel.warm_browser_extra_tabs().await, 0);
+    assert_eq!(kernel.warm_browser_idle_tab().await, idle_id);
+
+    // Shot 2b (0 ms gap, identical init_script): reuses cached init_script cleanly
+    // while still isolating localStorage/cookies/globals from Shot 2.
+    let shot2b = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "init_script": "window.__initTag = 'init2';",
+                "steps": [
+                    {"action":"navigate","url": url},
+                    {"action":"eval_js","expression":"({ls: localStorage.getItem('k'), ck: document.cookie, initTag: window.__initTag || null})"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    let out2b: Value = serde_json::from_str(&shot2b.stdout).unwrap();
+    let val2b = &out2b["steps"][1]["value"];
+    assert_eq!(val2b["ls"], Value::Null, "{val2b}");
+    assert_eq!(val2b["ck"], json!(""), "{val2b}");
+    assert_eq!(val2b["initTag"], json!("init2"), "{val2b}");
+    assert_eq!(kernel.warm_browser_extra_tabs().await, 0);
+
+    // Shot 3 (0 ms gap, no leading navigate): must fall back to about:blank reset
+    // so previous page DOM/globals are not visible.
+    let shot3 = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "steps": [
+                    {"action":"eval_js","expression":"({href: location.href, initTag: window.__initTag || null})"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    let out3: Value = serde_json::from_str(&shot3.stdout).unwrap();
+    let val3 = &out3["steps"][0]["value"];
+    assert_eq!(val3["href"], json!("about:blank"), "{val3}");
+    assert_eq!(val3["initTag"], Value::Null, "{val3}");
+    assert_eq!(kernel.warm_browser_extra_tabs().await, 0);
+
+    // Shot 4a + 4b (0 ms gap, same-document #hash URL): must reload fresh, not keep old globals.
+    kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "steps": [
+                    {"action":"navigate","url": hash_url},
+                    {"action":"eval_js","expression":"window.__hashLeak = 'dirty'; true"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    let shot4b = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "steps": [
+                    {"action":"navigate","url": hash_url},
+                    {"action":"eval_js","expression":"window.__hashLeak || null"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    let out4b: Value = serde_json::from_str(&shot4b.stdout).unwrap();
+    assert_eq!(out4b["steps"][1]["value"], Value::Null, "{out4b}");
+
+    // Shot 5 (after gap > grace window): background reset runs to completion,
+    // and live --tab remains untouched across non-live calls.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let shot5 = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "steps": [
+                    {"action":"navigate","url": url},
+                    {"action":"eval_js","expression":"({ls: localStorage.getItem('k'), initTag: window.__initTag || null})"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    let out5: Value = serde_json::from_str(&shot5.stdout).unwrap();
+    assert_eq!(out5["steps"][1]["value"]["ls"], Value::Null, "{out5}");
+    assert_eq!(out5["steps"][1]["value"]["initTag"], Value::Null, "{out5}");
+    assert_eq!(kernel.warm_browser_launches().await, 1);
+    assert_eq!(kernel.warm_browser_extra_tabs().await, 0);
+    assert_eq!(kernel.warm_browser_idle_tab().await, idle_id);
+
+    // Live --tab stays untouched across an interleaved non-live warm call.
+    kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "tab": "keepme",
+                "steps": [
+                    {"action":"navigate","url": url},
+                    {"action":"eval_js","expression":"window.__liveState = 'alive'; true"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "steps": [{"action":"navigate","url": url}]
+            }),
+        )
+        .await
+        .unwrap();
+    let live_check = kernel
+        .adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({
+                "timeout_ms": 20000,
+                "tab": "keepme",
+                "steps": [
+                    {"action":"navigate","url": url},
+                    {"action":"eval_js","expression":"window.__liveState || null"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    let out_live: Value = serde_json::from_str(&live_check.stdout).unwrap();
+    assert_eq!(out_live["steps"][0]["value"]["skipped_navigate"], json!(true));
+    assert_eq!(out_live["steps"][1]["value"], json!("alive"), "{out_live}");
+
+    kernel.shutdown_warm_browser().await;
+    server.abort();
+}

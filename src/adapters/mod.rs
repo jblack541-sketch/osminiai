@@ -549,7 +549,7 @@ impl AdapterRegistry {
                 }
             }
             let known_url = client.last_known_url().to_string();
-            session.current_url = if !known_url.is_empty() && known_url != "about:blank" {
+            session.current_url = if !cdp::is_blank_url(&known_url) {
                 known_url
             } else if !session.current_url.is_empty() {
                 session.current_url.clone()
@@ -666,9 +666,7 @@ impl AdapterRegistry {
                 .await?;
             let nav_started = std::time::Instant::now();
             let skipped = if session.live && !live_tabs::force_reload(args) {
-                let current = if !client.last_known_url().is_empty()
-                    && client.last_known_url() != "about:blank"
-                {
+                let current = if !cdp::is_blank_url(client.last_known_url()) {
                     client.last_known_url().to_string()
                 } else if session.reused_live && !session.current_url.is_empty() {
                     session.current_url.clone()
@@ -784,7 +782,7 @@ impl AdapterRegistry {
                 }
             }
             let known_url = client.last_known_url().to_string();
-            session.current_url = if !known_url.is_empty() && known_url != "about:blank" {
+            session.current_url = if !cdp::is_blank_url(&known_url) {
                 known_url
             } else {
                 target.clone()
