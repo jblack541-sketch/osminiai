@@ -1,6 +1,6 @@
 [package]
 name = "osminiai"
-version = "1.7.1"
+version = "1.7.2"
 edition = "2021"
 rust-version = "1.86"
 description = "OSminiAI: a lightweight headless micro-kernel OS for AI agents"
