@@ -354,3 +354,61 @@ All WebGL SPA benchmarks ran interleaved (`R1: 7ec -> r2 -> r3`, `R2: r3 -> r2 -
 - Unit tests (`src/lib.rs`): 128 passed (new: `blank_reset_helpers_handle_blank_urls_and_step_order`)
 - Main binary unit tests (`src/main.rs`): 7 passed
 - Integration tests (`adapters`, `ai_suite`, `bench`, `cli`, `dashboard`, `desktop`, `integration`, `skills`, `tools`, `updater`): 88 passed (new live Chrome test: `live_chrome_warm_pool_back_to_back_isolation_and_gap_reset` verifying 0-gap back-to-back reuse, `localStorage`/`sessionStorage`/cookie/global isolation, differing and identical `init_script` handling, non-navigate `about:blank` fallback, same-document `#hash` reload isolation, post-gap reset completion, `warm_browser_launches() == 1`, `warm_browser_extra_tabs() == 0`, same `idle_tab_id()`, and live `--tab` preservation).
+
+---
+
+## 8. Round 4
+
+Base commit: `0962131` (Round 3) on branch `wip/vfx/osminiai-speed`.  
+**Decision: No code changes.** Independent Windows/Linux profiling (`/workspace/osminiai-speed/bench-r4/`) and a full end-to-end audit of OSminiAI's cold CLI first-shot path show that OSminiAI's remaining non-step overhead is already ~305–355 ms on Windows (~350 ms *less* than Playwright on the same D3D11 GPU) and ~250–280 ms on Linux (~850 ms *less* than Playwright), with no remaining safe, general-purpose optimization that yields a meaningful, verifiable speedup.
+
+### A. Cold CLI Non-Step Overhead Breakdown (`0962131`)
+
+From the Round 4 Windows RTX 3050 D3D11 runs (`bench-r4/wp2/prof/prof_osmini_*.stdout.txt`, `wp2/profile.jsonl`) and Linux SwiftShader runs (`bench-r4/prof/prof_osmini_*.stdout.txt`, plus local minimal-page CLI runs):
+
+| Phase | Windows (RTX 3050, D3D11) | Linux (SwiftShader) | Playwright (same GPU/OS) |
+| --- | ---: | ---: | ---: |
+| Process startup + `Kernel::boot` + `discover_browser` + print + exit (`wall - total_ms`) | ~25–35 ms | 3.9–5.3 ms (warm cache) | ~220–236 ms (`driver_start`) |
+| `open_cdp_session` (`browser_launch_ms`: profile lock + spawn + DevTools ready + attach) | 208–253 ms (median 220 ms) | 223–250 ms (median 230–242 ms) | ~255 ms Win / ~305–360 ms Linux (`launch_done` + `new_page`) |
+| `cdp_connect_ms` | 0 ms | 0 ms | — |
+| `rem` (`prepare_page_for` + Shot-1 telemetry/save + `session.close()` teardown) | 56–101 ms (median 66 ms; 76 ms w/o telemetry) | 21–32 ms (25 ms w/o telemetry) | 181–201 ms Win / 544–684 ms Linux (`b.close()`) |
+| **Total non-step overhead** | **~305–355 ms** (~1.6% of 19.3 s shot) | **~250–280 ms** (~1.4% of 18.9 s shot) | **~660–710 ms Win / ~1,130–1,330 ms Linux** |
+| Start to `load` complete (`navigate` done) | ~770 ms | ~490 ms | ~933 ms Win / ~856 ms Linux (`goto_at`) |
+
+### B. What Was Checked & Why No Code Was Changed
+
+1. **CDP setup calls before `navigate` (`src/adapters/cdp.rs::prepare_page_for`)**:
+   - `prepare_page_for` already pipelines `Page.enable`, `Runtime.enable`, `Page.setLifecycleEventsEnabled`, `Emulation.setDeviceMetricsOverride`, and `Page.addScriptToEvaluateOnNewDocument` into a single `call_batch` WebSocket flush.
+   - Local micro-benchmark against `/usr/bin/google-chrome` measured `prepare_page_for` at **3–9 ms** total.
+   - Although `CdpClient` does not consume `Runtime.*` events (and `Page.enable` already delivers `Page.domContentEventFired` / `Page.loadEventFired`), A/B testing removing `Runtime.enable` and `Page.setLifecycleEventsEnabled` saved **0–3 ms** (within run-to-run noise); a full 19 s WebGL run emits only 15.6 KB of CDP events total (17 `Page.lifecycleEvent`, 8 `Runtime.consoleAPICalled`, 4 execution-context events).
+   - Pipelining `Page.navigate` into `prepare_page_for` measured **~2–4 ms** (one loopback RTT), also within noise.
+   - `Emulation.setDeviceMetricsOverride` cannot be skipped on cold CLI without risking mismatched viewport/screenshot dimensions on Windows HiDPI scaling or headless window borders.
+   - Passing the target URL directly on Chrome's command line instead of `about:blank` + `Page.navigate` would execute the page before `init_script`, `block_urls`, `reduced_motion`, and `Emulation.setDeviceMetricsOverride` take effect, breaking page behaviour.
+
+2. **Waiting for the `load` lifecycle event (`src/adapters/cdp.rs::navigate_and_wait`, `wait_until`)**:
+   - `wait_until` is strictly event-driven over the WebSocket (`recv_value()`), with **0 ms** polling delay for `Load` and `DomContentLoaded` (the 50 ms slice only drives `NetworkIdle` quiet checks).
+   - Downgrading default `wait_until` from `load` to `domcontentloaded` would change page behaviour (subresources/stylesheets/onload handlers still pending).
+   - OSminiAI already completes `load` ~160 ms earlier than Playwright on Windows and ~360 ms earlier on Linux.
+
+3. **Process spawn, readiness, and CLI startup (`src/adapters/mod.rs`, `src/adapters/discover.rs`, `src/kernel.rs`, `src/cli.rs`)**:
+   - Local sub-phase timing against `/usr/bin/google-chrome` broke down `browser_launch_ms` (~220–245 ms) into:
+     - `spawn` -> `DevTools listening on` on stderr: **151–165 ms** (Chrome's own process init).
+     - `DevTools listening on` -> TCP connect: **0.5 ms**, but WebSocket HTTP upgrade completion: **+62–70 ms** (Chrome's UI thread finishes browser/profile startup before completing the first WS upgrade).
+     - `Target.getTargets` + `Target.attachToTarget(flatten: true)`: **~10–15 ms**.
+     - This ~220–245 ms floor is Chrome itself and is already faster than Playwright's `launch_done + new_page`.
+   - CLI boot before `run_browser_interact` (`wall - total_ms`) is only **3.9–5.3 ms** on Linux and **~25–35 ms** on Windows. Minor Windows startup work exists (`discover_browser` scanning `PATH` directories across 8 binary names × `.exe`/bare variants before hitting `Program Files\Google\Chrome`, `Kernel::boot` reading `adapters.json` twice and creating `WasmEngine::new`, `maybe_handoff_to_desktop` calling `current_exe()` before checking `args_len <= 1`, and calling `detect_hardware_gpu()` / `EnumDisplayDevicesW` twice), but all of them combined are at most ~10–15 ms on Windows (<0.1% of a 19.3 s run) and <1 ms on Linux — well inside measurement noise and unverifiable on Windows from this Linux host.
+
+4. **Post-screenshot telemetry and Chrome shutdown (`src/adapters/mod.rs::CdpSession::close`, `kill_process_tree`, `src/adapters/profile.rs`, `src/adapters/stage.rs`)**:
+   - **Does the CLI wait for Chrome to exit after writing the screenshot? Yes.** After `ctx.vfs.write(&output, &bytes)` saves the PNG, cold CLI runs:
+     1. Optional Shot-1 `telemetry_script()` (capped at 120 ms, skipped on known origins and reused live tabs) + `record_run()`. On Linux (`home_prof_osmini_waitfor_L1`, `steps_L1`), `site-profiles.json` timestamps (`last_duration_ms` vs `total_ms`) show `telemetry_script()` finished in **~5–15 ms**, and everything after it took **11–12 ms**. On Windows D3D11, `rem` with telemetry (median 66 ms) vs without telemetry (`prof_osmini_waitfor_C`, 76 ms) shows telemetry adds **~0–15 ms** on Shot 1 while enabling `--auto` 2D vs 3D learning for Shot 2+.
+     2. `CdpSession::close()`: calls `kill_process_tree(child).await` (`SIGKILL` to the process group on Unix; single-snapshot `CreateToolhelp32Snapshot` + `TerminateProcess` on Windows) followed by `let _ = child.wait().await;`, then drops `ProfileLease` (`profile.lock`) and `StageDir`.
+   - **Measured teardown cost**: **10–12 ms** on Linux (confirmed by standalone Node `kill_wait_ms: 9.5–10.9 ms`) and **~45–60 ms** on Windows (already 3–4× faster than Playwright's 181–201 ms `close` on Windows D3D11 and ~50× faster than Playwright's 544–684 ms on Linux).
+   - **Why `child.wait().await` was kept**: Releasing `profile.lock` and exiting before Chrome finishes kernel teardown creates a real race condition on back-to-back runs sharing the persistent `--home` profile—especially on Windows NTFS, where Chrome's `lockfile`, cache, and SQLite files remain exclusively locked until process rundown finishes, and `StageDir::drop` (`remove_dir_all`) fails on open handles. For in-process callers (`Kernel::adapter_run`, `cargo test`), skipping `child.wait()` also leaks zombie processes on Linux.
+   - Replacing `CreateToolhelp32Snapshot` with a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `TerminateJobObject`) would save at most ~5–15 ms on Windows only (while still needing `child.wait()` for NTFS profile handle release) and would introduce uncompiled/unverified Win32 FFI struct layouts from a Linux-only host.
+
+5. **Screenshot encoding & delivery (`src/adapters/cdp.rs::capture_screenshot`, `src/vfs.rs::Vfs::write`)**:
+   - `capture_screenshot` performs a single `Page.captureScreenshot` and base64 decode; `Vfs::write` uses a plain `fs::write` (no `fsync`) plus an in-memory SHA-256 (<0.3 ms for ~98 KB PNG). No avoidable delay remains.
+
+### C. Verification
+
+- `cargo test` re-run on `0962131` (unchanged code): all **223 tests passed** (0 failed, 0 ignored).
