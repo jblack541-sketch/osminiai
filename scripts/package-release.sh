@@ -49,6 +49,20 @@ mkdir -p "$LINUX_DIR"
 cp "target/x86_64-unknown-linux-gnu/release/osminiai" "$LINUX_DIR/osminiai"
 chmod 755 "$LINUX_DIR/osminiai"
 copy_common "$LINUX_DIR"
+if [[ -n "${OSMINIBROWSER_RUNTIME_DIR:-}" ]]; then
+  if [[ ! -d "$OSMINIBROWSER_RUNTIME_DIR" ]]; then
+    echo "OSMINIBROWSER_RUNTIME_DIR is set but is not an existing directory: $OSMINIBROWSER_RUNTIME_DIR" >&2
+    exit 1
+  fi
+  if [[ ! ( -f "$OSMINIBROWSER_RUNTIME_DIR/headless_shell" && -x "$OSMINIBROWSER_RUNTIME_DIR/headless_shell" ) ]] \
+    && [[ ! ( -f "$OSMINIBROWSER_RUNTIME_DIR/chrome-headless-shell" && -x "$OSMINIBROWSER_RUNTIME_DIR/chrome-headless-shell" ) ]]; then
+    echo "OSMINIBROWSER_RUNTIME_DIR does not contain an executable headless_shell: $OSMINIBROWSER_RUNTIME_DIR" >&2
+    exit 1
+  fi
+  mkdir -p "$LINUX_DIR/osminibrowser"
+  cp -a "$OSMINIBROWSER_RUNTIME_DIR"/. "$LINUX_DIR/osminibrowser/"
+  echo "bundled OSminiBrowser runtime from $OSMINIBROWSER_RUNTIME_DIR into osminibrowser/"
+fi
 tar -C "$STAGE" -czf "$DIST/${LINUX_NAME}.tar.gz" "$LINUX_NAME"
 echo "wrote $DIST/${LINUX_NAME}.tar.gz"
 

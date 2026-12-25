@@ -15,9 +15,11 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 ## What's new in v1.8.0
 
-OSminiAI now ships with its own in-house headless browser, **OSminiBrowser**, bundled in the Windows x64 zip under `osminibrowser/` and detected automatically — no config change needed. Linux builds do not bundle it and keep using the system Chrome/Chromium/Edge. On Linux you can still opt in by placing an `osminibrowser/` folder with a `headless_shell` binary next to the `osminiai` binary; it is then picked up the same way.
+OSminiAI now ships with its own in-house headless browser, **OSminiBrowser**, bundled on both Windows x64 (in the Windows zip under `osminibrowser\headless_shell.exe`) and Linux x86_64 (in the Linux tarball under `osminibrowser/headless_shell`), and detected automatically — no config change needed. macOS is not a release target and still uses system Chrome/Chromium/Edge.
 
 OSminiBrowser is based on Chromium and ships with Chromium's `LICENSE` file in `osminibrowser/`. These Windows results were verified on Dec 24, 2026, on a Windows PC with an RTX 3050 (OSminiAI 1.7.2, 4500 ms settle, GPU `--use-angle=d3d11`, 3-round rotated benchmark): OSminiBrowser is Chromium 162.0.8237.0 built with ThinLTO, win64 PGO and V8 builtins PGO, with unused services stripped. The runtime is 314.0 MB (79 files, 16 DLLs) and `headless_shell.exe` is 230.0 MB. Cold first-shot median was 22.76 s vs 23.93 s for installed Google Chrome (about 4.9% / 1.17 s faster); later-shot median was 13.66 s vs 13.79 s (about 0.9% / 0.13 s faster, a narrow edge); launch was 68 ms vs 269 ms (about 4x faster). Compared with stock Chromium `headless_shell` on Windows, it is about 25% faster cold and about 72% smaller on disk (314 MB vs 1,124 MB).
+
+The Linux x86_64 tarball bundles the Linux OSminiBrowser runtime (Chromium 162.0.8239.0, ThinLTO, unused services stripped) at `osminibrowser/headless_shell`, with Chromium's `LICENSE` file. These Linux results were verified on Dec 25, 2026, on this Linux host against system Chrome 157, through OSminiAI, in 3 alternating rounds (18 shots, 0 errors; rebuilt RogueCard creator, 4500 ms settle): cold first-shot median 17.87 s vs 18.38 s; later-shot median 17.89 s vs 18.38 s; browser launch 90 ms vs 255 ms; runtime on disk 296.9 MB (67 files) vs 473.0 MB for system Chrome. That is about 0.5 s (about 3%) faster in measured wall-clock time on both cold and later shots, about 2.8x faster to launch, and about 37% smaller on disk. These Linux figures are separate from the Windows results above.
 
 This release also raises the auto-updater archive size limit from 64 MiB to 512 MiB, so future bundled Windows releases (which are well over 64 MiB) can self-update.
 
@@ -221,7 +223,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.8.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.8.0-win64.zip`. The Linux archive contains the `osminiai` binary. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`. When the `OSMINIBROWSER_RUNTIME_DIR` environment variable points at an existing OSminiBrowser runtime folder, the packaging scripts copy its contents into `osminibrowser/` inside the Windows zip (the PowerShell script always does this; the bash script does it for the Windows zip only). If the variable is unset, packaging behaves as before.
+The Linux script writes `dist/releases/osminiai-v1.8.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.8.0-win64.zip`. The Linux archive contains the `osminiai` binary. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`. When the `OSMINIBROWSER_RUNTIME_DIR` environment variable points at an existing OSminiBrowser runtime folder, the packaging scripts copy its contents into `osminibrowser/` inside the Linux tarball and the Windows zip (the PowerShell script always does this for the Windows zip; the bash script does it for both the Linux tarball and the Windows zip). If the variable is unset, packaging behaves as before.
 
 ## CLI
 
@@ -340,7 +342,7 @@ Core tools include session, VFS, snapshot, Wasm, native, HTTP, task, memory, and
 
 ## Headless Tool Adapter Layer
 
-The `adapters` module lets agents drive heavy host tools with no GUI or window overhead. The Windows x64 release now bundles OSminiBrowser, a Chromium-based headless browser built in-house; Blender, FFmpeg, and similar binaries are still not bundled.
+The `adapters` module lets agents drive heavy host tools with no GUI or window overhead. The Windows x64 and Linux x86_64 releases now bundle OSminiBrowser, a Chromium-based headless browser built in-house; Blender, FFmpeg, and similar binaries are still not bundled.
 
 ### Discovery
 
