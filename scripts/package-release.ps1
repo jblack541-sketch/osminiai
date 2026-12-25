@@ -54,6 +54,13 @@ Copy-Item "README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LICENSE.md", "ada
 New-Item -ItemType Directory -Force -Path (Join-Path $Payload "skills") | Out-Null
 Copy-Item "skills\*.json" (Join-Path $Payload "skills")
 
+$BrowserRuntimeDir = $env:OSMINIBROWSER_RUNTIME_DIR
+if ($BrowserRuntimeDir -and (Test-Path $BrowserRuntimeDir -PathType Container)) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $Payload "osminibrowser") | Out-Null
+    Copy-Item (Join-Path $BrowserRuntimeDir "*") (Join-Path $Payload "osminibrowser") -Recurse -Force
+    Write-Host "bundled OSminiBrowser runtime from $BrowserRuntimeDir into osminibrowser\"
+}
+
 $ZipPath = Join-Path $Dist "$Name.zip"
 if (Test-Path $ZipPath) {
     Remove-Item -Force $ZipPath

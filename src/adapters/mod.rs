@@ -1338,10 +1338,18 @@ fn spawn_stderr_drain(stderr: Option<tokio::process::ChildStderr>) {
 
 fn discover_browser(cfg: &AdapterFileConfig) -> Option<PathBuf> {
     let override_path = cfg.overrides.get("browser").map(PathBuf::from);
+    if let Some(path) = override_path.as_deref() {
+        if discover::is_executable(path) {
+            return Some(path.to_path_buf());
+        }
+    }
+    if let Some(bundled) = discover::bundled_osminibrowser() {
+        return Some(bundled);
+    }
     let extra: Vec<PathBuf> = cfg.extra_paths.iter().map(PathBuf::from).collect();
     find_binary(
         browser_binary_names(),
-        override_path.as_deref(),
+        None,
         &extra,
         &browser_standard_locations(),
     )
@@ -1363,6 +1371,9 @@ fn discover_browser_for_launch(
 ) -> Option<PathBuf> {
     if cfg.overrides.contains_key("browser") {
         return discover_browser(cfg);
+    }
+    if let Some(bundled) = discover::bundled_osminibrowser() {
+        return Some(bundled);
     }
     if launch.ai_fast && !launch.gpu {
         if let Some(shell) = discover_headless_shell(cfg) {

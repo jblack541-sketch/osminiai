@@ -379,6 +379,12 @@ mod tests {
         assert!(is_headless_shell_binary(Path::new(
             r"C:\playwright\chrome-headless-shell.exe"
         )));
+        assert!(is_headless_shell_binary(Path::new(
+            "/opt/osminiai/osminibrowser/headless_shell"
+        )));
+        assert!(is_headless_shell_binary(Path::new(
+            r"C:\AI\osminiai\osminibrowser\headless_shell.exe"
+        )));
         assert!(!is_headless_shell_binary(Path::new(
             "/usr/bin/google-chrome"
         )));

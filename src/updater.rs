@@ -18,7 +18,7 @@ const GITHUB_API_LATEST: &str =
 const CHECK_TIMEOUT_SECS: u64 = 4;
 const CHECK_CONNECT_TIMEOUT_SECS: u64 = 2;
 const DOWNLOAD_TIMEOUT_SECS: u64 = 120;
-const MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const STARTUP_CHECK_DELAY_MS: u64 = 2500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -696,14 +696,14 @@ async fn download_bytes(url: &str) -> Result<Vec<u8>> {
     if let Some(len) = response.content_length() {
         if len > MAX_ARCHIVE_BYTES {
             return Err(OsMiniError::Limit(
-                "the update download is larger than expected".into(),
+                "the update download exceeds the 512 MiB archive limit".into(),
             ));
         }
     }
     let bytes = response.bytes().await?;
     if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
         return Err(OsMiniError::Limit(
-            "the update download is larger than expected".into(),
+            "the update download exceeds the 512 MiB archive limit".into(),
         ));
     }
     Ok(bytes.to_vec())

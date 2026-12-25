@@ -11,7 +11,15 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.7.2:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.7.2/osminiai-v1.7.2-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.7.2/osminiai-v1.7.2-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.7.2/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.8.0:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.0/osminiai-v1.8.0-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.0/osminiai-v1.8.0-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.0/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+
+## What's new in v1.8.0
+
+OSminiAI now ships with its own in-house headless browser, **OSminiBrowser**, bundled in the Windows x64 zip under `osminibrowser/` and detected automatically — no config change needed. Linux builds do not bundle it and keep using the system Chrome/Chromium/Edge. On Linux you can still opt in by placing an `osminibrowser/` folder with a `headless_shell` binary next to the `osminiai` binary; it is then picked up the same way.
+
+OSminiBrowser is based on Chromium and ships with Chromium's `LICENSE` file in `osminibrowser/`. These Windows results were verified on Dec 24, 2026, on a Windows PC with an RTX 3050 (OSminiAI 1.7.2, 4500 ms settle, GPU `--use-angle=d3d11`, 3-round rotated benchmark): OSminiBrowser is Chromium 162.0.8237.0 built with ThinLTO, win64 PGO and V8 builtins PGO, with unused services stripped. The runtime is 314.0 MB (79 files, 16 DLLs) and `headless_shell.exe` is 230.0 MB. Cold first-shot median was 22.76 s vs 23.93 s for installed Google Chrome (about 4.9% / 1.17 s faster); later-shot median was 13.66 s vs 13.79 s (about 0.9% / 0.13 s faster, a narrow edge); launch was 68 ms vs 269 ms (about 4x faster). Compared with stock Chromium `headless_shell` on Windows, it is about 25% faster cold and about 72% smaller on disk (314 MB vs 1,124 MB).
+
+This release also raises the auto-updater archive size limit from 64 MiB to 512 MiB, so future bundled Windows releases (which are well over 64 MiB) can self-update.
 
 ## Key features
 
@@ -30,7 +38,7 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 ## Quick start
 
-1. Download the v1.7.2 build for your computer from the links above and unpack it.
+1. Download the v1.8.0 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `OSminiAI-Desktop.exe` for a native desktop window with no console and no browser tab. If you double-click `osminiai.exe` and `OSminiAI-Desktop.exe` is beside it, OSminiAI opens that desktop window and exits. Desktop Mini still appears with a system tray icon.
    - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
@@ -48,7 +56,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.7.2 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.8.0 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Visual dashboard
 
@@ -213,7 +221,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.7.2-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.7.2-win64.zip`. The Linux archive contains the `osminiai` binary. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
+The Linux script writes `dist/releases/osminiai-v1.8.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.8.0-win64.zip`. The Linux archive contains the `osminiai` binary. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`. When the `OSMINIBROWSER_RUNTIME_DIR` environment variable points at an existing OSminiBrowser runtime folder, the packaging scripts copy its contents into `osminibrowser/` inside the Windows zip (the PowerShell script always does this; the bash script does it for the Windows zip only). If the variable is unset, packaging behaves as before.
 
 ## CLI
 
@@ -332,7 +340,7 @@ Core tools include session, VFS, snapshot, Wasm, native, HTTP, task, memory, and
 
 ## Headless Tool Adapter Layer
 
-The `adapters` module lets agents drive heavy host tools with no GUI or window overhead. OSminiAI never bundles Chrome, Blender, FFmpeg, or similar binaries.
+The `adapters` module lets agents drive heavy host tools with no GUI or window overhead. The Windows x64 release now bundles OSminiBrowser, a Chromium-based headless browser built in-house; Blender, FFmpeg, and similar binaries are still not bundled.
 
 ### Discovery
 
@@ -343,6 +351,14 @@ On startup the registry searches:
 3. Extra search paths from that config
 4. `PATH`
 5. Standard install locations for the current OS
+
+For the browser binary, launches and `adapters list` use this order:
+
+1. An explicit `browser` override (`osminiai adapters set browser ...`)
+2. The bundled OSminiBrowser in an `osminibrowser/` folder next to the `osminiai` executable, when present (`headless_shell` or, as a secondary name, `chrome-headless-shell`)
+3. Extra search paths from that config, then `PATH`, then the standard Chrome/Edge/Chromium install locations
+
+When `--ai-fast` is on with GPU off, a `chrome-headless-shell` binary found on the extra search paths, `PATH`, or in Playwright's cache is preferred over full Chrome — but only after any explicit override and the bundled OSminiBrowser. Because the bundled binary is named `headless_shell`, it automatically gets the headless-shell launch flags.
 
 Register a portable tool without editing JSON by hand:
 

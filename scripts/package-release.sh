@@ -65,6 +65,11 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 \
   cp "target/x86_64-pc-windows-gnu/release/osminiai.exe" "$WIN_DIR/osminiai.exe"
   cp "target/x86_64-pc-windows-gnu/release/OSminiAI-Desktop.exe" "$WIN_DIR/OSminiAI-Desktop.exe"
   copy_common "$WIN_DIR"
+  if [[ -n "${OSMINIBROWSER_RUNTIME_DIR:-}" && -d "$OSMINIBROWSER_RUNTIME_DIR" ]]; then
+    mkdir -p "$WIN_DIR/osminibrowser"
+    cp -a "$OSMINIBROWSER_RUNTIME_DIR"/. "$WIN_DIR/osminibrowser/"
+    echo "bundled OSminiBrowser runtime from $OSMINIBROWSER_RUNTIME_DIR into osminibrowser/"
+  fi
   rm -f "$DIST/${WIN_NAME}.zip"
   (cd "$STAGE" && zip -qr "$DIST/${WIN_NAME}.zip" "$WIN_NAME")
   echo "wrote $DIST/${WIN_NAME}.zip"

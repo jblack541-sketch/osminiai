@@ -388,6 +388,25 @@ fn collect_headless_shell_bins(root: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+pub fn bundled_osminibrowser() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    bundled_osminibrowser_in(dir)
+}
+
+pub fn bundled_osminibrowser_in(dir: &Path) -> Option<PathBuf> {
+    let browser_dir = dir.join("osminibrowser");
+    for name in ["headless_shell", "chrome-headless-shell"] {
+        for exe in executable_names(name) {
+            let candidate = browser_dir.join(exe);
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 pub fn blender_binary_names() -> &'static [&'static str] {
     &["blender"]
 }
@@ -397,6 +416,65 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    fn write_executable(path: &Path) {
+        fs::write(path, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(path, perms).unwrap();
+        }
+    }
+
+    #[test]
+    fn bundled_osminibrowser_lookup_found_and_absent() {
+        let dir = tempdir().unwrap();
+        assert!(bundled_osminibrowser_in(dir.path()).is_none());
+        let browser_dir = dir.path().join("osminibrowser");
+        fs::create_dir_all(&browser_dir).unwrap();
+        let shell = browser_dir.join(if cfg!(windows) {
+            "headless_shell.exe"
+        } else {
+            "headless_shell"
+        });
+        write_executable(&shell);
+        let found = bundled_osminibrowser_in(dir.path()).unwrap();
+        assert_eq!(found, shell);
+    }
+
+    #[test]
+    fn bundled_osminibrowser_accepts_secondary_name() {
+        let dir = tempdir().unwrap();
+        let browser_dir = dir.path().join("osminibrowser");
+        fs::create_dir_all(&browser_dir).unwrap();
+        let shell = browser_dir.join(if cfg!(windows) {
+            "chrome-headless-shell.exe"
+        } else {
+            "chrome-headless-shell"
+        });
+        write_executable(&shell);
+        let found = bundled_osminibrowser_in(dir.path()).unwrap();
+        assert_eq!(found, shell);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bundled_osminibrowser_rejects_non_executable_files() {
+        let dir = tempdir().unwrap();
+        let browser_dir = dir.path().join("osminibrowser");
+        fs::create_dir_all(&browser_dir).unwrap();
+        let shell = browser_dir.join("headless_shell");
+        fs::write(&shell, b"not executable").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&shell).unwrap().permissions();
+            perms.set_mode(0o644);
+            fs::set_permissions(&shell, perms).unwrap();
+        }
+        assert!(bundled_osminibrowser_in(dir.path()).is_none());
+    }
 
     #[test]
     fn finds_override_and_extra_path() {
