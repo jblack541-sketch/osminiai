@@ -24,12 +24,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y zip
-          # Optional VROOOM bundling: set VROOOM_ICD_DIR to a directory with the
-          # prebuilt VROOOM Vulkan CPU ICD (libvulkan_vrooom.stripped.so or
-          # libvulkan_vrooom.so, plus its license) to bundle vrooom/ into the
-          # Linux tarball. No network downloads are performed for it here; when
-          # the variable is unset, packaging just prints a note and the tarball
-          # ships without VROOOM (SwiftShader stays the default CPU renderer).
           chmod +x scripts/package-release.sh
           scripts/package-release.sh
           ls dist/releases/osminiai-v*-linux-x86_64.tar.gz
