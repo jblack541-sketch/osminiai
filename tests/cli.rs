@@ -29,7 +29,7 @@ fn help_and_version_exit_cleanly_without_starting_the_server() {
             );
         } else {
             assert!(
-                stdout.contains("1.8.1") || stdout.contains("osminiai"),
+                stdout.contains("1.8.2") || stdout.contains("osminiai"),
                 "{stdout}"
             );
         }
