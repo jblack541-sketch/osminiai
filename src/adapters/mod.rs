@@ -11,6 +11,7 @@ pub mod profile;
 pub mod site_profiles;
 pub mod stage;
 pub mod visual;
+pub mod vrooom;
 
 use crate::error::{OsMiniError, Result};
 use crate::mounts::MountTable;
@@ -420,6 +421,7 @@ impl AdapterRegistry {
             launch.gpu = pinned_launch.gpu;
             launch.ai_fast = pinned_launch.ai_fast;
             launch.swiftshader = pinned_launch.swiftshader;
+            launch.cpu_renderer = pinned_launch.cpu_renderer;
             pinned_binary
         } else {
             discover_browser_for_launch(&self.file_config, &launch).ok_or_else(|| {
@@ -479,6 +481,7 @@ impl AdapterRegistry {
             launch.gpu = pinned_launch.gpu;
             launch.ai_fast = pinned_launch.ai_fast;
             launch.swiftshader = pinned_launch.swiftshader;
+            launch.cpu_renderer = pinned_launch.cpu_renderer;
             pinned_binary
         } else {
             discover_browser_for_launch(&self.file_config, &launch).ok_or_else(|| {
@@ -901,7 +904,8 @@ impl AdapterRegistry {
             viewport,
             profile::is_headless_shell_binary(binary),
         );
-        let mut child = spawn_browser_daemon(binary, &cmd_args, &stage.path)?;
+        let vk_icd = crate::adapters::vrooom::browser_vk_icd_manifest(&launch);
+        let mut child = spawn_browser_daemon(binary, &cmd_args, &stage.path, vk_icd.as_deref())?;
         let ready = match wait_for_browser_ready(&mut child, &profile, timeout_ms.min(15_000)).await
         {
             Ok(ready) => ready,
@@ -1555,7 +1559,12 @@ async fn spawn_headless(
     spawn_adapter(program, args, cwd, timeout_ms, stdout_limit, stderr_limit).await
 }
 
-pub(crate) fn spawn_browser_daemon(program: &Path, args: &[String], cwd: &Path) -> Result<Child> {
+pub(crate) fn spawn_browser_daemon(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    vk_icd_manifest: Option<&Path>,
+) -> Result<Child> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
@@ -1564,6 +1573,12 @@ pub(crate) fn spawn_browser_daemon(program: &Path, args: &[String], cwd: &Path) 
         .stderr(Stdio::piped())
         .env_clear()
         .kill_on_drop(true);
+    if let Some(manifest) = vk_icd_manifest {
+        // Browser children run with env_clear(), so the VROOOM Vulkan ICD must
+        // be passed explicitly — and it must never leak into SwiftShader runs.
+        cmd.env("VK_ICD_FILENAMES", manifest);
+        cmd.env("VK_DRIVER_FILES", manifest);
+    }
     apply_adapter_env(&mut cmd, cwd);
     apply_browser_host_cache_env(&mut cmd);
     #[cfg(unix)]
@@ -1983,7 +1998,8 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "wait_until":{"type":"string"}, "init_script":{"type":"string"},
                 "close_browser":{"type":"boolean"},
                 "ai_fast":{"type":"boolean"}, "fresh_profile":{"type":"boolean"},
-                "swiftshader":{"type":"boolean"}, "block_media":{"type":"boolean"},
+                "swiftshader":{"type":"boolean"}, "cpu_renderer":{"type":"string","enum":["swiftshader","vrooom","auto"]},
+                "block_media":{"type":"boolean"},
                 "block_urls":{"type":"array"}, "wait_stable":{"type":"boolean"},
                 "timings":{"type":"boolean"},
                 "auto":{"type":"boolean"}, "no_auto":{"type":"boolean"},
@@ -2004,7 +2020,8 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "check_blank":{"type":"boolean"}, "diff_against":{"type":"string"},
                 "overlay":{"type":"boolean"},
                 "ai_fast":{"type":"boolean"}, "fresh_profile":{"type":"boolean"},
-                "swiftshader":{"type":"boolean"}, "block_media":{"type":"boolean"},
+                "swiftshader":{"type":"boolean"}, "cpu_renderer":{"type":"string","enum":["swiftshader","vrooom","auto"]},
+                "block_media":{"type":"boolean"},
                 "block_urls":{"type":"array"}, "wait_stable":{"type":"boolean"},
                 "timings":{"type":"boolean"},
                 "auto":{"type":"boolean"}, "no_auto":{"type":"boolean"},
@@ -2019,6 +2036,7 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "session": session, "url":{"type":"string"}, "html_path":{"type":"string"},
                 "output":{"type":"string"}, "width":{"type":"integer"}, "height":{"type":"integer"},
                 "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"},
+                "cpu_renderer":{"type":"string","enum":["swiftshader","vrooom","auto"]},
                 "wait_until":{"type":"string"}, "init_script":{"type":"string"},
                 "timeout_ms":{"type":"integer"}, "close_browser":{"type":"boolean"},
                 "auto":{"type":"boolean"}, "no_auto":{"type":"boolean"},
@@ -2034,6 +2052,7 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "output":{"type":"string"}, "save_screenshot":{"type":"boolean"},
                 "check_blank":{"type":"boolean"}, "width":{"type":"integer"}, "height":{"type":"integer"},
                 "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"},
+                "cpu_renderer":{"type":"string","enum":["swiftshader","vrooom","auto"]},
                 "wait_until":{"type":"string"}, "timeout_ms":{"type":"integer"},
                 "close_browser":{"type":"boolean"}
             }}
@@ -2045,6 +2064,7 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "session": session, "url":{"type":"string"}, "html_path":{"type":"string"},
                 "output":{"type":"string"}, "snapshot":{"type":"boolean"},
                 "gpu":{"type":"boolean"}, "wait_ms":{"type":"integer"},
+                "cpu_renderer":{"type":"string","enum":["swiftshader","vrooom","auto"]},
                 "wait_until":{"type":"string"}, "init_script":{"type":"string"},
                 "timeout_ms":{"type":"integer"}, "close_browser":{"type":"boolean"}
             }}
@@ -2061,7 +2081,8 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "close_browser":{"type":"boolean"},
                 "check_blank":{"type":"boolean"}, "diff_against":{"type":"string"},
                 "ai_fast":{"type":"boolean"}, "fresh_profile":{"type":"boolean"},
-                "swiftshader":{"type":"boolean"}, "block_media":{"type":"boolean"},
+                "swiftshader":{"type":"boolean"}, "cpu_renderer":{"type":"string","enum":["swiftshader","vrooom","auto"]},
+                "block_media":{"type":"boolean"},
                 "block_urls":{"type":"array"}, "wait_stable":{"type":"boolean"},
                 "timings":{"type":"boolean"},
                 "auto":{"type":"boolean"}, "no_auto":{"type":"boolean"},
@@ -2135,6 +2156,45 @@ mod tests {
     use crate::adapters::browser::{interactive_args, BrowserLaunchOpts};
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn browser_tool_schemas_expose_cpu_renderer() {
+        let schemas = adapter_tool_schemas();
+        let browser_tools = [
+            "headless_browser_dump_dom",
+            "headless_browser_screenshot",
+            "headless_browser_page_map",
+            "headless_browser_observe",
+            "headless_browser_pdf",
+            "headless_browser_interact",
+        ];
+        for tool in browser_tools {
+            let schema = schemas
+                .iter()
+                .find(|s| s.get("name").and_then(Value::as_str) == Some(tool))
+                .unwrap_or_else(|| panic!("missing schema for {tool}"));
+            let cpu_renderer = schema
+                .get("inputSchema")
+                .and_then(|s| s.get("properties"))
+                .and_then(|p| p.get("cpu_renderer"));
+            let cpu_renderer = cpu_renderer.unwrap_or_else(|| {
+                panic!("schema for {tool} must list cpu_renderer");
+            });
+            assert_eq!(
+                cpu_renderer.get("type").and_then(Value::as_str),
+                Some("string")
+            );
+            let variants = cpu_renderer.get("enum").unwrap().as_array().unwrap();
+            assert_eq!(
+                variants,
+                &vec![
+                    Value::String("swiftshader".into()),
+                    Value::String("vrooom".into()),
+                    Value::String("auto".into()),
+                ]
+            );
+        }
+    }
 
     #[test]
     fn preserves_xdg_cache_home_without_moving_user_data_dir() {
