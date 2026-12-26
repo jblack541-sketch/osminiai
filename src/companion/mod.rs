@@ -4,6 +4,13 @@ pub mod compositor;
 pub mod font;
 pub mod frame;
 pub mod hub;
+pub mod speech;
+
+#[derive(Debug,PartialEq)]
+pub enum TrayAction { ToggleMini, Menu }
+pub fn tray_click(left:bool)->TrayAction{
+ if left {TrayAction::ToggleMini}else{TrayAction::Menu}
+}
 pub mod png_codec;
 
 #[cfg(windows)]
@@ -136,10 +143,28 @@ mod tests {
     }
 
     #[test]
+    fn controls(){
+        assert_eq!(tray_click(true),TrayAction::ToggleMini);
+        assert_eq!(tray_click(false),TrayAction::Menu);
+        let tmp=tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("companion.json"),r#"{"visible":false,"bubble":true}"#).unwrap();
+        let hub=CompanionHub::new(tmp.path().into(),false).0;
+        assert!(!hub.visible());
+        assert_eq!(hub.api_value()["talking_summary"],true);
+        assert_eq!(hub.api_value()["speech"],"Ready when you are");
+        hub.begin_request();
+        assert_eq!(hub.api_value()["talking"],true);
+        hub.set_talking_summary(false);
+        assert_eq!(hub.api_value()["talking"],false);
+        assert!(!CompanionPrefs::load(tmp.path()).talking_summary);
+    }
+
+    #[test]
     fn prefs_round_trip() {
         let tmp = tempfile::tempdir().unwrap();
         let prefs = CompanionPrefs {
             visible: false,
+            talking_summary: false,
             bubble: true,
             x: Some(40),
             y: Some(80),
@@ -147,6 +172,7 @@ mod tests {
         prefs.save(tmp.path());
         let loaded = CompanionPrefs::load(tmp.path());
         assert!(!loaded.visible);
+        assert!(!loaded.talking_summary);
         assert_eq!(loaded.x, Some(40));
         assert_eq!(loaded.y, Some(80));
     }

@@ -89,6 +89,10 @@ impl Compositor {
     }
 
     pub fn render(&self, pose: &MiniPose) -> RgbaImage {
+        self.render_speaking(pose,0)
+    }
+
+    pub(super) fn render_speaking(&self,pose:&MiniPose,opening:i32)->RgbaImage{
         let mut canvas = RgbaImage::new(self.canvas, self.canvas);
         for name in DRAW_ORDER {
             let (meta_name, layer_pose) = match name {
@@ -107,6 +111,21 @@ impl Compositor {
             let Some(image) = self.assets.image(meta_name) else {
                 continue;
             };
+            // The smile runs from (58,80) to (68,77) in all three head sprites.
+            // Paint before the manifest transform so rotation and scaling stay aligned.
+            let mut face;
+            let image=if name=="head" && opening>0{
+                face=image.clone();
+                for x in -5i32..=5 {
+                    for y in -opening..=opening {
+                        if x*x*opening*opening+25*y*y<=25*opening*opening{
+                            let color=if y>=2 {[221,117,128,255]}else{[94,44,59,255]};
+                            blend_pixel_public(&mut face,(63+x) as u32,(80+y-x/4) as u32,color);
+                        }
+                    }
+                }
+                &face
+            }else{image};
             blit_rigid(&mut canvas, image, meta, layer_pose, ASSET_SCALE);
             if name == "cube" && pose.glow > 0.01 {
                 glow_cube(&mut canvas, meta, layer_pose, pose.glow, pose.working);

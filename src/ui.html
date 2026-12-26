@@ -185,7 +185,9 @@
           <div class="row">
             <button class="ghost" id="toggle-mini">Hide Mini</button>
             <button class="ghost" id="toggle-bubble">Hide Status Bubble</button>
+            <button class="ghost" id="toggle-talking">Talking Summary: On</button>
             <button class="danger" id="stop-osminiai">Stop OSminiAI</button>
+            <span id="mini-speech" class="muted" style="overflow-wrap:anywhere"></span>
             <span id="mini-status" class="muted"></span>
           </div>
         </div>
@@ -475,6 +477,8 @@
     async function loadCompanion() {
       const data = await api("/api/companion");
       const miniBtn = $("toggle-mini");
+      $("toggle-talking").textContent = "Talking Summary: " + (data.talking_summary ? "On" : "Off");
+      $("mini-speech").textContent = data.speech;
       const bubbleBtn = $("toggle-bubble");
       miniBtn.textContent = data.visible ? "Hide Mini" : "Show Mini";
       bubbleBtn.textContent = data.bubble ? "Hide Status Bubble" : "Show Status Bubble";
@@ -483,7 +487,7 @@
       } else if (!data.launched) {
         $("mini-status").textContent = "Mini is off for this launch.";
       } else {
-        $("mini-status").textContent = data.status || "Ready";
+        $("mini-status").textContent = data.talking_summary && data.status === data.speech ? "" : data.status || "Ready";
       }
     }
 
@@ -973,6 +977,19 @@
         toast(err.message);
       }
     });
+    $("toggle-talking").addEventListener("click", async () => {
+      try {
+        const current = await api("/api/companion");
+        await api("/api/companion", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ talking_summary: !current.talking_summary })
+        });
+        await loadCompanion();
+      } catch (err) {
+        toast(err.message);
+      }
+    });
     $("toggle-bubble").addEventListener("click", async () => {
       try {
         const current = await api("/api/companion");
@@ -1114,6 +1131,7 @@
 
     refreshAll();
     setInterval(() => {
+      loadCompanion().catch(() => {});
       loadStatus().catch(() => {});
       loadActivity().catch(() => {});
       loadUpdate().catch(() => {});

@@ -12,13 +12,14 @@ pub const WINDOW_PAD: u32 = 8;
 pub struct FrameRenderer {
     compositor: Compositor,
     animator: Animator,
+    phase:f32,
 }
 
 impl FrameRenderer {
     pub fn load() -> Result<Self> {
         Ok(Self {
             compositor: Compositor::load()?,
-            animator: Animator::new(),
+            animator: Animator::new(),phase:0.,
         })
     }
 
@@ -41,16 +42,25 @@ impl FrameRenderer {
         highlight: bool,
     ) -> RgbaImage {
         self.animator.set_working(status.working);
-        let pose = self.animator.tick(dt);
-        let composed = self.compositor.render(&pose);
+        let mut pose = self.animator.tick(dt);
+        let opening=if status.talking && status.talking_summary {
+            self.phase=(self.phase+dt*3.).fract();
+            pose.head.dy-=4.*(self.phase*std::f32::consts::PI).sin();
+            [0,2,4,2][(self.phase*4.) as usize]
+        }else{self.phase=0.;0};
+        let composed = self.compositor.render_speaking(&pose,opening);
         let mini_h = DISPLAY_HEIGHT;
         let mini_w = ((composed.width as f32) * (mini_h as f32 / composed.height as f32)).round() as u32;
         let mini = scale_rgba(&composed, mini_w.max(1), mini_h);
         let (win_w, win_h) = Self::window_size(show_bubble);
-        let mut frame = RgbaImage::new(win_w, win_h);
+        let lines=if show_bubble && status.talking_summary{
+            wrap(&status.bubble_text,((win_w-32)/12) as usize)
+        }else{vec![status.bubble_text.clone()]};
+        let extra=(lines.len() as u32-1)*18;
+        let mut frame = RgbaImage::new(win_w, win_h+extra);
         let mini_x = ((win_w as i32) - (mini_w as i32)) / 2;
         let mini_y = if show_bubble {
-            (BUBBLE_HEIGHT + 6 + WINDOW_PAD) as i32
+            (extra+BUBBLE_HEIGHT + 6 + WINDOW_PAD) as i32
         } else {
             WINDOW_PAD as i32
         };
@@ -59,7 +69,7 @@ impl FrameRenderer {
             draw_status_dot(&mut frame, mini_x + mini_w as i32 - 18, mini_y + 10, true);
         }
         if show_bubble {
-            draw_bubble(&mut frame, &status.bubble_text, highlight || pose.working);
+            draw_bubble(&mut frame, &lines,status.talking_summary, highlight || pose.working);
         }
         frame
     }
@@ -84,12 +94,39 @@ fn draw_status_dot(frame: &mut RgbaImage, x: i32, y: i32, working: bool) {
     }
 }
 
-fn draw_bubble(frame: &mut RgbaImage, text: &str, highlight: bool) {
+fn wrap(text:&str,width:usize)->Vec<String>{
+    let mut lines=vec![String::new()];
+    for word in text.split_whitespace(){
+        let line=lines.last_mut().unwrap();
+        if !line.is_empty(){
+            if line.chars().count()+1+word.chars().count()>width{lines.push(String::new());}
+            else{line.push(' ');}
+        }
+        for c in word.chars(){
+            if lines.last().unwrap().chars().count()==width{lines.push(String::new());}
+            lines.last_mut().unwrap().push(c);
+        }
+    }
+    if lines.len()>3{
+        lines.truncate(3);
+        lines[2]=lines[2].chars().take(width-3).collect();
+        lines[2].push_str("...");
+    }
+    lines
+}
+
+#[test]
+fn wraps_words_and_long_paths(){
+ assert_eq!(wrap("one two three",7),["one two","three"]);
+ assert_eq!(wrap("abcdefghijklmnopqrstuvw",6),["abcdef","ghijkl","mno..."]);
+}
+
+fn draw_bubble(frame: &mut RgbaImage, lines:&[String],speech:bool, highlight: bool) {
     let scale = 2;
     let pad_x = 12u32;
-    let text_w = text_width(text, scale);
+    let text_w = lines.iter().map(|s|text_width(s,scale)).max().unwrap();
     let bubble_w = (text_w + pad_x * 2).min(frame.width.saturating_sub(8)).max(120);
-    let bubble_h = BUBBLE_HEIGHT;
+    let bubble_h = BUBBLE_HEIGHT+18*(lines.len() as u32-1);
     let x0 = ((frame.width - bubble_w) / 2) as i32;
     let y0 = 4i32;
     let radius = 12i32;
@@ -122,9 +159,19 @@ fn draw_bubble(frame: &mut RgbaImage, text: &str, highlight: bool) {
             super::compositor::blend_pixel_public(frame, px as u32, py as u32, color);
         }
     }
-    let text_x = x0 + ((bubble_w - text_w) / 2) as i32;
-    let text_y = y0 + 10;
-    draw_text(frame, text, text_x, text_y, scale, [226, 252, 245, 255]);
+    if speech{
+        for row in 0..9{
+            let half=8-row;
+            for x in 0..=2*half{
+                let color=if x==0||x==2*half {border}else{fill};
+                super::compositor::blend_pixel_public(frame,frame.width/2-half+x,bubble_h+2+row,color);
+            }
+        }
+    }
+    for (i,text) in lines.iter().enumerate(){
+        let text_x=x0+(bubble_w.saturating_sub(text_width(text,scale))/2) as i32;
+        draw_text(frame,text,text_x,y0+10+i as i32*18,scale,[226,252,245,255]);
+    }
 }
 
 fn inside_round_rect(x: i32, y: i32, w: i32, h: i32, r: i32) -> bool {

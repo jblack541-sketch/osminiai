@@ -62,6 +62,7 @@ const WINDOW_TITLE: &[u16] = &[
 ];
 const TRAY_MSG: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
+const MENU_TALKING: usize = 1011;
 const MENU_HEADER: usize = 1000;
 const MENU_OPEN: usize = 1001;
 const MENU_BUBBLE: usize = 1002;
@@ -90,6 +91,7 @@ struct HostState {
     down_y: i32,
     hovering: bool,
     last_tick: std::time::Instant,
+    taskbar_created: u32,
     tray_added: bool,
     icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
 }
@@ -204,6 +206,9 @@ fn run_message_loop(
             down_y: 0,
             hovering: false,
             last_tick: std::time::Instant::now(),
+            taskbar_created: windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(
+                to_wide("TaskbarCreated").as_ptr(),
+            ),
             tray_added: false,
             icon,
         });
@@ -252,6 +257,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
     let state = &mut *ptr;
     match msg {
+        id if id != 0 && id == state.taskbar_created => {
+            state.tray_added = false;
+            add_tray_icon(hwnd, state);
+            0
+        }
         WM_TIMER => {
             state.hub.refresh_from_kernel(&state.kernel);
             apply_visibility(hwnd, state);
@@ -336,10 +346,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         TRAY_MSG => {
             let mouse = (lparam as u32) & 0xFFFF;
             if mouse == WM_RBUTTONUP || mouse == WM_LBUTTONUP {
-                if mouse == WM_LBUTTONUP {
-                    open_dashboard(state.hub.port());
-                } else {
-                    show_menu(hwnd, state);
+                match super::tray_click(mouse == WM_LBUTTONUP) {
+                    super::TrayAction::ToggleMini => state.hub.set_visible(!state.hub.visible()),
+                    super::TrayAction::Menu => show_menu(hwnd, state),
                 }
             }
             0
@@ -347,6 +356,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_COMMAND => {
             match wparam & 0xFFFF {
                 MENU_OPEN => open_dashboard(state.hub.port()),
+                MENU_TALKING => state.hub.set_talking_summary(!state.hub.talking_summary()),
                 MENU_BUBBLE => state.hub.set_bubble(!state.hub.bubble()),
                 MENU_MINI => state.hub.set_visible(!state.hub.visible()),
                 MENU_CHECK_UPDATE => state.updater.request_check_from_ui(),
@@ -429,6 +439,7 @@ unsafe fn paint_layered(hwnd: HWND, state: &mut HostState) {
     };
     GetWindowRect(hwnd, &mut rect);
     if (rect.right - rect.left) != width as i32 || (rect.bottom - rect.top) != height as i32 {
+        rect.top = rect.bottom - height as i32;
         SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
@@ -515,6 +526,7 @@ unsafe fn add_tray_icon(hwnd: HWND, state: &mut HostState) {
 
 unsafe fn update_tray_tip(hwnd: HWND, state: &mut HostState) {
     if !state.tray_added {
+        add_tray_icon(hwnd, state);
         return;
     }
     let mut data = tray_data(hwnd, state);
@@ -538,7 +550,12 @@ unsafe fn tray_data(hwnd: HWND, state: &HostState) -> NOTIFYICONDATAW {
     data.uID = 1;
     data.uCallbackMessage = TRAY_MSG;
     data.hIcon = state.icon;
-    let tip = state.hub.snapshot_status().header_text;
+    let status = state.hub.snapshot_status();
+    let tip = if status.talking_summary {
+        format!("OSminiAI - {}", status.speech_text)
+    } else {
+        status.header_text
+    };
     write_wide(&mut data.szTip, &tip);
     data
 }
@@ -557,6 +574,8 @@ unsafe fn show_menu(hwnd: HWND, state: &mut HostState) {
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     append_menu(menu, MF_STRING, MENU_OPEN, "Open Dashboard");
+    let checked = if state.hub.talking_summary() { MF_CHECKED } else { 0 };
+    append_menu(menu, MF_STRING | checked, MENU_TALKING, "Talking Summary");
     if state.hub.bubble() {
         append_menu(menu, MF_STRING, MENU_BUBBLE, "Hide Status Bubble");
     } else {
