@@ -3,9 +3,10 @@ use globset::Glob;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_INITIAL_READ_CAP: u64 = 16 * 1024 * 1024;
 const PARALLEL_MIN_ITEMS: usize = 32;
 const MAX_SNAPSHOT_THREADS: usize = 8;
 
@@ -100,6 +102,7 @@ impl Vfs {
                 state: Mutex::new(VfsState::default()),
             }),
         };
+        vfs.refresh_index()?;
         vfs.load_manifests_from_disk()?;
         Ok(vfs)
     }
@@ -389,26 +392,38 @@ impl Vfs {
             }
         }
 
-        let mut to_restore: Vec<(String, PathBuf, &str, u64)> = Vec::new();
-        for (path, file) in &manifest.files {
-            let unchanged = current
-                .get(path)
-                .map(|cur| cur.hash == file.hash)
-                .unwrap_or(false);
-            if unchanged {
-                continue;
+        struct RestoreTask<'a> {
+            path: String,
+            resolved: PathBuf,
+            hash: &'a str,
+            size: u64,
+            cached: Option<Arc<Vec<u8>>>,
+        }
+
+        let mut to_restore: Vec<RestoreTask<'_>> = Vec::new();
+        {
+            let state = self.inner.state.lock();
+            for (path, file) in &manifest.files {
+                let unchanged = current
+                    .get(path)
+                    .map(|cur| cur.hash == file.hash)
+                    .unwrap_or(false);
+                if unchanged {
+                    continue;
+                }
+                to_restore.push(RestoreTask {
+                    path: path.clone(),
+                    resolved: self.inner.workspace.join(path),
+                    hash: file.hash.as_str(),
+                    size: file.size,
+                    cached: state.blob_cache.get(&file.hash).cloned(),
+                });
             }
-            to_restore.push((
-                path.clone(),
-                self.inner.workspace.join(path),
-                file.hash.as_str(),
-                file.size,
-            ));
         }
 
         let mut parent_dirs = BTreeSet::new();
-        for (_, resolved, _, _) in &to_restore {
-            if let Some(parent) = resolved.parent() {
+        for task in &to_restore {
+            if let Some(parent) = task.resolved.parent() {
                 if parent != self.inner.workspace {
                     parent_dirs.insert(parent.to_path_buf());
                 }
@@ -419,15 +434,22 @@ impl Vfs {
         }
 
         if snapshot_threads_for(to_restore.len()) > 1 {
-            to_restore.sort_by_key(|(_, _, _, size)| std::cmp::Reverse(*size));
+            to_restore.sort_by_key(|task| std::cmp::Reverse(task.size));
         }
-        let restored_entries = run_work_pool(&to_restore, |(path, resolved, hash, size)| {
-            let mtime = self.restore_blob_and_mtime(hash, resolved)?;
+        let pid = std::process::id();
+        let restored_entries = run_work_pool(&to_restore, |task| {
+            let mtime = self.restore_blob_and_mtime(
+                task.hash,
+                task.size,
+                task.cached.as_ref(),
+                &task.resolved,
+                pid,
+            )?;
             Ok((
-                path.clone(),
+                task.path.clone(),
                 IndexEntry {
-                    hash: (*hash).to_string(),
-                    size: *size,
+                    hash: task.hash.to_string(),
+                    size: task.size,
                     mtime_ns: mtime,
                 },
             ))
@@ -468,8 +490,6 @@ impl Vfs {
             mtime_ns: u128,
         }
 
-        let had_existing = !self.inner.state.lock().index.is_empty();
-        let mut seen = BTreeSet::new();
         let mut scanned = Vec::new();
         for entry in WalkDir::new(&self.inner.workspace)
             .into_iter()
@@ -482,9 +502,6 @@ impl Vfs {
                 continue;
             }
             let rel = self.rel_string(entry.path())?;
-            if had_existing {
-                seen.insert(rel.clone());
-            }
             let meta = entry.metadata()?;
             scanned.push(ScannedFile {
                 path: entry.into_path(),
@@ -494,27 +511,53 @@ impl Vfs {
             });
         }
 
-        let mut to_hash: Vec<ScannedFile> = if had_existing {
-            let state = self.inner.state.lock();
-            scanned
-                .into_iter()
-                .filter(|item| match state.index.get(&item.rel) {
-                    Some(cached) => cached.size != item.size || cached.mtime_ns != item.mtime_ns,
-                    None => true,
-                })
-                .collect()
-        } else {
-            scanned
+        let (mut to_hash, seen_for_prune): (Vec<ScannedFile>, Option<HashSet<String>>) = {
+            let mut state = self.inner.state.lock();
+            if state.index.is_empty() {
+                (scanned, None)
+            } else {
+                let mut existing_seen = 0usize;
+                let mut changed_indices = Vec::new();
+                for (i, item) in scanned.iter().enumerate() {
+                    match state.index.get(&item.rel) {
+                        Some(cached) => {
+                            existing_seen += 1;
+                            if cached.size != item.size || cached.mtime_ns != item.mtime_ns {
+                                changed_indices.push(i);
+                            }
+                        }
+                        None => changed_indices.push(i),
+                    }
+                }
+                let needs_prune = existing_seen < state.index.len();
+                if changed_indices.is_empty() {
+                    if needs_prune {
+                        let present: HashSet<&str> =
+                            scanned.iter().map(|item| item.rel.as_str()).collect();
+                        state
+                            .index
+                            .retain(|path, _| present.contains(path.as_str()));
+                    }
+                    return Ok(());
+                }
+                let seen = if needs_prune {
+                    Some(scanned.iter().map(|item| item.rel.clone()).collect())
+                } else {
+                    None
+                };
+                let mut to_hash = Vec::with_capacity(changed_indices.len());
+                let mut next_keep = 0usize;
+                for (i, item) in scanned.into_iter().enumerate() {
+                    if changed_indices.get(next_keep) == Some(&i) {
+                        to_hash.push(item);
+                        next_keep += 1;
+                    }
+                }
+                (to_hash, seen)
+            }
         };
 
         if to_hash.is_empty() {
-            if had_existing {
-                self.inner
-                    .state
-                    .lock()
-                    .index
-                    .retain(|path, _| seen.contains(path));
-            }
             return Ok(());
         }
 
@@ -525,11 +568,12 @@ impl Vfs {
         let hashed = run_work_pool(&to_hash, |item| {
             let data = read_file_sized(&item.path, item.size)?;
             let hash = sha256_hex(&data);
-            Ok((item.rel.clone(), hash, item.size, item.mtime_ns, data))
+            let actual_size = data.len() as u64;
+            Ok((item.rel.clone(), hash, actual_size, item.mtime_ns, data))
         })?;
 
         let mut state = self.inner.state.lock();
-        if had_existing {
+        if let Some(seen) = seen_for_prune {
             state.index.retain(|path, _| seen.contains(path));
         }
         state.blob_cache.reserve(hashed.len());
@@ -617,6 +661,7 @@ impl Vfs {
             path: &'a str,
             size: u64,
             cached: Option<Arc<Vec<u8>>>,
+            replace_existing: bool,
         }
 
         let mut seen_hashes = HashSet::with_capacity(files.len());
@@ -630,16 +675,18 @@ impl Vfs {
                         path: path.as_str(),
                         size: file.size,
                         cached: state.blob_cache.get(&file.hash).cloned(),
+                        replace_existing: false,
                     });
                 }
             }
         }
 
-        // Single directory scan avoids N per-blob stat calls on warm and cold snapshots,
-        // falling back to per-blob exists() if the store holds far more historical blobs.
+        // Single directory scan avoids N per-blob stat calls on cold snapshots (blobs/ is empty)
+        // and detects truncated blobs left by a prior crash on warm snapshots. Falls back to
+        // per-blob checks if the store holds far more historical blobs.
         let scanned_existing = if tasks.len() >= PARALLEL_MIN_ITEMS {
             let cap = tasks.len().saturating_mul(8).max(4096);
-            let mut existing = HashSet::new();
+            let mut existing: HashMap<String, Option<u64>> = HashMap::new();
             let mut complete = true;
             if let Ok(rd) = fs::read_dir(&self.inner.blobs) {
                 for entry in rd.flatten() {
@@ -649,7 +696,8 @@ impl Vfs {
                     }
                     if let Some(name) = entry.file_name().to_str() {
                         if !name.ends_with(".osminiai-tmp") {
-                            existing.insert(name.to_string());
+                            let len = entry.metadata().ok().map(|m| m.len());
+                            existing.insert(name.to_string(), len);
                         }
                     }
                 }
@@ -657,7 +705,14 @@ impl Vfs {
                 complete = false;
             }
             if complete {
-                tasks.retain(|t| !existing.contains(t.hash));
+                tasks.retain_mut(|t| match existing.get(t.hash) {
+                    Some(Some(len)) if *len == t.size => false,
+                    Some(_) => {
+                        t.replace_existing = true;
+                        true
+                    }
+                    None => true,
+                });
                 true
             } else {
                 false
@@ -674,15 +729,22 @@ impl Vfs {
             tasks.sort_by_key(|t| std::cmp::Reverse(t.size));
         }
 
+        let pid = std::process::id();
         let newly_cached = run_work_pool(&tasks, |task| {
-            if !scanned_existing && self.inner.blobs.join(task.hash).exists() {
-                return Ok(None);
+            let mut replace = task.replace_existing;
+            if !scanned_existing {
+                if let Ok(meta) = fs::metadata(self.inner.blobs.join(task.hash)) {
+                    if meta.len() == task.size {
+                        return Ok(None);
+                    }
+                    replace = true;
+                }
             }
             if let Some(cached) = &task.cached {
-                write_blob_atomic(&self.inner.blobs, task.hash, cached, !scanned_existing)?;
+                write_blob_direct(&self.inner.blobs, task.hash, cached, pid, replace)?;
                 return Ok(None);
             }
-            let bytes = fs::read(self.inner.workspace.join(task.path))?;
+            let bytes = read_file_sized(&self.inner.workspace.join(task.path), task.size)?;
             let hash = sha256_hex(&bytes);
             if hash != task.hash {
                 return Err(OsMiniError::Invalid(format!(
@@ -690,7 +752,7 @@ impl Vfs {
                     task.path
                 )));
             }
-            write_blob_atomic(&self.inner.blobs, task.hash, &bytes, !scanned_existing)?;
+            write_blob_direct(&self.inner.blobs, task.hash, &bytes, pid, replace)?;
             Ok(Some((hash, Arc::new(bytes))))
         })?;
 
@@ -712,6 +774,11 @@ impl Vfs {
             return Err(OsMiniError::NotFound(format!("blob {hash}")));
         }
         let data = fs::read(path)?;
+        if sha256_hex(&data) != hash {
+            return Err(OsMiniError::Invalid(format!(
+                "blob {hash} failed integrity check"
+            )));
+        }
         self.inner
             .state
             .lock()
@@ -720,27 +787,58 @@ impl Vfs {
         Ok(data)
     }
 
-    fn restore_blob_and_mtime(&self, hash: &str, dest: &Path) -> Result<u128> {
+    fn restore_blob_and_mtime(
+        &self,
+        hash: &str,
+        expected_size: u64,
+        cached: Option<&Arc<Vec<u8>>>,
+        dest: &Path,
+        pid: u32,
+    ) -> Result<u128> {
         let blob_path = self.inner.blobs.join(hash);
-        let parent = dest.parent().unwrap_or(&self.inner.workspace);
-        let tmp = temp_path_in(parent);
-        // Copy into a sibling temp file then rename so later writes cannot mutate the blob
-        // and a failed restore never leaves a deleted or half-written file behind.
-        match fs::copy(&blob_path, &tmp) {
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let _ = fs::remove_file(&tmp);
-                let data = self.read_blob(hash)?;
-                write_blob_atomic(&self.inner.blobs, hash, &data, true)?;
-                if let Err(werr) = fs::write(&tmp, &data) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(werr.into());
+        let bytes: Cow<'_, [u8]> = match read_file_sized(&blob_path, expected_size) {
+            Ok(disk_bytes) => {
+                if sha256_hex(&disk_bytes) == hash {
+                    Cow::Owned(disk_bytes)
+                } else if let Some(good) = cached {
+                    if sha256_hex(good) == hash {
+                        write_blob_atomic(&self.inner.blobs, hash, good, pid, false)?;
+                        Cow::Borrowed(good.as_slice())
+                    } else {
+                        return Err(OsMiniError::Invalid(format!(
+                            "blob {hash} failed integrity check"
+                        )));
+                    }
+                } else {
+                    return Err(OsMiniError::Invalid(format!(
+                        "blob {hash} failed integrity check"
+                    )));
                 }
             }
-            Err(err) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(err.into());
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(good) = cached {
+                    if sha256_hex(good) == hash {
+                        write_blob_direct(&self.inner.blobs, hash, good, pid, false)?;
+                        Cow::Borrowed(good.as_slice())
+                    } else {
+                        return Err(OsMiniError::Invalid(format!(
+                            "blob {hash} failed integrity check"
+                        )));
+                    }
+                } else {
+                    return Err(OsMiniError::NotFound(format!("blob {hash}")));
+                }
             }
+            Err(err) => return Err(err.into()),
+        };
+
+        let parent = dest.parent().unwrap_or(&self.inner.workspace);
+        let tmp = temp_path_in(parent, pid);
+        // Write into a sibling temp file then rename so later writes cannot mutate the blob
+        // and a failed restore never leaves a deleted or half-written file behind.
+        if let Err(err) = fs::write(&tmp, &bytes) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
         }
         if let Err(err) = fs::rename(&tmp, dest) {
             let _ = fs::remove_file(&tmp);
@@ -822,7 +920,12 @@ impl Vfs {
         let rel = path
             .strip_prefix(&self.inner.workspace)
             .map_err(|_| OsMiniError::PathEscape(path.display().to_string()))?;
-        Ok(rel.to_string_lossy().replace('\\', "/"))
+        let text = rel.to_string_lossy();
+        if text.contains('\\') {
+            Ok(text.replace('\\', "/"))
+        } else {
+            Ok(text.into_owned())
+        }
     }
 
     fn remove_empty_dirs(&self) -> Result<()> {
@@ -881,32 +984,35 @@ where
     let first_err: Mutex<Option<OsMiniError>> = Mutex::new(None);
     let buckets: Mutex<Vec<Vec<R>>> = Mutex::new(Vec::with_capacity(threads));
 
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                let mut local = Vec::new();
-                while !failed.load(Ordering::Relaxed) {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(idx) else {
-                        break;
-                    };
-                    match worker_fn(item) {
-                        Ok(res) => local.push(res),
-                        Err(err) => {
-                            failed.store(true, Ordering::Relaxed);
-                            let mut slot = first_err.lock();
-                            if slot.is_none() {
-                                *slot = Some(err);
-                            }
-                            break;
-                        }
+    let run_worker = || {
+        let mut local = Vec::new();
+        while !failed.load(Ordering::Relaxed) {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(idx) else {
+                break;
+            };
+            match worker_fn(item) {
+                Ok(res) => local.push(res),
+                Err(err) => {
+                    failed.store(true, Ordering::Relaxed);
+                    let mut slot = first_err.lock();
+                    if slot.is_none() {
+                        *slot = Some(err);
                     }
+                    break;
                 }
-                if !local.is_empty() && !failed.load(Ordering::Relaxed) {
-                    buckets.lock().push(local);
-                }
-            });
+            }
         }
+        if !local.is_empty() && !failed.load(Ordering::Relaxed) {
+            buckets.lock().push(local);
+        }
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(&run_worker);
+        }
+        run_worker();
     });
 
     if let Some(err) = first_err.into_inner() {
@@ -919,26 +1025,85 @@ where
     Ok(out)
 }
 
-fn temp_path_in(dir: &Path) -> PathBuf {
-    let pid = std::process::id();
+fn temp_path_in(dir: &Path, pid: u32) -> PathBuf {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     dir.join(format!(".tmp-{pid}-{seq}.osminiai-tmp"))
 }
 
 fn read_file_sized(path: &Path, expected_size: u64) -> std::io::Result<Vec<u8>> {
     let mut file = fs::File::open(path)?;
-    let cap = usize::try_from(expected_size).unwrap_or(0);
-    let mut buf = Vec::with_capacity(cap.saturating_add(1));
-    file.read_to_end(&mut buf)?;
-    Ok(buf)
+    let cap = usize::try_from(expected_size.min(MAX_INITIAL_READ_CAP)).unwrap_or(0);
+    // Avoid File::read_to_end's internal metadata() + stream_position() syscalls.
+    let mut buf = vec![0u8; cap.saturating_add(1)];
+    let mut pos = 0usize;
+    loop {
+        if pos == buf.len() {
+            let grow = buf.len().clamp(4096, 1024 * 1024);
+            buf.resize(buf.len().saturating_add(grow), 0);
+        }
+        match file.read(&mut buf[pos..]) {
+            Ok(0) => {
+                buf.truncate(pos);
+                return Ok(buf);
+            }
+            Ok(n) => {
+                pos += n;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
 }
 
-fn write_blob_atomic(blobs_dir: &Path, hash: &str, data: &[u8], check_exists: bool) -> Result<()> {
+fn write_blob_direct(
+    blobs_dir: &Path,
+    hash: &str,
+    data: &[u8],
+    pid: u32,
+    replace_existing: bool,
+) -> Result<()> {
+    if replace_existing {
+        return write_blob_atomic(blobs_dir, hash, data, pid, false);
+    }
+    let dest = blobs_dir.join(hash);
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+    {
+        Ok(mut file) => {
+            if let Err(err) = file.write_all(data) {
+                drop(file);
+                let _ = fs::remove_file(&dest);
+                return Err(err.into());
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // If an earlier crash left a truncated blob of the wrong length, heal it atomically.
+            if let Ok(meta) = fs::metadata(&dest) {
+                if meta.len() != data.len() as u64 {
+                    return write_blob_atomic(blobs_dir, hash, data, pid, false);
+                }
+            }
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn write_blob_atomic(
+    blobs_dir: &Path,
+    hash: &str,
+    data: &[u8],
+    pid: u32,
+    check_exists: bool,
+) -> Result<()> {
     let dest = blobs_dir.join(hash);
     if check_exists && dest.exists() {
         return Ok(());
     }
-    let tmp = temp_path_in(blobs_dir);
+    let tmp = temp_path_in(blobs_dir, pid);
     if let Err(err) = fs::write(&tmp, data) {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
@@ -1603,11 +1768,73 @@ mod tests {
 
         let blocked = workspace.join("src/core/file_0000.dat");
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
-        let vfs = Vfs::open(dir.path()).unwrap();
-        let res = vfs.snapshot_create(Some("should-fail"));
-        // Restore permissions so tempdir cleanup succeeds.
+        // Matching v1.8.0: Vfs::open eagerly indexes the workspace and fails on unreadable files.
+        let open_res = Vfs::open(dir.path());
         fs::set_permissions(&blocked, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(res.is_err());
+        assert!(open_res.is_err());
+
+        // Also verify a file becoming unreadable after Vfs::open fails snapshot_create cleanly.
+        let vfs = Vfs::open(dir.path()).unwrap();
+        let newly_blocked = workspace.join("src/core/newly_added.dat");
+        fs::write(&newly_blocked, b"secret").unwrap();
+        fs::set_permissions(&newly_blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        let snap_res = vfs.snapshot_create(Some("should-fail"));
+        fs::set_permissions(&newly_blocked, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(snap_res.is_err());
+        assert_eq!(count_temp_files(dir.path()), 0);
+    }
+
+    #[test]
+    fn vfs_open_populates_index_for_non_snapshot_callers() {
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir_all(workspace.join("notes")).unwrap();
+        fs::write(workspace.join("notes/pre.txt"), b"pre-existing").unwrap();
+
+        let vfs = Vfs::open(dir.path()).unwrap();
+        assert!(vfs.inner.state.lock().index.contains_key("notes/pre.txt"));
+        let st = vfs.stat("notes/pre.txt").unwrap();
+        assert_eq!(st.hash.as_deref(), Some(sha256_hex(b"pre-existing").as_str()));
+        assert_eq!(vfs.list("notes").unwrap().len(), 1);
+        assert_eq!(vfs.read_to_string("notes/pre.txt").unwrap(), "pre-existing");
+    }
+
+    #[test]
+    fn corrupt_or_truncated_blob_is_detected_and_healed() {
+        let _guard = ENV_LOCK.lock();
+        let _env = EnvVarGuard::set("OSMINIAI_SNAPSHOT_THREADS", "4");
+
+        let dir = tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let expected = populate_nested_tree(&workspace, 64);
+
+        let vfs = Vfs::open(dir.path()).unwrap();
+        let meta = vfs.snapshot_create(Some("base")).unwrap();
+        let manifest = vfs.load_snapshot(&meta.id).unwrap();
+        let victim_rel = expected.keys().next().unwrap().clone();
+        let victim_hash = manifest.files[&victim_rel].hash.clone();
+        let victim_blob = dir.path().join("blobs").join(&victim_hash);
+
+        // 1. Truncated blob on disk is healed by a subsequent snapshot_create.
+        fs::write(&victim_blob, b"short").unwrap();
+        vfs.snapshot_create(Some("heal")).unwrap();
+        assert_eq!(fs::read(&victim_blob).unwrap(), expected[&victim_rel]);
+
+        // 2. Corrupt blob during rollback when cached in-process heals the blob and restores file.
+        fs::write(&victim_blob, b"corrupted-bytes-on-disk").unwrap();
+        fs::write(workspace.join(&victim_rel), b"modified").unwrap();
+        vfs.snapshot_rollback("base").unwrap();
+        assert_eq!(fs::read(workspace.join(&victim_rel)).unwrap(), expected[&victim_rel]);
+        assert_eq!(fs::read(&victim_blob).unwrap(), expected[&victim_rel]);
+
+        // 3. Corrupt blob on fresh Vfs (no cache) fails rollback without touching workspace file.
+        fs::write(&victim_blob, b"corrupted-no-cache").unwrap();
+        fs::write(workspace.join(&victim_rel), b"keep-safe").unwrap();
+        let reopened = Vfs::open(dir.path()).unwrap();
+        let err = reopened.snapshot_rollback("base").unwrap_err();
+        assert!(matches!(err, OsMiniError::Invalid(_)));
+        assert_eq!(fs::read(workspace.join(&victim_rel)).unwrap(), b"keep-safe");
         assert_eq!(count_temp_files(dir.path()), 0);
     }
 }
