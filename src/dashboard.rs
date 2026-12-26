@@ -584,6 +584,7 @@ pub async fn update_config(
 pub struct CompanionBody {
     pub visible: Option<bool>,
     pub bubble: Option<bool>,
+    pub talking_summary: Option<bool>,
 }
 
 pub async fn companion_set(
@@ -600,6 +601,9 @@ pub async fn companion_set(
     }
     if let Some(visible) = body.visible {
         state.companion.set_visible(visible);
+    }
+    if let Some(on) = body.talking_summary {
+        state.companion.set_talking_summary(on);
     }
     if let Some(bubble) = body.bubble {
         state.companion.set_bubble(bubble);

@@ -1,4 +1,4 @@
-use crate::activity::ActivityEvent;
+use super::speech::{speaking,summarize_activity};
 use crate::kernel::Kernel;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,8 @@ pub struct CompanionPrefs {
     pub visible: bool,
     #[serde(default = "default_true")]
     pub bubble: bool,
+    #[serde(default = "default_true")]
+    pub talking_summary: bool,
     pub x: Option<i32>,
     pub y: Option<i32>,
 }
@@ -27,6 +29,7 @@ impl Default for CompanionPrefs {
         Self {
             visible: true,
             bubble: true,
+            talking_summary:true,
             x: None,
             y: None,
         }
@@ -59,6 +62,10 @@ fn prefs_path(home: &Path) -> PathBuf {
 
 #[derive(Debug, Clone)]
 pub struct CompanionStatus {
+    pub talking_summary:bool,
+    pub talking:bool,
+    pub speech_text:String,
+    changed:Option<std::time::Instant>,
     pub working: bool,
     pub port: u16,
     pub workspaces: usize,
@@ -72,6 +79,7 @@ impl CompanionStatus {
     pub fn idle(port: u16) -> Self {
         let bubble = format!("Ready · :{port}");
         Self {
+            talking_summary:true,talking:false,speech_text:"Ready when you are".into(),changed:None,
             working: false,
             port,
             workspaces: 1,
@@ -258,7 +266,21 @@ impl CompanionHub {
     }
 
     pub fn snapshot_status(&self) -> CompanionStatus {
-        self.inner.status.lock().clone()
+        let mut status=self.inner.status.lock().clone();
+        status.talking_summary=self.talking_summary();
+        status.talking=speaking(status.talking_summary,status.working,status.changed.map(|t|t.elapsed().as_millis()));
+        if status.talking_summary && (status.last_event.starts_with("Approve?") || self.update_message().is_none()){
+            status.bubble_text=status.speech_text.clone();
+        }
+        status
+    }
+
+    pub fn talking_summary(&self)->bool{self.inner.prefs.lock().talking_summary}
+    pub fn set_talking_summary(&self,on:bool){
+        let mut prefs=self.inner.prefs.lock();
+        prefs.talking_summary=on;
+        prefs.save(&self.inner.home);
+        self.pulse_highlight();
     }
 
     pub fn set_update_message(&self, message: Option<String>) {
@@ -277,19 +299,17 @@ impl CompanionHub {
             .snapshot_list(&session)
             .map(|items| items.len())
             .unwrap_or(0);
-        let last_event = kernel
-            .approval_alert()
-            .or_else(|| kernel.ai_summary())
-            .unwrap_or_else(|| {
-                kernel
-                    .activity_recent(1)
-                    .into_iter()
-                    .next()
-                    .map(|event: ActivityEvent| event.message)
-                    .unwrap_or_default()
-            });
+        let approval=kernel.approval_alert();
+        let ai=kernel.ai_summary();
+        let recent=kernel.activity_recent(1);
+        let speech=summarize_activity(&recent,ai.as_deref(),approval.as_deref(),self.active_count()>0,self.port());
+        let last_event=approval.or(ai).or_else(||recent.into_iter().next().map(|e|e.message)).unwrap_or_default();
         {
-            let mut status = self.inner.status.lock();
+            let mut status=self.inner.status.lock();
+            if status.speech_text!=speech{
+                status.speech_text=speech;
+                status.changed=Some(std::time::Instant::now());
+            }
             status.workspaces = workspaces;
             status.snapshots = snapshots;
             status.last_event = last_event;
@@ -346,6 +366,9 @@ impl CompanionHub {
             "launched": self.launched(),
             "visible": self.visible(),
             "bubble": self.bubble(),
+            "talking_summary":status.talking_summary,
+            "talking":status.talking,
+            "speech":status.speech_text,
             "working": status.working,
             "active": self.active_count(),
             "port": status.port,
