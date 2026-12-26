@@ -90,11 +90,24 @@ impl Drop for Discovery {
     }
 }
 
-fn resolve(explicit: Option<String>, home: PathBuf) -> Result<(String, Option<PathBuf>)> {
-    if let Some(url) = explicit.or_else(|| env::var("OSMINIAI_URL").ok().filter(|s| !s.is_empty()))
-    {
+pub fn resolve_token(explicit: Option<String>) -> Option<String> {
+    explicit
+        .or_else(|| env::var("OSMINIAI_TOKEN").ok())
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub fn resolve(explicit: Option<String>, home: PathBuf) -> Result<(String, Option<PathBuf>)> {
+    if let Some(url) = explicit.or_else(|| {
+        ["OSMINIAI_COMPANION_URL", "OSMINIAI_URL"]
+            .into_iter()
+            .find_map(|key| env::var(key).ok().filter(|s| !s.trim().is_empty()))
+    }) {
         return Ok((url, None));
     }
+    discover(home)
+}
+
+pub fn discover(home: PathBuf) -> Result<(String, Option<PathBuf>)> {
     for dir in [home, PathBuf::from(".osminiai")]
         .into_iter()
         .chain(user_dir())
@@ -121,6 +134,16 @@ pub async fn request(
     method: reqwest::Method,
     body: Value,
 ) -> Result<Value> {
+    request_with_token(url, home, method, body, None).await
+}
+
+pub async fn request_with_token(
+    url: Option<String>,
+    home: PathBuf,
+    method: reqwest::Method,
+    body: Value,
+    token: Option<String>,
+) -> Result<Value> {
     let (url, file) = resolve(url, home)?;
     tokio::task::spawn_blocking(move || -> Result<Value> {
         let base = url.trim_end_matches('/');
@@ -132,6 +155,9 @@ pub async fn request(
             .timeout(Duration::from_secs(5))
             .build()?;
         let mut req = client.request(method, format!("{base}/api/companion{suffix}"));
+        if let Some(token) = resolve_token(token) {
+            req = req.bearer_auth(token);
+        }
         if !get {
             req = req.json(&body);
         }

@@ -1,3 +1,6 @@
+mod announce;
+mod watch;
+
 use clap::{Parser, Subcommand};
 use osminiai::bench::{run_bench, BenchConfig};
 use osminiai::config::{default_home, Capabilities, KernelConfig};
@@ -51,6 +54,8 @@ enum Commands {
         action: CompanionAction,
         #[arg(long, global = true)]
         url: Option<String>,
+        #[arg(long, global = true)]
+        token: Option<String>,
         #[arg(long, global = true)]
         json: bool,
     },
@@ -644,6 +649,8 @@ async fn run_ui(
 
 #[derive(Subcommand, Debug)]
 enum CompanionAction {
+    /// Forward agent progress from stdin, a growing file, or a wrapped command
+    Watch(watch::Args),
     /// Show a message until it expires or is replaced
     Say {
         message: String,
@@ -666,12 +673,14 @@ enum CompanionAction {
 async fn companion_command(
     home: PathBuf,
     url: Option<String>,
+    token: Option<String>,
     action: CompanionAction,
     json: bool,
 ) -> osminiai::Result<()> {
     use reqwest::Method;
     use serde_json::json;
     let (method, body) = match action {
+        CompanionAction::Watch(args) => return watch::run(args, home, url, token).await,
         CompanionAction::Say {
             message,
             agent,
@@ -684,7 +693,7 @@ async fn companion_command(
         CompanionAction::Clear { agent } => (Method::DELETE, json!({"agent":agent})),
         CompanionAction::Status => (Method::GET, json!({})),
     };
-    let data = osminiai::companion::discovery::request(url, home, method, body).await?;
+    let data = osminiai::companion::discovery::request_with_token(url, home, method, body, token).await?;
     if json {
         println!("{data}");
     } else {
@@ -717,9 +726,20 @@ pub async fn run() -> osminiai::Result<()> {
         return Ok(());
     }
     let cli = Cli::parse();
-    let home = cli.home.unwrap_or_else(default_home);
+    let home = cli.home.clone().unwrap_or_else(default_home);
+    let announcement = announce::start(&cli, &home).await;
+    let result = dispatch(cli, home, &announcement).await;
+    announce::finish(&announcement, result.is_ok()).await;
+    result
+}
+
+async fn dispatch(
+    cli: Cli,
+    home: PathBuf,
+    announcement: &Option<announce::Announcement>,
+) -> osminiai::Result<()> {
     match resolved_command(cli.command) {
-        Commands::Companion { action, url, json } => companion_command(home, url, action, json).await,
+        Commands::Companion { action, url, token, json } => companion_command(home, url, token, action, json).await,
         Commands::Mcp => {
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             kernel.enable_warm_browser();
@@ -833,6 +853,7 @@ pub async fn run() -> osminiai::Result<()> {
                 print!("{}", result.stdout);
                 eprint!("{}", result.stderr);
                 if result.status != 0 {
+                    announce::finish(announcement, false).await;
                     std::process::exit(result.status);
                 }
                 Ok(())

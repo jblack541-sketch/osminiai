@@ -68,6 +68,11 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         companion: hub.clone(),
         updater,
     };
+    let remote = crate::companion::remote::control;
+    // Keep token controls outside the permissive CORS layer.
+    let controls = Router::new()
+        .route("/api/companion/remote", get(remote).post(remote))
+        .with_state(dashboard_state.clone());
     let dashboard = Router::new()
         .route("/", get(dashboard::ui_page))
         .route("/ui", get(dashboard::ui_page))
@@ -162,6 +167,7 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         .layer(RequestBodyLimitLayer::new(8 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state)
+        .merge(controls)
 }
 
 async fn track_activity(State(hub): State<CompanionHub>, request: Request, next: Next) -> Response {
@@ -199,6 +205,11 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
     let app = router_with(kernel.clone(), hub.clone(), updater.clone());
     let (listener, addr) = bind_listener(&opts.bind, opts.fallback_ports).await?;
     hub.set_port(addr.port());
+    hub.remote().start(DashboardState {
+        kernel: kernel.clone(),
+        companion: hub.clone(),
+        updater: updater.clone(),
+    }).await;
     let discovery = crate::companion::discovery::Discovery::publish(addr, &kernel.config().home);
     hub.refresh_from_kernel(&kernel);
     if let Some(handler) = opts.native_focus.clone() {
@@ -224,8 +235,13 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
             open_browser(&ui);
         }
     }
-    let mut runtime =
-        CompanionRuntime::start(hub.clone(), kernel, opts.launch_mini, updater.clone())?;
+    let mut runtime = match CompanionRuntime::start(hub.clone(), kernel, opts.launch_mini, updater.clone()) {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            hub.remote().stop().await;
+            return Err(error);
+        }
+    };
     let shutdown_hub = hub.clone();
     let idle_timeout_secs = opts.idle_timeout_secs;
     let shutdown = async move {
@@ -259,6 +275,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(|e| crate::error::OsMiniError::Other(e.to_string()));
+    hub.remote().stop().await;
     drop(discovery);
     runtime.stop();
     result?;

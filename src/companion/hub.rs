@@ -10,6 +10,14 @@ use tokio::sync::watch;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompanionPrefs {
+    #[serde(default)]
+    pub remote_enabled: bool,
+    #[serde(default)]
+    pub remote_upnp: bool,
+    #[serde(default)]
+    pub remote_token: Option<String>,
+    #[serde(default)]
+    pub remote_port: Option<u16>,
     #[serde(default = "default_true")]
     pub visible: bool,
     #[serde(default = "default_true")]
@@ -27,6 +35,10 @@ fn default_true() -> bool {
 impl Default for CompanionPrefs {
     fn default() -> Self {
         Self {
+            remote_enabled: false,
+            remote_upnp: false,
+            remote_token: None,
+            remote_port: None,
             visible: true,
             bubble: true,
             talking_summary:true,
@@ -97,6 +109,7 @@ pub struct CompanionHub {
 }
 
 struct CompanionInner {
+    remote: super::remote::RemoteListener,
     home: PathBuf,
     desktop_available: bool,
     launched: AtomicBool,
@@ -121,6 +134,7 @@ impl CompanionHub {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let hub = Self {
             inner: Arc::new(CompanionInner {
+                remote: Default::default(),
                 home,
                 desktop_available,
                 launched: AtomicBool::new(false),
@@ -140,6 +154,22 @@ impl CompanionHub {
             }),
         };
         (hub, shutdown_rx)
+    }
+
+    pub(crate) fn remote(&self) -> &super::remote::RemoteListener {
+        &self.inner.remote
+    }
+
+    pub(super) fn prefs(&self) -> CompanionPrefs {
+        self.inner.prefs.lock().clone()
+    }
+
+    pub(super) fn save_remote(&self, enabled: bool, upnp: bool, token: Option<String>) {
+        let mut prefs = self.inner.prefs.lock();
+        prefs.remote_enabled = enabled;
+        prefs.remote_upnp = enabled && upnp;
+        prefs.remote_token = token;
+        prefs.save(&self.inner.home);
     }
 
     pub fn disabled() -> Self {
@@ -382,7 +412,8 @@ impl CompanionHub {
         kernel: &Kernel,
         input: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let result = self.inner.feed.lock().apply(input)?;
+        let result = self.inner.feed.lock().apply(input.clone())?;
+        self.remote().relay(self.port(), input);
         let entry = result.map(|(line, value, error)| {
             if error {
                 self.pulse_highlight();
@@ -451,4 +482,16 @@ pub fn env_disables_mini() -> bool {
 
 pub fn should_launch_desktop(no_mini: bool) -> bool {
     cfg!(windows) && !no_mini && !env_disables_mini()
+}
+
+#[test]
+fn remote_upnp_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = CompanionHub::new(dir.path().to_owned(), false).0;
+    assert!(!hub.prefs().remote_upnp);
+    assert!(!serde_json::from_str::<CompanionPrefs>("{}").unwrap().remote_upnp);
+    hub.save_remote(true, true, None);
+    assert!(CompanionPrefs::load(dir.path()).remote_upnp);
+    hub.save_remote(false, true, None);
+    assert!(!CompanionPrefs::load(dir.path()).remote_upnp);
 }

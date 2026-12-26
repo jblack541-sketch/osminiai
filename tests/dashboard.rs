@@ -452,7 +452,7 @@ async fn companion_and_shutdown_endpoints_are_localhost_controls() {
     assert_eq!(status, 200);
     let update: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(update["ok"], true);
-    assert_eq!(update["current_version"], "1.8.3");
+    assert_eq!(update["current_version"], "1.8.4");
     assert_eq!(update["auto_update"], true);
 
     let (status, configured) = post_json(
@@ -790,4 +790,178 @@ async fn stdio_companion_forwarding() {
         .await
         .unwrap();
     assert_eq!(status["speech"], "Bot: checking");
+}
+
+#[test]
+fn remote_defaults_and_legacy_prefs() {
+    use osminiai::companion::CompanionPrefs;
+    let legacy: CompanionPrefs = serde_json::from_str(r#"{"visible":false}"#).unwrap();
+    assert!(!legacy.visible);
+    for prefs in [legacy, CompanionPrefs::default()] {
+        assert!(!prefs.remote_enabled);
+        assert_eq!(prefs.remote_token, None);
+        assert_eq!(prefs.remote_port, None);
+    }
+}
+
+#[tokio::test]
+async fn remote_agent_feed() {
+    let (dir, kernel) = boot().await;
+    let busy = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let occupied = busy.local_addr().unwrap().port();
+    osminiai::companion::CompanionPrefs {
+        remote_port: Some(occupied),
+        ..Default::default()
+    }
+    .save(dir.path());
+    let control = format!("{}/api/companion/remote", spawn_server(kernel).await);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for req in [
+        client.get(&control),
+        client.post(&control).json(&json!({"enabled":true})),
+    ] {
+        assert_eq!(
+            req.header("Host", "100.64.0.1:7420")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    let change = |body: Value| {
+        let req = client.post(&control).json(&body);
+        async move { req.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let info = change(json!({"enabled":true})).await;
+    assert_eq!(info["running"], true);
+    let token = info["token"].as_str().unwrap();
+    assert_eq!(token.len(), 64);
+    let port = info["port"].as_u64().unwrap() as u16;
+    assert_ne!(port, occupied);
+    let base = format!("http://127.0.0.1:{port}");
+    let get = format!("{base}/api/companion");
+    let status = format!("{get}/status");
+    for req in [
+        client.get(&get),
+        client.post(&status).body("bad"),
+        client.get(format!("{base}/unknown")),
+    ] {
+        let res = req.send().await.unwrap();
+        assert_eq!(res.status(), 401);
+        assert_eq!(res.headers()["www-authenticate"], "Bearer");
+        assert_eq!(
+            res.json::<Value>().await.unwrap(),
+            json!({"ok":false,"error":"unauthorized"})
+        );
+    }
+    for req in [client.get(&get), client.post(&status)] {
+        assert_eq!(
+            req.bearer_auth("x".repeat(64))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+    }
+    for path in [
+        "/api/shutdown",
+        "/api/files",
+        "/v1/status",
+        "/mcp",
+        "/api/companion/remote",
+        "/rpc",
+        "/",
+    ] {
+        for req in [
+            client.get(format!("{base}{path}")),
+            client.post(format!("{base}{path}")),
+        ] {
+            assert_eq!(req.bearer_auth(token).send().await.unwrap().status(), 404);
+        }
+    }
+    assert_eq!(
+        client
+            .post(&get)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        client
+            .post(&status)
+            .bearer_auth(token)
+            .header("Host", "100.70.1.2:7429")
+            .json(&json!({"message":"Testing"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let res = client.get(&get).bearer_auth(token).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let text = res.text().await.unwrap();
+    assert!(text.contains("Testing"));
+    assert!(!text.contains(token) && !text.contains("remote_token"));
+    assert_eq!(
+        client
+            .delete(&status)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    for explicit in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_osminiai"));
+        cmd.env("OSMINIAI_HOME", dir.path())
+            .env("OSMINIAI_USER_DIR", dir.path())
+            .env("OSMINIAI_URL", "http://127.0.0.1:1")
+            .env("OSMINIAI_COMPANION_URL", &base)
+            .env("OSMINIAI_TOKEN", token)
+            .args(["companion", "status", "--json"]);
+        if explicit {
+            cmd.env("OSMINIAI_TOKEN", "wrong").args(["--token", token]);
+        }
+        let out = cmd.output().await.unwrap();
+        assert!(out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(token));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(token));
+    }
+    let rotated = change(json!({"rotate_token":true})).await;
+    assert_eq!(
+        client
+            .get(&get)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(&get)
+            .bearer_auth(rotated["token"].as_str().unwrap())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let off = change(json!({"enabled":false})).await;
+    assert_eq!(off["running"], false);
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_err());
+    let prefs = osminiai::companion::CompanionPrefs::load(dir.path());
+    assert!(!prefs.remote_enabled);
+    assert_eq!(prefs.remote_token.as_deref(), rotated["token"].as_str());
 }

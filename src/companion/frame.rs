@@ -42,11 +42,10 @@ impl FrameRenderer {
         highlight: bool,
     ) -> RgbaImage {
         self.animator.set_working(status.working);
-        let mut pose = self.animator.tick(dt);
+        let pose = self.animator.tick(dt);
         let opening=if status.talking && status.talking_summary {
-            self.phase=(self.phase+dt*3.).fract();
-            pose.head.dy-=4.*(self.phase*std::f32::consts::PI).sin();
-            [0,2,4,2][(self.phase*4.) as usize]
+            self.phase=(self.phase+dt*2.2).fract();
+            [0,1,2,1][(self.phase*4.) as usize]
         }else{self.phase=0.;0};
         let composed = self.compositor.render_speaking(&pose,opening);
         let mini_h = DISPLAY_HEIGHT;

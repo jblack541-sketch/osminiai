@@ -1,3 +1,5 @@
+mod upnp;
+pub(crate) mod remote;
 pub mod discovery;
 mod feed;
 pub mod animator;
@@ -170,6 +172,7 @@ mod tests {
             bubble: true,
             x: Some(40),
             y: Some(80),
+            ..Default::default()
         };
         prefs.save(tmp.path());
         let loaded = CompanionPrefs::load(tmp.path());

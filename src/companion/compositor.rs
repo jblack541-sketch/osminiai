@@ -111,16 +111,16 @@ impl Compositor {
             let Some(image) = self.assets.image(meta_name) else {
                 continue;
             };
-            // The smile runs from (58,80) to (68,77) in all three head sprites.
+            // The smile runs from (58,80) to (67,77) in all three head sprites.
             // Paint before the manifest transform so rotation and scaling stay aligned.
             let mut face;
             let image=if name=="head" && opening>0{
                 face=image.clone();
-                for x in -5i32..=5 {
+                for x in -3i32..=3 {
                     for y in -opening..=opening {
-                        if x*x*opening*opening+25*y*y<=25*opening*opening{
-                            let color=if y>=2 {[221,117,128,255]}else{[94,44,59,255]};
-                            blend_pixel_public(&mut face,(63+x) as u32,(80+y-x/4) as u32,color);
+                        if x*x*opening*opening+9*y*y<=9*opening*opening{
+                            let color=if opening>=2 && y==opening {[221,117,128,255]}else{[94,44,59,255]};
+                            blend_pixel_public(&mut face,(63+x) as u32,(79+y-x/3) as u32,color);
                         }
                     }
                 }

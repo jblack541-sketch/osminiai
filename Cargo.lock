@@ -2185,13 +2185,14 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "osminiai"
-version = "1.8.3"
+version = "1.8.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
  "flate2",
  "futures-util",
+ "getrandom 0.3.4",
  "globset",
  "hex",
  "html2text",
@@ -2201,16 +2202,20 @@ dependencies = [
  "png",
  "redb",
  "reqwest",
+ "same-file",
  "serde",
  "serde_json",
  "sevenz-rust",
  "sha2",
+ "strsim",
+ "subtle",
  "tao",
  "tar",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+ "tower",
  "tower-http",
  "uuid",
  "walkdir",

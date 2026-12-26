@@ -17,6 +17,8 @@ enum State {
 struct Report {
     agent: Option<String>,
     message: String,
+    thinking: Option<String>,
+    summary: Option<String>,
     state: State,
     ttl_secs: Option<u64>,
     clear: bool,
@@ -91,7 +93,12 @@ impl Feed {
     pub fn apply(&mut self, input: Value) -> Result<Option<(String, Value, bool)>, String> {
         let report: Report = serde_json::from_value(input).map_err(|e| e.to_string())?;
         let agent = clean(report.agent.as_deref().unwrap_or_default(), 40);
-        let message = clean(&report.message, 240);
+        let message = [Some(report.message), report.thinking, report.summary]
+            .into_iter()
+            .flatten()
+            .map(|s| clean(&s, 240))
+            .find(|s| !s.is_empty())
+            .unwrap_or_default();
         if !report.clear && message.is_empty() {
             return Err("message is required and must not be blank".into());
         }
@@ -128,6 +135,17 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_fallbacks() {
+        let mut feed = Feed::default();
+        feed.apply(json!({"message":" ", "thinking":"Working", "summary":"Other"}))
+            .unwrap();
+        assert_eq!(feed.live()[0].message, "Working");
+        feed.apply(json!({"summary":"Finished"})).unwrap();
+        assert_eq!(feed.live()[0].message, "Finished");
+        assert!(feed.apply(json!({"thinking":" "})).is_err());
+    }
 
     #[test]
     fn bounded_and_unicode_safe() {

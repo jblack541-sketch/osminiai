@@ -606,6 +606,16 @@ pub async fn companion_status(
         )
             .into_response();
     }
+    apply_companion_status(State(state), headers, method, Query(query), body).await
+}
+
+pub(crate) async fn apply_companion_status(
+    State(state): State<DashboardState>,
+    headers: axum::http::HeaderMap,
+    method: axum::http::Method,
+    Query(query): Query<AgentQuery>,
+    body: axum::body::Bytes,
+) -> Response {
     let invalid = |error: String| {
         (
             StatusCode::BAD_REQUEST,

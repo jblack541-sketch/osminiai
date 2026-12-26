@@ -29,7 +29,7 @@ fn help_and_version_exit_cleanly_without_starting_the_server() {
             );
         } else {
             assert!(
-                stdout.contains("1.8.3") || stdout.contains("osminiai"),
+                stdout.contains("1.8.4") || stdout.contains("osminiai"),
                 "{stdout}"
             );
         }
@@ -304,4 +304,38 @@ fn browser_daemon_auto_spawns_and_forwards_without_db_lock() {
         "daemon stop failed: {}",
         String::from_utf8_lossy(&stop.stderr)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_preserves_both_streams_and_exit_code_without_mini() {
+    let output = Command::new(bin())
+        .args(["companion", "watch", "--url", "http://127.0.0.1:0", "--", "sh", "-c"])
+        .arg(r#"printf '%s\n' '{"type":"item.completed","item":{"type":"reasoning","text":"Testing"}}' 'plain text'; printf 'partial\377' >&2; exit 23"#)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(23), "{output:?}");
+    assert_eq!(output.stdout, b"{\"type\":\"item.completed\",\"item\":{\"type\":\"reasoning\",\"text\":\"Testing\"}}\nplain text\n");
+    assert_eq!(output.stderr, b"partial\xff");
+}
+
+#[test]
+fn watch_preserves_stdin_bytes() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let input = b"{\"type\":\"item.completed\",\"item\":{\"type\":\"reasoning\",\"text\":\"Testing\"}}\nplain text\npartial\xff";
+    for source in [&[][..], &["-"], &["--file", "-"]] {
+        let mut child = Command::new(bin())
+            .args(["companion", "watch", "--url", "http://127.0.0.1:0"])
+            .args(source)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{source:?}: {output:?}");
+        assert_eq!(output.stdout, input, "{source:?}");
+    }
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.8.4 — 2026-12-26
+
+- **Remote Agent Feed (Tailscale / LAN).** Opt-in, off by default. A separate listener on all IPv4 interfaces (default port 7429) exposes only companion status reads, reports and clears, protected by a Bearer token. `GET`/`POST /api/companion/remote` (localhost only) controls it. The CLI accepts `--url` and `--token`, or `OSMINIAI_COMPANION_URL` and `OSMINIAI_TOKEN`.
+- **Auto Port Forward.** Opt-in toggle that maps the remote feed port through UPnP, then PCP, then NAT-PMP. Mappings are renewed before expiry and deleted on disable or shutdown. `/api/companion/remote` reports `upnp_enabled`, `upnp_active`, `upnp_method`, `public_ip`, `public_url` and `upnp_error`.
+- **Install Tailscale helper** in the Remote Agent Feed card when Tailscale is not detected.
+- **`osminiai companion watch [--agent NAME] [--every SECS] [--file PATH | -] [-- <cmd...>]`.** Zero-token forwarding of a coding agent's plan steps, reasoning summaries and finished messages to the Desktop Mini. Default minimum gap 12 seconds (`--every`, minimum 5, or `OSMINIAI_WATCH_EVERY`); command and tool calls are not posted; near-duplicates are dropped; the latest pending update wins; a final done or error line is always sent.
+- **Desktop Mini polish.** Removed the separate head bounce while talking and made the mouth animation smaller. **Connect Any Agent** is shown as a button. CLI commands automatically post plain-English work summaries, and status reports accept `thinking` or `summary`.
+
 ## v1.8.3 — 2026-12-26
 
 - **Open local agent status feed for the Desktop Mini.** Any local script or agent can report progress to the mini agent girl with no token, on loopback only. `POST /api/companion/status` accepts JSON with a required `message` (up to 240 characters) and optional `agent`, `state` (`working`, `done`, `error`, `idle`) and `ttl_secs` (1-3600; `working` expires after 45 seconds unless refreshed, `done` and `error` default to 15 seconds, `idle` removes the entry). Up to 16 agents are tracked and the newest one speaks. `DELETE /api/companion/status` (optionally `?agent=`) or POST `{"clear":true}` clears reports, and `GET /api/companion` reports `external_active` and `external_agents`. Reports also appear in Live activity.

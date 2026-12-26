@@ -48,9 +48,16 @@
     .card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px; box-shadow: var(--shadow); min-width: 0; }
     .stat { font-size: 26px; font-weight: 700; color: var(--emerald); }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-    button.primary, button.ghost, button.warn, button.danger {
+    button.primary, button.ghost, button.warn, button.danger, .agent-help summary {
       border-radius: 10px; padding: 9px 13px; cursor: pointer; border: 1px solid transparent; font-weight: 600;
     }
+    .agent-help pre, #remote-token { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .agent-help { margin-bottom: 10px; }
+    .agent-help summary { display: inline-block; list-style: none; background: rgba(16,185,129,.16); border-color: var(--emerald); color: var(--text); }
+    .agent-help summary:hover { background: rgba(16,185,129,.3); }
+    .agent-help summary::-webkit-details-marker { display: none; }
+    .agent-help summary::after { content: " ▸"; }
+    .agent-help[open] summary::after { content: " ▾"; }
     button.primary { background: var(--emerald); color: #042f23; }
     button.ghost { background: transparent; color: var(--text); border-color: var(--line); }
     button.warn { background: rgba(245, 158, 11, 0.16); color: var(--amber); border-color: rgba(245, 158, 11, 0.35); }
@@ -181,11 +188,48 @@
         </div>
         <div class="card" style="margin-top:14px">
           <h2>Desktop Mini</h2>
-          <details>
-            <summary>Connect Any Agent</summary>
-            <pre id="agent-examples" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
-          </details>
           <p class="muted">On Windows, Mini floats on the desktop while OSminiAI is running. You can hide her, bring her back, or stop the program from here.</p>
+          <details class="agent-help" id="agent-help">
+            <summary>Connect Any Agent</summary>
+            <p class="muted">Instead of message, try {"thinking":"Running tests"} or {"summary":"Tests passed"}.</p>
+            <pre id="agent-examples" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+            <h3>Remote Agent Feed (Tailscale / LAN)</h3>
+            <p class="muted">Off by default. Only companion status endpoints are reachable remotely, and they require the token. Tailscale encrypts traffic. Plain LAN HTTP exposes the token and messages to anyone monitoring the connection.</p>
+            <div class="row">
+              <button class="primary" id="remote-toggle" disabled>Enable</button>
+              <strong id="remote-status">Off</strong>
+            </div>
+            <p id="remote-tailscale"></p>
+            <div id="tailscale-install" hidden>
+              <a href="https://tailscale.com/download" target="_blank" rel="noopener noreferrer">Install Tailscale</a>
+              <code id="tailscale-command">winget install Tailscale.Tailscale</code>
+              <button class="ghost" id="copy-install">Copy install command</button>
+            </div>
+            <p id="remote-lan"></p>
+            <p>Bearer token <code id="remote-token">—</code></p>
+            <div class="row">
+              <button class="ghost" id="remote-show" disabled>Show</button>
+              <button class="ghost" id="remote-copy" disabled>Copy</button>
+              <button class="warn" id="remote-rotate" disabled>Rotate Token</button>
+            </div>
+            <p class="muted">Auto Port Forward exposes the feed over plain HTTP, including the token. Use Tailscale for encrypted traffic.</p>
+            <button class="ghost" id="upnp-toggle" aria-pressed="false" disabled>Auto Port Forward (UPnP, PCP, NAT-PMP)</button>
+            <span id="upnp-status" aria-live="polite">Off</span>
+            <div id="public-examples" hidden>
+              <pre id="public-say"></pre>
+              <button class="ghost" id="copy-public-say">Copy public CLI command</button>
+              <pre id="public-curl"></pre>
+              <button class="ghost" id="copy-public-curl">Copy public curl command</button>
+            </div>
+            <div id="remote-examples" hidden>
+              <pre id="remote-say"></pre>
+              <button class="ghost" id="copy-say">Copy CLI command</button>
+              <pre id="remote-curl"></pre>
+              <button class="ghost" id="copy-curl">Copy curl command</button>
+              <pre id="remote-env"></pre>
+              <button class="ghost" id="copy-env">Copy environment variables</button>
+            </div>
+          </details>
           <div class="row">
             <button class="ghost" id="toggle-mini">Hide Mini</button>
             <button class="ghost" id="toggle-bubble">Hide Status Bubble</button>
@@ -477,6 +521,95 @@
         button.textContent = "Check / Install Update";
       }
     }
+
+    let remoteFeed;
+    let showToken = false;
+
+    function remoteExamples(url, token) {
+      return {
+        say: `osminiai companion say "Running tests" --agent Codex --url ${url} --token ${token}`,
+        curl: `curl -X POST ${url}/api/companion/status -H "Authorization: Bearer ${token}" -H "Content-Type: application/json" -d '{"agent":"Codex","message":"Running tests"}'`,
+        env: `OSMINIAI_COMPANION_URL=${url}\nOSMINIAI_TOKEN=${token}`
+      };
+    }
+
+    async function copyRemote(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+        toast("Copied");
+      } catch {
+        toast("Copy failed — show the token and copy manually");
+      }
+    }
+
+    function renderRemote() {
+      const data = remoteFeed;
+      $("remote-status").textContent = data.running ? `Listening on :${data.port}` : "Off";
+      $("remote-toggle").textContent = data.enabled ? "Disable" : "Enable";
+      $("remote-tailscale").textContent = data.tailscale_ip ? "Tailscale: " + data.tailscale_ip : "Tailscale not detected — install Tailscale or use your LAN IP";
+      $("remote-lan").textContent = "LAN: " + (data.lan_ip || "—");
+      const masked = data.token && !showToken ? "••••••••" : data.token;
+      $("tailscale-install").hidden = !!data.tailscale_ip;
+      $("upnp-toggle").setAttribute("aria-pressed", String(data.upnp_enabled));
+      $("upnp-toggle").className = data.upnp_enabled ? "primary" : "ghost";
+      $("upnp-status").textContent = !data.upnp_enabled ? "Off" : data.upnp_error ||
+        (data.public_url ? `Forwarding port ${data.port} -> ${data.public_url} (via ${data.upnp_method === "upnp" ? "UPnP" : data.upnp_method.toUpperCase()})` : "Finding gateway…");
+      $("public-examples").hidden = !data.public_url || !data.token;
+      for (const key of ["say", "curl"]) {
+        $("public-" + key).textContent = data.public_url ? remoteExamples(data.public_url, masked)[key] : "";
+        $("copy-public-" + key).onclick = () => copyRemote(remoteExamples(data.public_url, data.token)[key]);
+      }
+      $("remote-token").textContent = masked || "—";
+      $("remote-show").textContent = showToken ? "Hide" : "Show";
+      $("remote-show").disabled = $("remote-copy").disabled = !data.token;
+      $("remote-copy").onclick = () => copyRemote(data.token);
+      const url = data.urls.tailscale || data.urls.lan;
+      $("remote-examples").hidden = !url || !data.token;
+      const examples = remoteExamples(url, masked);
+      for (const key of Object.keys(examples)) {
+        $("remote-" + key).textContent = url ? examples[key] : "";
+        $("copy-" + key).onclick = () => copyRemote(remoteExamples(url, data.token)[key]);
+      }
+    }
+
+    let remoteRefresh;
+    async function loadRemote(change, refresh = false) {
+      clearTimeout(remoteRefresh);
+      $("upnp-toggle").disabled = true;
+      const path = "/api/companion/remote";
+      $("remote-toggle").disabled = $("remote-rotate").disabled = true;
+      try {
+        remoteFeed = change ? await api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(change) }) : await api(path);
+        if (!refresh) showToken = false;
+        if (remoteFeed.upnp_enabled && $("agent-help").open) {
+          const pending = !remoteFeed.upnp_error && !remoteFeed.upnp_active;
+          remoteRefresh = setTimeout(() => loadRemote(null, true), pending ? 1800 : 60000);
+        }
+        renderRemote();
+        if (remoteFeed.error) toast(remoteFeed.error);
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        $("upnp-toggle").disabled = !remoteFeed?.enabled;
+        $("remote-toggle").disabled = $("remote-rotate").disabled = !remoteFeed;
+      }
+    }
+
+    $("agent-help").addEventListener("toggle", () => {
+      if ($("agent-help").open) loadRemote();
+      else if (remoteFeed) {
+        clearTimeout(remoteRefresh);
+        showToken = false;
+        renderRemote();
+      }
+    });
+    $("copy-install").onclick = () => copyRemote($("tailscale-command").textContent);
+    $("upnp-toggle").onclick = () => loadRemote({ upnp: !remoteFeed.upnp_enabled });
+    $("remote-toggle").onclick = () => loadRemote({ enabled: !remoteFeed.enabled });
+    $("remote-show").onclick = () => { showToken = !showToken; renderRemote(); };
+    $("remote-rotate").onclick = () => {
+      if (confirm("Rotate the token? All agents using the old token will lose access immediately.")) loadRemote({ rotate_token: true });
+    };
 
     async function loadCompanion() {
       const data = await api("/api/companion");
