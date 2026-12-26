@@ -144,6 +144,12 @@ enum Commands {
         #[arg(long)]
         check: bool,
     },
+    /// Show environment diagnostics (graphics/CPU renderer readiness)
+    Doctor {
+        /// Emit machine-readable JSON instead of human text
+        #[arg(long)]
+        json: bool,
+    },
     /// List buttons, links, and fields on a page as a compact numbered map
     Browser {
         #[command(subcommand)]
@@ -458,6 +464,9 @@ enum AdapterCmd {
         /// Force SwiftShader even on Windows software rendering
         #[arg(long)]
         swiftshader: bool,
+        /// Linux CPU renderer: swiftshader, vrooom, or auto
+        #[arg(long = "cpu-renderer")]
+        cpu_renderer: Option<String>,
         /// Use a brand-new empty browser profile for this run
         #[arg(long = "fresh-profile")]
         fresh_profile: bool,
@@ -800,6 +809,15 @@ pub async fn run() -> osminiai::Result<()> {
             handle_tools(&kernel, action).await
         }
         Commands::Update { check } => osminiai::updater::run_cli_update(&home, check).await,
+        Commands::Doctor { json } => {
+            let report = osminiai::doctor::report()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", osminiai::doctor::human_report(&report));
+            }
+            Ok(())
+        }
         Commands::Browser { action } => {
             handle_browser(&home, cli.memory_only, &cli.session, &cli.mount_ro, action).await
         }
@@ -957,6 +975,7 @@ async fn handle_adapters(
             steps,
             ai_fast,
             swiftshader,
+            cpu_renderer,
             fresh_profile,
             block_media,
             block_urls,
@@ -1038,6 +1057,16 @@ async fn handle_adapters(
                 }
                 if swiftshader {
                     obj.insert("swiftshader".into(), serde_json::Value::Bool(true));
+                }
+                if let Some(raw) = cpu_renderer {
+                    // Validates and normalizes; a bad value fails with the
+                    // valid values listed. The CLI flag overrides any
+                    // cpu_renderer value coming from --json.
+                    let choice = osminiai::adapters::vrooom::parse_cpu_renderer(&raw)?;
+                    obj.insert(
+                        "cpu_renderer".into(),
+                        serde_json::Value::String(choice.as_str().to_string()),
+                    );
                 }
                 if fresh_profile {
                     obj.insert("fresh_profile".into(), serde_json::Value::Bool(true));
@@ -1882,6 +1911,53 @@ mod tests {
                 assert!(no_open);
             }
             other => panic!("expected ui --browser, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn adapter_run_cpu_renderer_flag_parses() {
+        let cli = Cli::try_parse_from([
+            "osminiai",
+            "adapters",
+            "run",
+            "headless_browser_screenshot",
+            "--url",
+            "https://example.com",
+            "--cpu-renderer",
+            "vrooom",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Adapters { action }) => match *action {
+                AdapterCmd::Run {
+                    cpu_renderer, ..
+                } => assert_eq!(cpu_renderer.as_deref(), Some("vrooom")),
+                other => panic!("expected adapters run, got {other:?}"),
+            },
+            other => panic!("expected adapters, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cpu_renderer_flag_value_is_validated_before_running() {
+        // The value is validated in the run handler, not by clap, so keep the
+        // parser contract exercised through the shared parse function.
+        assert!(osminiai::adapters::vrooom::parse_cpu_renderer("vrooom").is_ok());
+        let err = osminiai::adapters::vrooom::parse_cpu_renderer("software").unwrap_err();
+        assert!(err.to_string().contains("swiftshader, vrooom, auto"));
+    }
+
+    #[test]
+    fn doctor_command_parses_with_and_without_json() {
+        let human = Cli::try_parse_from(["osminiai", "doctor"]).unwrap();
+        match human.command {
+            Some(Commands::Doctor { json }) => assert!(!json),
+            other => panic!("expected doctor, got {other:?}"),
+        }
+        let json = Cli::try_parse_from(["osminiai", "doctor", "--json"]).unwrap();
+        match json.command {
+            Some(Commands::Doctor { json }) => assert!(json),
+            other => panic!("expected doctor --json, got {other:?}"),
         }
     }
 }

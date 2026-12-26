@@ -63,6 +63,54 @@ if [[ -n "${OSMINIBROWSER_RUNTIME_DIR:-}" ]]; then
   cp -a "$OSMINIBROWSER_RUNTIME_DIR"/. "$LINUX_DIR/osminibrowser/"
   echo "bundled OSminiBrowser runtime from $OSMINIBROWSER_RUNTIME_DIR into osminibrowser/"
 fi
+if [[ -n "${VROOOM_ICD_DIR:-}" ]]; then
+  if [[ ! -d "$VROOOM_ICD_DIR" ]]; then
+    echo "VROOOM_ICD_DIR is set but is not an existing directory: $VROOOM_ICD_DIR" >&2
+    exit 1
+  fi
+  if [[ ! -f "$VROOOM_ICD_DIR/libvulkan_vrooom.stripped.so" && ! -f "$VROOOM_ICD_DIR/libvulkan_vrooom.so" ]]; then
+    echo "VROOOM_ICD_DIR does not contain libvulkan_vrooom.stripped.so or libvulkan_vrooom.so: $VROOOM_ICD_DIR" >&2
+    exit 1
+  fi
+  VROOOM_LICENSE_SRC=""
+  if [[ -n "${VROOOM_LICENSE_FILE:-}" ]]; then
+    if [[ ! -f "$VROOOM_LICENSE_FILE" ]]; then
+      echo "VROOOM_LICENSE_FILE is set but does not exist: $VROOOM_LICENSE_FILE" >&2
+      exit 1
+    fi
+    VROOOM_LICENSE_SRC="$VROOOM_LICENSE_FILE"
+  else
+    for candidate in "$VROOOM_ICD_DIR/LICENSE-VROOOM.txt" "$VROOOM_ICD_DIR/LICENSE.txt" "$VROOOM_ICD_DIR/LICENSE"; do
+      if [[ -f "$candidate" ]]; then
+        VROOOM_LICENSE_SRC="$candidate"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$VROOOM_LICENSE_SRC" ]]; then
+    echo "no VROOOM license found in $VROOOM_ICD_DIR (LICENSE, LICENSE.txt, or LICENSE-VROOOM.txt); set VROOOM_LICENSE_FILE to the Apache-2.0 license" >&2
+    exit 1
+  fi
+  mkdir -p "$LINUX_DIR/vrooom"
+  if [[ -f "$VROOOM_ICD_DIR/libvulkan_vrooom.stripped.so" ]]; then
+    cp "$VROOOM_ICD_DIR/libvulkan_vrooom.stripped.so" "$LINUX_DIR/vrooom/libvulkan_vrooom.so"
+  else
+    cp "$VROOOM_ICD_DIR/libvulkan_vrooom.so" "$LINUX_DIR/vrooom/libvulkan_vrooom.so"
+  fi
+  VROOOM_API_VERSION="1.4.369"
+  if [[ -f "$VROOOM_ICD_DIR/vrooom_icd.json" ]]; then
+    parsed_api_version="$(sed -n 's/.*"api_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$VROOOM_ICD_DIR/vrooom_icd.json" | head -n 1)"
+    if [[ -n "$parsed_api_version" ]]; then
+      VROOOM_API_VERSION="$parsed_api_version"
+    fi
+  fi
+  printf '{"file_format_version": "1.0.1", "ICD": {"library_path": "./libvulkan_vrooom.so", "api_version": "%s", "library_arch": "64"}}\n' \
+    "$VROOOM_API_VERSION" > "$LINUX_DIR/vrooom/vrooom_icd.json"
+  cp "$VROOOM_LICENSE_SRC" "$LINUX_DIR/vrooom/LICENSE-VROOOM.txt"
+  echo "bundled VROOOM ICD from $VROOOM_ICD_DIR into vrooom/ (libvulkan_vrooom.so, vrooom_icd.json, LICENSE-VROOOM.txt)"
+else
+  echo "VROOOM_ICD_DIR is not set: the Linux tarball will not include the VROOOM Vulkan CPU renderer; SwiftShader stays the default CPU renderer" >&2
+fi
 tar -C "$STAGE" -czf "$DIST/${LINUX_NAME}.tar.gz" "$LINUX_NAME"
 echo "wrote $DIST/${LINUX_NAME}.tar.gz"
 
@@ -84,6 +132,8 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 \
     cp -a "$OSMINIBROWSER_RUNTIME_DIR"/. "$WIN_DIR/osminibrowser/"
     echo "bundled OSminiBrowser runtime from $OSMINIBROWSER_RUNTIME_DIR into osminibrowser/"
   fi
+  # VROOOM is a Linux-only Vulkan CPU renderer: it is never bundled into the
+  # Windows zip, even when VROOOM_ICD_DIR is set.
   rm -f "$DIST/${WIN_NAME}.zip"
   (cd "$STAGE" && zip -qr "$DIST/${WIN_NAME}.zip" "$WIN_NAME")
   echo "wrote $DIST/${WIN_NAME}.zip"

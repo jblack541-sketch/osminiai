@@ -843,7 +843,9 @@ impl BrowserPool {
             viewport,
             profile::is_headless_shell_binary(binary),
         );
-        let mut child = crate::adapters::spawn_browser_daemon(binary, &args, &stage.path)?;
+        let vk_icd = crate::adapters::vrooom::browser_vk_icd_manifest(&launch);
+        let mut child =
+            crate::adapters::spawn_browser_daemon(binary, &args, &stage.path, vk_icd.as_deref())?;
         let ready = match crate::adapters::wait_for_browser_ready(
             &mut child,
             &profile,

@@ -1,3 +1,7 @@
+use crate::adapters::vrooom::{
+    resolve_cpu_renderer_choice, CpuRendererChoice, ResolvedCpuRenderer,
+    CPU_RENDERER_ENV,
+};
 use std::path::Path;
 
 pub const DEFAULT_WAIT_MS: u64 = 0;
@@ -166,6 +170,9 @@ pub struct BrowserLaunchOpts {
     pub wait_ms: u64,
     pub ai_fast: bool,
     pub swiftshader: bool,
+    /// Requested Linux CPU renderer: `--cpu-renderer` / `cpu_renderer` JSON
+    /// arg / `OSMINIAI_CPU_RENDERER`. Defaults to SwiftShader.
+    pub cpu_renderer: CpuRendererChoice,
     pub fresh_profile: bool,
     pub block_media: bool,
     pub block_urls: Vec<String>,
@@ -181,6 +188,7 @@ impl Default for BrowserLaunchOpts {
             wait_ms: DEFAULT_WAIT_MS,
             ai_fast: false,
             swiftshader: false,
+            cpu_renderer: CpuRendererChoice::Default,
             fresh_profile: false,
             block_media: false,
             block_urls: Vec::new(),
@@ -206,6 +214,7 @@ impl BrowserLaunchOpts {
         let mut opts = Self::new(gpu, wait_ms)?;
         opts.ai_fast = bool_arg(args, "ai_fast");
         opts.swiftshader = bool_arg(args, "swiftshader");
+        opts.cpu_renderer = cpu_renderer_from_args(args)?;
         opts.fresh_profile = bool_arg(args, "fresh_profile");
         opts.block_media = bool_arg(args, "block_media") || opts.ai_fast;
         opts.wait_stable = bool_arg(args, "wait_stable");
@@ -225,11 +234,38 @@ impl BrowserLaunchOpts {
         self.ai_fast
     }
 
-    pub fn process_key(&self) -> (bool, bool, bool) {
+    pub fn process_key(&self) -> (bool, bool, bool, &'static str) {
         // ai_fast only toggles per-page CDP settings (URL blocking, reduced motion)
         // and binary selection (checked separately by BrowserPool), not Chrome flags.
-        (self.gpu, self.swiftshader, self.fresh_profile)
+        // The CPU renderer choice is part of the key so switching renderers
+        // relaunches the warm browser.
+        (
+            self.gpu,
+            self.swiftshader,
+            self.fresh_profile,
+            self.cpu_renderer.pool_key(),
+        )
     }
+}
+
+/// Parses the requested CPU renderer from tool args. Precedence inside one
+/// call: the `cpu_renderer` string arg (the CLI `--cpu-renderer` flag is
+/// normalized into it before this runs) > the legacy `swiftshader: true`
+/// boolean > the `OSMINIAI_CPU_RENDERER` env var > default.
+fn cpu_renderer_from_args(
+    args: &serde_json::Value,
+) -> crate::error::Result<CpuRendererChoice> {
+    let json = match args.get("cpu_renderer") {
+        None => None,
+        Some(serde_json::Value::String(raw)) => Some(raw.as_str()),
+        Some(_) => {
+            return Err(crate::error::OsMiniError::Invalid(
+                "cpu_renderer must be a string: swiftshader, vrooom, or auto".into(),
+            ))
+        }
+    };
+    let env = std::env::var(CPU_RENDERER_ENV).ok();
+    resolve_cpu_renderer_choice(None, json, bool_arg(args, "swiftshader"), env.as_deref())
 }
 
 fn bool_arg(args: &serde_json::Value, key: &str) -> bool {
@@ -557,6 +593,23 @@ pub fn gpu_launch_flags_with_hw(
     windows: bool,
     hardware_gpu: bool,
 ) -> Vec<String> {
+    let decision = crate::adapters::vrooom::resolve_cpu_renderer(
+        opts.cpu_renderer,
+        cfg!(target_os = "linux"),
+        hardware_gpu,
+        &crate::adapters::vrooom::vrooom_status(),
+    );
+    gpu_launch_flags_resolved(opts, windows, hardware_gpu, decision.renderer)
+}
+
+/// Pure flag builder: `resolved` decides between the SwiftShader and VROOOM
+/// CPU backends on Linux. Windows and GPU-mode flags never change.
+pub fn gpu_launch_flags_resolved(
+    opts: &BrowserLaunchOpts,
+    windows: bool,
+    hardware_gpu: bool,
+    resolved: ResolvedCpuRenderer,
+) -> Vec<String> {
     let mut args = Vec::new();
     if opts.gpu {
         args.push("--ignore-gpu-blocklist".into());
@@ -571,19 +624,34 @@ pub fn gpu_launch_flags_with_hw(
             args.push("--use-angle=swiftshader".into());
             args.push("--enable-unsafe-swiftshader".into());
         }
-    } else if uses_swiftshader(opts.swiftshader, windows, opts.gpu) {
+    } else if windows {
+        if uses_swiftshader(opts.swiftshader, windows, opts.gpu) {
+            push_swiftshader_flags(&mut args);
+        } else {
+            // Windows software fallback uses plain --disable-gpu (d3d11-warp-webgl).
+            args.push("--disable-gpu".into());
+        }
+    } else if resolved == ResolvedCpuRenderer::Vrooom {
+        // Verified VROOOM backend (ANGLE over the bundled Vulkan CPU ICD):
+        // renderer "ANGLE (Google, Vulkan 1.4.369 (VROOOM ...), VROOOM)".
+        args.push("--use-gl=angle".into());
+        args.push("--use-angle=vulkan".into());
+        args.push("--ignore-gpu-blocklist".into());
+        args.push("--enable-features=Vulkan".into());
+    } else {
         // Use ANGLE Vulkan SwiftShader without --disable-gpu: keeping the GPU
         // compositing pipeline avoids CPU readback stalls on WebGL/canvas pages.
-        args.push("--use-gl=angle".into());
-        args.push("--use-angle=swiftshader".into());
-        args.push("--enable-unsafe-swiftshader".into());
-        args.push("--enable-webgl".into());
-        args.push("--ignore-gpu-blocklist".into());
-    } else {
-        // Windows software fallback uses plain --disable-gpu (d3d11-warp-webgl).
-        args.push("--disable-gpu".into());
+        push_swiftshader_flags(&mut args);
     }
     args
+}
+
+fn push_swiftshader_flags(args: &mut Vec<String>) {
+    args.push("--use-gl=angle".into());
+    args.push("--use-angle=swiftshader".into());
+    args.push("--enable-unsafe-swiftshader".into());
+    args.push("--enable-webgl".into());
+    args.push("--ignore-gpu-blocklist".into());
 }
 
 fn push_gpu_args(args: &mut Vec<String>, opts: &BrowserLaunchOpts) {
@@ -875,5 +943,158 @@ mod tests {
         .unwrap();
         assert_eq!(scripts.len(), 1);
         assert!(init_scripts_from_args(&serde_json::json!({"init_script": ""})).is_err());
+    }
+
+    #[test]
+    fn cpu_renderer_parses_from_args_with_precedence_and_validation() {
+        // Default when nothing is set.
+        assert_eq!(
+            BrowserLaunchOpts::from_args(&serde_json::json!({})).unwrap().cpu_renderer,
+            CpuRendererChoice::Default
+        );
+        // Legacy swiftshader boolean keeps meaning SwiftShader.
+        assert_eq!(
+            BrowserLaunchOpts::from_args(&serde_json::json!({"swiftshader": true}))
+                .unwrap()
+                .cpu_renderer,
+            CpuRendererChoice::SwiftShader
+        );
+        // Explicit cpu_renderer string wins over the boolean.
+        assert_eq!(
+            BrowserLaunchOpts::from_args(&serde_json::json!({
+                "swiftshader": true, "cpu_renderer": "vrooom"
+            }))
+            .unwrap()
+            .cpu_renderer,
+            CpuRendererChoice::Vrooom
+        );
+        // Case-insensitive and trimmed.
+        assert_eq!(
+            BrowserLaunchOpts::from_args(&serde_json::json!({"cpu_renderer": " Auto "}))
+                .unwrap()
+                .cpu_renderer,
+            CpuRendererChoice::Auto
+        );
+        // Invalid values fail with the valid values listed.
+        let err = BrowserLaunchOpts::from_args(&serde_json::json!({"cpu_renderer": "metal"}))
+            .unwrap_err();
+        assert!(err.to_string().contains("swiftshader, vrooom, auto"), "{err}");
+        // Non-string values are rejected.
+        let err = BrowserLaunchOpts::from_args(&serde_json::json!({"cpu_renderer": 3}))
+            .unwrap_err();
+        assert!(err.to_string().contains("cpu_renderer must be a string"), "{err}");
+    }
+
+    #[test]
+    fn linux_vrooom_flags_replace_swiftshader_flags() {
+        let opts = BrowserLaunchOpts::default();
+        let flags = gpu_launch_flags_resolved(&opts, false, false, ResolvedCpuRenderer::Vrooom);
+        assert_eq!(
+            flags,
+            vec![
+                "--use-gl=angle",
+                "--use-angle=vulkan",
+                "--ignore-gpu-blocklist",
+                "--enable-features=Vulkan",
+            ]
+        );
+        assert!(!flags.iter().any(|a| a == "--use-angle=swiftshader"));
+        assert!(!flags.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+        assert!(!flags.iter().any(|a| a == "--disable-gpu"));
+    }
+
+    #[test]
+    fn linux_swiftshader_flags_stay_unchanged_when_resolved_swiftshader() {
+        let opts = BrowserLaunchOpts::default();
+        let flags =
+            gpu_launch_flags_resolved(&opts, false, false, ResolvedCpuRenderer::SwiftShader);
+        assert_eq!(
+            flags,
+            vec![
+                "--use-gl=angle",
+                "--use-angle=swiftshader",
+                "--enable-unsafe-swiftshader",
+                "--enable-webgl",
+                "--ignore-gpu-blocklist",
+            ]
+        );
+        assert!(!flags.iter().any(|a| a.contains("vulkan")));
+        assert!(!flags.iter().any(|a| a.contains("Vulkan")));
+    }
+
+    #[test]
+    fn windows_flags_are_unchanged_even_with_a_vrooom_resolution() {
+        // Windows software default stays plain --disable-gpu.
+        let software = gpu_launch_flags_resolved(
+            &BrowserLaunchOpts::default(),
+            true,
+            true,
+            ResolvedCpuRenderer::Vrooom,
+        );
+        assert_eq!(software, vec!["--disable-gpu"]);
+        // Windows explicit swiftshader keeps the SwiftShader flags.
+        let forced = BrowserLaunchOpts {
+            swiftshader: true,
+            ..BrowserLaunchOpts::default()
+        };
+        let forced_flags =
+            gpu_launch_flags_resolved(&forced, true, true, ResolvedCpuRenderer::Vrooom);
+        assert!(forced_flags.iter().any(|a| a == "--use-angle=swiftshader"));
+        assert!(forced_flags
+            .iter()
+            .any(|a| a == "--enable-unsafe-swiftshader"));
+        assert!(!forced_flags.iter().any(|a| a.contains("vulkan")));
+        // Windows GPU mode keeps d3d11.
+        let gpu_flags = gpu_launch_flags_resolved(
+            &BrowserLaunchOpts::new(true, None).unwrap(),
+            true,
+            true,
+            ResolvedCpuRenderer::Vrooom,
+        );
+        assert!(gpu_flags.iter().any(|a| a == "--use-angle=d3d11"));
+        assert!(!gpu_flags.iter().any(|a| a.contains("vulkan")));
+    }
+
+    #[test]
+    fn gpu_mode_flags_ignore_the_resolved_cpu_renderer() {
+        // Hardware path wins: no Vulkan flags even when VROOOM resolved.
+        let opts = BrowserLaunchOpts::new(true, None).unwrap();
+        let no_hw = gpu_launch_flags_resolved(&opts, false, false, ResolvedCpuRenderer::Vrooom);
+        assert!(no_hw.iter().any(|a| a == "--ignore-gpu-blocklist"));
+        assert!(no_hw.iter().any(|a| a == "--enable-webgl"));
+        assert!(no_hw.iter().any(|a| a == "--use-angle=swiftshader"));
+        assert!(!no_hw.iter().any(|a| a.contains("vulkan")));
+        let with_hw =
+            gpu_launch_flags_resolved(&opts, false, true, ResolvedCpuRenderer::Vrooom);
+        assert!(with_hw.iter().any(|a| a == "--enable-webgl"));
+        assert!(!with_hw.iter().any(|a| a.contains("vulkan")));
+        assert!(!with_hw.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+    }
+
+    #[test]
+    fn process_key_includes_the_cpu_renderer_choice() {
+        let default = BrowserLaunchOpts::default().process_key();
+        let swiftshader = BrowserLaunchOpts {
+            swiftshader: true,
+            ..BrowserLaunchOpts::default()
+        }
+        .process_key();
+        // Default and explicit swiftshader render identically: same key.
+        assert_eq!(default.3, swiftshader.3);
+        let vrooom = BrowserLaunchOpts {
+            cpu_renderer: CpuRendererChoice::Vrooom,
+            ..BrowserLaunchOpts::default()
+        }
+        .process_key();
+        assert_ne!(default.3, vrooom.3);
+        let auto = BrowserLaunchOpts {
+            cpu_renderer: CpuRendererChoice::Auto,
+            ..BrowserLaunchOpts::default()
+        }
+        .process_key();
+        assert_ne!(vrooom.3, auto.3);
+        assert_eq!(default.0, false);
+        assert_eq!(default.1, false);
+        assert_eq!(default.2, false);
     }
 }

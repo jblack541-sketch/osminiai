@@ -225,6 +225,8 @@ scripts/package-release.ps1
 
 The Linux script writes `dist/releases/osminiai-v1.8.0-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.8.0-win64.zip`. The Linux archive contains the `osminiai` binary. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`. When the `OSMINIBROWSER_RUNTIME_DIR` environment variable points at an existing OSminiBrowser runtime folder, the packaging scripts copy its contents into `osminibrowser/` inside the Linux tarball and the Windows zip (the PowerShell script always does this for the Windows zip; the bash script does it for both the Linux tarball and the Windows zip). If the variable is unset, packaging behaves as before.
 
+The bash script can also bundle the VROOOM Vulkan CPU renderer into the **Linux tarball only**. Set `VROOOM_ICD_DIR` to a directory containing the prebuilt ICD `libvulkan_vrooom.stripped.so` (or `libvulkan_vrooom.so`) and optionally its `vrooom_icd.json` (its `api_version` is reused; the default is `1.4.369`). The script stages `vrooom/` next to the binary with `libvulkan_vrooom.so` (the stripped file, copied under that name), a freshly generated `vrooom_icd.json` whose `library_path` is the relative `"./libvulkan_vrooom.so"`, and `LICENSE-VROOOM.txt` (from `VROOOM_LICENSE_FILE`, or a `LICENSE` / `LICENSE.txt` / `LICENSE-VROOOM.txt` file found alongside the ICD; packaging fails if no license is found). VROOOM is Apache-2.0. Without `VROOOM_ICD_DIR`, the script prints a note and the tarball ships without VROOOM (SwiftShader stays the default). The Windows zip never includes VROOOM — it is a Linux-only component — and CI performs no network downloads for it; bundling requires the prebuilt ICD to be provided through `VROOOM_ICD_DIR`.
+
 ## CLI
 
 ```bash
@@ -256,12 +258,16 @@ osminiai adapters set blender "C:\AI\box_jobs\blender\blender.exe"
 osminiai adapters run headless_browser_dump_dom --html-path page.html --output dom.html
 osminiai adapters run headless_browser_screenshot --url https://example.com --output shot.png --gpu --wait-ms 0 --width 1280 --height 720
 osminiai adapters run headless_browser_screenshot --url https://example.com --output shot.png --ai-fast --wait-stable --timings
+osminiai adapters run headless_browser_screenshot --url https://example.com --output shot.png --cpu-renderer vrooom
 osminiai adapters run headless_browser_interact --width 1280 --height 720 --steps "[{\"action\":\"navigate\",\"url\":\"https://example.com\",\"wait_until\":\"load\"},{\"action\":\"wait_for\",\"expression\":\"document.readyState==='complete'\",\"timeout_ms\":5000},{\"action\":\"screenshot\",\"output\":\"shot.png\"}]"
 osminiai adapters run headless_blender_render --scene scene.blend --output frame.png --engine CYCLES --device OPTIX
 osminiai adapters run headless_blender_render --scene scene.blend --output frame.png --frame-start 1 --frame-end 24 --animation
 osminiai adapters run headless_custom_run --name ffmpeg -- -y -i in.mp4 out.mp4
 osminiai mounts add "D:\GameAssets" assets
 osminiai mounts list
+
+osminiai doctor
+osminiai doctor --json
 
 osminiai skills list
 osminiai skills show page-snapshot
@@ -395,6 +401,63 @@ Browser runs use a short temp directory because Chromium process-singleton socke
 
 **Browser (`browser`)** drives Chromium, Google Chrome, or Edge with `--headless=new` and `--no-sandbox` on Unix. `--disable-gpu` stays on by default. On Linux, software rendering also passes `--enable-unsafe-swiftshader` so WebGL can still draw. On Windows, software rendering uses plain `--disable-gpu` so Chrome can keep the faster `d3d11-warp-webgl` path; pass `--swiftshader` only when you explicitly want SwiftShader. Pass `gpu: true` or `--gpu` to keep hardware acceleration, including ANGLE/D3D11 on Windows for WebGL and Three.js pages. Headless Chrome also disables background timer throttling so a hidden page cannot stretch waits. On Windows, headless Chrome keeps the host `LOCALAPPDATA` and related system folders, while OSminiAI’s own isolated profile stays under the OSminiAI home directory.
 
+### Linux CPU renderers: SwiftShader and VROOOM
+
+On Linux, when no hardware GPU is used, OSminiAI renders WebGL through a CPU (software) Vulkan backend. The default is **SwiftShader** — safe, unchanged from earlier versions. **VROOOM** (Google's Vulkan software ICD, written in Rust, Apache-2.0) is an opt-in alternative that can be faster for heavy WebGL / Three.js / 3D pages on CPU-only machines. VROOOM is Linux-only; on Windows and macOS the setting is ignored (a short note goes to stderr) and behavior is unchanged.
+
+Pick a CPU renderer in one of three ways, in this precedence order:
+
+1. The CLI flag on a browser adapter run: `osminiai adapters run headless_browser_screenshot --url ... --cpu-renderer <swiftshader|vrooom|auto>`
+2. The `cpu_renderer` tool argument in JSON args or MCP browser tools (`"cpu_renderer": "vrooom"`)
+3. The environment variable `OSMINIAI_CPU_RENDERER=<swiftshader|vrooom|auto>`
+
+Values are case-insensitive; an invalid value fails with a clear error listing `swiftshader, vrooom, auto`. The existing `--swiftshader` boolean keeps working and means SwiftShader.
+
+- **Default (no setting):** SwiftShader on Linux, with the same flags as before. This stays the safe default.
+- **`vrooom` (explicit):** use VROOOM when the bundled ICD and its required libraries are present — even if a hardware GPU exists (but if `--gpu` is set, the hardware path wins as always). If VROOOM prerequisites are missing, OSminiAI never fails the render: it falls back to SwiftShader and prints one short warning on stderr.
+- **`auto`:** pick VROOOM only when no hardware GPU is detected, the bundled VROOOM ICD (library + manifest) is present, and `libwayland-client.so.0`, `libxcb.so.1`, and `libxcb-shm.so.0` are all resolvable; otherwise SwiftShader.
+
+When VROOOM is selected, the browser launch swaps the SwiftShader flags for the VROOOM backend (`--use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist --enable-features=Vulkan`) and sets `VK_ICD_FILENAMES` and `VK_DRIVER_FILES` on the browser child process to the bundled ICD manifest. Browser children run with a cleared environment, so these variables are set explicitly for VROOOM and never leak into SwiftShader runs. The renderer choice is part of the warm-browser pool key, so switching renderers relaunches the browser.
+
+The bundled VROOOM files live in a `vrooom/` folder next to the `osminiai` executable (alongside `osminibrowser/`): `libvulkan_vrooom.so`, `vrooom_icd.json` (the manifest stores the relative library path), and `LICENSE-VROOOM.txt`. VROOOM is Apache-2.0 licensed; the license file ships in the tarball. For testing or custom layouts, `OSMINIAI_VROOOM_DIR` points OSminiAI at a different directory containing those files. Library resolution checks `/lib`, `/usr/lib`, `/lib/x86_64-linux-gnu`, `/usr/lib/x86_64-linux-gnu`, `/usr/lib64`, and `LD_LIBRARY_PATH` entries, then the `ldconfig` cache.
+
+### osminiai doctor
+
+`osminiai doctor` prints a short human report of the rendering environment: the OS and arch, whether a hardware GPU was detected (on Linux, by looking for `/dev/dri/renderD*` render nodes), the bundled browser path, and SwiftShader/VROOOM readiness. `osminiai doctor --json` emits a stable JSON schema that AI agents can read:
+
+```json
+{
+  "version": "1.8.0",
+  "graphics": {
+    "os": "linux",
+    "arch": "x86_64",
+    "hardware_gpu_detected": false,
+    "hardware_gpu_evidence": "render nodes found under /dev/dri: /dev/dri/renderD128",
+    "bundled_browser": "/opt/osminiai/osminibrowser/headless_shell",
+    "cpu_renderers": {
+      "swiftshader": { "available": true },
+      "vrooom": {
+        "installed": true,
+        "usable": true,
+        "icd_path": "/opt/osminiai/vrooom/vrooom_icd.json",
+        "missing": [],
+        "required_libs": {
+          "libwayland-client.so.0": true,
+          "libxcb.so.1": true,
+          "libxcb-shm.so.0": true
+        }
+      }
+    },
+    "configured_cpu_renderer": "swiftshader",
+    "default_cpu_renderer": "swiftshader",
+    "recommended_cpu_renderer": "vrooom",
+    "hint": "Use --cpu-renderer vrooom (or OSMINIAI_CPU_RENDERER=vrooom) for heavy WebGL/Three.js/3D pages on CPU-only Linux when vrooom.usable is true; otherwise SwiftShader. On machines with a hardware GPU, prefer --gpu."
+  }
+}
+```
+
+`bundled_browser` is `null` when no bundled OSminiBrowser is found. `configured_cpu_renderer` reflects `OSMINIAI_CPU_RENDERER` when set (an invalid value makes the command fail with the valid values listed) and `default_cpu_renderer` otherwise. `recommended_cpu_renderer` is `vrooom` only when Linux + no hardware GPU + `vrooom.usable` are all true; otherwise `swiftshader`. On non-Linux hosts the `vrooom` object reports not-applicable (`installed: false`, `usable: false`) and the recommendation is `swiftshader`.
+
 OSminiAI keeps one isolated browser profile per renderer mode in `<home>/browser-profiles/<mode>` (`gpu`, `software`, or `ai-fast`). That folder keeps Chrome’s `ShaderCache`, `GrShaderCache`, `GPUPersistentCache`, and `Code Cache` between runs, which is what makes a cold Windows WebGL launch fast. A lock file stops two runs from sharing the same profile at once. If the cached profile is busy, OSminiAI falls back to a temporary profile and deletes that temporary folder on exit. It never opens your real Chrome profile. Pass `--fresh-profile` or `fresh_profile: true` when a test needs a brand-new empty profile.
 
 Navigation finishes at a clear point in the page lifetime. The default is the `load` event, the same point Playwright and Puppeteer use. Pass `wait_until` / `--wait-until` as `domcontentloaded`, `load`, or `networkidle` when you need a different point. Later steps do not wait for the page to go idle unless you ask for that. `wait_ms` / `--wait-ms` is an optional extra pause after navigation. The wait happens in OSminiAI itself, so a busy page cannot stretch `4500` ms into a longer pause. The default is `0`, so OSminiAI does not sleep unless you request it. The maximum is `120000`. Pass `--wait-stable` or a `wait_stable` step to wait until the page stops changing. By default OSminiAI hashes a tiny in-page sample instead of taking a full PNG on every poll: a visible WebGL canvas is drawn onto a 64×48 offscreen canvas, and plain pages use a lightweight DOM and layout hash. If that hash cannot be read, it falls back to a small JPEG screenshot. The step result reports `method` (`canvas-hash`, `dom-hash`, or `cdp-jpeg`), `polls`, `duration_ms`, and `stable`.
@@ -420,7 +483,7 @@ Navigation finishes at a clear point in the page lifetime. The default is the `l
 | `headless_browser_list_tabs` | Lists named live tabs that are still open |
 | `headless_browser_close_tab` | Closes one named live tab |
 
-Pass `url` (`http://`, `https://`, or `file://`) or `html_path` (a VFS file). Optional fields: `output`, `width`, `height`, `device_scale_factor`, `snapshot`, `timeout_ms`, `gpu`, `wait_ms`, `wait_until`, `wait_stable`, `init_script`, `close_browser`, `ai_fast`, `fresh_profile`, `swiftshader`, `block_media`, `block_urls`, `timings`, `auto`, `no_auto`, `tab`, `reuse_tab`, `force_reload`, `daemon`.
+Pass `url` (`http://`, `https://`, or `file://`) or `html_path` (a VFS file). Optional fields: `output`, `width`, `height`, `device_scale_factor`, `snapshot`, `timeout_ms`, `gpu`, `cpu_renderer` (`swiftshader`, `vrooom`, or `auto`, Linux-only), `wait_ms`, `wait_until`, `wait_stable`, `init_script`, `close_browser`, `ai_fast`, `fresh_profile`, `swiftshader`, `block_media`, `block_urls`, `timings`, `auto`, `no_auto`, `tab`, `reuse_tab`, `force_reload`, `daemon`.
 
 `init_script` is JavaScript that runs before any script on the page, on every navigation in that call. Use it to set `localStorage`, `sessionStorage`, or window flags without loading the page twice.
 
@@ -566,7 +629,7 @@ cargo test
 cargo build --release
 ```
 
-Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, Chrome GPU flags, Windows versus non-Windows SwiftShader defaults, timer-throttling flags, persistent browser profiles, lock fallback, `--fresh-profile`, `--ai-fast` blocked URLs, `--block-media`, reduced-motion CSS, `wait_stable`, site-profile auto GPU and headless-shell choices, named live-tab reuse, daemon metadata, multi-shot screenshots, default `wait_ms` of 0, `wait_until` parsing, the DevTools step runner, `wait_for` (including `"raf"`, `"mutation"`, `"interval"`, error propagation, and navigation survival), `wait_for_selector`, `init_script`, interact viewport and `set_viewport`, warm Chrome reuse and idle relaunch, read-only mount path checks, Blender frame-range and device args, `vfs write --from-file` / `--stdin`, portable `adapters.json` lookup, `adapters set`, policy and capability checks, VFS staging and output import, timeouts, MCP tool registration, skill recipe validation, template substitution, snapshot rollback, `--dry-run`, CLI/HTTP/MCP skill commands, the Skills dashboard tab, multi-tool portable installs, `.zip` / `.tar.gz` / `.tar.xz` / `.7z` extraction, and catalog resolution for `ffmpeg`, `node`, `jq`, and `yt-dlp` on Linux x86_64 and Windows x86_64. When Chrome is installed, a live test also checks screenshot pixel size and `localStorage` setup before page scripts.
+Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, Chrome GPU flags, Windows versus non-Windows SwiftShader defaults, the Linux SwiftShader/VROOOM CPU renderer flags and `cpu_renderer` parsing (CLI flag, JSON arg, env var, invalid values, fallback decisions, VROOOM readiness with temp directories), the `osminiai doctor` JSON schema, timer-throttling flags, persistent browser profiles, lock fallback, `--fresh-profile`, `--ai-fast` blocked URLs, `--block-media`, reduced-motion CSS, `wait_stable`, site-profile auto GPU and headless-shell choices, named live-tab reuse, daemon metadata, multi-shot screenshots, default `wait_ms` of 0, `wait_until` parsing, the DevTools step runner, `wait_for` (including `"raf"`, `"mutation"`, `"interval"`, error propagation, and navigation survival), `wait_for_selector`, `init_script`, interact viewport and `set_viewport`, warm Chrome reuse and idle relaunch, read-only mount path checks, Blender frame-range and device args, `vfs write --from-file` / `--stdin`, portable `adapters.json` lookup, `adapters set`, policy and capability checks, VFS staging and output import, timeouts, MCP tool registration, skill recipe validation, template substitution, snapshot rollback, `--dry-run`, CLI/HTTP/MCP skill commands, the Skills dashboard tab, multi-tool portable installs, `.zip` / `.tar.gz` / `.tar.xz` / `.7z` extraction, and catalog resolution for `ffmpeg`, `node`, `jq`, and `yt-dlp` on Linux x86_64 and Windows x86_64. When Chrome is installed, a live test also checks screenshot pixel size and `localStorage` setup before page scripts.
 
 ## Benchmarks
 

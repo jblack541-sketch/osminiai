@@ -9,6 +9,7 @@ pub mod local_ai;
 pub mod recorder;
 pub mod demo;
 pub mod desktop;
+pub mod doctor;
 pub mod error;
 pub mod http_tool;
 pub mod kernel;
