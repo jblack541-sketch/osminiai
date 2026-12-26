@@ -452,7 +452,7 @@ async fn companion_and_shutdown_endpoints_are_localhost_controls() {
     assert_eq!(status, 200);
     let update: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(update["ok"], true);
-    assert_eq!(update["current_version"], "1.8.2");
+    assert_eq!(update["current_version"], "1.8.3");
     assert_eq!(update["auto_update"], true);
 
     let (status, configured) = post_json(

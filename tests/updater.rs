@@ -334,7 +334,7 @@ async fn dashboard_update_check_and_status_endpoints() {
         .unwrap();
     assert_eq!(status.status().as_u16(), 200);
     let body: Value = status.json().await.unwrap();
-    assert_eq!(body["current_version"], "1.8.2");
+    assert_eq!(body["current_version"], "1.8.3");
 
     let checked = reqwest::Client::new()
         .post(format!("{base}/api/update/check"))

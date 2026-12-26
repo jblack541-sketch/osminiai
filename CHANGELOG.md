@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.8.3 — 2026-12-26
+
+- **Open local agent status feed for the Desktop Mini.** Any local script or agent can report progress to the mini agent girl with no token, on loopback only. `POST /api/companion/status` accepts JSON with a required `message` (up to 240 characters) and optional `agent`, `state` (`working`, `done`, `error`, `idle`) and `ttl_secs` (1-3600; `working` expires after 45 seconds unless refreshed, `done` and `error` default to 15 seconds, `idle` removes the entry). Up to 16 agents are tracked and the newest one speaks. `DELETE /api/companion/status` (optionally `?agent=`) or POST `{"clear":true}` clears reports, and `GET /api/companion` reports `external_active` and `external_agents`. Reports also appear in Live activity.
+- **CLI.** `osminiai companion say <message> [--agent <name>] [--state <state>] [--ttl <secs>] [--url <url>] [--json]`, `osminiai companion status [--json]` and `osminiai companion clear [--agent <name>]`.
+- **Auto-discovery.** The server (OSminiAI-Desktop, `osminiai ui`, `osminiai serve`) writes its live address to `~/.osminiai/desktop.json` and the workspace `.osminiai/desktop.json` on startup and removes its own files on shutdown. The CLI resolves `--url`, then `OSMINIAI_URL`, then the workspace discovery file (`OSMINIAI_HOME/desktop.json` if configured, then `./.osminiai/desktop.json`), then `~/.osminiai/desktop.json`; `OSMINIAI_USER_DIR` replaces the user-level directory.
+- **MCP.** New `companion_say` tool (`message`, optional `agent`, `state`, `ttl_secs`). HTTP MCP updates the serving instance directly; stdio MCP discovers the running server like the CLI.
+- **Docs.** A **Connect Any Agent** copy-paste block in the dashboard's Desktop Mini section and a new "Local agent status feed" section in `README.md`.
+
 ## v1.8.2 — 2026-12-26
 
 - **Toggleable talking summary for the mini agent girl.** A new persisted `talking_summary` preference (default on) lives in `companion.json`. When it is on, her speech bubble shows a plain-English summary of recent AI activity, wrapped to up to 3 lines with a speech-bubble tail, and her mouth animates through closed, half-open and open frames with a small speaking bob while she is working or for about 2.5 seconds after a new summary. When it is off, the previous plain status bubble and idle pose are used. `/api/companion` reports `talking_summary`, `talking` and `speech`.
