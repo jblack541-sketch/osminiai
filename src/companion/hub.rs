@@ -107,6 +107,7 @@ struct CompanionInner {
     active: AtomicU32,
     last_activity_ms: AtomicU64,
     prefs: Mutex<CompanionPrefs>,
+    feed: Mutex<super::feed::Feed>,
     status: Mutex<CompanionStatus>,
     update_message: Mutex<Option<String>>,
     shutdown_tx: watch::Sender<bool>,
@@ -130,6 +131,7 @@ impl CompanionHub {
                 active: AtomicU32::new(0),
                 last_activity_ms: AtomicU64::new(now_ms()),
                 prefs: Mutex::new(prefs),
+                feed: Mutex::default(),
                 status: Mutex::new(CompanionStatus::idle(7777)),
                 update_message: Mutex::new(None),
                 shutdown_tx,
@@ -266,11 +268,28 @@ impl CompanionHub {
     }
 
     pub fn snapshot_status(&self) -> CompanionStatus {
-        let mut status=self.inner.status.lock().clone();
-        status.talking_summary=self.talking_summary();
-        status.talking=speaking(status.talking_summary,status.working,status.changed.map(|t|t.elapsed().as_millis()));
-        if status.talking_summary && (status.last_event.starts_with("Approve?") || self.update_message().is_none()){
-            status.bubble_text=status.speech_text.clone();
+        self.snapshot_with(self.inner.feed.lock().live().first())
+    }
+
+    fn snapshot_with(&self, entry: Option<&super::feed::Entry>) -> CompanionStatus {
+        let mut status = self.inner.status.lock().clone();
+        let approval = status.last_event.starts_with("Approve?");
+        let updating = self.update_message().is_some();
+        if let Some(entry) = entry.filter(|_| !approval && !updating) {
+            status.speech_text = entry.line();
+            status.working = entry.working();
+            status.changed = Some(entry.start);
+            status.bubble_text = truncate(&status.speech_text, 28);
+            status.header_text = format!("OSminiAI - {}", status.speech_text);
+        }
+        status.talking_summary = self.talking_summary();
+        status.talking = speaking(
+            status.talking_summary,
+            status.working,
+            status.changed.map(|t| t.elapsed().as_millis()),
+        );
+        if status.talking_summary && (approval || !updating) {
+            status.bubble_text = status.speech_text.clone();
         }
         status
     }
@@ -301,7 +320,7 @@ impl CompanionHub {
             .unwrap_or(0);
         let approval=kernel.approval_alert();
         let ai=kernel.ai_summary();
-        let recent=kernel.activity_recent(1);
+        let recent=kernel.native_recent(1);
         let speech=summarize_activity(&recent,ai.as_deref(),approval.as_deref(),self.active_count()>0,self.port());
         let last_event=approval.or(ai).or_else(||recent.into_iter().next().map(|e|e.message)).unwrap_or_default();
         {
@@ -358,10 +377,34 @@ impl CompanionHub {
         }
     }
 
+    pub(crate) fn report(
+        &self,
+        kernel: &Kernel,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let result = self.inner.feed.lock().apply(input)?;
+        let entry = result.map(|(line, value, error)| {
+            if error {
+                self.pulse_highlight();
+            }
+            kernel.record("companion_status", None, line, value.clone());
+            value
+        });
+        self.refresh_from_kernel(kernel);
+        let mut response = self.api_value();
+        response["entry"] = json!(entry);
+        Ok(response)
+    }
+
     pub fn api_value(&self) -> serde_json::Value {
-        let status = self.snapshot_status();
+        let mut feed = self.inner.feed.lock();
+        let entries = feed.live();
+        let status = self.snapshot_with(entries.first());
+        let agents: Vec<_> = entries.iter().map(|entry| entry.value()).collect();
         json!({
             "ok": true,
+            "external_active": agents.first(),
+            "external_agents": agents,
             "desktop_available": self.desktop_available(),
             "launched": self.launched(),
             "visible": self.visible(),

@@ -181,6 +181,10 @@
         </div>
         <div class="card" style="margin-top:14px">
           <h2>Desktop Mini</h2>
+          <details>
+            <summary>Connect Any Agent</summary>
+            <pre id="agent-examples" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+          </details>
           <p class="muted">On Windows, Mini floats on the desktop while OSminiAI is running. You can hide her, bring her back, or stop the program from here.</p>
           <div class="row">
             <button class="ghost" id="toggle-mini">Hide Mini</button>
@@ -476,6 +480,10 @@
 
     async function loadCompanion() {
       const data = await api("/api/companion");
+      const endpoint = `http://${location.hostname === "[::1]" ? "[::1]" : "127.0.0.1"}:${data.port}/api/companion/status`;
+      $("agent-examples").textContent = `${endpoint}
+osminiai companion say "Running tests" --agent Codex
+curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex","message":"Running tests"}'`;
       const miniBtn = $("toggle-mini");
       $("toggle-talking").textContent = "Talking Summary: " + (data.talking_summary ? "On" : "Off");
       $("mini-speech").textContent = data.speech;

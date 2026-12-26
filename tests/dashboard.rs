@@ -278,6 +278,7 @@ async fn cli_ui_help_and_dashboard_boot() {
     drop(listener);
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .env("OSMINIAI_USER_DIR", dir.path().join("user"))
         .args([
             "--home",
             dir.path().to_str().unwrap(),
@@ -323,6 +324,7 @@ async fn cli_ui_help_and_dashboard_boot() {
 async fn cli_no_args_starts_dashboard() {
     let dir = tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .env("OSMINIAI_USER_DIR", dir.path().join("user"))
         .args([
             "--home",
             dir.path().to_str().unwrap(),
@@ -385,6 +387,7 @@ async fn headless_serve_still_exposes_health() {
     drop(listener);
     let bind = format!("127.0.0.1:{port}");
     let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .env("OSMINIAI_USER_DIR", dir.path().join("user"))
         .args([
             "--home",
             dir.path().to_str().unwrap(),
@@ -469,6 +472,7 @@ async fn shutdown_endpoint_stops_ui_server() {
     drop(listener);
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .env("OSMINIAI_USER_DIR", dir.path().join("user"))
         .args([
             "--home",
             dir.path().to_str().unwrap(),
@@ -501,6 +505,83 @@ async fn shutdown_endpoint_stops_ui_server() {
     }
     assert!(ready, "ui server did not start");
 
+    let workspace = dir.path().join("desktop.json");
+    let user = dir.path().join("user/desktop.json");
+    let data: Value = serde_json::from_slice(&std::fs::read(&workspace).unwrap()).unwrap();
+    assert_eq!(data["pid"], child.id().unwrap());
+    assert_eq!(data["port"], port);
+    assert_eq!(data["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(data["url"], format!("http://127.0.0.1:{port}"));
+    assert_eq!(
+        std::fs::read(&user).unwrap(),
+        std::fs::read(&workspace).unwrap()
+    );
+
+    let run = |args: &[&str], home: &std::path::Path, override_url: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_osminiai"));
+        cmd.current_dir(dir.path())
+            .env("OSMINIAI_HOME", home)
+            .env("OSMINIAI_USER_DIR", dir.path().join("user"))
+            .env_remove("OSMINIAI_URL")
+            .arg("companion")
+            .args(args);
+        if let Some(url) = override_url {
+            cmd.env("OSMINIAI_URL", url);
+        }
+        cmd
+    };
+    let missing = dir.path().join("missing");
+    let status = ["status", "--json"];
+    let bad = "http://127.0.0.1:0";
+    let good = data["url"].as_str().unwrap();
+    let say = run(
+        &[
+            "say",
+            "Running tests",
+            "--agent",
+            "Codex",
+            "--ttl",
+            "30",
+            "--json",
+        ],
+        &missing,
+        None,
+    )
+    .output()
+    .await
+    .unwrap();
+    assert!(say.status.success(), "{:?}", say.stderr);
+    let reply: Value = serde_json::from_slice(&say.stdout).unwrap();
+    assert_eq!(reply["speech"], "Codex: Running tests");
+    assert!(!missing.exists());
+    assert!(!dir.path().join(".osminiai").exists());
+    std::fs::write(&user, json!({"pid":0,"url":bad}).to_string()).unwrap();
+    assert!(run(&status, dir.path(), None)
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    assert!(!run(&status, dir.path(), Some(bad))
+        .output()
+        .await
+        .unwrap()
+        .status
+        .success());
+    assert!(run(
+        &["clear", "--agent", "Codex", "--url", good],
+        dir.path(),
+        Some(bad)
+    )
+    .output()
+    .await
+    .unwrap()
+    .status
+    .success());
+    let stale = run(&status, &missing, None).output().await.unwrap();
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("stale discovery file"));
+
     let stopped = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{port}/api/shutdown"))
         .send()
@@ -520,6 +601,8 @@ async fn shutdown_endpoint_stops_ui_server() {
         let _ = child.kill().await;
     }
     assert!(exited, "shutdown endpoint did not stop osminiai");
+    assert!(!workspace.exists());
+    assert!(user.exists(), "another process owns this file");
 }
 
 #[tokio::test]
@@ -541,4 +624,170 @@ async fn cli_help_lists_no_mini_and_headless_commands_stay_headless() {
     assert!(serve_help.status.success());
     let serve_out = String::from_utf8_lossy(&serve_help.stdout);
     assert!(!serve_out.contains("dashboard:"));
+}
+
+#[tokio::test]
+async fn external_companion_feed() {
+    let (_dir, kernel) = boot().await;
+    let base = spawn_server(kernel.clone()).await;
+    let client = reqwest::Client::new();
+    let api = format!("{base}/api/companion");
+    let url = format!("{api}/status");
+    let post = |v: Value| client.post(&url).json(&v).send();
+    let get = || client.get(&api).send();
+    let native = get().await.unwrap().json::<Value>().await.unwrap();
+    for bad in [
+        json!({}),
+        json!({"message":" \n "}),
+        json!({"message":"x","state":"bogus"}),
+        json!({"message":"x","ttl_secs":-1}),
+    ] {
+        let res = post(bad).await.unwrap();
+        assert_eq!(res.status(), 400);
+        assert!(res.json::<Value>().await.unwrap()["error"].is_string());
+    }
+    for req in [client.post(&url), client.delete(&url)] {
+        assert_eq!(
+            req.header("host", "example.com")
+                .json(&json!({"message":"x"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    let work = post(json!({"agent":" Codex ","message":" Running\n\t tests "}))
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(work["speech"], "Codex: Running tests");
+    assert_eq!(work["status"], work["speech"]);
+    assert_eq!(work["working"], true);
+    assert_eq!(work["talking"], true);
+    assert_eq!(kernel.activity_recent(1)[0].kind, "companion_status");
+    let done = post(json!({"agent":"B","message":"OK","state":"done"}))
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(done["working"], false);
+    assert_eq!(done["talking"], true);
+    assert_eq!(done["external_agents"][1]["agent"], "Codex");
+    let error = post(json!({"agent":"B","message":"failed","state":"error"}))
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(error["external_active"]["state"], "error");
+    let idle = post(json!({"agent":"B","message":"bye","state":"idle"}))
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(idle["speech"], work["speech"]);
+    let anon = post(json!({"message":"hello","ttl_secs":0}))
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(anon["speech"], "hello");
+    assert_eq!(anon["entry"]["agent"], "External Agent");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(
+        get().await.unwrap().json::<Value>().await.unwrap()["speech"],
+        work["speech"]
+    );
+    let mcp = client.post(format!("{base}/mcp")).json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"companion_say","arguments":{"message":"msg","agent":"MCP"}}})).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(mcp["result"]["isError"], false);
+    assert_eq!(
+        get().await.unwrap().json::<Value>().await.unwrap()["speech"],
+        "MCP: msg"
+    );
+    let cleared = client
+        .delete(&url)
+        .query(&[("agent", "MCP")])
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(cleared["speech"], work["speech"]);
+    let cleared = client
+        .delete(&url)
+        .json(&json!({"agent":"Codex"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(cleared["external_active"].is_null());
+    assert_eq!(cleared["speech"], native["speech"]);
+    post(json!({"message":"hello"})).await.unwrap();
+    let cleared = post(json!({"clear":true}))
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(cleared["external_agents"], json!([]));
+}
+
+#[tokio::test]
+async fn stdio_companion_forwarding() {
+    use tokio::io::AsyncWriteExt;
+    let (_dir, kernel) = boot().await;
+    let base = spawn_server(kernel).await;
+    let cwd = tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .current_dir(cwd.path())
+        .env_remove("OSMINIAI_URL")
+        .env("OSMINIAI_HOME", cwd.path())
+        .env("OSMINIAI_USER_DIR", cwd.path().join("user"))
+        .args(["--memory-only", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    for id in [1, 2] {
+        if id == 2 {
+            std::fs::write(
+                cwd.path().join("desktop.json"),
+                json!({"url":base}).to_string(),
+            )
+            .unwrap();
+        }
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+            "name":"companion_say","arguments":{"agent":"Bot","message":"checking"}
+        }});
+        stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["result"]["isError"], id == 1, "{reply}");
+    }
+    let status = reqwest::get(format!("{base}/api/companion"))
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(status["speech"], "Bot: checking");
 }

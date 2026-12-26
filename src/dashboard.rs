@@ -587,6 +587,66 @@ pub struct CompanionBody {
     pub talking_summary: Option<bool>,
 }
 
+#[derive(Deserialize)]
+pub struct AgentQuery {
+    agent: Option<String>,
+}
+
+pub async fn companion_status(
+    State(state): State<DashboardState>,
+    headers: axum::http::HeaderMap,
+    method: axum::http::Method,
+    Query(query): Query<AgentQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !localhost_request(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok":false,"error":"localhost only"})),
+        )
+            .into_response();
+    }
+    let invalid = |error: String| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok":false,"error":error})),
+        )
+            .into_response()
+    };
+    let mut input = if method == axum::http::Method::DELETE && body.is_empty() {
+        json!({})
+    } else {
+        if method == axum::http::Method::POST
+            && !headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    v.split(';')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .eq_ignore_ascii_case("application/json")
+                })
+        {
+            return invalid("expected Content-Type application/json".into());
+        }
+        match serde_json::from_slice::<Value>(&body) {
+            Ok(value) if value.is_object() => value,
+            _ => return invalid("expected a JSON object".into()),
+        }
+    };
+    if method == axum::http::Method::DELETE {
+        input["clear"] = json!(true);
+        if let Some(agent) = query.agent {
+            input["agent"] = json!(agent);
+        }
+    }
+    match state.companion.report(&state.kernel, input) {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => invalid(error),
+    }
+}
+
 pub async fn companion_set(
     State(state): State<DashboardState>,
     headers: axum::http::HeaderMap,
@@ -627,7 +687,7 @@ pub async fn shutdown(
     Json(json!({ "ok": true, "stopping": true })).into_response()
 }
 
-fn localhost_request(headers: &axum::http::HeaderMap) -> bool {
+pub(crate) fn localhost_request(headers: &axum::http::HeaderMap) -> bool {
     let Some(host) = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())

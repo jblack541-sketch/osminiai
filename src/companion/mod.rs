@@ -1,3 +1,5 @@
+pub mod discovery;
+mod feed;
 pub mod animator;
 pub mod assets;
 pub mod compositor;

@@ -66,6 +66,15 @@ impl ActivityLog {
         events.iter().skip(skip).cloned().collect()
     }
 
+    pub(crate) fn native_recent(&self, limit: usize) -> Vec<ActivityEvent> {
+        let events = self.events.lock();
+        let mut recent: Vec<_> = events.iter().rev()
+            .filter(|event| event.kind != "companion_status")
+            .take(limit).cloned().collect();
+        recent.reverse();
+        recent
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<ActivityEvent> {
         self.tx.subscribe()
     }

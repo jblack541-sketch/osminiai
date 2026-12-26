@@ -242,12 +242,39 @@ The Linux script writes `dist/releases/osminiai-v1.8.2-linux-x86_64.tar.gz` and,
 
 The bash script can also bundle the VROOOM Vulkan CPU renderer into the **Linux tarball only**. Set `VROOOM_ICD_DIR` to a directory containing the prebuilt ICD `libvulkan_vrooom.stripped.so` (or `libvulkan_vrooom.so`) and optionally its `vrooom_icd.json` (its `api_version` is reused; the default is `1.4.369`). The script stages `vrooom/` next to the binary with `libvulkan_vrooom.so` (the stripped file, copied under that name), a freshly generated `vrooom_icd.json` whose `library_path` is the relative `"./libvulkan_vrooom.so"`, and `LICENSE-VROOOM.txt` (from `VROOOM_LICENSE_FILE`, or a `LICENSE` / `LICENSE.txt` / `LICENSE-VROOOM.txt` file found alongside the ICD; packaging fails if no license is found). VROOOM is Apache-2.0. Without `VROOOM_ICD_DIR`, the script prints a note and the tarball ships without VROOOM (SwiftShader stays the default). The Windows zip never includes VROOOM — it is a Linux-only component — and CI performs no network downloads for it; bundling requires the prebuilt ICD to be provided through `VROOOM_ICD_DIR`.
 
+## Local agent status feed
+
+Start OSminiAI-Desktop, `osminiai ui`, or `osminiai serve`. Open **Desktop Mini → Connect Any Agent** in the dashboard for the live endpoint. Any local script can report progress without a token. Keep the server bound to loopback.
+
+```bash
+osminiai companion say "Running tests" --agent Codex --ttl 60
+osminiai companion say "Tests passed" --agent Codex --state done
+osminiai companion status --json
+osminiai companion clear --agent Codex
+```
+
+Send JSON to `POST /api/companion/status`. The message is required and limited to 240 characters. Omit `agent` for speech without a prefix. The newest of up to 16 agents speaks. Refresh `working` before 45 seconds, or set `ttl_secs` to 1–3600. Both `done` and `error` default to 15 seconds. Use `idle` to remove an entry. Reports appear in Live activity, so leave secrets out of messages.
+
+```bash
+curl -X POST http://127.0.0.1:7420/api/companion/status -H "Content-Type: application/json" -d '{"agent":"Codex","message":"Running tests"}'
+curl -X DELETE 'http://127.0.0.1:7420/api/companion/status?agent=Codex'
+```
+
+Omit the agent from `DELETE` or `companion clear` to clear all reports. You can also POST `{"clear":true}` with an optional agent. Read `external_active` and `external_agents` from `GET /api/companion`.
+
+The CLI tries `--url`, then `OSMINIAI_URL`, then the workspace discovery file (`OSMINIAI_HOME/desktop.json` if configured, followed by `./.osminiai/desktop.json`), then `~/.osminiai/desktop.json`. Set `OSMINIAI_USER_DIR` to replace the user-level directory. The server writes both files on startup and removes its own files on shutdown.
+
+MCP clients can call `companion_say` with `message` and optional `agent`, `state`, and `ttl_secs`. HTTP MCP updates the serving instance directly. Stdio MCP discovers the running server like the CLI.
+
 ## CLI
 
 ```bash
 osminiai
 osminiai demo
 osminiai mcp
+osminiai companion say "Running tests" --agent Codex
+osminiai companion status
+osminiai companion clear
 osminiai serve --bind 127.0.0.1:7420
 osminiai serve --bind 127.0.0.1:7420 --open
 osminiai ui

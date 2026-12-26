@@ -58,7 +58,7 @@ pub fn router(kernel: Kernel) -> Router {
 
 pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Router {
     updater.attach_companion(hub.clone());
-    let mcp = McpServer::new(kernel.clone());
+    let mcp = McpServer::new(kernel.clone()).with_companion(hub.clone());
     let state = AppState {
         kernel: kernel.clone(),
         mcp,
@@ -95,6 +95,10 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         .route("/v1/events", get(dashboard::events_sse))
         .route("/v1/demo", post(dashboard::demo))
         .route("/v1/connect", get(dashboard::connect))
+        .route(
+            "/api/companion/status",
+            post(dashboard::companion_status).delete(dashboard::companion_status),
+        )
         .route(
             "/api/companion",
             get(dashboard::companion_get).post(dashboard::companion_set),
@@ -195,6 +199,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
     let app = router_with(kernel.clone(), hub.clone(), updater.clone());
     let (listener, addr) = bind_listener(&opts.bind, opts.fallback_ports).await?;
     hub.set_port(addr.port());
+    let discovery = crate::companion::discovery::Discovery::publish(addr, &kernel.config().home);
     hub.refresh_from_kernel(&kernel);
     if let Some(handler) = opts.native_focus.clone() {
         hub.set_native_desktop_focus(handler);
@@ -254,6 +259,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(|e| crate::error::OsMiniError::Other(e.to_string()));
+    drop(discovery);
     runtime.stop();
     result?;
     if updater.should_relaunch() {
@@ -383,9 +389,19 @@ async fn adapters(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn mcp_endpoint(
+    headers: axum::http::HeaderMap,
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    if body["method"] == "tools/call"
+        && body["params"]["name"] == "companion_say"
+        && !dashboard::localhost_request(&headers)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":"localhost only"})),
+        );
+    }
     match state.mcp.handle_value(body).await {
         Some(value) => (StatusCode::OK, Json(value)),
         None => (StatusCode::ACCEPTED, Json(json!({}))),
@@ -393,8 +409,9 @@ async fn mcp_endpoint(
 }
 
 async fn rpc_endpoint(
+    headers: axum::http::HeaderMap,
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
-    mcp_endpoint(State(state), Json(body)).await
+    mcp_endpoint(headers, State(state), Json(body)).await
 }

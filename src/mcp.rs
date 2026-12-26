@@ -11,11 +11,17 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 #[derive(Clone)]
 pub struct McpServer {
     kernel: Kernel,
+    companion: Option<crate::companion::CompanionHub>,
 }
 
 impl McpServer {
     pub fn new(kernel: Kernel) -> Self {
-        Self { kernel }
+        Self { kernel, companion: None }
+    }
+
+    pub(crate) fn with_companion(mut self, hub: crate::companion::CompanionHub) -> Self {
+        self.companion = Some(hub);
+        self
     }
 
     pub async fn serve_stdio(&self) -> crate::error::Result<()> {
@@ -109,6 +115,14 @@ impl McpServer {
     async fn invoke(&self, name: &str, args: Value) -> crate::error::Result<Value> {
         let session = arg_str(&args, "session").unwrap_or_else(|| "default".into());
         match name {
+            "companion_say" => {
+                if let Some(hub) = &self.companion {
+                    return hub.report(&self.kernel, args).map_err(OsMiniError::Invalid);
+                }
+                crate::companion::discovery::request(
+                    None, self.kernel.config().home.clone(), reqwest::Method::POST, args,
+                ).await
+            }
             "session_create" => {
                 let name = arg_str(&args, "name").unwrap_or_else(|| "agent".into());
                 let caps = parse_caps(&args);
@@ -614,6 +628,12 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 fn tool_catalog() -> Vec<Value> {
     let session = json!({"type":"string","description":"Session id (default: default)"});
     vec![
+        tool("companion_say", "Show a short progress or completion message on the local Desktop Mini. Reuse the same agent name to replace its previous status.", json!({
+            "message":{"type":"string","minLength":1},
+            "agent":{"type":"string"},
+            "state":{"type":"string","enum":["working","done","idle","error"]},
+            "ttl_secs":{"type":"integer","minimum":0}
+        }), &["message"]),
         tool("session_create", "Create an isolated agent session", json!({"id":{"type":"string"},"name":{"type":"string"},"read_only":{"type":"boolean"},"allow_net":{"type":"boolean"},"allow_exec":{"type":"boolean"},"allow_wasm":{"type":"boolean"}}), &[]),
         tool("session_list", "List agent sessions", json!({}), &[]),
         tool("vfs_read", "Read a file from the session workspace", json!({"session": session, "path":{"type":"string"}}), &["path"]),

@@ -155,7 +155,7 @@ impl Kernel {
         let kernel = self.clone();
         handle.spawn(async move {
             let text = kernel
-                .activity_recent(8)
+                .native_recent(8)
                 .into_iter()
                 .map(|event| event.message)
                 .collect::<Vec<_>>()
@@ -163,6 +163,10 @@ impl Kernel {
             let summary = kernel.local_ai().summarize(&text).await;
             *kernel.inner.ai_summary.lock() = Some(summary);
         });
+    }
+
+    pub(crate) fn native_recent(&self, limit: usize) -> Vec<ActivityEvent> {
+        self.inner.activity.native_recent(limit)
     }
 
     pub fn activity_recent(&self, limit: usize) -> Vec<ActivityEvent> {

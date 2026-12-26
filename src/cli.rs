@@ -45,6 +45,15 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Report progress to a running Desktop Mini
+    Companion {
+        #[command(subcommand)]
+        action: CompanionAction,
+        #[arg(long, global = true)]
+        url: Option<String>,
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Run as a stdio MCP server
     Mcp,
     /// Run the headless daemon with REST/JSON-RPC + MCP HTTP
@@ -633,6 +642,75 @@ async fn run_ui(
     result
 }
 
+#[derive(Subcommand, Debug)]
+enum CompanionAction {
+    /// Show a message until it expires or is replaced
+    Say {
+        message: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long, default_value = "working", value_parser = ["working", "done", "idle", "error"])]
+        state: String,
+        #[arg(long)]
+        ttl: Option<u64>,
+    },
+    /// Clear one agent or all external messages
+    Clear {
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Show current speech and reporting agents
+    Status,
+}
+
+async fn companion_command(
+    home: PathBuf,
+    url: Option<String>,
+    action: CompanionAction,
+    json: bool,
+) -> osminiai::Result<()> {
+    use reqwest::Method;
+    use serde_json::json;
+    let (method, body) = match action {
+        CompanionAction::Say {
+            message,
+            agent,
+            state,
+            ttl,
+        } => (
+            Method::POST,
+            json!({"agent":agent,"message":message,"state":state,"ttl_secs":ttl}),
+        ),
+        CompanionAction::Clear { agent } => (Method::DELETE, json!({"agent":agent})),
+        CompanionAction::Status => (Method::GET, json!({})),
+    };
+    let data = osminiai::companion::discovery::request(url, home, method, body).await?;
+    if json {
+        println!("{data}");
+    } else {
+        println!(
+            "{} (port {})  working={} talking={}\n{}",
+            data["url"].as_str().unwrap_or_default(),
+            data["port"],
+            data["working"],
+            data["talking"],
+            data["speech"].as_str().unwrap_or_default()
+        );
+        if let Some(agents) = data["external_agents"].as_array() {
+            for entry in agents {
+                println!(
+                    "{} [{} · {}s] {}",
+                    entry["agent"].as_str().unwrap_or_default(),
+                    entry["state"].as_str().unwrap_or_default(),
+                    entry["expires_in_secs"],
+                    entry["message"].as_str().unwrap_or_default()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn run() -> osminiai::Result<()> {
     osminiai::updater::cleanup_leftover_old_binary();
     if maybe_handoff_to_desktop()? {
@@ -641,6 +719,7 @@ pub async fn run() -> osminiai::Result<()> {
     let cli = Cli::parse();
     let home = cli.home.unwrap_or_else(default_home);
     match resolved_command(cli.command) {
+        Commands::Companion { action, url, json } => companion_command(home, url, action, json).await,
         Commands::Mcp => {
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             kernel.enable_warm_browser();
@@ -1708,6 +1787,41 @@ mod tests {
     use super::*;
     use clap::error::ErrorKind;
     use clap::Parser;
+
+    #[test]
+    fn companion_arguments() {
+        let cli = Cli::try_parse_from([
+            "osminiai",
+            "companion",
+            "say",
+            "Ready",
+            "--agent",
+            "Bot",
+            "--state",
+            "done",
+            "--ttl",
+            "12",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Companion {
+                action: CompanionAction::Say { ttl: Some(12), .. },
+                json: true,
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from([
+            "osminiai",
+            "companion",
+            "say",
+            "Ready",
+            "--state",
+            "unknown",
+        ])
+        .is_err());
+    }
 
     #[test]
     fn no_subcommand_parses_as_none_and_defaults_to_ui() {
