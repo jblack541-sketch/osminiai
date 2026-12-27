@@ -88,7 +88,10 @@ fn named(label: &str, name: &str) -> String {
 fn summary(command: &Commands) -> Option<[String; 3]> {
     use Commands::*;
     let (verb, object) = match command {
-        Team { .. }
+        Connect(_)
+        | Disconnect(_)
+        | Guide { .. }
+        | Team { .. }
         | Usage { .. }
         | Host { .. }
         | Companion { .. }
@@ -167,7 +170,7 @@ fn summary(command: &Commands) -> Option<[String; 3]> {
             ),
             ToolCmd::Remove { name } => ("remove", named("tool", name)),
         },
-        Update { check: true } => ("check", "for updates".into()),
+        Update { check: true, .. } => ("check", "for updates".into()),
         Update { .. } => ("update", "OSminiAI".into()),
         Doctor { .. } => ("run", "diagnostics".into()),
         Browser { action } => match action {

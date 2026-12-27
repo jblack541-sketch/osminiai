@@ -230,6 +230,14 @@
             <div id="auth-list"></div>
             <p id="auth-status" role="status"></p>
             <p id="install-status" role="status"></p>
+            <details id="connections">
+              <summary>Connect to OSminiAI</summary>
+              <p class="muted">Connect an agent to give it access to OSminiAI tools over MCP. Restart the agent after changing its settings. Connect all uses detected agents only.</p>
+              <label><input type="checkbox" id="connect-instructions"> Also add short usage instructions to the agent's instructions file</label>
+              <button id="connect-all">Connect all</button>
+              <div id="connection-list"></div>
+              <p id="connection-status" role="status"></p>
+            </details>
             <details id="install-options">
               <summary>Install agents</summary>
               <p class="muted" id="install-help"></p>
@@ -1166,6 +1174,38 @@
         }
       }
     }
+
+    async function changeConnection(agent, connected) {
+      const status = $("connection-status");
+      status.textContent = "Updating agent settings…";
+      try {
+        const result = await api("/api/companion/" + (connected ? "disconnect" : "connect"), {
+          method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({agent, instructions:$("connect-instructions").checked})
+        });
+        status.textContent = result.message;
+      } catch (err) { status.textContent = err.message; }
+      await loadConnections();
+    }
+    $("connect-all").onclick = () => changeConnection("all", false);
+    async function loadConnections() {
+      try {
+        const data = await api("/api/companion/connect");
+        const list = $("connection-list");
+        list.replaceChildren();
+        for (const {agent, detected, connected, config, error} of data) {
+          const row = document.createElement("div");
+          row.className = "row";
+          row.title = config;
+          const button = document.createElement("button");
+          button.textContent = connected ? "Disconnect" : "Connect";
+          button.onclick = () => changeConnection(agent, connected);
+          row.append(agent + " · " + (error || (connected ? "Connected" : detected ? "Detected" : "Not detected")), button);
+          list.append(row);
+        }
+      } catch (err) { $("connection-status").textContent = err.message; }
+    }
+    $("connections").ontoggle = () => { if ($("connections").open) loadConnections(); };
 
     const installPath = "/api/companion/install";
     let installTimer;

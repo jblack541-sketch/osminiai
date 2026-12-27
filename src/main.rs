@@ -1,4 +1,4 @@
-mod cli;
+use osminiai::cli;
 
 #[tokio::main]
 async fn main() {

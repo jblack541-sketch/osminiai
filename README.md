@@ -5,6 +5,14 @@
 [![Rust 1.86+](https://img.shields.io/badge/rust-1.86%2B-orange.svg)](https://www.rust-lang.org)
 [![Windows & Linux](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey.svg)](https://github.com/jblack541-sketch/osminiai/releases/latest)
 
+## Install
+
+On Linux x86_64, run `curl -fsSL https://osminiai.org/install.sh | sh`. On Windows x64, run `irm https://osminiai.org/install.ps1 | iex` in PowerShell. Both installers verify the release checksum and install for your user. You can also run [install.sh](scripts/install.sh) or [install.ps1](scripts/install.ps1) from this checkout.
+
+Open a new terminal and run `osminiai --version`, `osminiai guide` and `osminiai connect --list`. Preview changes with `osminiai connect --all --dry-run`. Run `osminiai connect --all` to register detected agents, then restart them. Use `--instructions` to include usage notes.
+
+Daily CLI update checks are off by default. Use `osminiai update --auto on` to stage verified releases for the next launch and `osminiai update --rollback` to restore the previous version. To remove the installation, run the installer with `--uninstall` or `-Uninstall`. Workspaces are preserved.
+
 ## What is OSminiAI?
 
 OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux. It starts in a split second, gives each assistant its own private folder, and lets you undo a mistake by restoring a saved snapshot. It can also use tools like Chrome or Blender in the background, without installing Docker or a virtual machine.

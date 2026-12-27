@@ -7,6 +7,10 @@
 - Added optional local command and signed webhook wakes with named secrets, bounded retries and delivery status.
 - Usage logs default to the OSminiAI home unless a directory is configured.
 
+### Install
+
+- Added per-user Linux and Windows installers with SHA256 verification, agent connections in the CLI and desktop, a generated CLI and MCP guide, and opt-in daily updates with rollback.
+
 ## v1.8.6 — 2026-12-26
 
 - Added opt-in local usage logs with command timings, redacted manual notes, ideas and per-bot summaries via `osminiai usage`.

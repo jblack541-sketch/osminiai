@@ -18,7 +18,7 @@ use std::path::PathBuf;
     about = "Lightweight headless OS for AI agents",
     after_help = "Run osminiai with no command to open the local visual dashboard (same as `osminiai ui`)."
 )]
-struct Cli {
+pub(crate) struct Cli {
     /// Data directory (default: $OSMINIAI_HOME or ./.osminiai; `host` prefers the running app's home)
     #[arg(long, global = true)]
     home: Option<PathBuf>,
@@ -53,6 +53,15 @@ enum Commands {
     Team {
         #[command(subcommand)]
         action: osminiai::companion::team::Action,
+    },
+    /// Register OSminiAI as an MCP server for an agent
+    Connect(crate::connect::Options),
+    /// Remove OSminiAI from an agent
+    Disconnect(crate::connect::Options),
+    /// Show the command, tool and adapter reference
+    Guide {
+        #[arg(long, default_value = "md", value_parser=["md","json"])]
+        format: String,
     },
     /// Manage the opt-in local usage log
     Usage {
@@ -170,6 +179,12 @@ enum Commands {
     },
     /// Check for a newer OSminiAI release and install it
     Update {
+        /// Control background updates
+        #[arg(long,value_parser=["on","off","status"],conflicts_with_all=["check","rollback"])]
+        auto: Option<String>,
+        /// Restore the previous installation
+        #[arg(long, conflicts_with = "check")]
+        rollback: bool,
         /// Only check whether a newer version is available
         #[arg(long)]
         check: bool,
@@ -769,6 +784,7 @@ async fn companion_command(
 }
 
 pub async fn run() -> osminiai::Result<()> {
+    crate::auto_update::startup().await;
     let mut matches = Cli::command().get_matches();
     // Only clap's declared command names are safe to record.
     let task = matches.subcommand().and_then(|(name, args)| match name {
@@ -779,6 +795,18 @@ pub async fn run() -> osminiai::Result<()> {
         }),
     });
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
+    match cli.command {
+        Some(Commands::Connect(o)) => return crate::connect::run(o, false),
+        Some(Commands::Disconnect(o)) => return crate::connect::run(o, true),
+        Some(Commands::Guide { format }) => {
+            println!("{}", crate::guide::render(format == "json"));
+            return Ok(());
+        }
+        Some(Commands::Update { ref auto, rollback, .. }) if auto.is_some() || rollback => {
+            return crate::auto_update::control(auto.as_deref());
+        }
+        _ => {}
+    }
     let log_home = cli.home.clone().unwrap_or_else(default_home);
     if let Some(Commands::Team { action }) = cli.command {
         return osminiai::companion::team::run(log_home, action).await;
@@ -827,7 +855,11 @@ async fn run_command(cli: Cli, code: &mut i32) -> osminiai::Result<()> {
 
 async fn dispatch(cli: Cli, home: PathBuf, code: &mut i32) -> osminiai::Result<()> {
     match resolved_command(cli.command) {
-        Commands::Team { .. } | Commands::Usage { .. } => unreachable!(),
+        Commands::Team { .. }
+        | Commands::Connect(_)
+        | Commands::Disconnect(_)
+        | Commands::Guide { .. }
+        | Commands::Usage { .. } => unreachable!(),
         Commands::Host { mut action } => {
             if std::env::var_os(osminiai::native::AGENT_MARKER).is_some() {
                 return Err(host_refused());
@@ -1016,7 +1048,7 @@ async fn dispatch(cli: Cli, home: PathBuf, code: &mut i32) -> osminiai::Result<(
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             handle_tools(&kernel, action).await
         }
-        Commands::Update { check } => osminiai::updater::run_cli_update(&home, check).await,
+        Commands::Update { check, .. } => osminiai::updater::run_cli_update(&home, check).await,
         Commands::Doctor { json } => {
             let report = osminiai::doctor::report()?;
             if json {
@@ -2240,13 +2272,13 @@ mod tests {
     fn update_command_and_no_update_check_flag_parse() {
         let check = Cli::try_parse_from(["osminiai", "update", "--check"]).unwrap();
         match check.command {
-            Some(Commands::Update { check }) => assert!(check),
+            Some(Commands::Update { check, .. }) => assert!(check),
             other => panic!("expected update --check, got {other:?}"),
         }
 
         let install = Cli::try_parse_from(["osminiai", "update"]).unwrap();
         match install.command {
-            Some(Commands::Update { check }) => assert!(!check),
+            Some(Commands::Update { check, .. }) => assert!(!check),
             other => panic!("expected update, got {other:?}"),
         }
 

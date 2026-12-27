@@ -48,6 +48,12 @@ async fn catalog_and_prompts() {
     }
     let list = rpc(&m, "prompts/list", json!({})).await;
     let prompts = list["result"]["prompts"].as_array().unwrap();
+    assert!(prompts.iter().any(|p| p["name"] == "osminiai_guide"));
+    let guide = rpc(&m, "resources/read", json!({"uri":"osminiai://guide"})).await;
+    assert!(guide["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("osminiai connect"));
     assert!(prompts.len() >= 3);
     for p in prompts {
         let r = rpc(
@@ -98,7 +104,7 @@ async fn resources_are_scoped_bounded_and_filtered() {
     let list = rpc(&m, "resources/list", json!({})).await;
     assert_eq!(
         list["result"]["resources"].as_array().unwrap().len(),
-        1,
+        2,
         "{list}"
     );
     let r = rpc(
