@@ -6,13 +6,13 @@ use std::{env, fs, path::Path};
 fn hidden_powershell() -> std::process::Command {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = hidden_powershell();
+    let mut cmd = std::process::Command::new("powershell.exe");
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 #[cfg(not(windows))]
 fn hidden_powershell() -> std::process::Command {
-    hidden_powershell()
+    std::process::Command::new("powershell.exe")
 }
 
 fn user_path(mode: &str) -> Result<String> {
