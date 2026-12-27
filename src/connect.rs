@@ -973,13 +973,25 @@ fn block(text: &str, remove: bool) -> Result<String> {
     } else {
         format!(
             "{start}v{version} -->\n\
-## How to use OSminiAI (v{version})\n\
+## OSminiAI Quick Guide (v{version})\n\
 \n\
-OSminiAI is a local MCP server giving agents private workspace folders (VFS), undo snapshots/checkpoints, reusable skills, and headless browser/Blender/CLI adapters.\n\
+OSminiAI is a local MCP server giving AI agents private workspace folders (VFS), undo snapshots, reusable skills, and headless browser, Blender, and CLI adapters. Use it to keep edits isolated, reversible, and reproducible.\n\
 \n\
-- **Full guide:** read MCP resource `osminiai://guide`, invoke prompt `osminiai_guide`, or run `osminiai guide`.\n\
-- **Getting started:** inspect the workspace first with `kernel_info` and `vfs_list`.\n\
-- **Safety:** work inside the OSminiAI workspace, create a snapshot before risky or multi-file edits, and ask the user before changing files or state outside the workspace.\n\
+### Full Guide\n\
+- Read MCP resource `osminiai://guide`, invoke MCP prompt `osminiai_guide`, or run `osminiai guide` (add `--format json` for JSON).\n\
+\n\
+### Typical Workflow (MCP Tools)\n\
+- **Inspect:** call `kernel_info` and `vfs_list`, then read or locate files with `vfs_read` and `vfs_search`.\n\
+- **Edit & undo:** take a checkpoint with `snapshot_create` before risky or multi-file edits, write with `vfs_write`, review with `snapshot_diff`, and undo with `snapshot_rollback`.\n\
+- **Skills:** list and run saved multi-step recipes with `skills_list` and `skills_run`.\n\
+- **Adapters & commands:** check available adapters with `adapters_list`, then use browser tools (`headless_browser_observe`, `headless_browser_interact`, `headless_browser_screenshot`), Blender tools (`headless_blender_render`, `headless_blender_python`), custom CLIs (`headless_custom_run`), or policy-gated shell runs (`native_run`).\n\
+\n\
+### CLI Equivalents\n\
+- `osminiai guide` (`--format json`) — full versioned CLI, MCP tool, and adapter reference.\n\
+- `osminiai connect --list` — view detected agents, connection status, and config paths.\n\
+\n\
+### Safety\n\
+- Stay inside the OSminiAI workspace, snapshot with `snapshot_create` before risky or multi-file edits, and ask the user before changing anything outside the workspace.\n\
 {end}"
         )
     };
@@ -1470,13 +1482,71 @@ mod tests {
     #[test]
     fn instruction_roundtrip_and_contents() {
         let s = block("prefix\n", false).unwrap() + "\nsuffix";
-        assert!(s.contains(env!("CARGO_PKG_VERSION")));
-        assert!(s.contains("osminiai://guide"));
-        assert!(s.contains("osminiai_guide"));
-        assert!(s.contains("osminiai guide"));
-        assert!(s.contains("snapshot"));
-        assert!(s.contains("workspace"));
-        assert!(s.contains("skills"));
+        let only_block = block("", false).unwrap();
+        assert!(
+            only_block.lines().count() <= 25,
+            "instructions block should stay concise (<= 25 lines), got {}",
+            only_block.lines().count()
+        );
+        assert!(s.contains(&format!(
+            "<!-- osminiai:instructions:start v{} -->",
+            env!("CARGO_PKG_VERSION")
+        )));
+        assert!(s.contains("<!-- osminiai:instructions:end -->"));
+        for required in [
+            env!("CARGO_PKG_VERSION"),
+            "osminiai://guide",
+            "osminiai_guide",
+            "osminiai guide",
+            "--format json",
+            "osminiai connect --list",
+            "workspace",
+            "snapshot",
+            "skills",
+            "ask the user",
+        ] {
+            assert!(
+                only_block.contains(required),
+                "instructions block missing `{required}`"
+            );
+        }
+
+        // Verify every MCP tool name mentioned in the instructions block exists in tool_catalog().
+        let catalog_names: std::collections::HashSet<String> = crate::mcp::tool_catalog()
+            .into_iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_string))
+            .collect();
+        let expected_tools = [
+            "kernel_info",
+            "vfs_list",
+            "vfs_read",
+            "vfs_search",
+            "vfs_write",
+            "snapshot_create",
+            "snapshot_diff",
+            "snapshot_rollback",
+            "skills_list",
+            "skills_run",
+            "adapters_list",
+            "headless_browser_observe",
+            "headless_browser_interact",
+            "headless_browser_screenshot",
+            "headless_blender_render",
+            "headless_blender_python",
+            "headless_custom_run",
+            "native_run",
+        ];
+        for tool in expected_tools {
+            assert!(
+                only_block.contains(&format!("`{tool}`")),
+                "instructions block missing tool `{tool}`"
+            );
+            assert!(
+                catalog_names.contains(tool),
+                "tool `{tool}` mentioned in instructions block does not exist in tool_catalog()"
+            );
+        }
+
         let old = s.replace(env!("CARGO_PKG_VERSION"), "0.1.0");
         assert_eq!(block(&old, false).unwrap(), s);
         assert_eq!(block(&s, true).unwrap(), "prefix\n\nsuffix");

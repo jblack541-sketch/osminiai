@@ -183,7 +183,46 @@ main() {
     echo "Backed up existing launcher to $backup"
   fi
 
-  printf '#!/bin/sh\n# OSminiAI managed launcher\nexec %s "$@"\n' "$(quote "$root/current/osminiai")" > "$tmp/launcher"
+  cat > "$tmp/launcher" <<EOF
+#!/bin/sh
+# OSminiAI managed launcher
+root=$(quote "$root")
+cur="\$root/current/osminiai"
+rc=127
+if [ -x "\$cur" ]; then
+  "\$cur" "\$@"
+  rc=\$?
+  if [ "\$rc" -ne 126 ] && [ "\$rc" -ne 127 ]; then
+    exit "\$rc"
+  fi
+  if OSMINIAI_NO_UPDATE=1 "\$cur" --version >/dev/null 2>&1; then
+    exit "\$rc"
+  fi
+elif [ -e "\$cur" ]; then
+  rc=126
+fi
+cur_ver=\$(tr -d '[:space:]' < "\$root/current/.osminiai-version" 2>/dev/null || :)
+cur_dir=\$(readlink -f "\$root/current" 2>/dev/null || :)
+best=\$(
+  for d in "\$root"/versions/*; do
+    [ -d "\$d" ] || continue
+    [ -x "\$d/osminiai" ] || continue
+    v=\${d##*/}
+    [ -n "\$cur_ver" ] && [ "\$v" = "\$cur_ver" ] && continue
+    if [ -n "\$cur_dir" ]; then
+      ddir=\$(readlink -f "\$d" 2>/dev/null || printf '%s' "\$d")
+      [ "\$ddir" = "\$cur_dir" ] && continue
+    fi
+    printf '%s\n' "\$v"
+  done | sort -t. -k1,1nr -k2,2nr -k3,3nr | head -n 1
+)
+if [ -n "\$best" ] && [ -x "\$root/versions/\$best/osminiai" ]; then
+  echo "OSminiAI: current binary failed to execute; falling back to \$best. Run 'osminiai update --rollback' to restore it." >&2
+  exec "\$root/versions/\$best/osminiai" "\$@"
+fi
+echo "OSminiAI: cannot execute \$cur and no fallback version is available." >&2
+exit "\$rc"
+EOF
   chmod +x "$tmp/launcher"
   mv -Tf "$tmp/launcher" "$launcher"
 

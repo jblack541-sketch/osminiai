@@ -57,3 +57,25 @@
 ## Incomplete / Not Executed on This Host
 - **Live Windows execution**: `scripts/install.ps1` (PS 5.1 runtime, junction creation, registry `Path` editing, Start Menu shortcut removal) and the Windows `auto_update.rs` process-detection / junction-switching paths were verified via static inspection and `x86_64-pc-windows-gnu` cross-compilation, not executed on a live Windows machine (`pwsh` is not installed on this Linux host).
 - **Live GitHub download test**: `scripts/install.sh` was verified end-to-end against a local mock release archive via `OSMINIAI_DOWNLOAD_BASE=file://...`; `scripts/test-install.sh` against the live GitHub release was not run here.
+
+## Finish pass
+
+### Changes
+- **Richer agent instructions block (`src/connect.rs`)**:
+  - Replaced the thin `block()` body with a generic, concise (20-line), version-stamped (`env!("CARGO_PKG_VERSION")`) quick guide between the existing `<!-- osminiai:instructions:start vX.Y.Z -->` and `<!-- osminiai:instructions:end -->` markers.
+  - Covers what OSminiAI is, how to read the full versioned guide (`osminiai://guide`, `osminiai_guide`, `osminiai guide` / `--format json`), a workflow using verified `mcp::tool_catalog()` tools (`kernel_info`, `vfs_list`, `vfs_read`, `vfs_search`, `vfs_write`, `snapshot_create`, `snapshot_diff`, `snapshot_rollback`, `skills_list`, `skills_run`, `adapters_list`, `headless_browser_observe`, `headless_browser_interact`, `headless_browser_screenshot`, `headless_blender_render`, `headless_blender_python`, `headless_custom_run`, `native_run`), CLI equivalents (`osminiai guide`, `osminiai connect --list`), and safety guidance.
+  - Updated `connect::tests::instruction_roundtrip_and_contents` to assert version stamping, line budget, key content, marker replace/remove roundtrip, and that every mentioned MCP tool exists in `crate::mcp::tool_catalog()`.
+- **Pre-switch health check and automatic rollback (`src/auto_update.rs`)**:
+  - Added `health_check_binary()` running the staged binary (`staged/osminiai[.exe]` for managed installs, `staged` for unmanaged) with `--version` (`OSMINIAI_NO_UPDATE=1`, stdin null, stderr null, bounded stdout capture, 20s timeout, `CREATE_NO_WINDOW` on Windows) and verifying exit success and matching version output.
+  - If the health check fails, `apply_staged_with()` does not switch: it discards `dir/staged`, clears `state.staged`, prints a short note to stderr, and keeps running the current version.
+  - After switching, if launching the new binary fails (Unix `exec` error or Windows spawn/status error), `rollback_after_failed_launch()` switches back to the previously recorded release, removes the broken version dir (for managed installs), prints a short note to stderr, and continues running the current process on the old version.
+  - Kept `osminiai update --rollback` working (including when auto-update is off, and resilient if `current/.osminiai-version` is missing).
+  - Added unit tests `health_check_validates_good_broken_and_non_executable_binaries`, `broken_staged_update_is_discarded_without_switching`, and `failed_launch_after_switch_automatically_rolls_back`.
+- **Resilient managed launcher (`scripts/install.sh`)**:
+  - Updated the generated launcher (keeping the exact `# OSminiAI managed launcher` uninstall marker) so that if `current/osminiai` is missing, not executable, or fails with exit 126/127 and fails a `--version` check, it falls back to the newest other version under `versions/` (semver-sorted) that has an executable `osminiai`, prints a stderr note instructing the user to run `osminiai update --rollback`, and execs the fallback so its exit status is preserved.
+  - Left `scripts/install.ps1` unchanged because Windows puts the `current` directory junction directly on `PATH` without a generated launcher script; adding a wrapper shim there would not be simple or safe, and `auto_update.rs` already protects Windows via the pre-switch health check and post-switch launch-failure rollback.
+
+### Test Results
+- `cargo test` (via `/workspace/shared/heavy-job.sh`): **all passed** (269 lib unit tests + all integration tests), zero warnings.
+- `cargo build --release --target x86_64-pc-windows-gnu` (via `/workspace/shared/heavy-job.sh`): **succeeded**, zero warnings.
+- `sh -n scripts/install.sh` and isolated temp-HOME tests under `/workspace/vd110-finish/agy-home`: **passed**, verifying resilient launcher fallback (bad interpreter, non-executable, semver ordering, exit-code propagation, healthy exit-127 pass-through, marker-based uninstall), `connect --instructions` / `disconnect --instructions`, and real-binary end-to-end rejection of a broken staged release plus `osminiai update --rollback` recovery through a broken `current` symlink.

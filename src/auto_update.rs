@@ -4,10 +4,99 @@ use crate::{updater::*, OsMiniError::Invalid, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
 };
+
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn output_matches_version(stdout: &str, expected_version: &str) -> bool {
+    stdout
+        .split_whitespace()
+        .any(|tok| tok.trim_start_matches('v') == expected_version)
+}
+
+fn health_check_binary(
+    bin: &Path,
+    expected_version: Option<&str>,
+    timeout: Duration,
+) -> Result<()> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version")
+        .env("OSMINIAI_NO_UPDATE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Invalid(format!("Staged binary failed to launch: {e}")))?;
+
+    let (tx, rx) = mpsc::channel();
+    if let Some(mut stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 512];
+            while let Ok(n) = stdout.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if captured.len() < 4096 {
+                    let take = (4096 - captured.len()).min(n);
+                    captured.extend_from_slice(&buf[..take]);
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&captured).into_owned());
+        });
+    } else {
+        let _ = tx.send(String::new());
+    }
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Invalid("Staged binary health check timed out".into()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Invalid(format!("Staged binary health check failed: {e}")));
+            }
+        }
+    };
+
+    if !status.success() {
+        return Err(Invalid(format!(
+            "Staged binary health check exited with {status}"
+        )));
+    }
+
+    if let Some(expected) = expected_version {
+        let out = rx.recv_timeout(Duration::from_millis(200)).unwrap_or_default();
+        if !output_matches_version(&out, expected) {
+            return Err(Invalid(format!(
+                "Staged binary reported unexpected version `{}` (expected {expected})",
+                out.trim()
+            )));
+        }
+    }
+
+    Ok(())
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -278,10 +367,68 @@ impl Install {
             }
             fs::rename(bundle, &stage)?;
         } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+            }
             if stage.is_dir() {
                 fs::remove_dir_all(&stage)?;
             }
             fs::rename(binary, &stage)?;
+        }
+        Ok(())
+    }
+
+    fn staged_binary_path(&self) -> PathBuf {
+        let stage = self.dir.join("staged");
+        if self.managed {
+            let name = self.exe.file_name().unwrap_or_else(|| {
+                std::ffi::OsStr::new(if cfg!(windows) {
+                    "osminiai.exe"
+                } else {
+                    "osminiai"
+                })
+            });
+            stage.join(name)
+        } else {
+            stage
+        }
+    }
+
+    fn discard_staged(&self) {
+        let stage = self.dir.join("staged");
+        if stage.is_dir() {
+            let _ = fs::remove_dir_all(&stage);
+        } else if stage.exists() || stage.is_symlink() {
+            let _ = fs::remove_file(&stage);
+        }
+    }
+
+    fn rollback_after_failed_launch(
+        &self,
+        failed_version: &str,
+        prev_before_switch: Option<String>,
+        recorded_previous: Option<String>,
+    ) -> Result<()> {
+        let mut lock = self.lock()?;
+        let _guard = lock.write()?;
+        let mut state = self.state()?;
+        if state.previous.is_none() {
+            state.previous = recorded_previous;
+        }
+        self.switch(None, &mut state)?;
+        state.staged = None;
+        state.previous = prev_before_switch;
+        self.save(&state)?;
+        if self.managed && valid(failed_version) {
+            let broken = self.dir.join("versions").join(failed_version);
+            let current_ver = fs::read_to_string(self.dir.join("current/.osminiai-version"))
+                .ok()
+                .map(|s| s.trim().to_string());
+            if current_ver.as_deref() != Some(failed_version) && broken.exists() {
+                let _ = fs::remove_dir_all(broken);
+            }
         }
         Ok(())
     }
@@ -305,8 +452,11 @@ impl Install {
         }
         let versions = self.dir.join("versions");
         let current = self.dir.join("current");
-        let old = fs::read_to_string(current.join(".osminiai-version"))?;
-        let old = old.trim().to_string();
+        let old = match fs::read_to_string(current.join(".osminiai-version")) {
+            Ok(s) => s.trim().to_string(),
+            Err(_) if version.is_none() => String::new(),
+            Err(e) => return Err(e.into()),
+        };
         let mut others = fs::read_dir(&versions)?
             .flatten()
             .map(|d| d.path())
@@ -375,7 +525,7 @@ impl Install {
                 return Err(Invalid("Could not create update junction".into()));
             }
         }
-        if cfg!(windows) || !current.is_symlink() {
+        if current.exists() && (cfg!(windows) || !current.is_symlink()) {
             let backup = work.path().join("old");
             fs::rename(&current, &backup)?;
             if let Err(e) = fs::rename(&next, &current) {
@@ -475,43 +625,93 @@ pub async fn startup() {
     }
 }
 
-fn start(i: &Install) -> Result<()> {
+fn launch_updated(path: &Path) -> std::io::Result<Option<i32>> {
+    let mut cmd = Command::new(path);
+    cmd.args(env::args_os().skip(1));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(cmd.exec())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Console::GetConsoleWindow;
+        if unsafe { GetConsoleWindow().is_null() } {
+            cmd.creation_flags(0x08000000);
+        }
+        Ok(Some(cmd.status()?.code().unwrap_or(1)))
+    }
+}
+
+fn apply_staged_with<F>(i: &Install, timeout: Duration, launch: F) -> Result<bool>
+where
+    F: FnOnce(&Path) -> std::io::Result<Option<i32>>,
+{
     let mut lock = i.lock()?;
     let guard = lock.write()?;
     let mut state = i.state()?;
     if !state.enabled {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(v) = state.staged.clone() {
         if is_newer_version(&v, current_version()) {
             if !i.is_safe_to_switch() {
                 // Defer applying while another OSminiAI/desktop/browser process runs
                 // from this install dir; keep state.staged intact for next startup.
-                return Ok(());
+                return Ok(true);
             }
+            let staged_bin = i.staged_binary_path();
+            if let Err(err) = health_check_binary(&staged_bin, Some(&v), timeout) {
+                i.discard_staged();
+                state.staged = None;
+                i.save(&state)?;
+                eprintln!(
+                    "Auto-update: staged release {v} failed health check ({err}); discarded and staying on {}.",
+                    current_version()
+                );
+                return Ok(true);
+            }
+            let prev_before_switch = state.previous.clone();
             let path = i.switch(Some(&v), &mut state)?;
+            let recorded_previous = state.previous.clone();
+            i.discard_staged();
             state.staged = None;
             i.save(&state)?;
             drop(guard);
-            let mut cmd = Command::new(path);
-            cmd.args(env::args_os().skip(1));
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                return Err(cmd.exec().into());
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                use windows_sys::Win32::System::Console::GetConsoleWindow;
-                if unsafe { GetConsoleWindow().is_null() } {
-                    cmd.creation_flags(0x08000000);
+            match launch(&path) {
+                Ok(Some(code)) => std::process::exit(code),
+                Ok(None) => return Ok(true),
+                Err(err) => {
+                    match i.rollback_after_failed_launch(&v, prev_before_switch, recorded_previous)
+                    {
+                        Ok(()) => eprintln!(
+                            "Auto-update: failed to launch {v} ({err}); rolled back to previous version."
+                        ),
+                        Err(rb_err) => eprintln!(
+                            "Auto-update: failed to launch {v} ({err}); automatic rollback failed ({rb_err})."
+                        ),
+                    }
+                    return Ok(true);
                 }
-                std::process::exit(cmd.status()?.code().unwrap_or(1))
             }
         }
+        i.discard_staged();
         state.staged = None;
         i.save(&state)?;
+    }
+    Ok(false)
+}
+
+fn start(i: &Install) -> Result<()> {
+    if apply_staged_with(i, HEALTH_CHECK_TIMEOUT, launch_updated)? {
+        return Ok(());
+    }
+    let mut lock = i.lock()?;
+    let _guard = lock.write()?;
+    let mut state = i.state()?;
+    if !state.enabled {
+        return Ok(());
     }
     let now = chrono::Utc::now().timestamp();
     if now.saturating_sub(state.last_check) >= 86400 {
@@ -704,5 +904,204 @@ mod tests {
         i.switch(None, &mut loaded).unwrap();
         assert_eq!(current.canonicalize().unwrap(), v1.canonicalize().unwrap());
         assert_eq!(loaded.previous.as_deref(), Some("2.0.0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn health_check_validates_good_broken_and_non_executable_binaries() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let good = tmp.path().join("good");
+        fs::write(&good, "#!/bin/sh\necho 'osminiai 99.0.0'\n").unwrap();
+        fs::set_permissions(&good, fs::Permissions::from_mode(0o755)).unwrap();
+        health_check_binary(&good, Some("99.0.0"), Duration::from_secs(5)).unwrap();
+        assert!(health_check_binary(&good, Some("98.0.0"), Duration::from_secs(5)).is_err());
+
+        let non_exec = tmp.path().join("non_exec");
+        fs::write(&non_exec, "#!/bin/sh\necho 'osminiai 99.0.0'\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(health_check_binary(&non_exec, Some("99.0.0"), Duration::from_secs(5)).is_err());
+
+        let bad_interp = tmp.path().join("bad_interp");
+        fs::write(&bad_interp, "#!/nonexistent/osminiai-bad-interpreter\n").unwrap();
+        fs::set_permissions(&bad_interp, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(health_check_binary(&bad_interp, Some("99.0.0"), Duration::from_secs(5)).is_err());
+
+        let nonzero = tmp.path().join("nonzero");
+        fs::write(&nonzero, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&nonzero, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(health_check_binary(&nonzero, Some("99.0.0"), Duration::from_secs(5)).is_err());
+
+        let missing = tmp.path().join("missing");
+        assert!(health_check_binary(&missing, Some("99.0.0"), Duration::from_secs(5)).is_err());
+
+        let slow = tmp.path().join("slow");
+        fs::write(&slow, "#!/bin/sh\nsleep 5\necho 'osminiai 99.0.0'\n").unwrap();
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(health_check_binary(&slow, Some("99.0.0"), Duration::from_millis(150)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_staged_update_is_discarded_without_switching() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Managed install with broken staged binary (bad interpreter)
+        let tmp = tempfile::tempdir().unwrap();
+        let v1 = tmp.path().join("versions/1.0.0");
+        let staged = tmp.path().join("staged");
+        fs::create_dir_all(&v1).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(v1.join(".osminiai-version"), "1.0.0").unwrap();
+        fs::write(v1.join("osminiai"), "#!/bin/sh\necho 'osminiai 1.0.0'\n").unwrap();
+        fs::set_permissions(v1.join("osminiai"), fs::Permissions::from_mode(0o755)).unwrap();
+        let current = tmp.path().join("current");
+        std::os::unix::fs::symlink(&v1, &current).unwrap();
+
+        fs::write(staged.join(".osminiai-version"), "99.0.0").unwrap();
+        fs::write(staged.join("osminiai"), "#!/nonexistent/osminiai-bad-interp\n").unwrap();
+        fs::set_permissions(staged.join("osminiai"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let i = Install {
+            dir: tmp.path().into(),
+            exe: v1.join("osminiai"),
+            managed: true,
+        };
+        let state = State {
+            enabled: true,
+            last_check: chrono::Utc::now().timestamp(),
+            staged: Some("99.0.0".into()),
+            previous: None,
+        };
+        i.save(&state).unwrap();
+
+        let mut launched = false;
+        let handled = apply_staged_with(&i, Duration::from_secs(5), |_| {
+            launched = true;
+            Ok(None)
+        })
+        .unwrap();
+        assert!(handled);
+        assert!(!launched);
+        assert_eq!(current.canonicalize().unwrap(), v1.canonicalize().unwrap());
+        assert!(!staged.exists());
+        assert!(i.state().unwrap().staged.is_none());
+
+        // Unmanaged install with broken staged file
+        let tmp_u = tempfile::tempdir().unwrap();
+        let exe_u = tmp_u.path().join("osminiai");
+        fs::write(&exe_u, b"old-binary").unwrap();
+        let staged_u = tmp_u.path().join("staged");
+        fs::write(&staged_u, "#!/nonexistent/osminiai-bad-interp\n").unwrap();
+        fs::set_permissions(&staged_u, fs::Permissions::from_mode(0o755)).unwrap();
+        let iu = Install {
+            dir: tmp_u.path().into(),
+            exe: exe_u.clone(),
+            managed: false,
+        };
+        iu.save(&State {
+            enabled: true,
+            last_check: chrono::Utc::now().timestamp(),
+            staged: Some("99.0.0".into()),
+            previous: None,
+        })
+        .unwrap();
+        let handled_u = apply_staged_with(&iu, Duration::from_secs(5), |_| Ok(None)).unwrap();
+        assert!(handled_u);
+        assert_eq!(fs::read(&exe_u).unwrap(), b"old-binary");
+        assert!(!staged_u.exists());
+        assert!(iu.state().unwrap().staged.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_launch_after_switch_automatically_rolls_back() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Managed install: health check passes, simulated exec fails -> rolled back to 1.0.0
+        let tmp = tempfile::tempdir().unwrap();
+        let v1 = tmp.path().join("versions/1.0.0");
+        let staged = tmp.path().join("staged");
+        fs::create_dir_all(&v1).unwrap();
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(v1.join(".osminiai-version"), "1.0.0").unwrap();
+        fs::write(v1.join("osminiai"), "#!/bin/sh\necho 'osminiai 1.0.0'\n").unwrap();
+        fs::set_permissions(v1.join("osminiai"), fs::Permissions::from_mode(0o755)).unwrap();
+        let current = tmp.path().join("current");
+        std::os::unix::fs::symlink(&v1, &current).unwrap();
+
+        fs::write(staged.join(".osminiai-version"), "99.0.0").unwrap();
+        fs::write(staged.join("osminiai"), "#!/bin/sh\necho 'osminiai 99.0.0'\n").unwrap();
+        fs::set_permissions(staged.join("osminiai"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let i = Install {
+            dir: tmp.path().into(),
+            exe: v1.join("osminiai"),
+            managed: true,
+        };
+        i.save(&State {
+            enabled: true,
+            last_check: chrono::Utc::now().timestamp(),
+            staged: Some("99.0.0".into()),
+            previous: None,
+        })
+        .unwrap();
+
+        let handled = apply_staged_with(&i, Duration::from_secs(5), |launched_path| {
+            // Confirm switch actually happened before launch failed
+            assert_eq!(
+                launched_path.canonicalize().unwrap(),
+                tmp.path()
+                    .join("versions/99.0.0/osminiai")
+                    .canonicalize()
+                    .unwrap()
+            );
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "simulated exec failure",
+            ))
+        })
+        .unwrap();
+        assert!(handled);
+        assert_eq!(current.canonicalize().unwrap(), v1.canonicalize().unwrap());
+        assert!(!tmp.path().join("versions/99.0.0").exists());
+        assert!(i.state().unwrap().staged.is_none());
+
+        // Unmanaged install: health check passes, simulated exec fails -> exe restored to old bytes
+        let tmp_u = tempfile::tempdir().unwrap();
+        let exe_u = tmp_u.path().join("osminiai");
+        fs::write(&exe_u, b"#!/bin/sh\necho 'osminiai 1.0.0'\n").unwrap();
+        fs::set_permissions(&exe_u, fs::Permissions::from_mode(0o755)).unwrap();
+        let staged_u = tmp_u.path().join("staged");
+        fs::write(&staged_u, b"#!/bin/sh\necho 'osminiai 99.0.0'\n").unwrap();
+        fs::set_permissions(&staged_u, fs::Permissions::from_mode(0o755)).unwrap();
+        let iu = Install {
+            dir: tmp_u.path().into(),
+            exe: exe_u.clone(),
+            managed: false,
+        };
+        iu.save(&State {
+            enabled: true,
+            last_check: chrono::Utc::now().timestamp(),
+            staged: Some("99.0.0".into()),
+            previous: None,
+        })
+        .unwrap();
+        let handled_u = apply_staged_with(&iu, Duration::from_secs(5), |launched_path| {
+            assert_eq!(fs::read(launched_path).unwrap(), b"#!/bin/sh\necho 'osminiai 99.0.0'\n");
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "simulated exec failure",
+            ))
+        })
+        .unwrap();
+        assert!(handled_u);
+        assert_eq!(
+            fs::read(&exe_u).unwrap(),
+            b"#!/bin/sh\necho 'osminiai 1.0.0'\n"
+        );
+        assert!(!staged_u.exists());
+        assert!(iu.state().unwrap().staged.is_none());
     }
 }
