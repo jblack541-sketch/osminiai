@@ -339,11 +339,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 state.hub.set_position(rect.left, rect.top);
                 if !state.moved {
                     state.renderer.animator_mut().trigger_wink();
-                    if let Some(id)=state.picture.take(){
+                    let handled=if let Some(id)=state.picture.take(){
                         state.hub.team().show(serde_json::json!({"picture":id}));
-                        state.hub.request_dashboard_focus(false);
-                    }else if !state.hub.focus(super::hub::Focus::Chat(rect.left,rect.top,rect.right,rect.bottom)){
+                        state.hub.request_dashboard_focus(false)
+                    }else if state.hub.focus(super::hub::Focus::Chat(rect.left,rect.top,rect.right,rect.bottom)){
+                        true
+                    }else{
                         state.hub.team().show(serde_json::json!({"chat":true}));
+                        false
+                    };
+                    // Without the desktop app, an open dashboard page handles the click.
+                    // If there is none, open the dashboard as a click did before.
+                    let page_open=state.hub.team().voice.page.lock().is_some_and(|t|t.elapsed().as_secs()<10);
+                    if !handled && !page_open {
+                        open_dashboard(state.hub.port(), false);
                     }
                 }
             }

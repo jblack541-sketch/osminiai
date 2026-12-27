@@ -133,7 +133,9 @@ impl Wake {
                     } else {
                         value = fs::read_to_string(path)?;
                     }
-                    a["secret_value"] = json!(value.trim_end_matches(['\r', '\n']));
+                    a["secret_value"] = json!(value
+                        .trim_start_matches('\u{feff}')
+                        .trim_end_matches(['\r', '\n']));
                 }
                 if !command.is_empty() {
                     a = json!({"kind":"command","argv":command})
@@ -295,6 +297,10 @@ struct Invite {
     token: String,
     bot: String,
 }
+/// Windows PowerShell can prefix piped text with a byte order mark.
+fn clean(input: &str) -> &str {
+    input.trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
+}
 async fn join(code: &str, bot: Option<String>, proxy: Option<String>) -> Result<Connection> {
     let bad = || E::msg("Invalid Team join code");
     if code.len() > 65536 {
@@ -373,7 +379,7 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
             if code_stdin {
                 std::io::stdin().read_line(&mut code)?;
             }
-            let c = join(code.trim(), bot, proxy).await?;
+            let c = join(clean(&code), bot, proxy).await?;
             let dir = path.parent().unwrap();
             fs::create_dir_all(dir.parent().unwrap())?;
             crate::adapters::login::private(dir)?;
@@ -401,7 +407,7 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
             if token_stdin {
                 let mut line = String::new();
                 std::io::stdin().read_line(&mut line)?;
-                token = Some(line.trim().into());
+                token = Some(clean(&line).into());
             }
             let c = Connection {
                 bot: None,
@@ -483,6 +489,10 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn piped_text_drops_byte_order_mark() {
+        assert_eq!(clean("\u{feff}osm1.abc\r\n"), "osm1.abc");
+    }
     #[test]
     fn posts_never_carry_sender_secrets() {
         let dir = tempfile::tempdir().unwrap();
