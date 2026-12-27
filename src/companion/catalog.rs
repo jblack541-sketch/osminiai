@@ -224,9 +224,10 @@ impl Search {
         } else if seen {
             "Installed, but OSminiAI needs a command-line executable instead of this desktop app or unsupported launcher"
         } else if cli == "agy" {
-            "Not installed · The Antigravity desktop app can be installed without the agy CLI"
+            // Also shown when only a saved folder exists, so don't claim the app is present.
+            "Not installed · Needs the agy command-line tool (the Antigravity desktop app alone isn’t enough)"
         } else {
-            "Not installed · CLI missing"
+            "Not installed · Its command-line tool isn’t on this computer"
         };
         if cli == "ollama" && program.is_some() {
             if let Some(m) = env::var("OSMINIAI_OLLAMA_MODEL")

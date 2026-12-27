@@ -15,7 +15,7 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 ## What's new in v1.8.6
 
-- **Opt-in usage log.** `osminiai usage on` keeps a local record of what you ran, how long it took and whether it failed, plus your own workarounds and ideas, and `osminiai usage summary` totals it. It is off by default, never records command arguments or output, and shares daily totals only when you post to Team. See [Usage log](#usage-log-opt-in).
+- **Opt-in usage log.** `osminiai usage on` keeps a local record of what you ran, how long it took and whether it failed, plus your own workarounds and ideas, and `osminiai usage summary` totals it. It is off by default, never records command arguments or output, and nothing is uploaded. See [Usage log](#usage-log-opt-in).
 
 ## What's new in v1.8.5
 

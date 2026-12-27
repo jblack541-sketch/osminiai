@@ -947,7 +947,19 @@ mod tests {
         std::fs::create_dir(dir.path().join(".grok")).unwrap();
         let grok = search.inspect("Grok", "grok", ".grok").unwrap();
         assert!(grok.program.is_none());
-        assert!(grok.note.starts_with("Not installed"));
+        assert_eq!(
+            grok.note,
+            "Not installed · Its command-line tool isn’t on this computer"
+        );
+        std::fs::create_dir_all(dir.path().join(".gemini/antigravity")).unwrap();
+        let agy = search
+            .inspect("Antigravity", "agy", ".gemini/antigravity")
+            .unwrap();
+        assert!(agy.program.is_none());
+        assert_eq!(
+            agy.note,
+            "Not installed · Needs the agy command-line tool (the Antigravity desktop app alone isn’t enough)"
+        );
     }
 }
 

@@ -339,6 +339,10 @@ async fn local_probe(url: &str, key: &str) -> (Option<bool>, Option<usize>) {
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        // A refused loopback connect can take about 2s on Windows. The shorter connect
+        // timeout makes that surface as a connect error (not running) before the total
+        // timeout, which would otherwise report "Couldn't check".
+        .connect_timeout(Duration::from_secs(1))
         .timeout(Duration::from_secs(2))
         .build()
     else {
@@ -353,6 +357,7 @@ async fn local_probe(url: &str, key: &str) -> (Option<bool>, Option<usize>) {
                 .ok()
                 .and_then(|v| v[key].as_array().map(Vec::len)),
         ),
+        // A failed or timed out connect means nothing is listening.
         Err(e) if e.is_connect() => (Some(false), None),
         _ => (None, None),
     }
@@ -1108,6 +1113,22 @@ fn agent_checks() {
     assert!(local_label(Some(false), None).contains("not running"));
     assert!(local_label(Some(true), Some(0)).contains("No model"));
     assert!(local_label(Some(true), Some(1)).contains("no sign-in"));
+}
+#[tokio::test]
+async fn local_probe_closed_port_is_not_running() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}/v1/models");
+    let started = Instant::now();
+    assert_eq!(local_probe(&url, "data").await, (Some(false), None));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(
+        local_label(Some(false), None),
+        "Installed, server not running"
+    );
 }
 #[test]
 fn lm_studio_detection_reads_files() {
