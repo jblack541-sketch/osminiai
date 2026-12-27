@@ -6,7 +6,7 @@ use crate::error::{OsMiniError, Result};
 use crate::http_tool::{HttpRequest, HttpResponse, HttpTool};
 use crate::memory::{BusEvent, MemoryEntry, MemoryStore};
 use crate::mounts::{MountTable, RoMount};
-use crate::native::{run_native, NativeResult};
+use crate::native::NativeResult;
 use crate::scheduler::{Scheduler, Task, TaskStatus};
 use crate::vfs::{DiffEntry, FileStat, SnapshotMeta, Vfs};
 use crate::wasm::{WasmEngine, WasmResult};
@@ -33,6 +33,7 @@ pub struct Kernel {
 }
 
 struct KernelInner {
+    processes: crate::processes::Processes,
     config: KernelConfig,
     sessions: RwLock<HashMap<String, Session>>,
     memory: MemoryStore,
@@ -74,10 +75,11 @@ impl Kernel {
         let memory_path_ref = memory_path.as_deref();
         let kernel = Self {
             inner: Arc::new(KernelInner {
+                processes: Default::default(),
                 http: HttpTool::new(&config.http)?,
                 wasm: WasmEngine::new()?,
                 memory: MemoryStore::open(memory_path_ref)?,
-                scheduler: Scheduler::new(),
+                scheduler: Scheduler::open(&config.home)?,
                 sessions: RwLock::new(HashMap::new()),
                 native_policy: RwLock::new(config.native.clone()),
                 http_policy: RwLock::new(config.http.clone()),
@@ -131,9 +133,18 @@ impl Kernel {
         message: impl Into<String>,
         detail: Value,
     ) -> ActivityEvent {
+        let secrets = crate::secrets::Store::load(&self.config().home).ok();
+        let clean = |v: &str| secrets.as_ref().map(|s| s.text(v)).unwrap_or_default();
+        let message = clean(&message.into());
+        let mut detail = detail;
+        if let Some(store) = &secrets {
+            store.clean(&mut detail);
+        } else {
+            detail = Value::Null;
+        }
         let event = self.inner.activity.record(
-            kind,
-            session.map(|s| s.to_string()),
+            clean(kind),
+            session.map(clean),
             message,
             detail,
         );
@@ -161,7 +172,9 @@ impl Kernel {
                 .collect::<Vec<_>>()
                 .join("; ");
             let summary = kernel.local_ai().summarize(&text).await;
-            *kernel.inner.ai_summary.lock() = Some(summary);
+            *kernel.inner.ai_summary.lock() = crate::secrets::Store::load(&kernel.config().home)
+                .ok()
+                .map(|s| s.text(&summary));
         });
     }
 
@@ -252,6 +265,11 @@ impl Kernel {
         self.inner.adapters.read().shutdown_warm_browser().await;
     }
 
+    pub(crate) async fn close_login(&self, session: &str) {
+        let pool = self.inner.adapters.read().pool();
+        pool.shutdown_logins(Some(session)).await;
+    }
+
     pub fn warm_browser_enabled(&self) -> bool {
         self.inner.adapters.read().pool().is_enabled()
     }
@@ -280,11 +298,38 @@ impl Kernel {
         self.inner.adapters.read().file_config().timeouts.clone()
     }
 
+    pub(crate) fn processes(&self) -> &crate::processes::Processes {
+        &self.inner.processes
+    }
+
+    fn safe_mounts(&self) -> Result<MountTable> {
+        let mut mounts = self.inner.mounts.read().clone();
+        let home = &self.config().home;
+        if home.join("private-secrets").try_exists()? || crate::host::load(home)?.remote_mcp {
+            let root = home.canonicalize()?;
+            for m in mounts.list() {
+                let path = std::path::Path::new(&m.host_path).canonicalize()?;
+                if path.starts_with(&root) || root.starts_with(path) {
+                    mounts.remove(&m.alias)?;
+                }
+            }
+        }
+        Ok(mounts)
+    }
+
+    fn file_mounts(&self) -> Result<MountTable> {
+        let home = &self.inner.config.home;
+        crate::host::load(home)?.mounts(home, self.safe_mounts()?)
+    }
+
     pub fn mounts_list(&self) -> Vec<RoMount> {
-        self.inner.mounts.read().list()
+        self.file_mounts().unwrap_or_else(|_| self.inner.mounts.read().clone()).list()
     }
 
     pub fn mount_add(&self, host_path: &str, alias: &str, persist: bool) -> Result<RoMount> {
+        if crate::host::load(&self.inner.config.home)?.projects.contains_key(alias.trim()) {
+            return Err(OsMiniError::Conflict("alias already bound".into()));
+        }
         let mut mounts = self.inner.mounts.write();
         let mount = mounts.add(host_path, alias)?;
         if persist {
@@ -331,8 +376,15 @@ impl Kernel {
         if snapshot {
             Self::require(&session, session.caps.allow_snapshot, "allow_snapshot")?;
         }
-        let registry = self.inner.adapters.read().clone();
-        let mounts = self.inner.mounts.read().clone();
+        let mut registry = self.inner.adapters.read().clone();
+        if tool.starts_with("headless_browser_") {
+            registry.select_session(session_id)?;
+            if tool == "headless_browser_interact" && !session.caps.vfs_read &&
+                crate::adapters::cdp::parse_steps(&args)?.iter().any(|s| s.action == "upload") {
+                Self::require(&session, false, "vfs_read")?;
+            }
+        }
+        let mounts = self.safe_mounts()?;
         let result = registry
             .run(&session.vfs, tool, &args, snapshot, &mounts)
             .await?;
@@ -365,11 +417,18 @@ impl Kernel {
     fn start_workers(&self) {
         let workers = self.inner.config.workers.max(1);
         for _ in 0..workers {
-            let kernel = self.clone();
+            let weak = Arc::downgrade(&self.inner);
+            let notify = self.inner.scheduler.notify.clone();
             tokio::spawn(async move {
-                loop {
-                    let task = kernel.inner.scheduler.next_ready().await;
-                    kernel.execute_task(task).await;
+                while let Some(inner) = weak.upgrade() {
+                    let ready = notify.notified();
+                    if let Some(task) = inner.scheduler.take_ready() {
+                        Kernel { inner }.execute_task(task).await;
+                    } else {
+                        drop(inner);
+                        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), ready)
+                            .await;
+                    }
                 }
             });
         }
@@ -379,9 +438,42 @@ impl Kernel {
         if self.inner.scheduler.is_cancelled(&task.id) {
             return;
         }
-        let result = self.run_task_payload(&task).await;
+        let home = &self.config().home;
+        let result = self
+            .run_task_payload(&task)
+            .await
+            .map(|v| crate::secrets::scrub(home, v))
+            .map_err(|e| {
+                OsMiniError::msg(
+                    crate::secrets::Store::load(home)
+                        .map(|s| s.text(&e.to_string()))
+                        .unwrap_or_default(),
+                )
+            });
         match result {
             Ok(value) => {
+                let failed = match task.payload["kind"].as_str() {
+                    Some("command") => value["status"] != 0,
+                    Some("skill") => value["ok"] == false,
+                    Some("tool") if task.payload["tool"] == "native_run" => value["status"] != 0,
+                    Some("tool") if task.payload["tool"] == "skills_run" => value["ok"] == false,
+                    _ => false,
+                };
+                if failed {
+                    self.inner.scheduler.finish(
+                        &task.id,
+                        TaskStatus::Failed,
+                        Some(value),
+                        Some("tool reported failure".into()),
+                    );
+                    self.record(
+                        "task",
+                        Some(&task.session_id),
+                        format!("Task '{}' failed", task.name),
+                        json!({"id":task.id,"status":"failed"}),
+                    );
+                    return;
+                }
                 self.inner
                     .scheduler
                     .finish(&task.id, TaskStatus::Succeeded, Some(value), None);
@@ -416,6 +508,42 @@ impl Kernel {
             .and_then(|v| v.as_str())
             .unwrap_or("echo");
         match kind {
+            "tool" | "command" | "skill" => {
+                let (name, mut args) = match kind {
+                    "command" => ("native_run", task.payload.clone()),
+                    "skill" => ("skills_run", task.payload.clone()),
+                    _ => (
+                        required_str(&task.payload, "tool")?,
+                        task.payload.get("arguments").cloned().unwrap_or(json!({})),
+                    ),
+                };
+                if !matches!(
+                    name,
+                    "native_run"
+                        | "skills_run"
+                        | "vfs_read"
+                        | "vfs_write"
+                        | "vfs_append"
+                        | "vfs_list"
+                        | "vfs_stat"
+                        | "vfs_glob"
+                        | "vfs_search"
+                        | "http_fetch"
+                        | "memory_set"
+                        | "memory_get"
+                        | "wasm_run"
+                        | "snapshot_create"
+                ) {
+                    return Err(OsMiniError::Permission(
+                        "tool unavailable to scheduler".into(),
+                    ));
+                }
+                if !args.is_object() {
+                    return Err(OsMiniError::Invalid("expected arguments object".into()));
+                }
+                args["session"] = json!(task.session_id);
+                crate::McpServer::new(self.clone()).invoke(name, args).await
+            }
             "echo" => Ok(task.payload.clone()),
             "sleep" => {
                 let ms = task
@@ -527,7 +655,7 @@ impl Kernel {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_read, "vfs_read")?;
         if MountTable::is_mount_path(path) {
-            return self.inner.mounts.read().read(path);
+            return self.file_mounts()?.read(path);
         }
         let bytes = session.vfs.read(path)?;
         self.inner
@@ -537,9 +665,16 @@ impl Kernel {
     }
 
     pub fn vfs_write(&self, session_id: &str, path: &str, data: &[u8]) -> Result<()> {
+        self.vfs_write_as(session_id, path, data, None)
+    }
+
+    pub(crate) fn vfs_write_as(&self, session_id: &str, path: &str, data: &[u8], owner: Option<&str>) -> Result<()> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_write, "vfs_write")?;
-        crate::mounts::reject_mount_write(path)?;
+        if MountTable::is_mount_path(path) {
+            self.file_mounts()?;
+            return crate::host::edit(&self.inner.config.home, session_id, path, "write", data);
+        }
         if crate::approvals::path_looks_outside_workspace(path) {
             self.inner.approvals.require(
                 "write",
@@ -548,7 +683,7 @@ impl Kernel {
                 json!({"path": path}),
             )?;
         }
-        session.vfs.write(path, data)?;
+        session.vfs.write_as(path, data, owner)?;
         self.record(
             "vfs",
             Some(session_id),
@@ -562,9 +697,16 @@ impl Kernel {
     }
 
     pub fn vfs_append(&self, session_id: &str, path: &str, data: &[u8]) -> Result<()> {
+        self.vfs_append_as(session_id, path, data, None)
+    }
+
+    pub(crate) fn vfs_append_as(&self, session_id: &str, path: &str, data: &[u8], owner: Option<&str>) -> Result<()> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_write, "vfs_write")?;
-        crate::mounts::reject_mount_write(path)?;
+        if MountTable::is_mount_path(path) {
+            self.file_mounts()?;
+            return crate::host::edit(&self.inner.config.home, session_id, path, "append", data);
+        }
         if crate::approvals::path_looks_outside_workspace(path) {
             self.inner.approvals.require(
                 "write",
@@ -573,7 +715,7 @@ impl Kernel {
                 json!({"path": path}),
             )?;
         }
-        session.vfs.append(path, data)?;
+        session.vfs.append_as(path, data, owner)?;
         self.record(
             "vfs",
             Some(session_id),
@@ -588,9 +730,16 @@ impl Kernel {
     }
 
     pub fn vfs_delete(&self, session_id: &str, path: &str) -> Result<()> {
+        self.vfs_delete_as(session_id, path, None)
+    }
+
+    pub(crate) fn vfs_delete_as(&self, session_id: &str, path: &str, owner: Option<&str>) -> Result<()> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_write, "vfs_write")?;
-        crate::mounts::reject_mount_write(path)?;
+        if MountTable::is_mount_path(path) {
+            self.file_mounts()?;
+            return crate::host::edit(&self.inner.config.home, session_id, path, "delete", &[]);
+        }
         match self.inner.approvals.require(
             "delete",
             &format!("Delete {path}"),
@@ -608,7 +757,7 @@ impl Kernel {
             }
             crate::approvals::ApprovalDecision::Allow => {}
         }
-        session.vfs.delete(path)?;
+        session.vfs.delete_as(path, owner)?;
         self.record(
             "vfs",
             Some(session_id),
@@ -622,10 +771,10 @@ impl Kernel {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_read, "vfs_read")?;
         if MountTable::is_mount_path(path) {
-            return self.inner.mounts.read().list_dir(path);
+            return self.file_mounts()?.list_dir(path);
         }
         let mut entries = session.vfs.list(path)?;
-        if (path.is_empty() || path == "." || path == "/") && !self.inner.mounts.read().is_empty() {
+        if (path.is_empty() || path == "." || path == "/") && !self.file_mounts()?.is_empty() {
             entries.push(crate::vfs::FileStat {
                 path: "mounts".into(),
                 is_dir: true,
@@ -642,7 +791,7 @@ impl Kernel {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_read, "vfs_read")?;
         let mut hits = session.vfs.glob(pattern)?;
-        hits.extend(self.inner.mounts.read().glob(pattern)?);
+        hits.extend(self.file_mounts()?.glob(pattern)?);
         hits.sort();
         hits.dedup();
         Ok(hits)
@@ -663,7 +812,7 @@ impl Kernel {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.vfs_read, "vfs_read")?;
         if MountTable::is_mount_path(path) {
-            return self.inner.mounts.read().stat(path);
+            return self.file_mounts()?.stat(path);
         }
         session.vfs.stat(path)
     }
@@ -763,6 +912,9 @@ impl Kernel {
         if let Some(timeout_ms) = timeout_ms {
             limits.timeout_ms = timeout_ms;
         }
+        let gate = session.vfs.lease_gate()?;
+        let _guard = gate.read()?;
+        session.vfs.check_leases(None, None)?;
         let result = self.inner.wasm.run(
             wasm,
             session.vfs.workspace(),
@@ -796,18 +948,9 @@ impl Kernel {
         args: &[String],
         timeout_ms: Option<u64>,
     ) -> Result<NativeResult> {
-        let session = self.session(session_id)?;
-        Self::require(&session, session.caps.allow_exec, "allow_exec")?;
-        let policy = self.inner.native_policy.read().clone();
-        let result = run_native(
-            &policy,
-            session.vfs.workspace(),
-            program,
-            args,
-            &[],
-            timeout_ms,
-        )
-        .await?;
+        let result: NativeResult = serde_json::from_value(self.execute(session_id, crate::processes::Request {
+            program, args, timeout: timeout_ms, cwd: None, stdin: None, background: false,
+        }).await?)?;
         self.record(
             "native",
             Some(session_id),
@@ -818,10 +961,39 @@ impl Kernel {
     }
 
     pub async fn http_fetch(&self, session_id: &str, req: HttpRequest) -> Result<HttpResponse> {
+        self.http_binary(session_id, req, Default::default()).await
+    }
+
+    pub async fn http_binary(&self, session_id: &str, req: HttpRequest, opts: crate::http_tool::BinaryOptions) -> Result<HttpResponse> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.allow_net, "allow_net")?;
         let policy = self.inner.http_policy.read().clone();
-        self.inner.http.fetch(&policy, req).await
+        crate::http_tool::check_url_policy(&policy, &req.url)?;
+        let home = &self.inner.config.home;
+        let body = opts.body(&req, |path| {
+            Self::require(&session, session.caps.vfs_read, "vfs_read")?;
+            crate::transfer::read(home, &session.vfs, path)
+        })?;
+        if let Some(path) = &opts.save_to {
+            Self::require(&session, session.caps.vfs_write, "vfs_write")?;
+            crate::transfer::resolve(home, &session.vfs, path, false)?;
+        }
+        let (response, bytes) = self
+            .inner
+            .http
+            .transfer(
+                &policy,
+                req,
+                &opts,
+                body,
+                crate::secrets::Store::load(home)?,
+            )
+            .await?;
+        if let Some(path) = &opts.save_to {
+            crate::transfer::resolve(home, &session.vfs, path, false)?;
+            self.vfs_write(session_id, path, &bytes)?;
+        }
+        Ok(response)
     }
 
     pub fn memory_set(
@@ -907,6 +1079,17 @@ impl Kernel {
         payload: Value,
     ) -> Result<Task> {
         let _ = self.session(session_id)?;
+        if payload.get("schedule").is_some() && session_id != self.default_session() {
+            return Err(OsMiniError::Invalid(
+                "recurring jobs require the default session".into(),
+            ));
+        }
+        let store = crate::secrets::Store::load(&self.config().home)?;
+        let mut clean = payload.clone();
+        store.clean(&mut clean);
+        if clean != payload || store.text(name) != name {
+            return Err(OsMiniError::Invalid("secret in task definition".into()));
+        }
         let task = self
             .inner
             .scheduler
@@ -936,7 +1119,7 @@ impl Kernel {
         let started = Instant::now();
         loop {
             let task = self.task_status(id)?;
-            if matches!(
+            if !task.runs.is_empty() || matches!(
                 task.status,
                 TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Cancelled
             ) {

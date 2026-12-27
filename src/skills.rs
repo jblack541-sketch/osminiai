@@ -666,6 +666,9 @@ pub fn save_skill(home: &Path, skill: Skill) -> Result<SkillRecord> {
     let dir = home.join("skills");
     fs::create_dir_all(&dir)?;
     let path = skill_home_path(home, &skill.name)?;
+    let skill: Skill =
+        serde_json::from_value(crate::secrets::scrub(home, serde_json::to_value(skill)?))?;
+    validate_skill_name(&skill.name)?;
     let pretty = serde_json::to_string_pretty(&skill)?;
     fs::write(&path, pretty + "\n")?;
     Ok(SkillRecord {
@@ -1400,8 +1403,13 @@ impl Kernel {
         vars: BTreeMap<String, Value>,
         dry_run: bool,
     ) -> Result<SkillRunResult> {
-        self.skills_run_inner(session_id, name, vars, dry_run, &mut Vec::new())
-            .await
+        let result = self
+            .skills_run_inner(session_id, name, vars, dry_run, &mut Vec::new())
+            .await?;
+        Ok(serde_json::from_value(crate::secrets::scrub(
+            &self.config().home,
+            serde_json::to_value(result)?,
+        ))?)
     }
 
     fn skills_run_inner<'a>(
@@ -1592,6 +1600,7 @@ impl Kernel {
             };
             match step_outcome {
                 Ok(output) => {
+                    let output = crate::secrets::scrub(&self.config().home, output);
                     collect_artifacts(&resolved_step, &output, &mut artifacts);
                     step_outputs.insert(step.id.clone(), output.clone());
                     step_results.push(SkillStepResult {
@@ -1773,7 +1782,7 @@ impl Kernel {
                         .and_then(|v| v.as_bool())
                         .unwrap_or(true),
                 };
-                let response = self.http_fetch(session_id, req).await?;
+                let response = self.http_binary(session_id, req, serde_json::from_value(step.args.clone())?).await?;
                 let mut value = serde_json::to_value(&response)?;
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert(

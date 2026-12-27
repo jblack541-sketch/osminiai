@@ -16,7 +16,7 @@ pub fn should_handoff_to_desktop(args_len: usize, desktop_exe: Option<&Path>) ->
 }
 
 pub fn launch_desktop_detached(desktop_exe: &Path) -> std::io::Result<()> {
-    let mut cmd = std::process::Command::new(desktop_exe);
+    let mut cmd = std::process::Command::new(dunce::simplified(desktop_exe));
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

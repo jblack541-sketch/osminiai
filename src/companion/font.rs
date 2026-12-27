@@ -125,7 +125,11 @@ fn draw_char(image: &mut RgbaImage, ch: char, x: i32, y: i32, scale: u32, color:
     } else {
         '?' as usize - 32
     };
-    let glyph = GLYPHS[idx.min(GLYPHS.len() - 1)];
+    let glyph = if ch == '…' {
+        [0, 0, 0, 0, 0, 0, 0b10101]
+    } else {
+        GLYPHS[idx.min(GLYPHS.len() - 1)]
+    };
     for (row, bits) in glyph.iter().enumerate() {
         for col in 0..5 {
             if bits & (1 << (4 - col)) != 0 {

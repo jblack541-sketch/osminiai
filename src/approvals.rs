@@ -175,9 +175,11 @@ impl ApprovalGate {
         let request = ApprovalRequest {
             id: id.clone(),
             kind: kind.to_string(),
-            summary: summary.to_string(),
-            session: session.map(|s| s.to_string()),
-            detail,
+            summary: crate::secrets::Store::load(&self.home)?.text(summary),
+            session: session
+                .map(|s| crate::secrets::Store::load(&self.home).map(|store| store.text(s)))
+                .transpose()?,
+            detail: crate::secrets::scrub(&self.home, detail),
             created_ms: now_ms(),
             timeout_ms,
             state: ApprovalState::Pending,

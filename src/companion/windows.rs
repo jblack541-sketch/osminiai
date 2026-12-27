@@ -64,6 +64,7 @@ const TRAY_MSG: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
 const MENU_TALKING: usize = 1011;
 const MENU_HEADER: usize = 1000;
+const MENU_AGENTS: usize = 1020;
 const MENU_OPEN: usize = 1001;
 const MENU_BUBBLE: usize = 1002;
 const MENU_MINI: usize = 1003;
@@ -334,7 +335,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 state.hub.set_position(rect.left, rect.top);
                 if !state.moved {
                     state.renderer.animator_mut().trigger_wink();
-                    open_dashboard(state.hub.port());
+                    open_dashboard(state.hub.port(), false);
                 }
             }
             0
@@ -355,7 +356,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_COMMAND => {
             match wparam & 0xFFFF {
-                MENU_OPEN => open_dashboard(state.hub.port()),
+                MENU_AGENTS => open_dashboard(state.hub.port(), true),
+                MENU_OPEN => open_dashboard(state.hub.port(), false),
                 MENU_TALKING => state.hub.set_talking_summary(!state.hub.talking_summary()),
                 MENU_BUBBLE => state.hub.set_bubble(!state.hub.bubble()),
                 MENU_MINI => state.hub.set_visible(!state.hub.visible()),
@@ -422,7 +424,7 @@ unsafe fn paint_layered(hwnd: HWND, state: &mut HostState) {
     let now = std::time::Instant::now();
     let dt = now.duration_since(state.last_tick).as_secs_f32();
     state.last_tick = now;
-    let status = state.hub.snapshot_status();
+    let status = state.hub.desktop_status();
     let show_bubble = state.hub.bubble();
     let frame = state.renderer.render(
         dt.max(0.016),
@@ -550,7 +552,7 @@ unsafe fn tray_data(hwnd: HWND, state: &HostState) -> NOTIFYICONDATAW {
     data.uID = 1;
     data.uCallbackMessage = TRAY_MSG;
     data.hIcon = state.icon;
-    let status = state.hub.snapshot_status();
+    let status = state.hub.desktop_status();
     let tip = if status.talking_summary {
         format!("OSminiAI - {}", status.speech_text)
     } else {
@@ -565,7 +567,7 @@ unsafe fn show_menu(hwnd: HWND, state: &mut HostState) {
     if menu.is_null() {
         return;
     }
-    let status = state.hub.snapshot_status();
+    let status = state.hub.desktop_status();
     append_menu(
         menu,
         MF_STRING | MF_DISABLED | MF_GRAYED,
@@ -574,6 +576,7 @@ unsafe fn show_menu(hwnd: HWND, state: &mut HostState) {
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     append_menu(menu, MF_STRING, MENU_OPEN, "Open Dashboard");
+    append_menu(menu, MF_STRING, MENU_AGENTS, "Agents…");
     let checked = if state.hub.talking_summary() { MF_CHECKED } else { 0 };
     append_menu(menu, MF_STRING | checked, MENU_TALKING, "Talking Summary");
     if state.hub.bubble() {
@@ -644,7 +647,7 @@ fn default_or_saved_position(hub: &CompanionHub, width: i32, height: i32) -> (i3
     }
 }
 
-fn open_dashboard(port: u16) {
+fn open_dashboard(port: u16, agents: bool) {
     let hwnd = HOST_HWND.load(Ordering::SeqCst);
     if hwnd != 0 {
         unsafe {
@@ -652,15 +655,17 @@ fn open_dashboard(port: u16) {
                 hwnd as HWND,
                 windows_sys::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
             ) as *mut HostState;
-            if !ptr.is_null() && (*ptr).hub.request_dashboard_focus() {
+            if !ptr.is_null() && (*ptr).hub.request_dashboard_focus(agents) {
                 return;
             }
         }
     }
-    let url = format!("http://127.0.0.1:{port}/ui");
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", &url])
-        .spawn();
+    let fragment = if agents { "#agents" } else { "" };
+    let url = format!("http://127.0.0.1:{port}/ui{fragment}");
+    let mut open = std::process::Command::new("cmd");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut open, 0x0800_0000); // no console window
+    let _ = open.args(["/C", "start", "", &url]).spawn();
 }
 
 fn load_tray_icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {

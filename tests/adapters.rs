@@ -750,6 +750,33 @@ def handle_cdp(req):
         return {}, events
     if method in ("Network.clearBrowserCookies", "Storage.clearDataForOrigin", "Emulation.clearDeviceMetricsOverride"):
         return {}, events
+    if method == "DOM.getDocument":
+        return {"root":{"nodeId":1}}, events
+    if method == "DOM.querySelector":
+        assert params == {"nodeId":1, "selector":'#file'}
+        return {"nodeId":2}, events
+    if method == "DOM.setFileInputFiles":
+        assert params["nodeId"] == 2 and len(params["files"]) == 1
+        assert open(params["files"][0], "rb").read() == bytes([0, 255])
+        return {}, events
+    if method == "Page.getFrameTree":
+        return {"frameTree":{"frame":{"id":"frame"}}}, events
+    if method == "Network.loadNetworkResource":
+        assert params["frameId"] == "frame" and params["options"]["includeCredentials"]
+        return {"resource":{"stream":"bin","success":True,"httpStatusCode":200}}, events
+    if method == "IO.read":
+        assert params["handle"] == "bin" and params["size"] <= 65536
+        return {"data":"AP8=", "base64Encoded":True, "eof":True}, events
+    if method == "Input.dispatchMouseEvent":
+        if params["type"] == "mouseReleased" and params["button"] == "left":
+            STATE["html"] = "<html><body>clicked</body></html>"
+        return {}, events
+    if method == "Input.insertText":
+        STATE["value"] = params["text"]
+        return {}, events
+    if method == "Input.dispatchKeyEvent":
+        STATE[params["type"]] = params["modifiers"]
+        return {}, events
     if method == "Runtime.evaluate":
         expr = params.get("expression", "")
         value = None
@@ -758,11 +785,12 @@ def handle_cdp(req):
             value = STATE["html"]
         elif "querySelector" in expr and "!!" in expr:
             value = True
-        elif "el.click" in expr:
-            STATE["html"] = "<html><body>clicked</body></html>"
-            value = True
-        elif "el.value" in expr:
-            value = STATE["value"] or "typed"
+        elif "getClientRects" in expr:
+            value = [45, 67]
+        elif "?.value" in expr:
+            value = STATE["value"]
+        elif stripped == "keys":
+            value = [STATE["keyDown"], STATE["keyUp"]]
         elif stripped in ("1+1", "1 + 1"):
             value = 2
         elif stripped in ("false", "0", "null", "undefined"):
@@ -904,6 +932,7 @@ async fn interactive_browser_runs_cdp_steps() {
         extra_paths: vec![stubs.display().to_string()],
         ..Default::default()
     });
+    kernel.vfs_write("default", "input.bin", &[0,255]).unwrap();
     let result = kernel
         .adapter_run(
             "default",
@@ -916,6 +945,10 @@ async fn interactive_browser_runs_cdp_steps() {
                     {"action":"wait_for_selector","selector":"#app","timeout_ms":1000},
                     {"action":"click","selector":"button"},
                     {"action":"type","selector":"input","text":"hello"},
+                    {"action":"press","key":"a","modifiers":["Control"]},
+                    {"action":"eval_js","expression":"keys"},
+                    {"action":"upload","selector":"#file","path":"input.bin"},
+                    {"action":"download","url":"https://example.com/file","output":"out.bin"},
                     {"action":"eval_js","expression":"1+1"},
                     {"action":"screenshot","output":"interact.png"},
                     {"action":"dump_dom","output":"interact.html"}
@@ -930,7 +963,11 @@ async fn interactive_browser_runs_cdp_steps() {
         b"png-bytes"
     );
     let html = String::from_utf8(kernel.vfs_read("default", "interact.html").unwrap()).unwrap();
-    assert!(html.contains("clicked") || html.contains("navigated"));
+    assert!(html.contains("clicked"));
+    assert_eq!(kernel.vfs_read("default", "out.bin").unwrap(), [0,255]);
+    let result: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+    assert_eq!(result["steps"][3]["value"]["value"], "hello");
+    assert_eq!(result["steps"][5]["value"], json!([2, 2]));
 }
 
 async fn boot_with_interactive_stub() -> (tempfile::TempDir, Kernel) {

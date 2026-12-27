@@ -125,6 +125,10 @@ impl SessionRecorder {
         if !inner.recording {
             return;
         }
+        let args = match &self.home {
+            Some(home) => crate::secrets::scrub(home, args),
+            None => args,
+        };
         inner.actions.push(RecordedAction {
             tool: tool.to_string(),
             args: sanitize_args(args),
@@ -146,7 +150,14 @@ impl SessionRecorder {
                 "nothing was recorded yet; start recording, run some actions, then save".into(),
             ));
         }
-        skill_from_actions(name, description, &inner.actions)
+        let skill = skill_from_actions(name, description, &inner.actions)?;
+        match &self.home {
+            Some(home) => Ok(serde_json::from_value(crate::secrets::scrub(
+                home,
+                serde_json::to_value(skill)?,
+            ))?),
+            None => Ok(skill),
+        }
     }
 
     pub fn export_to_path(&self, name: &str, path: &Path, description: Option<&str>) -> Result<Skill> {
@@ -162,6 +173,21 @@ impl SessionRecorder {
             self.persist(&inner);
         }
         Ok(skill)
+    }
+
+    // Only the human CLI may choose arbitrary host destinations.
+    pub fn agent_skill_path(home: &Path, name: &str, requested: Option<&str>) -> Result<PathBuf> {
+        crate::skills::validate_skill_name(name)?;
+        let default = Self::default_skill_path(home, name);
+        let path = requested.map(PathBuf::from).unwrap_or(default);
+        if path.parent() != Some(home.join("skills").as_path())
+            || path.extension().is_none_or(|ext| ext != "json")
+        {
+            return Err(OsMiniError::Permission("export only to the skills directory".into()));
+        }
+        let rel = path.strip_prefix(home).map_err(|_| OsMiniError::PathEscape(path.display().to_string()))?;
+        crate::host::checked(&home.canonicalize()?, rel)?;
+        Ok(path)
     }
 
     pub fn default_skill_path(home: &Path, name: &str) -> PathBuf {
@@ -241,6 +267,7 @@ fn action_to_step(index: usize, action: &RecordedAction) -> Option<SkillStep> {
 }
 
 fn skip_tool(tool: &str) -> bool {
+    if tool.starts_with("desktop_") { return true; }
     matches!(
         tool,
         "session_list"

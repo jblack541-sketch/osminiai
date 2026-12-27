@@ -24,7 +24,7 @@ struct Report {
     clear: bool,
 }
 
-fn clean(s: &str, max: usize) -> String {
+fn clean(s: &str, max: usize, mark_truncation: bool) -> String {
     let mut result = String::new();
     let mut space = false;
     let mut left = max;
@@ -34,6 +34,19 @@ fn clean(s: &str, max: usize) -> String {
             continue;
         }
         if left <= usize::from(space) {
+            if mark_truncation && max > 0 {
+                let marked = |s: &str| s.ends_with('…') || s.ends_with("...");
+                if !space || (left == 0 && !marked(&result)) {
+                    if let Some(boundary) = result.rfind(' ') {
+                        result.truncate(boundary);
+                    } else if !marked(&result) {
+                        result.pop();
+                    }
+                }
+                if !marked(&result) {
+                    result.push('…');
+                }
+            }
             break;
         }
         if space {
@@ -48,8 +61,8 @@ fn clean(s: &str, max: usize) -> String {
 }
 
 pub(super) struct Entry {
-    agent: String,
-    message: String,
+    pub(super) agent: String,
+    pub(super) message: String,
     state: State,
     updated: u64,
     pub start: Instant,
@@ -83,29 +96,65 @@ impl Entry {
 
 // Newest first. A small ordered list also resolves ties within one second.
 #[derive(Default)]
-pub(super) struct Feed(Vec<Entry>);
+pub(super) struct Feed {
+    active: Vec<Entry>,
+    recent: Vec<Value>,
+}
 impl Feed {
+    pub fn history(&self, muted: &[String]) -> Vec<Value> {
+        self.recent
+            .iter()
+            .cloned()
+            .map(|mut row| {
+                row["muted"] = json!(muted.iter().any(|name| row["key"] == *name));
+                row
+            })
+            .collect()
+    }
+
+    pub fn clear_agent(&mut self, name: &str) {
+        self.silence(name);
+        self.recent.retain(|row| row["key"] != name);
+    }
+
+    pub fn silence(&mut self, name: &str) {
+        self.active.retain(|entry| entry.agent != name);
+    }
+
     pub fn live(&mut self) -> &[Entry] {
         let t = Instant::now();
-        self.0.retain(|e| e.end > t);
-        &self.0
+        self.active.retain(|e| e.end > t);
+        &self.active
     }
-    pub fn apply(&mut self, input: Value) -> Result<Option<(String, Value, bool)>, String> {
+    #[cfg(test)]
+    fn apply(&mut self, input: Value) -> Result<Option<(String, Value, bool)>, String> {
+        self.receive(input, "local", &[])
+    }
+
+    pub fn receive(
+        &mut self,
+        input: Value,
+        source: &str,
+        muted: &[String],
+    ) -> Result<Option<(String, Value, bool)>, String> {
         let report: Report = serde_json::from_value(input).map_err(|e| e.to_string())?;
-        let agent = clean(report.agent.as_deref().unwrap_or_default(), 40);
+        let agent = clean(report.agent.as_deref().unwrap_or_default(), 40, false);
         let message = [Some(report.message), report.thinking, report.summary]
             .into_iter()
             .flatten()
-            .map(|s| clean(&s, 240))
+            .map(|s| clean(&s, 240, true))
             .find(|s| !s.is_empty())
             .unwrap_or_default();
         if !report.clear && message.is_empty() {
             return Err("message is required and must not be blank".into());
         }
         self.live();
-        self.0
-            .retain(|e| e.agent != agent && !(report.clear && agent.is_empty()));
-        if report.clear || report.state == State::Idle {
+        if report.clear && agent.is_empty() {
+            *self = Self::default();
+        } else {
+            self.clear_agent(&agent);
+        }
+        if report.clear {
             return Ok(None);
         }
         let ttl = report
@@ -125,9 +174,18 @@ impl Feed {
             end: start + Duration::from_secs(ttl),
             updated: now(),
         };
+        let mut row = entry.value();
+        row.as_object_mut().unwrap().remove("expires_in_secs");
+        row["key"] = json!(entry.agent);
+        row["source"] = json!(source);
+        self.recent.insert(0, row);
+        self.recent.truncate(20);
+        if entry.state == State::Idle || muted.contains(&entry.agent) {
+            return Ok(None);
+        }
         let result = (entry.line(), entry.value(), entry.error());
-        self.0.insert(0, entry);
-        self.0.truncate(16);
+        self.active.insert(0, entry);
+        self.active.truncate(16);
         Ok(Some(result))
     }
 }
@@ -135,6 +193,35 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_survives_expiration_and_tracks_distinct_agents() {
+        let mut feed = Feed::default();
+        for i in 0..21 {
+            feed.apply(json!({"agent":i.to_string(),"message":"running"}))
+                .unwrap();
+        }
+        feed.receive(json!({"agent":"1","message":"new"}), "remote 10.0.0.1", &[])
+            .unwrap();
+        feed.active[0].end = Instant::now();
+        assert_eq!(feed.live()[0].agent, "20");
+        let history = feed.history(&[]);
+        assert_eq!(history.len(), 20);
+        assert_eq!(history[0]["source"], "remote 10.0.0.1");
+        assert_eq!(history[0]["message"], "new");
+        assert_eq!(history[1]["source"], "local");
+        assert_eq!(history[19]["agent"], "2");
+    }
+
+    #[test]
+    fn clearing_unnamed_row_preserves_named_agents() {
+        let mut feed = Feed::default();
+        feed.apply(json!({"message":"one"})).unwrap();
+        feed.apply(json!({"agent":"two","message":"two"})).unwrap();
+        feed.clear_agent("");
+        assert_eq!(feed.live().len(), 1);
+        assert_eq!(feed.history(&[])[0]["agent"], "two");
+    }
 
     #[test]
     fn message_fallbacks() {
@@ -145,6 +232,19 @@ mod tests {
         feed.apply(json!({"summary":"Finished"})).unwrap();
         assert_eq!(feed.live()[0].message, "Finished");
         assert!(feed.apply(json!({"thinking":" "})).is_err());
+    }
+
+    #[test]
+    fn truncated_message_ends_at_a_word() {
+        assert_eq!(clean("one two three", 10, true), "one two…");
+        assert_eq!(clean("one two three", 8, true), "one two…");
+        assert_eq!(clean("one… two three", 7, true), "one…");
+        assert_eq!(clean("one... two three", 8, true), "one...");
+    }
+
+    #[test]
+    fn fitting_message_is_unchanged() {
+        assert_eq!(clean("one two", 7, true), "one two");
     }
 
     #[test]

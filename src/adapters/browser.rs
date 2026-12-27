@@ -407,7 +407,7 @@ pub fn browser_base_args_for(
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
         "--allow-file-access-from-files".into(),
-        format!("--user-data-dir={}", user_data_dir.display()),
+        format!("--user-data-dir={}", dunce::simplified(user_data_dir).display()),
     ];
     push_clean_headless_args(&mut args);
     if opts.wait_ms > 0 {
@@ -482,7 +482,7 @@ pub fn screenshot_args_with(
 ) -> Vec<String> {
     let mut args = browser_base_args_with(user_data_dir, opts);
     args.push(format!("--window-size={width},{height}"));
-    args.push(format!("--screenshot={}", output.display()));
+    args.push(format!("--screenshot={}", dunce::simplified(output).display()));
     args.push(target.to_string());
     args
 }
@@ -498,7 +498,7 @@ pub fn pdf_args_with(
     opts: BrowserLaunchOpts,
 ) -> Vec<String> {
     let mut args = browser_base_args_with(user_data_dir, opts);
-    args.push(format!("--print-to-pdf={}", output.display()));
+    args.push(format!("--print-to-pdf={}", dunce::simplified(output).display()));
     args.push("--no-pdf-header-footer".into());
     args.push(target.to_string());
     args
@@ -528,7 +528,7 @@ pub fn interactive_args_for(
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
         "--allow-file-access-from-files".into(),
-        format!("--user-data-dir={}", user_data_dir.display()),
+        format!("--user-data-dir={}", dunce::simplified(user_data_dir).display()),
         "--remote-debugging-port=0".into(),
         "--remote-debugging-address=127.0.0.1".into(),
         "--remote-allow-origins=*".into(),
@@ -574,6 +574,7 @@ pub const CLEAN_HEADLESS_FLAGS: &[&str] = &[
 ];
 
 fn push_clean_headless_args(args: &mut Vec<String>) {
+    args.push("--user-agent=Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 OSminiAI-Agent".into());
     for flag in CLEAN_HEADLESS_FLAGS {
         args.push((*flag).to_string());
     }
@@ -659,7 +660,7 @@ fn push_gpu_args(args: &mut Vec<String>, opts: &BrowserLaunchOpts) {
 }
 
 pub fn file_url(path: &Path) -> String {
-    let raw = path.display().to_string().replace('\\', "/");
+    let raw = dunce::simplified(path).display().to_string().replace('\\', "/");
     if raw.starts_with('/') {
         format!("file://{raw}")
     } else {

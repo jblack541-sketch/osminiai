@@ -131,6 +131,13 @@ impl Vfs {
     }
 
     pub fn write(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.write_as(path, data, None)
+    }
+
+    pub(crate) fn write_as(&self, path: &str, data: &[u8], owner: Option<&str>) -> Result<()> {
+        let gate = self.lease_gate()?;
+        let _guard = gate.read()?;
+        self.check_leases(Some(path), owner)?;
         let resolved = self.resolve_for_write(path)?;
         if let Some(parent) = resolved.parent() {
             fs::create_dir_all(parent)?;
@@ -146,6 +153,13 @@ impl Vfs {
     }
 
     pub fn append(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.append_as(path, data, None)
+    }
+
+    pub(crate) fn append_as(&self, path: &str, data: &[u8], owner: Option<&str>) -> Result<()> {
+        let gate = self.lease_gate()?;
+        let _guard = gate.read()?;
+        self.check_leases(Some(path), owner)?;
         let resolved = self.resolve_for_write(path)?;
         if let Some(parent) = resolved.parent() {
             fs::create_dir_all(parent)?;
@@ -168,6 +182,13 @@ impl Vfs {
     }
 
     pub fn delete(&self, path: &str) -> Result<()> {
+        self.delete_as(path, None)
+    }
+
+    pub(crate) fn delete_as(&self, path: &str, owner: Option<&str>) -> Result<()> {
+        let gate = self.lease_gate()?;
+        let _guard = gate.read()?;
+        self.check_leases(Some(path), owner)?;
         let resolved = self.resolve_existing(path)?;
         if resolved == self.inner.workspace {
             return Err(OsMiniError::Permission(
@@ -362,6 +383,9 @@ impl Vfs {
     }
 
     pub fn snapshot_rollback(&self, id: &str) -> Result<SnapshotMeta> {
+        let gate = self.lease_gate()?;
+        let _guard = gate.read()?;
+        self.check_leases(None, None)?;
         self.refresh_index()?;
         let manifest = self.load_snapshot(id)?;
         let mut current: BTreeMap<String, IndexEntry> = {
@@ -891,11 +915,15 @@ impl Vfs {
 
     fn resolve_for_write(&self, path: &str) -> Result<PathBuf> {
         let joined = self.join_sanitized(path)?;
-        if joined.exists() {
-            self.ensure_inside(&joined)?;
-        } else if let Some(parent) = joined.parent() {
-            if parent.exists() {
-                self.ensure_inside(parent)?;
+        // A missing parent can itself be nested below an escaping link.
+        for ancestor in joined.ancestors() {
+            match fs::symlink_metadata(ancestor) {
+                Ok(_) => {
+                    self.ensure_inside(ancestor)?;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(joined)
@@ -907,9 +935,8 @@ impl Vfs {
     }
 
     fn ensure_inside(&self, path: &Path) -> Result<()> {
-        let root = fs::canonicalize(&self.inner.workspace)
-            .unwrap_or_else(|_| self.inner.workspace.clone());
-        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let root = fs::canonicalize(&self.inner.workspace)?;
+        let canon = fs::canonicalize(path)?;
         if !canon.starts_with(&root) {
             return Err(OsMiniError::PathEscape(path.display().to_string()));
         }

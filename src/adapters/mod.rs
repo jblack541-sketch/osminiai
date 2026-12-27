@@ -6,6 +6,7 @@ pub mod daemon;
 pub mod discover;
 pub mod live_tabs;
 pub mod page_map;
+pub(crate) mod login;
 pub mod pool;
 pub mod profile;
 pub mod site_profiles;
@@ -203,6 +204,13 @@ impl AdapterRegistry {
         }
     }
 
+    pub(crate) fn select_session(&mut self, session: &str) -> Result<()> {
+        if crate::host::load(&self.home)?.keep_login.contains(session) {
+            self.pool = self.pool.for_login(session);
+        }
+        Ok(())
+    }
+
     pub fn pool(&self) -> Arc<BrowserPool> {
         self.pool.clone()
     }
@@ -217,6 +225,7 @@ impl AdapterRegistry {
     }
 
     pub async fn shutdown_warm_browser(&self) {
+        self.pool.shutdown_logins(None).await;
         self.pool.shutdown().await;
     }
 
@@ -512,6 +521,8 @@ impl AdapterRegistry {
             let connect_ms = connect_started.elapsed().as_millis() as u64;
             let resolve_html = |path: &str| resolve_input_file(vfs, mounts, &stage, path);
             let ctx = cdp::InteractContext {
+                home: &self.home,
+                max_output_bytes: self.policy.max_output_bytes,
                 vfs,
                 resolve_html: &resolve_html,
             };
@@ -895,7 +906,7 @@ impl AdapterRegistry {
                 deferred_telemetry: None,
             });
         }
-        let lease = profile::acquire_profile(&self.home, &launch)?;
+        let lease = self.pool.acquire_profile(&launch)?;
         let profile = lease.dir.clone();
         let profile_mode = lease.profile_mode_label();
         let cmd_args = browser::interactive_args_for(
@@ -930,7 +941,7 @@ impl AdapterRegistry {
             cmd_args,
             child: Some(child),
             pool: None,
-            port: None,
+            port: Some(ready.port),
             target_id: None,
             extra_tab: false,
             page: attached_page,
@@ -1228,7 +1239,10 @@ impl CdpSession {
             }
         }
         if let Some(child) = self.child.as_mut() {
-            kill_process_tree(child).await;
+            if self.profile_mode == "persistent-login" {
+                if let Some(port) = self.port { login::close(child, port).await; }
+            }
+            if child.try_wait().ok().flatten().is_none() { kill_process_tree(child).await; }
             let _ = child.wait().await;
         }
         self.profile_lease.take();
@@ -1565,15 +1579,15 @@ pub(crate) fn spawn_browser_daemon(
     cwd: &Path,
     vk_icd_manifest: Option<&Path>,
 ) -> Result<Child> {
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(dunce::simplified(program));
     cmd.args(args)
-        .current_dir(cwd)
+        .current_dir(dunce::simplified(cwd))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear()
         .kill_on_drop(true);
-    if let Some(manifest) = vk_icd_manifest {
+    if let Some(manifest) = vk_icd_manifest.map(dunce::simplified) {
         // Browser children run with env_clear(), so the VROOOM Vulkan ICD must
         // be passed explicitly — and it must never leak into SwiftShader runs.
         cmd.env("VK_ICD_FILENAMES", manifest);
@@ -1581,6 +1595,8 @@ pub(crate) fn spawn_browser_daemon(
     }
     apply_adapter_env(&mut cmd, cwd);
     apply_browser_host_cache_env(&mut cmd);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // no console window
     #[cfg(unix)]
     {
         cmd.process_group(0);
@@ -1597,15 +1613,17 @@ async fn spawn_adapter(
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> Result<ExecOut> {
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(dunce::simplified(program));
     cmd.args(args)
-        .current_dir(cwd)
+        .current_dir(dunce::simplified(cwd))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env_clear()
         .kill_on_drop(true);
     apply_adapter_env(&mut cmd, cwd);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // no console window
     #[cfg(unix)]
     {
         cmd.process_group(0);
@@ -1779,6 +1797,7 @@ async fn read_capped_shared<R: AsyncReadExt + Unpin>(
 }
 
 fn apply_adapter_env(cmd: &mut Command, cwd: &Path) {
+    let cwd = dunce::simplified(cwd);
     cmd.env("HOME", cwd);
     cmd.env("TMP", cwd);
     cmd.env("TEMP", cwd);
@@ -2071,7 +2090,7 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "headless_browser_interact",
-            "description": "Drive headless Chrome over the DevTools Protocol with a JSON list of steps",
+            "description": "Drive headless Chrome over the DevTools Protocol with JSON steps including click, type, press (key, modifiers), hover, scroll (delta_y), upload (selector, path) and download (url, output)",
             "inputSchema": {"type":"object","properties":{
                 "session": session, "steps":{"type":"array"}, "gpu":{"type":"boolean"},
                 "wait_ms":{"type":"integer"}, "wait_until":{"type":"string"},

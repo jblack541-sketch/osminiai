@@ -1,8 +1,9 @@
 use crate::config::HttpPolicy;
 use crate::error::{OsMiniError, Result};
+use crate::transfer;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,76 +25,179 @@ pub struct HttpResponse {
     pub bytes: usize,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct BinaryOptions {
+    pub body_base64: Option<String>,
+    pub body_file: Option<String>,
+    pub response_base64: bool,
+    pub save_to: Option<String>,
+}
+
+impl BinaryOptions {
+    pub(crate) fn body(
+        &self,
+        req: &HttpRequest,
+        read: impl FnOnce(&str) -> Result<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>> {
+        let body = match (&req.body, &self.body_base64, &self.body_file) {
+            (None, None, None) => return Ok(None),
+            (Some(b), None, None) => b.as_bytes().to_vec(),
+            (None, Some(b), None) => {
+                transfer::check(b.len(), transfer::MAX.div_ceil(3) * 4)?;
+                STANDARD
+                    .decode(b)
+                    .map_err(|e| OsMiniError::Invalid(e.to_string()))?
+            }
+            (None, None, Some(p)) => read(p)?,
+            _ => return Err(OsMiniError::Invalid("choose one request body".into())),
+        };
+        transfer::check(body.len(), transfer::MAX)?;
+        Ok(Some(body))
+    }
+}
+
 #[derive(Clone)]
 pub struct HttpTool {
-    timeout_ms: u64,
-    max_redirects: usize,
-    client: Arc<OnceLock<std::result::Result<reqwest::Client, String>>>,
+    client: reqwest::Client,
+    policy: HttpPolicy,
 }
 
 impl HttpTool {
     pub fn new(policy: &HttpPolicy) -> Result<Self> {
+        let rules = policy.clone();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(policy.timeout_ms.max(1)))
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() > rules.max_redirects
+                    || check_url_policy(&rules, attempt.url().as_str()).is_err()
+                {
+                    attempt.error("redirect blocked by HTTP policy")
+                } else {
+                    attempt.follow()
+                }
+            }))
+            .user_agent("osminiai/1.0")
+            .build()?;
         Ok(Self {
-            timeout_ms: policy.timeout_ms.max(1),
-            max_redirects: policy.max_redirects,
-            client: Arc::new(OnceLock::new()),
+            client,
+            policy: policy.clone(),
         })
     }
 
-    fn client(&self) -> Result<&reqwest::Client> {
-        self.client
-            .get_or_init(|| {
-                reqwest::Client::builder()
-                    .timeout(Duration::from_millis(self.timeout_ms))
-                    .redirect(reqwest::redirect::Policy::limited(self.max_redirects))
-                    .user_agent("osminiai/1.0")
-                    .build()
-                    .map_err(|e| e.to_string())
-            })
-            .as_ref()
-            .map_err(|e| OsMiniError::Other(e.clone()))
+    pub async fn fetch(&self, policy: &HttpPolicy, req: HttpRequest) -> Result<HttpResponse> {
+        let opts = BinaryOptions::default();
+        let body = opts.body(&req, |_| unreachable!())?;
+        Ok(self
+            .transfer(policy, req, &opts, body, Default::default())
+            .await?
+            .0)
     }
 
-    pub async fn fetch(&self, policy: &HttpPolicy, req: HttpRequest) -> Result<HttpResponse> {
+    pub(crate) async fn transfer(
+        &self,
+        policy: &HttpPolicy,
+        req: HttpRequest,
+        opts: &BinaryOptions,
+        body: Option<Vec<u8>>,
+        secrets: crate::secrets::Store,
+    ) -> Result<(HttpResponse, Vec<u8>)> {
         check_url_policy(policy, &req.url)?;
+        let url = reqwest::Url::parse(&req.url)
+            .map_err(|_| OsMiniError::Invalid("invalid URL".into()))?;
+        let origin = url.origin().ascii_serialization();
+        let bound = secrets.bindings("header", &origin).next().is_some();
+        let client = if bound {
+            if req.headers.keys().any(|k| {
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "host" | "content-length" | "transfer-encoding"
+                )
+            }) || !url.username().is_empty()
+                || url.password().is_some()
+            {
+                return Err(OsMiniError::Policy(
+                    "conflicting HTTP routing headers or credentials".into(),
+                ));
+            }
+            reqwest::Client::builder()
+                .timeout(Duration::from_millis(policy.timeout_ms.max(1)))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()?
+        } else if self.policy.allow_domains == policy.allow_domains
+            && self.policy.block_domains == policy.block_domains
+            && self.policy.max_redirects == policy.max_redirects
+            && self.policy.timeout_ms == policy.timeout_ms
+        {
+            self.client.clone()
+        } else {
+            Self::new(policy)?.client
+        };
         let method = reqwest::Method::from_bytes(req.method.to_ascii_uppercase().as_bytes())
             .map_err(|e| OsMiniError::Invalid(e.to_string()))?;
-        let mut builder = self.client()?.request(method, &req.url);
+        let mut builder = client.request(method, &req.url);
         for (k, v) in &req.headers {
-            builder = builder.header(k, v);
+            if !secrets
+                .bindings("header", &origin)
+                .any(|(key, _)| key.eq_ignore_ascii_case(k))
+            {
+                builder = builder.header(k, v);
+            }
         }
-        if let Some(body) = &req.body {
-            builder = builder.body(body.clone());
+        for (key, value) in secrets.bindings("header", &origin) {
+            builder = builder.header(key, value);
         }
-        let response = builder.send().await?;
+        if let Some(body) = body {
+            builder = builder.body(body);
+        }
+        builder = builder.header("x-osminiai-agent", "1");
+        let mut response = builder.send().await?;
         let status = response.status().as_u16();
         let mut headers = HashMap::new();
         for (k, v) in response.headers() {
             if let Ok(val) = v.to_str() {
-                headers.insert(k.to_string(), val.to_string());
+                headers.insert(secrets.text(k.as_str()), secrets.text(val));
             }
         }
-        let bytes = response.bytes().await?;
-        let truncated = bytes.len() > policy.max_response_bytes;
-        let slice = if truncated {
-            &bytes[..policy.max_response_bytes]
+        let limit = policy.max_response_bytes;
+        let mut bytes = Vec::new();
+        let mut truncated = false;
+        while let Some(chunk) = response.chunk().await? {
+            let n = chunk.len().min(limit - bytes.len());
+            bytes.extend_from_slice(&chunk[..n]);
+            if n < chunk.len() {
+                truncated = true;
+                break;
+            }
+        }
+        if truncated && opts.save_to.is_some() {
+            return Err(OsMiniError::Limit(format!(
+                "response exceeds {limit} bytes"
+            )));
+        }
+        let bytes = secrets.filter(&mut bytes, !truncated);
+        let body = if opts.response_base64 {
+            STANDARD.encode(&bytes)
         } else {
-            &bytes
+            String::from_utf8_lossy(&bytes).into_owned()
         };
-        let body = String::from_utf8_lossy(slice).into_owned();
-        let text = if req.extract_text {
-            Some(html_to_text(&body))
+        let text = if req.extract_text && !opts.response_base64 {
+            Some(secrets.text(&html_to_text(&body)))
         } else {
             None
         };
-        Ok(HttpResponse {
-            status,
-            headers,
-            body,
-            text,
-            truncated,
-            bytes: slice.len(),
-        })
+        Ok((
+            HttpResponse {
+                status,
+                headers,
+                body,
+                text,
+                truncated,
+                bytes: bytes.len(),
+            },
+            bytes,
+        ))
     }
 }
 

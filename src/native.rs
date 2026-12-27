@@ -29,6 +29,22 @@ pub fn command_name(program: &str) -> String {
         .to_ascii_lowercase()
 }
 
+pub const AGENT_MARKER: &str = "OSMINIAI_AGENT_COMMAND";
+
+pub(crate) fn self_named(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    matches!(name.strip_suffix(".exe").unwrap_or(&name), "osminiai" | "osminiai-desktop")
+}
+
+pub(crate) fn check_executable(path: &Path) -> Result<()> {
+    if self_named(path) || self_named(&path.canonicalize()?)
+        || same_file::is_same_file(path, std::env::current_exe()?)?
+    {
+        return Err(OsMiniError::Policy("agent commands cannot launch OSminiAI".into()));
+    }
+    Ok(())
+}
+
 pub fn check_policy(policy: &NativePolicy, program: &str) -> Result<()> {
     if program.contains('\0') {
         return Err(OsMiniError::Invalid("program contains NUL".into()));
@@ -51,6 +67,22 @@ pub fn check_policy(policy: &NativePolicy, program: &str) -> Result<()> {
     }
 }
 
+/// Effective limit for a foreground command, in ms (0 means no limit). `configured` is the
+/// Host settings value (or the built-in default); a caller may shorten it but never extend it.
+pub(crate) fn foreground_timeout_ms(configured: u64, requested: Option<u64>) -> u64 {
+    match requested {
+        Some(n) if n > 0 && (configured == 0 || n < configured) => n,
+        _ => configured,
+    }
+}
+
+/// Effective limit for a background command, in ms (0 means no limit). Background commands
+/// ignore the foreground setting and run until they exit, are stopped, or OSminiAI shuts
+/// down, unless the caller asked for a limit explicitly.
+pub(crate) fn background_timeout_ms(requested: Option<u64>) -> u64 {
+    requested.unwrap_or(0)
+}
+
 pub async fn run_native(
     policy: &NativePolicy,
     workspace: &Path,
@@ -60,10 +92,17 @@ pub async fn run_native(
     timeout_ms: Option<u64>,
 ) -> Result<NativeResult> {
     check_policy(policy, program)?;
-    let timeout_ms = timeout_ms.unwrap_or(policy.timeout_ms).max(1);
-    let mut cmd = Command::new(program);
+    let timeout_ms = foreground_timeout_ms(policy.timeout_ms, timeout_ms);
+    let exe = if Path::new(program).components().count() > 1 {
+        let path = workspace.canonicalize()?.join(program);
+        check_executable(&path)?;
+        path
+    } else {
+        crate::processes::executable(&crate::host::name(program)?, false)?
+    };
+    let mut cmd = Command::new(dunce::simplified(&exe));
     cmd.args(args)
-        .current_dir(workspace)
+        .current_dir(dunce::simplified(workspace))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -77,6 +116,9 @@ pub async fn run_native(
         }
     }
 
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // no console window
+    cmd.env(AGENT_MARKER, "1");
     let mut child = cmd
         .spawn()
         .map_err(|e| OsMiniError::Other(format!("failed to spawn '{program}': {e}")))?;
@@ -89,7 +131,11 @@ pub async fn run_native(
     let stdout_task = tokio::spawn(async move { read_capped(&mut stdout, stdout_limit).await });
     let stderr_task = tokio::spawn(async move { read_capped(&mut stderr, stderr_limit).await });
 
-    let wait = timeout(Duration::from_millis(timeout_ms), child.wait()).await;
+    let wait = if timeout_ms == 0 {
+        Ok(child.wait().await)
+    } else {
+        timeout(Duration::from_millis(timeout_ms), child.wait()).await
+    };
     let (status, timed_out) = match wait {
         Ok(Ok(status)) => (status.code().unwrap_or(1), false),
         Ok(Err(e)) => return Err(e.into()),
@@ -142,16 +188,22 @@ async fn read_capped<R: AsyncReadExt + Unpin>(reader: &mut R, limit: usize) -> (
     (buf, truncated)
 }
 
-fn apply_safe_env(cmd: &mut Command, workspace: &Path) {
+pub(crate) fn apply_safe_env(cmd: &mut Command, workspace: &Path) {
+    let workspace = dunce::simplified(workspace);
     cmd.env("OSMINIAI_WORKSPACE", workspace);
     cmd.env("HOME", workspace);
     cmd.env("TMP", workspace);
     cmd.env("TEMP", workspace);
     cmd.env("LANG", "C");
     #[cfg(unix)]
+    cmd.env("PWD", workspace);
+    safe_path(cmd);
+}
+
+pub(crate) fn safe_path(cmd: &mut Command) {
+    #[cfg(unix)]
     {
         cmd.env("PATH", "/usr/bin:/bin:/usr/local/bin");
-        cmd.env("PWD", workspace);
     }
     #[cfg(windows)]
     {
@@ -185,6 +237,34 @@ mod tests {
     use super::*;
     use crate::config::NativePolicy;
     use tempfile::tempdir;
+
+    #[cfg(windows)]
+    #[test]
+    fn workspace_env_uses_plain_drive_paths() {
+        let mut cmd = Command::new("cmd.exe");
+        apply_safe_env(&mut cmd, Path::new(r"\\?\C:\project dir"));
+        for key in ["HOME", "TMP", "TEMP", "OSMINIAI_WORKSPACE"] {
+            let (_, value) = cmd.as_std().get_envs().find(|(k, _)| *k == key).unwrap();
+            assert_eq!(value.unwrap(), r"C:\project dir");
+        }
+    }
+
+    #[test]
+    fn refuses_self_and_aliases() {
+        for name in ["osminiai", "OSMINIAI-desktop.ExE", "OSminiAI.exe"] {
+            assert!(check_executable(Path::new(name)).is_err());
+        }
+        let dir = tempdir().unwrap();
+        let app = dir.path().join("editor.exe");
+        std::fs::write(&app, []).unwrap();
+        check_executable(&app).unwrap();
+        assert!(check_executable(&std::env::current_exe().unwrap()).is_err());
+        #[cfg(unix)] {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &alias).unwrap();
+            assert!(check_executable(&alias).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn allowed_command_succeeds() {
@@ -240,5 +320,37 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, OsMiniError::Timeout(_)));
+        // A caller cannot extend the configured limit.
+        let err = run_native(&policy, dir.path(), program, &args, &[], Some(60_000))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OsMiniError::Timeout(200)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn zero_configured_timeout_disables_the_limit() {
+        let dir = tempdir().unwrap();
+        let policy = NativePolicy {
+            timeout_ms: 0,
+            ..NativePolicy::default()
+        };
+        let result = run_native(&policy, dir.path(), "hostname", &[], &[], None)
+            .await
+            .unwrap();
+        assert_eq!(result.status, 0);
+    }
+
+    #[test]
+    fn timeout_resolution() {
+        assert_eq!(NativePolicy::default().timeout_ms, 600_000);
+        assert_eq!(foreground_timeout_ms(600_000, None), 600_000);
+        assert_eq!(foreground_timeout_ms(600_000, Some(0)), 600_000);
+        assert_eq!(foreground_timeout_ms(600_000, Some(1_000)), 1_000);
+        assert_eq!(foreground_timeout_ms(600_000, Some(900_000)), 600_000);
+        assert_eq!(foreground_timeout_ms(0, None), 0);
+        assert_eq!(foreground_timeout_ms(0, Some(1_000)), 1_000);
+        assert_eq!(background_timeout_ms(None), 0);
+        assert_eq!(background_timeout_ms(Some(0)), 0);
+        assert_eq!(background_timeout_ms(Some(1_000)), 1_000);
     }
 }

@@ -70,7 +70,7 @@ pub fn render_args_with(
     opts: &BlenderRenderOpts,
     bootstrap: Option<&Path>,
 ) -> Vec<String> {
-    let mut args = vec!["-b".into(), scene.display().to_string()];
+    let mut args = vec!["-b".into(), dunce::simplified(scene).display().to_string()];
     if let Some(engine) = &opts.engine {
         // Blender 4.2-4.5 renamed BLENDER_EEVEE -> BLENDER_EEVEE_NEXT, while 3.x/4.0-4.1/5.x
         // use BLENDER_EEVEE. When our bootstrap script is attached, let it pick the supported
@@ -82,10 +82,10 @@ pub fn render_args_with(
     }
     if let Some(script) = bootstrap {
         args.push("--python".into());
-        args.push(script.display().to_string());
+        args.push(dunce::simplified(script).display().to_string());
     }
     args.push("-o".into());
-    args.push(output.display().to_string());
+    args.push(dunce::simplified(output).display().to_string());
     if opts.is_range() {
         let start = opts.frame_start.or(opts.frame).unwrap_or(1);
         let end = opts.frame_end.or(opts.frame_start).or(opts.frame).unwrap_or(start);
@@ -112,10 +112,10 @@ pub fn render_args_with(
 pub fn python_args(scene: Option<&Path>, script: &Path, extra: &[String]) -> Vec<String> {
     let mut args = vec!["-b".into()];
     if let Some(scene) = scene {
-        args.push(scene.display().to_string());
+        args.push(dunce::simplified(scene).display().to_string());
     }
     args.push("--python".into());
-    args.push(script.display().to_string());
+    args.push(dunce::simplified(script).display().to_string());
     if !extra.is_empty() {
         args.push("--".into());
         args.extend(extra.iter().cloned());

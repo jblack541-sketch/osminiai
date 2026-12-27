@@ -11,6 +11,12 @@ use tokio::sync::watch;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompanionPrefs {
     #[serde(default)]
+    pub auto_narrate: bool,
+    #[serde(default)]
+    pub custom_agents: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub muted_agents: Vec<String>,
+    #[serde(default)]
     pub remote_enabled: bool,
     #[serde(default)]
     pub remote_upnp: bool,
@@ -35,6 +41,9 @@ fn default_true() -> bool {
 impl Default for CompanionPrefs {
     fn default() -> Self {
         Self {
+            auto_narrate: false,
+            custom_agents: Default::default(),
+            muted_agents: Vec::new(),
             remote_enabled: false,
             remote_upnp: false,
             remote_token: None,
@@ -83,6 +92,7 @@ pub struct CompanionStatus {
     pub workspaces: usize,
     pub snapshots: usize,
     pub last_event: String,
+    pub bubble_agent: String,
     pub bubble_text: String,
     pub header_text: String,
 }
@@ -98,6 +108,7 @@ impl CompanionStatus {
             snapshots: 0,
             last_event: String::new(),
             header_text: format!("OSminiAI v{} — Ready (:{port})", env!("CARGO_PKG_VERSION")),
+            bubble_agent: String::new(),
             bubble_text: bubble,
         }
     }
@@ -109,6 +120,10 @@ pub struct CompanionHub {
 }
 
 struct CompanionInner {
+    auth: super::auth::Auth,
+    install: Mutex<super::install::Status>,
+    runs: Mutex<Vec<super::launch::Run>>,
+    scanner: Mutex<super::sessions::Scanner>,
     remote: super::remote::RemoteListener,
     home: PathBuf,
     desktop_available: bool,
@@ -125,7 +140,7 @@ struct CompanionInner {
     update_message: Mutex<Option<String>>,
     shutdown_tx: watch::Sender<bool>,
     native_desktop: AtomicBool,
-    focus_handler: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    focus_handler: Mutex<Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>>,
 }
 
 impl CompanionHub {
@@ -134,6 +149,10 @@ impl CompanionHub {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let hub = Self {
             inner: Arc::new(CompanionInner {
+                auth: Default::default(),
+                install: Default::default(),
+                runs: Default::default(),
+                scanner: Default::default(),
                 remote: Default::default(),
                 home,
                 desktop_available,
@@ -158,6 +177,39 @@ impl CompanionHub {
 
     pub(crate) fn remote(&self) -> &super::remote::RemoteListener {
         &self.inner.remote
+    }
+
+    pub(super) fn auth(&self) -> &super::auth::Auth { &self.inner.auth }
+    pub(super) fn install(&self) -> &Mutex<super::install::Status> {
+        &self.inner.install
+    }
+
+    pub(super) fn runs(&self) -> &Mutex<Vec<super::launch::Run>> {
+        &self.inner.runs
+    }
+
+    pub(super) fn logs(&self) -> PathBuf {
+        super::discovery::user_dir().as_deref().unwrap_or(&self.inner.home).join("runs")
+    }
+
+    pub(super) fn scanner(&self) -> &Mutex<super::sessions::Scanner> {
+        &self.inner.scanner
+    }
+
+    pub(super) fn set_custom(&self, name: String, template: Option<String>) {
+        let mut prefs = self.inner.prefs.lock();
+        if let Some(line) = template {
+            prefs.custom_agents.insert(name, line);
+        } else {
+            prefs.custom_agents.remove(&name);
+        }
+        prefs.save(&self.inner.home);
+    }
+
+    pub(super) fn auto(&self, on: bool) {
+        let mut prefs = self.inner.prefs.lock();
+        prefs.auto_narrate = on;
+        prefs.save(&self.inner.home);
     }
 
     pub(super) fn prefs(&self) -> CompanionPrefs {
@@ -269,7 +321,7 @@ impl CompanionHub {
 
     pub fn set_native_desktop_focus(
         &self,
-        handler: std::sync::Arc<dyn Fn() + Send + Sync>,
+        handler: std::sync::Arc<dyn Fn(bool) + Send + Sync>,
     ) {
         self.inner.native_desktop.store(true, Ordering::SeqCst);
         *self.inner.focus_handler.lock() = Some(handler);
@@ -279,10 +331,10 @@ impl CompanionHub {
         self.inner.native_desktop.load(Ordering::SeqCst)
     }
 
-    pub fn request_dashboard_focus(&self) -> bool {
+    pub fn request_dashboard_focus(&self, agents: bool) -> bool {
         let handler = self.inner.focus_handler.lock().clone();
         if let Some(handler) = handler {
-            handler();
+            handler(agents);
             true
         } else {
             false
@@ -305,7 +357,8 @@ impl CompanionHub {
         let mut status = self.inner.status.lock().clone();
         let approval = status.last_event.starts_with("Approve?");
         let updating = self.update_message().is_some();
-        if let Some(entry) = entry.filter(|_| !approval && !updating) {
+        let entry = entry.filter(|_| !approval && !updating);
+        if let Some(entry) = entry {
             status.speech_text = entry.line();
             status.working = entry.working();
             status.changed = Some(entry.start);
@@ -319,7 +372,12 @@ impl CompanionHub {
             status.changed.map(|t| t.elapsed().as_millis()),
         );
         if status.talking_summary && (approval || !updating) {
-            status.bubble_text = status.speech_text.clone();
+            if let Some(entry) = entry {
+                status.bubble_agent.clone_from(&entry.agent);
+                status.bubble_text.clone_from(&entry.message);
+            } else {
+                status.bubble_text = status.speech_text.clone();
+            }
         }
         status
     }
@@ -412,7 +470,38 @@ impl CompanionHub {
         kernel: &Kernel,
         input: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let result = self.inner.feed.lock().apply(input.clone())?;
+        self.report_from(kernel, input, "local")
+    }
+
+    pub(crate) fn history(&self) -> serde_json::Value {
+        let feed = self.inner.feed.lock();
+        let prefs = self.inner.prefs.lock();
+        json!(feed.history(&prefs.muted_agents))
+    }
+
+    pub(crate) fn clear_agent(&self, name: &str) {
+        self.inner.feed.lock().clear_agent(name);
+    }
+
+    pub(crate) fn mute(&self, name: String, mute: bool) {
+        let mut feed = self.inner.feed.lock();
+        let mut prefs = self.inner.prefs.lock();
+        prefs.muted_agents.retain(|n| n != &name);
+        if mute {
+            feed.silence(&name);
+            prefs.muted_agents.push(name);
+        }
+        prefs.save(&self.inner.home);
+    }
+
+    pub(crate) fn report_from(&self, kernel: &Kernel, input: serde_json::Value, source: &str)
+        -> Result<serde_json::Value, String> {
+        let input = crate::secrets::scrub(&kernel.config().home, input);
+        let result = {
+            let mut feed = self.inner.feed.lock();
+            let prefs = self.inner.prefs.lock();
+            feed.receive(input.clone(), source, &prefs.muted_agents)?
+        };
         self.remote().relay(self.port(), input);
         let entry = result.map(|(line, value, error)| {
             if error {
@@ -446,7 +535,7 @@ impl CompanionHub {
             "working": status.working,
             "active": self.active_count(),
             "port": status.port,
-            "status": status.bubble_text,
+            "status": if status.bubble_agent.is_empty() { &status.bubble_text } else { &status.speech_text },
             "header": status.header_text,
             "workspaces": status.workspaces,
             "snapshots": status.snapshots,
@@ -494,4 +583,19 @@ fn remote_upnp_preferences() {
     assert!(CompanionPrefs::load(dir.path()).remote_upnp);
     hub.save_remote(false, true, None);
     assert!(!CompanionPrefs::load(dir.path()).remote_upnp);
+}
+
+#[test]
+fn speech_keeps_agent_separate_from_message() {
+    let home = tempfile::tempdir().unwrap();
+    let hub = CompanionHub::new(home.path().into(), false).0;
+    hub.inner.feed.lock().receive(
+        json!({"agent":"Build: local","message":"Tests: passing"}),
+        "local",
+        &[],
+    ).unwrap();
+    let status = hub.snapshot_status();
+    assert_eq!(status.bubble_agent, "Build: local");
+    assert_eq!(status.bubble_text, "Tests: passing");
+    assert_eq!(status.speech_text, "Build: local: Tests: passing");
 }

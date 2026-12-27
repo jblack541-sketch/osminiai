@@ -11,11 +11,19 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.8.4:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.4/osminiai-v1.8.4-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.4/osminiai-v1.8.4-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.4/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.8.5:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.5/osminiai-v1.8.5-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.5/osminiai-v1.8.5-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.5/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+
+## What's new in v1.8.5
+
+- **Agents menu.** **Desktop Mini → Agents** shows who is reporting and what your coding sessions are doing, starts detected coders in the background with their output and a Stop button, and can narrate a session.
+- **Install and Sign in buttons.** Install a supported coding tool and sign in to Codex, Claude, Gemini or OpenCode from the dashboard. One click opens one sign-in tab.
+- **Work outside the workspace, when you allow it.** Writable project folders, human approvals, Git and copy checkpoints with undo, per-command rules, background commands, scheduled tasks, named secrets, file locks, browser login retention, direct downloads, Windows desktop tools and private-network MCP. These are off until you turn them on.
+- **Longer command time.** Foreground commands now get 10 minutes by default and background commands run until they finish or you stop them.
+- **Windows fixes.** Gemini sign-in, git checkpoints, kept logins, Host settings and Notepad typing work, and helpers no longer flash console windows.
 
 ## What's new in v1.8.4
 
-- **Remote Agent Feed over Tailscale, LAN or the internet.** Under **Connect Any Agent**, the opt-in **Remote Agent Feed (Tailscale / LAN)** opens a separate listener (default port 7429) that only serves companion status reads, reports and clears, and requires a Bearer token. It is off by default.
+- **Remote Agent Feed over Tailscale, LAN or the internet.** Under **Connect Any Agent**, the opt-in **Remote Agent Feed (Tailscale / LAN)** opens a separate listener (default port 7429) that by default only serves companion status reads, reports and clears, and requires a Bearer token. It is off by default.
 - **Auto Port Forward.** An opt-in toggle asks your router to forward the remote feed port. It tries UPnP, then PCP, then NAT-PMP, renews the mapping before it expires, and removes it when turned off or on shutdown. The dashboard reports which method worked, or a clear combined error. The public connection uses plain HTTP, so prefer Tailscale for encrypted traffic.
 - **Install Tailscale button.** When Tailscale is not detected, the Remote Agent Feed card shows an **Install Tailscale** link and the `winget install Tailscale.Tailscale` command.
 - **`osminiai companion watch`.** A zero-token watcher forwards what a coding agent is doing or thinking to the mini agent girl, with no LLM calls. It reads stdin, follows a file, or wraps a command (`-- <cmd...>`) and passes its output through unchanged. It understands Codex `--json` output, Claude and opencode stream-json, and plain text. By default it posts at most once every 12 seconds, only when the step meaningfully changes, and drops near-duplicates. Use `--every SECS` (minimum 5) or `OSMINIAI_WATCH_EVERY` to change the gap.
@@ -70,7 +78,7 @@ This release also raises the auto-updater archive size limit from 64 MiB to 512 
 
 ## Quick start
 
-1. Download the v1.8.4 build for your computer from the links above and unpack it.
+1. Download the v1.8.5 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `OSminiAI-Desktop.exe` for a native desktop window with no console and no browser tab. If you double-click `osminiai.exe` and `OSminiAI-Desktop.exe` is beside it, OSminiAI opens that desktop window and exits. Desktop Mini still appears with a system tray icon.
    - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
@@ -88,7 +96,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.8.4 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.8.5 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Visual dashboard
 
@@ -211,7 +219,7 @@ If OSminiAI lives in a read-only folder, it will not crash. It will tell you to 
 - **Shared memory** is a namespaced KV store with tags, TTL, search, and a pub/sub bus. Persistence uses redb unless `--memory-only` is set.
 - **Headless adapters** discover installed host binaries and run them in a scoped temp directory. Inputs are staged from the session VFS; outputs are imported back, with optional automatic snapshots.
 
-Default data directory: `$OSMINIAI_HOME` or `./.osminiai`.
+Default data directory: `$OSMINIAI_HOME` or `./.osminiai`. `osminiai host` also checks the running app's home first; see [Writable projects and host commands](#writable-projects-and-host-commands).
 
 ## Build from source
 
@@ -253,7 +261,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.8.4-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.8.4-win64.zip`. The Linux archive contains the `osminiai` binary. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`. When the `OSMINIBROWSER_RUNTIME_DIR` environment variable points at an existing OSminiBrowser runtime folder, the packaging scripts copy its contents into `osminibrowser/` inside the Linux tarball and the Windows zip (the PowerShell script always does this for the Windows zip; the bash script does it for both the Linux tarball and the Windows zip). If the variable is unset, packaging behaves as before.
+The Linux script writes `dist/releases/osminiai-v1.8.5-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.8.5-win64.zip`. The Linux archive contains the `osminiai` binary. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`. When the `OSMINIBROWSER_RUNTIME_DIR` environment variable points at an existing OSminiBrowser runtime folder, the packaging scripts copy its contents into `osminibrowser/` inside the Linux tarball and the Windows zip (the PowerShell script always does this for the Windows zip; the bash script does it for both the Linux tarball and the Windows zip). If the variable is unset, packaging behaves as before.
 
 The bash script can also bundle the VROOOM Vulkan CPU renderer into the **Linux tarball only**. Set `VROOOM_ICD_DIR` to a directory containing the prebuilt ICD `libvulkan_vrooom.stripped.so` (or `libvulkan_vrooom.so`) and optionally its `vrooom_icd.json` (its `api_version` is reused; the default is `1.4.369`). The script stages `vrooom/` next to the binary with `libvulkan_vrooom.so` (the stripped file, copied under that name), a freshly generated `vrooom_icd.json` whose `library_path` is the relative `"./libvulkan_vrooom.so"`, and `LICENSE-VROOOM.txt` (from `VROOOM_LICENSE_FILE`, or a `LICENSE` / `LICENSE.txt` / `LICENSE-VROOOM.txt` file found alongside the ICD; packaging fails if no license is found). VROOOM is Apache-2.0. Without `VROOOM_ICD_DIR`, the script prints a note and the tarball ships without VROOOM (SwiftShader stays the default). The Windows zip never includes VROOOM — it is a Linux-only component — and CI performs no network downloads for it; bundling requires the prebuilt ICD to be provided through `VROOOM_ICD_DIR`.
 
@@ -277,7 +285,7 @@ curl -X DELETE 'http://127.0.0.1:7420/api/companion/status?agent=Codex'
 
 Omit the agent from `DELETE` or `companion clear` to clear all reports. You can also POST `{"clear":true}` with an optional agent. Read `external_active` and `external_agents` from `GET /api/companion`.
 
-For another machine, enable **Remote Agent Feed (Tailscale / LAN)** under **Connect Any Agent**. This opens a separate listener on all IPv4 interfaces (default port 7429, or an available port if busy). Only companion status reads, reports and clears are exposed. Use the displayed URL and Bearer token with `--url` and `--token`, or set `OSMINIAI_COMPANION_URL` and `OSMINIAI_TOKEN` for CLI commands and automatic progress reports. Prefer Tailscale for encryption. Plain LAN HTTP sends the token in cleartext.
+For another machine, enable **Remote Agent Feed (Tailscale / LAN)** under **Connect Any Agent**. This opens a separate listener on all IPv4 interfaces (default port 7429, or an available port if busy). By default, only companion status reads, reports and clears are exposed. Use the displayed URL and Bearer token with `--url` and `--token`, or set `OSMINIAI_COMPANION_URL` and `OSMINIAI_TOKEN` for CLI commands and automatic progress reports. Prefer Tailscale for encryption. Plain LAN HTTP sends the token in cleartext.
 
 The optional **Auto Port Forward** toggle asks your router to expose the listening port to the internet. It tries UPnP, then PCP, then NAT-PMP. Use the public URL shown in the dashboard because the router may assign a different port. Public commands use plain HTTP, so the token and messages travel unencrypted. Prefer Tailscale for encrypted access.
 
@@ -289,15 +297,31 @@ MCP clients can call `companion_say` with `message` and optional `agent`, `state
 
 ### Watch a coding agent
 
+Open **Desktop Mini → Agents** or visit `/ui#agents` to see the last 20 distinct reporters, including expired reports. History lasts until restart. Mutes persist by agent name across computers reporting to this Mini. Clear removes a report. Start a detected coder or narrate a command in the background. Use **View output** to follow stdout and stderr or **Stop** to end the process tree. Logs remain in the OSminiAI user directory under `runs/<id>.log` and may contain sensitive output. Custom commands use shell-style quoting for arguments and run directly. **Connect another computer** copies Bash or PowerShell commands containing your feed token, so keep them private.
+
 `osminiai companion watch` forwards short progress updates to Desktop Mini without making any LLM calls.
 
 ```bash
 codex exec --json "Run the tests" | osminiai companion watch --agent Codex
 osminiai companion watch --agent Codex -- codex exec --json "Run the tests"
 osminiai companion watch --every 20 --file agent.jsonl
+osminiai companion watch --sessions
 ```
 
 With no source or `-`, watch reads stdin. It reads a file from the beginning and follows new lines across truncation and rotation. After `--`, it runs the command and passes through stdout, stderr and the exit code even when Mini is unreachable.
+
+The Agents panel lists recently active Codex, Claude Code, Gemini CLI and OpenCode sessions. Enable **Narrate** per session or turn on **Auto-narrate new sessions** (off by default). Narration starts at the current end of the log. For headless use, `watch --sessions` narrates all live sessions until Ctrl-C. It uses the same discovery, `OSMINIAI_COMPANION_URL` and `OSMINIAI_TOKEN` settings. Use `--agent NAME` to override the displayed name.
+
+In the local **Agents** panel, choose **Sign in** beside an installed CLI and finish in your browser. Mini displays recognized device codes and confirms sign-in. The panel checks for completion for up to three minutes. Remote and MCP clients cannot start this flow.
+
+| CLI | Sign-in method | Status source |
+| --- | --- | --- |
+| Codex | Browser login | Login status and exit code |
+| Claude | Default Claude account login | The CLI’s `loggedIn` flag |
+| Gemini | Login with Google in the hidden interactive CLI | Presence of `~/.gemini/oauth_creds.json` |
+| OpenCode | Choose OpenAI or GitHub Copilot before signing in | Credential count, with a credential file presence fallback |
+
+Gemini and OpenCode use a hidden terminal (ConPTY on Windows). Changes to their prompts, workspace trust questions, or extra account choices can prevent automatic selection. File presence can indicate an expired session. OSminiAI never reads credential file contents. OpenCode uses the same private database as agent launches unless you set `OPENCODE_DB`.
 
 Watch reports meaningful changes to plan steps, reasoning summaries and finished messages. It skips tool calls, drops duplicates and near-duplicates, and treats plain text lines as messages. The minimum gap is **12 seconds** by default. Set `OSMINIAI_WATCH_EVERY` or override it with `--every SECS` (minimum 5 seconds). Only the latest pending update is kept. Final done or error reports bypass the gap.
 
@@ -384,6 +408,17 @@ osminiai ai summarize
 Global flags: `--home <dir>`, `--session <id>`, `--memory-only`, `--no-mini`, `--no-update-check`.
 
 ## MCP
+
+### Resources, prompts and cooperative locks
+
+Both MCP transports advertise tools, resources and prompts. Each tool includes read-only, destructive, idempotence and open-world hints. These describe possible effects and grant no permissions.
+
+- Call `resources/list` with an optional `session` (default `default`), then pass a returned `uri` to `resources/read`. Resources require session read access and cover regular workspace files up to 1 MiB. Portable transfer path checks exclude symbolic and hard links, Git metadata and mounts. Listing scans the workspace without pagination. Results contain UTF-8 text or a base64 blob after literal secret filtering.
+- Use `prompts/list` and `prompts/get` with `workspace-review`, `change-plan` or `skill-match` and an optional `arguments.goal`. Prompts return instructions without running tools.
+- Local MCP clients sharing a home and session can call `lock_acquire` with e.g. `{"owner":"agent-7","path":"src/app.rs","ttl_secs":300}`. Omit `path` for the whole workspace. Repeat to renew, inspect with `lock_list`, and use the same owner and path with `lock_release`. TTL defaults to 300 seconds and accepts 1–86400. Locks persist across restarts until expiry or release. Up to 1,024 locks can be active per session.
+- Pass the same `owner` to `vfs_write`, `vfs_append` and `vfs_delete`. Conflicting and anonymous VFS changes, including parent directory deletes, are refused while held. Lock comparisons ignore case even on Linux. While a lock is active, mutations require portable paths without links, and snapshot rollback and WASI execution are blocked for the whole session. Reads remain available. Owner names are self-declared, so coordinate only with trusted agents. Locks do not cover mounts, native commands or external filesystem changes. The remote listener rejects lock management and owner claims, including owner claims in scheduled tool calls.
+
+### Connecting
 
 Stdio server (for Cursor, Claude Desktop, and other MCP clients):
 
@@ -504,7 +539,7 @@ The bundled VROOOM files live in a `vrooom/` folder next to the `osminiai` execu
 
 ```json
 {
-  "version": "1.8.4",
+  "version": "1.8.5",
   "graphics": {
     "os": "linux",
     "arch": "x86_64",
@@ -579,9 +614,106 @@ A single command-line call starts Chrome, does the work, and shuts Chrome down s
 
 Render options: `frame` (or `--frame` / `-f`), `frame_start`, `frame_end`, `animation` (`-a`), `engine` (`EEVEE`, `CYCLES`, `WORKBENCH`), and `device` (`OPTIX`, `CUDA`, `HIP`, `METAL`, `CPU`). Engine and device presets also write a tiny bootstrap script so Blender 4.x and 5.x can pick the matching Eevee name and Cycles device.
 
+### Writable projects and host commands
+
+These features start off. Use the same OSminiAI home for the CLI, dashboard and MCP server. Keep it separate from the project. The default home is `./.osminiai`, so launch outside the project or set `OSMINIAI_HOME` first.
+
+`osminiai host ...` picks the home to edit in this order: `--home`, then `OSMINIAI_HOME`, then the home of the desktop app or dashboard that is running now (advertised as `home` in the user-level `desktop.json`; a record is used only if it has a loopback URL, its process is still running and its port accepts connections, so files left by a crash are ignored), then `.osminiai` beside the `osminiai` executable if that folder exists (the installed Windows app layout, for example `C:\Users\you\OSminiAI\.osminiai`), then `./.osminiai`. It prints the home it edits to stderr. Only `host` does this. The desktop app, dashboard and all other commands still use `--home`, `OSMINIAI_HOME` or `./.osminiai`, so `osminiai mcp` started from another folder needs `--home` (or `OSMINIAI_HOME`) pointing at the app's home to see its host settings.
+
+```sh
+osminiai host bind app /absolute/path/to/project --ask
+osminiai host preset dev
+osminiai host set git allow
+osminiai host set node deny
+osminiai host options --timeout-ms 120000 --real-path
+osminiai host show
+```
+
+Or run `osminiai host key` and enter the new private key in **Host settings** on the local dashboard. This rotates the previous key. Both interfaces manage `<home>/host.json`. Use `host unbind app` to revoke the binding. Existing read-only mounts stay read-only.
+
+- Use ordinary file tools on `mounts/app/…`. Omit `--ask` to allow project edits without prompting. With it, edits and commands in that project require approval. A pending action returns an ID. Review it in Host settings or `host show`, then use `osminiai host decide ID allow` or `deny`. Allow authorizes one identical retry within five minutes of the request. Keep the home private. Requests may contain arguments, stdin and file previews.
+- The dev preset adds missing entries for git, cargo, npm, node, python, python3, pip and uv in `ask` mode, including installs. Use `host set PROGRAM allow|ask|deny` for individual bare executable names. These rules override the built-in list for that program. **The separate `host preset shells` adds bash and sh on Linux/macOS or cmd, pwsh and powershell on Windows in ask mode. Shells, interpreters, build scripts and package managers can execute arbitrary code.** Presets preserve existing rules and do not install programs. The manual macOS check in GitHub Actions only compiles targets. It runs independently of releases. Folder checks apply to OSminiAI file tools. An authorized command runs as your OS user and can access anything you can, including other directories, credentials and OSminiAI settings. Only grant trusted commands and arguments.
+- Foreground, background and scheduled native commands refuse the running executable and files named `osminiai` or `osminiai-desktop` (including `.exe`). They set `OSMINIAI_AGENT_COMMAND`, which makes the CLI refuse `host`. An allowed shell or interpreter runs as the same OS user and can bypass this by clearing the marker or editing settings directly.
+- For configured programs, MCP `native_run` and `native_start` accept `program`, `args`, optional text `stdin`, `cwd` such as `mounts/app/src` (defaults to session workspace), and `timeout_ms`. For example, use `{"program":"npm","args":["install"],"cwd":"mounts/app"}`. Foreground commands (`native_run`, CLI `run`, and scheduled or tool tasks) stop after the configured timeout, 600,000 ms (10 minutes) by default. A `timeout_ms` may shorten that limit but not extend it. Set `host options --timeout-ms 0` for no limit. Background commands from `native_start` have no timeout: they run until they exit, `native_stop` stops them or OSminiAI shuts down, unless the call passes its own `timeout_ms`. At most 32 background commands run at once. Each options call replaces `--inherit-env` and `--real-path`, and replaces the timeout only when `--timeout-ms` is given. Add `--real-path` for host PATH and `--inherit-env` to pass the environment including secrets. Some toolchains need both.
+- Use `native_list`, `native_log` and `native_stop` with the same server and session. Log and stop take the returned `id`. Up to 32 jobs retain bounded stdout and stderr tails. Stop, an explicit timeout and orderly shutdown terminate the Unix process group or Windows job. Detached Unix processes can escape the group. Changing a rule does not stop existing jobs.
+- Before a project command, overwrite, append to an existing file or delete, OSminiAI saves regular files under `<home>/checkpoints`. Standalone Git roots also get a temporary-index commit at `refs/osminiai/ID`, leaving HEAD, branches, the index and stash alone. Git must be available for Git projects. Stop writers, then select Restore or use `osminiai host undo app ID` with an ID from `host show`. Undo moves displaced files to `<home>/trash`. Keep enough space for both. There is no automatic pruning.
+- Checkpoints exclude untracked Git-ignored files, links, empty directories, Git metadata and effects outside the selected project. A workspace command has no project checkpoint. Files above 32 MiB or snapshots above 256 MiB block the risky step. Linked worktrees and submodules are unsupported. Checkpoints are not atomic against concurrent external changes.
+
+### Windows desktop control
+
+Off by default. Use local **Host settings** with the dashboard key or run `osminiai host desktop screenshot` and/or `osminiai host desktop input`. Each lasts ten minutes. **Stop both immediately** with `osminiai host desktop off` or the dashboard off button. Changing either setting invalidates pending and granted approvals. Events already submitted to Windows cannot be recalled.
+
+- Notepad and Paint are built in. In **Host settings** add or remove a trusted app, or use `osminiai host desktop-add "C:\Tools\Editor.exe"` and `osminiai host desktop-remove "C:\Tools\Editor.exe"`. The full canonical path must match the window process image. Paths persist while off. Changing the list cancels desktop approvals. OSminiAI and known shell, terminal, script host, browser, system management and remote-control executable names are blocked. Names cannot identify every renamed program. Only add paths protected from replacement.
+- Local MCP over stdio or loopback only. Either switch exposes eligible window titles, IDs, executable names or paths and bounds via `desktop_windows`. Use `desktop_screenshot` for a primary-screen PNG. Copy a listed `target` into each input request.
+- Use `desktop_click`, `desktop_right_click`, `desktop_double_click` or `desktop_scroll` with physical primary-screen pixel coordinates `x`, `y`. Scrolling takes signed `steps` from 1 to 10 up or −1 to −10 down.
+- `desktop_type` takes literal single-line `text` up to 256 characters. `desktop_key` accepts one `key` from Enter, Tab, Escape, Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown, Ctrl+A, Ctrl+C, Ctrl+V, Ctrl+X, Ctrl+S, Ctrl+Z or Ctrl+Y. **Ctrl+V pastes unknown clipboard content. Ctrl+S and file dialogs can read or write files.**
+- Each capture or input request needs separate approval. Refresh **Host settings** or run `osminiai host show`, review the entire action, then use Allow once or `osminiai host decide ID allow` (or `deny`). The caller retries identically within five minutes of requesting and before the power expires. A failed focus check also consumes the grant. Remote MCP, scheduled tasks, skills and recorder replay cannot call these tools.
+- **Screenshots are pixels and cannot be redacted.** Hide sensitive information, including approval details, before capture. The requesting client receives the image. Typed text stays out of OSminiAI logs, feed and Mini. Configured secret literals are rejected. Full approval details can remain in plaintext in `<home>/desktop-control.json`, including expired requests until the next write. Protect this directory and avoid typing secrets.
+- **Desktop input can affect the whole desktop. These checks are guard rails, not a sandbox.** Only visible, non-elevated, eligible windows on the default desktop can be targeted. Windows may refuse foreground activation. Focus, content or pointer position can change even after verification. Avoid concurrent interaction. Cross-compiled only, unverified on a real Windows desktop. Other platforms return an unsupported error.
+
+### Remote MCP
+
+First disable Auto Port Forward. **UPnP, PCP or NAT-PMP can expose the feed port to the internet. Plain HTTP exposes the shared Bearer token and tool data.** Prefer Tailscale. Enable Remote Agent Feed, then separately enable **Remote MCP** in local Host settings or run `osminiai host remote-mcp true`. Use `false` to disable it. Rotate the feed token if anyone else has it.
+
+Send JSON-RPC via `POST /mcp` on the feed port (normally 7429) with `Content-Type: application/json` and `Authorization: Bearer TOKEN`. The 16 KiB request limit applies. Sources must be loopback, private IPv4 or 100.64.0.0/10. A proxy can obscure the real source. Only share the token with trusted agents. Use `tools/list` for the subset available, including workspace access, commands, saved skills and scheduling. They use the same permissions as local agents. The same authentication and source restrictions apply to resources and prompts. Resource reads stay within readable session workspaces. Prompt goals and resource contents undergo literal secret filtering. The remote listener has no admin or approval decision route. Turning off remote access leaves submitted jobs in place.
+
+### Named secrets
+
+Use local Host settings with the host key or pipe one line (up to 4096 bytes) from a trusted source to one of these commands. The header value includes any required prefix such as `Bearer `.
+
+```sh
+osminiai host secret package env npm NPM_TOKEN
+osminiai host secret service header https://api.example.org Authorization
+osminiai host remove-secret package
+```
+
+Each name has one binding. Setting it again replaces it. Environment injection requires a host-configured command and follows its policy. HTTP headers apply to every permitted fetch on that exact origin (scheme, host and port). Those requests bypass proxies and never follow redirects. Prefer HTTPS. Agents can use the authority of a binding. Store only narrowly scoped credentials.
+
+Values are plaintext under `<home>/private-secrets` with private filesystem permissions, without OS-keychain encryption. Keep the home and backups private. Read-only mounts overlapping home are hidden when secrets are configured or remote MCP is on. Literal redaction covers captured command streams, HTTP responses before saving or base64 encoding, tool replies, recording and status messages. It cannot prevent an allowed command or service from transforming, copying or exfiltrating a secret. It does not erase existing files or history. Avoid short or common values and never paste secrets into tool arguments.
+
+### Scheduled work
+
+Call MCP `task_submit` with a payload like one of these.
+
+```json
+{"payload":{"kind":"tool","tool":"vfs_list","arguments":{"path":""},"schedule":{"interval_ms":60000}}}
+```
+```json
+{"payload":{"kind":"skill","name":"daily-report","vars":{},"schedule":{"cron":"0 9 * * 1-5"}}}
+```
+```json
+{"payload":{"kind":"command","program":"git","args":["status"],"cwd":"mounts/app"}}
+```
+
+Omit `schedule` for an in-memory one-shot task. Recurring jobs use the default session without dependencies. One kernel per home runs them and persists the last 16 results per job in `schedules.json`. Inspect `task_list` and `task_status` or call `task_cancel` with the job ID to stop future runs. In-flight actions may finish. Jobs resume on kernel startup, run once if overdue and may retry an interrupted run. Intervals start after completion (minimum 1000 ms). Cron uses UTC minute, hour, day, month and weekday (Sunday 0 or 7), with numeric lists, ranges and steps. Runs of a job never overlap.
+
+Scheduled tools include file operations, memory get/set, HTTP, Wasm, snapshot creation, foreground commands and saved skills. Each run checks current permissions. A host approval request fails that run. A human can authorize one identical retry within five minutes. Jobs cannot decide approvals or change grants.
+
+### Browser logins and file transfers
+
+Login retention is off by default. Run `osminiai host keep-login default` or enter a session ID in local **Host settings**. That session gets a separate private Chromium profile under OSminiAI home. Sign in within that profile. Any caller able to use that session can act as its signed-in user. Session IDs are not authentication. Persistent cookies and site storage can survive browser restarts, subject to site expiration and browser support. `fresh_profile: true` bypasses retention. To delete this data and turn retention off, choose **Forget logins** or run `osminiai host forget-logins default`. If busy, close that session's browser or stop its daemon first.
+
+In `headless_browser_interact`, existing click and type steps use real browser input. Type replaces the current selection after selecting the field contents. New step examples include
+
+```json
+[
+  {"action":"hover","selector":"#menu"},
+  {"action":"press","key":"Enter","modifiers":["Control"]},
+  {"action":"scroll","delta_y":500},
+  {"action":"upload","selector":"input[type=file]","path":"mounts/app/report.pdf"},
+  {"action":"download","url":"https://example.org/export","output":"exports/data.bin"}
+]
+```
+
+Press acts on the focused element. Scroll accepts an optional selector and horizontal `delta_x`. Download makes a direct HTTP(S) request with browser credentials to a caller-named workspace file. It does not capture downloads triggered by clicks. Browser file transfers are capped at 16 MiB and downloads also respect the adapter output limit.
+
+For MCP or skill `http_fetch`, choose one of `body`, `body_base64` or `body_file` (16 MiB decoded). Set `response_base64: true` to get standard base64 in `body` without text extraction. Use `save_to` to write raw bytes. The configured response limit (2 MiB by default) truncates inline results and rejects oversized saves. Domain rules apply to redirects too.
+
+Use relative paths with forward slashes. Uploads, HTTP input files and HTTP saves accept workspace files or `mounts/ALIAS/file` from a writable project binding. Project saves follow its approval mode and checkpoint existing files. Approval covers the received bytes, so retrying repeats the HTTP request. Avoid retries of non-idempotent operations.
+
 ### Read-only host mounts
 
-Large texture or game-asset folders can stay on disk. Register them once, then read them as `mounts/<alias>/...`. Writes still go only into the session workspace, and paths or symlinks that escape a mounted folder are rejected.
+Large texture or game-asset folders can stay on disk. Register them once, then read them as `mounts/<alias>/...`. These mounts reject file-tool writes and paths or symlinks that escape the mounted folder.
 
 ```bash
 osminiai mounts add /data/game-assets assets

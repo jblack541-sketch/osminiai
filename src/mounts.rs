@@ -353,7 +353,7 @@ fn normalize_alias(alias: &str) -> Result<String> {
 }
 
 fn ensure_inside_mount(root: &Path, path: &Path) -> Result<()> {
-    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canon = fs::canonicalize(path)?;
     if !canon.starts_with(root) {
         return Err(OsMiniError::PathEscape(path.display().to_string()));
     }
@@ -421,7 +421,9 @@ pub fn link_dir(src: &Path, dest: &Path) -> Result<()> {
         if std::os::windows::fs::symlink_dir(src, dest).is_ok() {
             return Ok(());
         }
+        use std::os::windows::process::CommandExt;
         let status = std::process::Command::new("cmd")
+            .creation_flags(0x0800_0000) // no console window
             .args([
                 "/C",
                 "mklink",

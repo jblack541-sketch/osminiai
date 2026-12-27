@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+## v1.8.5 — 2026-12-26
+
+- Added the **Agents** panel: reporters and their history, live coding sessions with optional narration, background launch of detected coders with output and Stop, and copy commands for connecting another computer.
+- Added **Install** and **Sign in** buttons for supported coding tools.
+- Windows: fixed Gemini sign-in, git checkpoints and kept logins on long paths, Host settings loading, and Notepad input.
+- Sign in opens exactly one browser tab for Codex, Claude and Gemini.
+- A sign-in now waits up to 15 minutes for you to finish in the browser, and says so if it stops.
+- OpenCode sign in no longer stalls on its menus; it goes straight to the OpenAI or GitHub page.
+- Windows: commands, git checkpoints and helpers no longer flash a console window.
+- `osminiai host` now edits the home of the running desktop app or dashboard by default. It uses `--home`, then `OSMINIAI_HOME`, then the home advertised in a live user-level `desktop.json` (new additive `home` field; stale records are ignored), then `.osminiai` beside the executable when present, then `./.osminiai`, and prints the home it edits to stderr. Agent commands are refused before any of this. Other commands, the desktop app and the dashboard resolve their home as before.
+- Background native commands (`native_start`) no longer have a default timeout; they run until they exit, are stopped, or OSminiAI shuts down. A per-call `timeout_ms` still applies, and at most 32 run at once. Foreground native commands now default to 10 minutes instead of 5 seconds (configurable in Host settings, 0 disables); a per-call `timeout_ms` can only shorten it. `host options` without `--timeout-ms` keeps the configured timeout instead of resetting it to 5000 ms, built-in allowlisted commands now honour the Host settings timeout and stop on shutdown, and approval requests show `timeout_ms: null` when no limit applies.
+
+- Added opt-in Windows desktop tools for eligible window listing, primary-screen capture, clicks, scrolling, literal typing and a fixed key set. Humans can allow additional apps by full executable path. Separate ten-minute powers require human approval for each capture or input. Real desktop behavior remains unverified.
+- Blocked direct OSminiAI execution by native agent commands and disabled the host CLI in marked children. Same-user shells can bypass this guard.
+
+- Added 1 MiB MCP workspace resources, three reusable prompts and annotations for all tools. Remote resources and prompts use the feed access checks and filter named secrets.
+- Added optional file and session locks with owner names and expiry across local MCP processes. Locks cover VFS changes and block rollback and WASI while held.
+- Scoped the shell preset to the host platform, removed the browser daemon’s dependency on Linux procfs.
+
+- Added separately enabled private-network MCP on the remote feed with shared Bearer authentication.
+- Added named, private-file secrets for specific command environments or HTTP origins and literal redaction including streaming process logs.
+- Extended tasks with foreground tools, commands, skills and persistent interval and UTC cron jobs with cancellation and run history.
+
+- Added human-controlled per-session browser login retention and forgetting, CDP input, key presses, scrolling, hover, uploads and direct workspace downloads.
+- Added bounded binary HTTP bodies, base64 responses and file saves with project approvals and overwrite checkpoints.
+
+- Added opt-in writable projects, human-only approvals, automatic Git and copy checkpoints, and undo with trash. Manage access with `osminiai host` or local dashboard Host settings.
+- Added per-command rules, separate developer and shell presets, package-manager approvals, project working directories, stdin, timeout and environment settings, and bounded background process logs with tree cleanup.
+- Agent commands require bare executable names. Windows `cmd` now requires explicit permission. Agent and dashboard recorder exports stay in the skills directory.
+
 ## v1.8.4 — 2026-12-26
 
 - **Remote Agent Feed (Tailscale / LAN).** Opt-in, off by default. A separate listener on all IPv4 interfaces (default port 7429) exposes only companion status reads, reports and clears, protected by a Bearer token. `GET`/`POST /api/companion/remote` (localhost only) controls it. The CLI accepts `--url` and `--token`, or `OSMINIAI_COMPANION_URL` and `OSMINIAI_TOKEN`.

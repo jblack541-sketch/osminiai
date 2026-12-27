@@ -1,3 +1,10 @@
+pub(crate) mod auth;
+pub(crate) mod install;
+pub mod launch;
+mod catalog;
+#[path="../cli/watch/parse.rs"]
+pub mod parse;
+pub mod sessions;
 mod upnp;
 pub(crate) mod remote;
 pub mod discovery;

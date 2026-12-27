@@ -29,7 +29,7 @@ fn help_and_version_exit_cleanly_without_starting_the_server() {
             );
         } else {
             assert!(
-                stdout.contains("1.8.4") || stdout.contains("osminiai"),
+                stdout.contains("1.8.5") || stdout.contains("osminiai"),
                 "{stdout}"
             );
         }
@@ -311,7 +311,7 @@ fn browser_daemon_auto_spawns_and_forwards_without_db_lock() {
 fn watch_preserves_both_streams_and_exit_code_without_mini() {
     let output = Command::new(bin())
         .args(["companion", "watch", "--url", "http://127.0.0.1:0", "--", "sh", "-c"])
-        .arg(r#"printf '%s\n' '{"type":"item.completed","item":{"type":"reasoning","text":"Testing"}}' 'plain text'; printf 'partial\377' >&2; exit 23"#)
+        .arg(r#"test "$OSMINIAI_AGENT_COMMAND" = 1 || exit 42; printf '%s\n' '{"type":"item.completed","item":{"type":"reasoning","text":"Testing"}}' 'plain text'; printf 'partial\377' >&2; exit 23"#)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(23), "{output:?}");
@@ -338,4 +338,17 @@ fn watch_preserves_stdin_bytes() {
         assert!(output.status.success(), "{source:?}: {output:?}");
         assert_eq!(output.stdout, input, "{source:?}");
     }
+}
+
+#[test]
+fn agent_marker_blocks_host_before_mutation() {
+    let home = tempdir().unwrap();
+    let output = Command::new(bin())
+        .env(osminiai::native::AGENT_MARKER, "")
+        .arg("--home").arg(home.path())
+        .args(["host", "desktop", "off"])
+        .output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unavailable to agent commands"));
+    assert!(!home.path().join("desktop.json").exists());
 }

@@ -1,0 +1,112 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Host settings · OSminiAI</title>
+<style>
+body{background:#080d15;color:#e4ebf4;font:16px/1.5 system-ui;max-width:860px;margin:3em auto;padding:0 1em}
+section{background:#101925;border:1px solid #273546;border-radius:12px;margin:1em 0;padding:1em}
+h2{font-size:18px;margin:0 0 .6em}input,button,select{font:inherit;background:#080d15;color:inherit;padding:.45em;border:1px solid #425573;border-radius:6px;margin:3px}
+button,a{color:#65edbb;cursor:pointer}button:hover{background:#203446}strong,#message{color:#ffc46c}
+pre{white-space:pre-wrap;overflow-wrap:anywhere}label{display:inline-block;margin:.2em}
+</style>
+<a href="/">← Dashboard</a><h1>Host settings</h1>
+Run <code>osminiai host key</code> with the same home to generate a new key. Keep it private.
+<p><input id="key" type="password" autocomplete="off" placeholder="Dashboard key"><button id="refresh">Unlock / refresh</button></p>
+<p role="status" id="message"></p>
+<main hidden>
+<section><h2>Windows desktop</h2>
+<strong>Screenshots contain unredacted pixels. Input can affect the whole desktop. These guard rails provide no sandbox.</strong>
+<p id="desktopStatus"></p>
+<button id="stopDesktop">Turn off both and cancel approvals</button>
+<button id="screen">Enable screenshots for 10 min</button>
+<button id="inputPower">Enable input for 10 min</button>
+<p>Either power exposes eligible window titles. Changing either cancels all desktop approvals. Review each action below. Allow once permits one identical retry before expiry.</p>
+<p>Notepad and Paint are built in. Custom paths persist when off. Changes cancel desktop approvals.</p>
+<form id="desktopApp"><input required name="path" placeholder="Full path to .exe"><button>Add app</button></form>
+<div id="desktopApps"></div>
+<div id="desktopRequests"></div></section>
+<section><h2>Remote MCP</h2><strong>Plain HTTP shares the Remote Agent Feed token. UPnP/PCP may forward this port to the internet. Disable forwarding and prefer Tailscale.</strong>
+<p>Requires Remote Agent Feed. Private and loopback sources only. Token holders can run tools with your command and project permissions.</p>
+<label><input type="checkbox" id="remote">Allow remote MCP</label></section>
+<section><h2>Named secrets</h2>Private files, stored in plaintext. Allowed programs can copy or transform secrets.
+<form id="secret" autocomplete="off"><input name="name" required placeholder="Secret name"><select name="kind"><option value="env">Command environment</option><option value="header">HTTP header</option></select>
+<input name="target" required placeholder="Command or https://host"><input name="key" required placeholder="Variable or header"><input name="value" type="password" required placeholder="Secret value"><button>Set secret</button></form><div id="secrets"></div></section>
+<section><h2>Keep browser logins</h2><strong>Anyone running tools as this session can use its signed-in accounts.</strong>
+<form id="login"><input required name="session" placeholder="Session ID"><button>Keep logins</button></form><div id="logins"></div></section>
+<section><h2>Pending approvals</h2>Review the full action. Allow grants one identical retry within five minutes of the request.<div id="requests"></div></section>
+<section><h2>Writable projects</h2>
+<form id="bind"><input name="alias" required placeholder="Alias"><input name="path" required placeholder="Absolute folder path"><label><input type="checkbox" name="ask" checked>Ask before changes</label><button>Bind project</button></form>
+<div id="projects"></div></section>
+<section><h2>Command policy</h2><strong>Commands run as you and can access files outside projects. Shells and interpreters can execute arbitrary code.</strong>
+<p>Presets add missing commands in ask mode.</p><button id="dev">Add developer tools</button><button id="shells">Add unrestricted shells</button>
+<form id="set"><input name="program" placeholder="Program name" required><select name="mode"><option>ask</option><option>deny</option><option>allow</option></select><button>Set mode</button></form>
+<pre id="commands"></pre>
+<form id="options"><label>Foreground command timeout in ms (default 600000 = 10 minutes, 0 disables; background commands have no timeout)<input type="number" min="0" required name="timeout_ms"></label><label><input name="real_path" type="checkbox">Use host PATH</label><label><input name="inherit_env" type="checkbox">Inherit environment including secrets</label><button>Save options</button></form></section>
+<section><h2>Checkpoints</h2>Stop active processes before restoring. Displaced files go to trash. Ignored files and external changes are outside coverage.<div id="snapshots"></div></section>
+</main>
+<script>
+const $=id=>document.getElementById(id)
+function row(container,text,actions){
+ const box=document.createElement('pre')
+ box.textContent=text+' '
+ for(const [label,action] of Object.entries(actions)){
+  const b=document.createElement('button')
+  b.textContent=label
+  b.onclick=()=>{if(confirm(label+'?\n'+text))send(action)}
+  box.append(b)
+ }
+ $(container).append(box)
+}
+async function send(payload){
+ try{
+ const r=await fetch('/api/host',{method:'POST',headers:{'Content-Type':'application/json','X-Host-Key':$('key').value.trim()},body:JSON.stringify(payload)})
+ if(!r.ok)throw Error(await r.text())
+ const data=await r.json()
+ if(payload.action!=='show'){await send({action:'show'});if(data.trash)$('message').textContent='Restored. Trash at '+data.trash;return}
+ document.querySelector('main').hidden=false
+ $('message').textContent=''
+ const desktop=data.desktop
+ const until=t=>t*1000>Date.now()?'until '+new Date(t*1000).toLocaleTimeString():'off'
+ $('desktopStatus').textContent='At last refresh · Screenshots '+until(desktop.screenshot_until)+' · Input '+until(desktop.input_until)
+ $('desktopApps').replaceChildren()
+ for(const path of desktop.apps)row('desktopApps',path,{Remove:{action:'desktop_remove',path}})
+ $('desktopRequests').replaceChildren()
+ for(const {id,action,expires} of desktop.requests){
+  row('desktopRequests',JSON.stringify(action,null,2)+'\nExpires '+new Date(expires*1000).toLocaleTimeString(),{'Allow once':{action:'decide',id,decision:'allow'},Deny:{action:'decide',id,decision:'deny'}})
+ }
+ const p=data.policy
+ $('remote').checked=p.remote_mcp
+ $('secrets').replaceChildren()
+ for(const name of data.secrets)row('secrets',name,{Remove:{action:'remove_secret',name}})
+ $('logins').replaceChildren()
+ for(const session of p.keep_login)row('logins',session,{'Forget logins':{action:'forget_logins',session}})
+ $('commands').textContent=JSON.stringify(p.commands,null,2)
+ const f=$('options').elements
+ f.timeout_ms.value=p.timeout_ms??600000
+ for(const k of ['inherit_env','real_path'])f[k].checked=p[k]
+ for(const k of ['projects','requests','snapshots'])$(k).replaceChildren()
+ for(const [alias,v] of Object.entries(p.projects))row('projects',alias+' · '+v.root+(v.ask?' · ask':' · writable'),{Unbind:{action:'unbind',alias}})
+ for(const [id,x] of Object.entries(data.requests))row('requests',JSON.stringify(x,null,2),{Allow:{action:'decide',id,decision:'allow'},Deny:{action:'decide',id,decision:'deny'}})
+ for(const x of data.checkpoints){
+ const alias=Object.keys(p.projects).find(a=>p.projects[a].root===x.root)
+ if(alias)row('snapshots',new Date(x.time.secs_since_epoch*1000).toLocaleString()+' · '+alias+' · '+x.id,{Restore:{action:'undo',alias,id:x.id}})
+ }
+ }catch(e){$('message').textContent=e.message;window.scrollTo(0,0)}
+}
+$('desktopApp').onsubmit=e=>{e.preventDefault();send({action:'desktop_add',path:e.target.elements.path.value})}
+$('stopDesktop').onclick=()=>send({action:'desktop',power:'off'})
+for(const [button,power] of [['screen','screenshot'],['inputPower','input']]){
+ $(button).onclick=()=>{if(confirm('Enable desktop '+power+' for ten minutes and cancel previous desktop approvals?'))send({action:'desktop',power})}
+}
+$('remote').onchange=e=>send({action:'remote_mcp',enabled:e.target.checked})
+$('secret').onsubmit=e=>{e.preventDefault();send({action:'secret',...Object.fromEntries(new FormData(e.target))});e.target.reset()}
+$('login').onsubmit=e=>{e.preventDefault();send({action:'keep_login',session:e.target.elements.session.value})}
+$('refresh').onclick=()=>send({action:'show'})
+for(const preset of ['dev','shells'])$(preset).onclick=()=>send({action:'preset',preset})
+for(const action of ['set','bind','options'])$(action).onsubmit=e=>{
+ e.preventDefault()
+ const form=e.target,o=Object.fromEntries(new FormData(form))
+ for(const c of form.querySelectorAll('[type=checkbox]'))o[c.name]=c.checked
+ if(action==='options')o.timeout_ms=Number(o.timeout_ms)
+ send({action,...o})
+}
+</script></html>

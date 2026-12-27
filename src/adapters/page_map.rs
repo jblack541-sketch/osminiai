@@ -219,21 +219,6 @@ pub fn selector_for_ref(ref_id: u32) -> String {
     format!("[data-osminiai-ref=\"{ref_id}\"]")
 }
 
-pub fn click_ref_js(ref_id: u32) -> String {
-    format!(
-        "(() => {{ const el = document.querySelector({}); if (!el) throw new Error('ref {ref_id} not found; run page_map first'); el.click(); return true; }})()",
-        serde_json::to_string(&selector_for_ref(ref_id)).unwrap_or_else(|_| "''".into())
-    )
-}
-
-pub fn type_ref_js(ref_id: u32, text: &str) -> String {
-    format!(
-        "(() => {{ const el = document.querySelector({}); if (!el) throw new Error('ref {ref_id} not found; run page_map first'); el.focus(); el.value = {}; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return el.value; }})()",
-        serde_json::to_string(&selector_for_ref(ref_id)).unwrap_or_else(|_| "''".into()),
-        serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
-    )
-}
-
 pub fn page_map_payload(elements: &[PageMapElement]) -> Value {
     json!({
         "count": elements.len(),
@@ -291,8 +276,6 @@ mod tests {
             "[1] button \"Sign in\"\n[2] textbox \"Search\"\n[3] link \"Download\""
         );
         assert_eq!(selector_for_ref(2), "[data-osminiai-ref=\"2\"]");
-        assert!(click_ref_js(1).contains("data-osminiai-ref"));
-        assert!(type_ref_js(2, "hello").contains("hello"));
     }
 
     #[test]

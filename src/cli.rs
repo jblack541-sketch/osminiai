@@ -18,7 +18,7 @@ use std::path::PathBuf;
     after_help = "Run osminiai with no command to open the local visual dashboard (same as `osminiai ui`)."
 )]
 struct Cli {
-    /// Data directory (default: $OSMINIAI_HOME or ./.osminiai)
+    /// Data directory (default: $OSMINIAI_HOME or ./.osminiai; `host` prefers the running app's home)
     #[arg(long, global = true)]
     home: Option<PathBuf>,
 
@@ -48,6 +48,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Configure host access. Shells grant arbitrary execution as your user.
+    Host {
+        #[command(subcommand)]
+        action: osminiai::host::Action,
+    },
     /// Report progress to a running Desktop Mini
     Companion {
         #[command(subcommand)]
@@ -721,12 +726,23 @@ async fn companion_command(
 }
 
 pub async fn run() -> osminiai::Result<()> {
+    let cli = Cli::parse();
+    let is_host = matches!(cli.command, Some(Commands::Host { .. }));
+    // Refuse before touching anything else, including the app discovery file.
+    if is_host && std::env::var_os(osminiai::native::AGENT_MARKER).is_some() {
+        return Err(host_refused());
+    }
     osminiai::updater::cleanup_leftover_old_binary();
     if maybe_handoff_to_desktop()? {
         return Ok(());
     }
-    let cli = Cli::parse();
-    let home = cli.home.clone().unwrap_or_else(default_home);
+    let home = if is_host {
+        let (home, source) = osminiai::config::host_home(cli.home.clone());
+        eprintln!("osminiai host: editing {} ({})", home.display(), source.describe());
+        home
+    } else {
+        cli.home.clone().unwrap_or_else(default_home)
+    };
     let announcement = announce::start(&cli, &home).await;
     let result = dispatch(cli, home, &announcement).await;
     announce::finish(&announcement, result.is_ok()).await;
@@ -739,6 +755,21 @@ async fn dispatch(
     announcement: &Option<announce::Announcement>,
 ) -> osminiai::Result<()> {
     match resolved_command(cli.command) {
+        Commands::Host { mut action } => {
+            if std::env::var_os(osminiai::native::AGENT_MARKER).is_some() {
+                return Err(host_refused());
+            }
+            if let osminiai::host::Action::Secret { value, .. } = &mut action {
+                std::io::stdin().read_line(value)?;
+                value.truncate(value.trim_end_matches(['\r', '\n']).len());
+            }
+            if matches!(action, osminiai::host::Action::RemoteMcp { enabled: true }) {
+                eprintln!("Plain HTTP shares the feed token. UPnP/PCP may expose this port to the internet. Disable forwarding and prefer Tailscale.");
+            }
+            let result = osminiai::host::admin(&home, action)?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            Ok(())
+        }
         Commands::Companion { action, url, token, json } => companion_command(home, url, token, action, json).await,
         Commands::Mcp => {
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
@@ -941,6 +972,10 @@ async fn dispatch(
             Ok(())
         }
     }
+}
+
+fn host_refused() -> osminiai::OsMiniError {
+    osminiai::OsMiniError::Permission("host settings unavailable to agent commands".into())
 }
 
 fn maybe_handoff_to_desktop() -> osminiai::Result<bool> {

@@ -1,9 +1,28 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    // There is no console to print to, so keep a note of why the app stopped.
+    std::panic::set_hook(Box::new(|info| note(&format!("panic: {info}"))));
     if let Err(err) = run() {
+        note(&format!("stopped: {err}"));
         eprintln!("OSminiAI-Desktop: {err}");
         std::process::exit(1);
+    }
+}
+
+fn note(line: &str) {
+    use std::io::Write;
+    if let Some(dir) = std::env::home_dir().map(|home| home.join(".osminiai")) {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("desktop-crash.log"));
+        if let Ok(mut file) = file {
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |t| t.as_secs());
+            let _ = writeln!(file, "{time} {line}");
+        }
     }
 }
 
@@ -37,7 +56,7 @@ mod windows_desktop {
 
     #[derive(Debug, Clone, Copy)]
     enum UserEvent {
-        Focus,
+        Focus(bool),
         Quit,
     }
 
@@ -57,8 +76,8 @@ mod windows_desktop {
         let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
         let proxy = event_loop.create_proxy();
         let focus_proxy = proxy.clone();
-        let native_focus = Arc::new(move || {
-            let _ = focus_proxy.send_event(UserEvent::Focus);
+        let native_focus = Arc::new(move |agents| {
+            let _ = focus_proxy.send_event(UserEvent::Focus(agents));
         });
 
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -150,9 +169,13 @@ mod windows_desktop {
         let mini_enabled = !no_mini;
         event_loop.run(move |event, _, control_flow| {
             *control_flow = ControlFlow::Wait;
-            let _ = &webview;
             match event {
-                Event::UserEvent(UserEvent::Focus) => {
+                Event::UserEvent(UserEvent::Focus(agents)) => {
+                    if agents {
+                        let _ = webview.evaluate_script(
+                            "if (location.hash === '#agents') openAgents(); else location.hash = 'agents';",
+                        );
+                    }
                     window.set_minimized(false);
                     window.set_visible(true);
                     window.set_focus();

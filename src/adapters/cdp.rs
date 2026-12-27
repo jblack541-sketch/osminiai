@@ -1,3 +1,4 @@
+mod input;
 use crate::adapters::browser::{
     file_url, init_scripts_from_args, wait_until_from_args, BrowserLaunchOpts, Viewport, WaitUntil,
     DEFAULT_NAV_TIMEOUT_MS, REDUCED_MOTION_SCRIPT, WAIT_STABLE_INTERVAL_MS,
@@ -38,6 +39,12 @@ pub struct BrowserReady {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserStep {
     pub action: String,
+    pub key: Option<String>,
+    #[serde(default)]
+    pub modifiers: Vec<String>,
+    pub delta_x: Option<f64>,
+    pub delta_y: Option<f64>,
+    pub path: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
@@ -218,6 +225,7 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
                 return Err(OsMiniError::Invalid("wait_ms requires ms".into()));
             }
         }
+        "press" | "key_press" | "key" | "hover" | "scroll" | "upload" | "download" => input::validate(step)?,
         "wait_stable" => {}
         "wait_for_selector" => {
             if step.selector.as_deref().unwrap_or("").is_empty() {
@@ -1042,7 +1050,7 @@ impl CdpClient {
         Ok(())
     }
 
-    pub async fn reset_warm_page(&mut self) -> Result<()> {
+    pub async fn reset_warm_page(&mut self, keep_login: bool) -> Result<()> {
         let mut origins: Vec<String> = self.visited_origins.iter().cloned().collect();
         if let Some(origin) = crate::adapters::site_profiles::origin_from_url(&self.last_known_url)
         {
@@ -1069,17 +1077,19 @@ impl CdpClient {
         if !self.applied_blocked_urls.is_empty() {
             batch.push(("Network.setBlockedURLs", json!({ "urls": [] }), false));
         }
-        batch.push(("Network.clearBrowserCookies", json!({}), false));
-        // Clear site state WITHOUT clearing shader_cache (which "all" includes),
-        // so compiled GPU/WebGL shader pipelines survive between warm shots.
-        const SITE_STORAGE_TYPES: &str =
-            "cookies,file_systems,indexeddb,local_storage,websql,service_workers,cache_storage";
-        for origin in origins {
-            batch.push((
-                "Storage.clearDataForOrigin",
-                json!({"origin": origin, "storageTypes": SITE_STORAGE_TYPES}),
-                false,
-            ));
+        if !keep_login {
+            batch.push(("Network.clearBrowserCookies", json!({}), false));
+            // Clear site state WITHOUT clearing shader_cache (which "all" includes),
+            // so compiled GPU/WebGL shader pipelines survive between warm shots.
+            const SITE_STORAGE_TYPES: &str =
+                "cookies,file_systems,indexeddb,local_storage,websql,service_workers,cache_storage";
+            for origin in origins {
+                batch.push((
+                    "Storage.clearDataForOrigin",
+                    json!({"origin": origin, "storageTypes": SITE_STORAGE_TYPES}),
+                    false,
+                ));
+            }
         }
         if self.reduced_motion_enabled {
             batch.push(("Emulation.setEmulatedMedia", json!({"features": []}), false));
@@ -1275,6 +1285,8 @@ impl CdpClient {
 }
 
 pub struct InteractContext<'a> {
+    pub home: &'a Path,
+    pub max_output_bytes: usize,
     pub vfs: &'a Vfs,
     pub resolve_html: &'a (dyn Fn(&str) -> Result<PathBuf> + Send + Sync),
 }
@@ -1441,16 +1453,17 @@ pub async fn run_steps(
                 }
                 results.push(ok_step(step, Some(value), None));
             }
+            "press" | "key_press" | "key" | "hover" | "scroll" | "upload" | "download" => {
+                let result = input::run(client, ctx, step).await?;
+                if let Some(path) = &result.output { outputs.push(path.clone()); }
+                results.push(result);
+            }
             "click" | "click_ref" => {
                 if step_ref(step).is_some() && step.selector.as_deref().unwrap_or("").is_empty() {
                     ensure_page_map(client).await?;
                 }
                 let selector = resolve_step_selector(step)?;
-                let expr = format!(
-                    "(() => {{ const el = document.querySelector({}); if (!el) throw new Error('selector not found'); el.click(); return true; }})()",
-                    serde_json::to_string(&selector)?
-                );
-                client.evaluate(&expr).await?;
+                input::pointer(client, step, Some(&selector)).await?;
                 let mut value = json!({"selector": selector, "ref": step_ref(step)});
                 if step.return_map == Some(true) {
                     let map = capture_page_map(client).await?;
@@ -1468,12 +1481,7 @@ pub async fn run_steps(
                     step.text.as_deref(),
                 )
                 .unwrap_or_default();
-                let expr = format!(
-                    "(() => {{ const el = document.querySelector({}); if (!el) throw new Error('selector not found'); el.focus(); el.value = {}; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); return el.value; }})()",
-                    serde_json::to_string(&selector)?,
-                    serde_json::to_string(&text)?
-                );
-                let typed = client.evaluate(&expr).await?;
+                let typed = input::replace(client, &selector, &text).await?;
                 let mut value =
                     json!({"selector": selector, "ref": step_ref(step), "value": typed});
                 if step.return_map == Some(true) {
@@ -2629,6 +2637,7 @@ mod tests {
         let vfs = Vfs::open(dir.path()).unwrap();
         let resolve = |p: &str| Ok(dir.path().join(p));
         let ctx = InteractContext {
+            home: dir.path(), max_output_bytes: 1024,
             vfs: &vfs,
             resolve_html: &resolve,
         };

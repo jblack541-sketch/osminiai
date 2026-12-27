@@ -34,6 +34,10 @@ pub struct Task {
     pub created_ms: u64,
     pub started_ms: Option<u64>,
     pub finished_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<Value>,
 }
 
 #[derive(Clone)]
@@ -41,6 +45,16 @@ struct Queued {
     priority: i32,
     created_ms: u64,
     id: String,
+}
+
+impl From<&Task> for Queued {
+    fn from(t: &Task) -> Self {
+        Self {
+            priority: t.priority,
+            created_ms: t.created_ms,
+            id: t.id.clone(),
+        }
+    }
 }
 
 impl PartialEq for Queued {
@@ -65,7 +79,9 @@ impl Ord for Queued {
 pub struct Scheduler {
     tasks: Mutex<HashMap<String, Task>>,
     queue: Mutex<BinaryHeap<Queued>>,
-    notify: Notify,
+    pub(crate) notify: Arc<Notify>,
+    home: Option<std::path::PathBuf>,
+    lease: Mutex<Option<std::fs::File>>,
     cancelled: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
@@ -74,9 +90,56 @@ impl Scheduler {
         Self {
             tasks: Mutex::new(HashMap::new()),
             queue: Mutex::new(BinaryHeap::new()),
-            notify: Notify::new(),
+            notify: Arc::new(Notify::new()),
+            home: None,
+            lease: Mutex::new(None),
             cancelled: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn open(home: &std::path::Path) -> Result<Self> {
+        let s = Self {
+            home: Some(home.to_owned()),
+            ..Self::new()
+        };
+        let path = home.join("schedules.json");
+        if path.try_exists()? {
+            s.lock_store()?;
+            let saved: Vec<Task> = serde_json::from_slice(&std::fs::read(path)?)?;
+            for mut task in saved {
+                if task.status != TaskStatus::Cancelled {
+                    task.status = TaskStatus::Pending;
+                    s.queue.lock().push(Queued::from(&task));
+                }
+                s.tasks.lock().insert(task.id.clone(), task);
+            }
+        }
+        Ok(s)
+    }
+
+    fn lock_store(&self) -> Result<()> {
+        use crate::adapters::profile::{open_lock_file, try_lock_file};
+        let Some(home) = &self.home else {
+            return Ok(());
+        };
+        let mut lease = self.lease.lock();
+        if lease.is_none() {
+            let file = open_lock_file(&home.join("schedules.lock"))?;
+            if !try_lock_file(&file)? {
+                return Err(OsMiniError::Conflict("scheduler busy".into()));
+            }
+            *lease = Some(file);
+        }
+        Ok(())
+    }
+
+    fn persist(&self, tasks: &HashMap<String, Task>) -> Result<()> {
+        if let Some(home) = &self.home {
+            self.lock_store()?;
+            let jobs: Vec<_> = tasks.values().filter(|t| t.next_ms.is_some()).collect();
+            crate::host::save(&home.join("schedules.json"), &jobs)?;
+        }
+        Ok(())
     }
 
     pub fn submit(
@@ -92,7 +155,18 @@ impl Scheduler {
                 return Err(OsMiniError::NotFound(format!("dependency {dep}")));
             }
         }
+        let next_ms = payload
+            .get("schedule")
+            .map(|v| crate::schedule::next(v, now_ms()))
+            .transpose()?;
+        if next_ms.is_some() && !deps.is_empty() {
+            return Err(OsMiniError::Invalid(
+                "recurring jobs cannot have dependencies".into(),
+            ));
+        }
         let task = Task {
+            next_ms,
+            runs: Vec::new(),
             id: Uuid::new_v4().to_string(),
             session_id: session_id.to_string(),
             name: name.to_string(),
@@ -109,7 +183,16 @@ impl Scheduler {
         self.cancelled
             .lock()
             .insert(task.id.clone(), Arc::new(AtomicBool::new(false)));
-        self.tasks.lock().insert(task.id.clone(), task.clone());
+        {
+            let mut tasks = self.tasks.lock();
+            tasks.insert(task.id.clone(), task.clone());
+            if next_ms.is_some() {
+                if let Err(e) = self.persist(&tasks) {
+                    tasks.remove(&task.id);
+                    return Err(e);
+                }
+            }
+        }
         self.queue.lock().push(Queued {
             priority: task.priority,
             created_ms: task.created_ms,
@@ -152,7 +235,12 @@ impl Scheduler {
             task.finished_ms = Some(now_ms());
             task.error = Some("cancelled".into());
         }
-        Ok(task.clone())
+        let result = task.clone();
+        if result.next_ms.is_some() {
+            self.persist(&tasks)?
+        }
+        self.notify.notify_waiters();
+        Ok(result)
     }
 
     pub fn is_cancelled(&self, id: &str) -> bool {
@@ -168,11 +256,15 @@ impl Scheduler {
             if let Some(task) = self.take_ready() {
                 return task;
             }
-            self.notify.notified().await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(250),
+                self.notify.notified(),
+            )
+            .await;
         }
     }
 
-    fn take_ready(&self) -> Option<Task> {
+    pub(crate) fn take_ready(&self) -> Option<Task> {
         let mut queue = self.queue.lock();
         let mut skipped = Vec::new();
         let mut chosen = None;
@@ -185,6 +277,10 @@ impl Scheduler {
                 continue;
             }
             if task.status != TaskStatus::Pending {
+                continue;
+            }
+            if task.next_ms.is_some_and(|due| due > now_ms()) {
+                skipped.push(item);
                 continue;
             }
             let deps_ok = task.deps.iter().all(|d| {
@@ -223,6 +319,9 @@ impl Scheduler {
         chosen.and_then(|id| {
             let mut tasks = self.tasks.lock();
             let task = tasks.get_mut(&id)?;
+            if task.status != TaskStatus::Pending {
+                return None;
+            }
             task.status = TaskStatus::Running;
             task.started_ms = Some(now_ms());
             Some(task.clone())
@@ -236,14 +335,33 @@ impl Scheduler {
         result: Option<Value>,
         error: Option<String>,
     ) {
-        if let Some(task) = self.tasks.lock().get_mut(id) {
+        let mut tasks = self.tasks.lock();
+        if let Some(task) = tasks.get_mut(id) {
             if task.status == TaskStatus::Cancelled {
                 return;
             }
             task.status = status;
             task.result = result;
             task.error = error;
-            task.finished_ms = Some(now_ms());
+            let now = now_ms();
+            task.finished_ms = Some(now);
+            if task.next_ms.is_some() {
+                task.runs.push(serde_json::json!({"started_ms":task.started_ms,"finished_ms":now,"status":status,"result":task.result,"error":task.error}));
+                if task.runs.len() > 16 {
+                    task.runs.remove(0);
+                }
+                task.next_ms = crate::schedule::next(&task.payload["schedule"], now).ok();
+                task.status = TaskStatus::Pending;
+                let item = Queued::from(&*task);
+                if let Err(e) = self.persist(&tasks) {
+                    let task = tasks.get_mut(id).unwrap();
+                    task.status = TaskStatus::Failed;
+                    task.error = Some(e.to_string());
+                } else {
+                    drop(tasks);
+                    self.queue.lock().push(item);
+                }
+            }
         }
         self.notify.notify_waiters();
     }

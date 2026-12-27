@@ -25,6 +25,15 @@ impl McpServer {
     }
 
     pub async fn serve_stdio(&self) -> crate::error::Result<()> {
+        let result = tokio::select! {
+            result = self.read_stdio() => result,
+            _ = tokio::signal::ctrl_c() => Ok(()),
+        };
+        self.kernel.processes().stop_all();
+        result
+    }
+
+    async fn read_stdio(&self) -> crate::error::Result<()> {
         let stdin = BufReader::new(tokio::io::stdin());
         let mut lines = stdin.lines();
         let mut stdout = tokio::io::stdout();
@@ -69,7 +78,11 @@ impl McpServer {
         let result = match method {
             "initialize" => Ok(json!({
                 "protocolVersion": params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or(PROTOCOL_VERSION),
-                "capabilities": { "tools": { "listChanged": false } },
+                "capabilities": {
+                    "tools": {"listChanged": false},
+                    "resources": {"subscribe": false, "listChanged": false},
+                    "prompts": {"listChanged": false}
+                },
                 "serverInfo": { "name": "osminiai", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": "OSminiAI micro-kernel: VFS, snapshots, Wasm/native execution, HTTP, tasks, shared memory, headless host adapters, reusable multi-step skills, compact page maps, visual checks, session recording, optional approvals, and optional local AI."
             })),
@@ -79,8 +92,8 @@ impl McpServer {
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_catalog() })),
             "tools/call" => self.call_tool(params).await,
-            "resources/list" => Ok(json!({ "resources": [] })),
-            "prompts/list" => Ok(json!({ "prompts": [] })),
+            "resources/list" | "resources/read" | "prompts/list" | "prompts/get" =>
+                crate::mcp_catalog::dispatch(&self.kernel, method, &params),
             other => Err(rpc_error(-32601, format!("method not found: {other}"))),
         };
 
@@ -100,19 +113,30 @@ impl McpServer {
             .and_then(|v| v.as_str())
             .ok_or_else(|| rpc_error(-32602, "missing tool name".into()))?;
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
+        // Keep desktop calls outside invoke, which also serves automated tasks.
+        if name.starts_with("desktop_") {
+            let home = self.kernel.config().home.clone();
+            let tool = name.to_owned();
+            let result = tokio::task::spawn_blocking(move || crate::desktop_control::call(&home, &tool, args))
+                .await.unwrap_or_else(|_| Err(OsMiniError::msg("desktop worker failed")));
+            return Ok(match result {
+                Ok(content) => json!({"content":[content],"isError":false}),
+                Err(e) => json!({"content":[{"type":"text","text":e.to_string()}],"isError":true}),
+            });
+        }
         match self.invoke(name, args).await {
             Ok(value) => Ok(json!({
-                "content": [{"type":"text","text": pretty(&value)}],
+                "content": [{"type":"text","text": pretty(&crate::secrets::scrub(&self.kernel.config().home,value))}],
                 "isError": false
             })),
             Err(err) => Ok(json!({
-                "content": [{"type":"text","text": err.to_string()}],
+                "content": [{"type":"text","text": crate::secrets::scrub(&self.kernel.config().home,json!(err.to_string()))}],
                 "isError": true
             })),
         }
     }
 
-    async fn invoke(&self, name: &str, args: Value) -> crate::error::Result<Value> {
+    pub(crate) async fn invoke(&self, name: &str, args: Value) -> crate::error::Result<Value> {
         let session = arg_str(&args, "session").unwrap_or_else(|| "default".into());
         match name {
             "companion_say" => {
@@ -133,6 +157,8 @@ impl McpServer {
                 )?)?)
             }
             "session_list" => Ok(serde_json::to_value(self.kernel.list_sessions())?),
+            "lock_acquire" | "lock_release" | "lock_list" =>
+                crate::locks::invoke(&self.kernel, &session, name, &args),
             "vfs_read" => {
                 let path = require(&args, "path")?;
                 let bytes = self.kernel.vfs_read(&session, &path)?;
@@ -141,19 +167,19 @@ impl McpServer {
             "vfs_write" => {
                 let path = require(&args, "path")?;
                 let content = require(&args, "content")?;
-                self.kernel.vfs_write(&session, &path, content.as_bytes())?;
+                self.kernel.vfs_write_as(&session, &path, content.as_bytes(), args["owner"].as_str())?;
                 Ok(json!({"ok": true, "path": path}))
             }
             "vfs_append" => {
                 let path = require(&args, "path")?;
                 let content = require(&args, "content")?;
                 self.kernel
-                    .vfs_append(&session, &path, content.as_bytes())?;
+                    .vfs_append_as(&session, &path, content.as_bytes(), args["owner"].as_str())?;
                 Ok(json!({"ok": true, "path": path}))
             }
             "vfs_delete" => {
                 let path = require(&args, "path")?;
-                self.kernel.vfs_delete(&session, &path)?;
+                self.kernel.vfs_delete_as(&session, &path, args["owner"].as_str())?;
                 Ok(json!({"ok": true}))
             }
             "vfs_list" => {
@@ -237,15 +263,25 @@ impl McpServer {
                     timeout_ms,
                 )?)?)
             }
-            "native_run" => {
+            "native_log" | "native_stop" | "native_list" => {
+                if !self.kernel.session(&session)?.caps.allow_exec {
+                    return Err(OsMiniError::Permission("allow_exec".into()));
+                }
+                self.kernel.processes().control(&self.kernel.config().home, &session, name, &arg_str(&args, "id").unwrap_or_default())
+            }
+            "native_start" | "native_run" => {
                 let program = require(&args, "program")?;
                 let cmd_args = string_array(&args, "args");
                 let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
-                Ok(serde_json::to_value(
-                    self.kernel
-                        .native_run(&session, &program, &cmd_args, timeout_ms)
-                        .await?,
-                )?)
+                let stdin = arg_str(&args, "stdin");
+                let cwd = arg_str(&args, "cwd");
+                if name == "native_run" && stdin.is_none() && cwd.is_none() {
+                    return Ok(serde_json::to_value(self.kernel.native_run(&session, &program, &cmd_args, timeout_ms).await?)?);
+                }
+                self.kernel.execute(&session, crate::processes::Request {
+                    program: &program, args: &cmd_args, stdin, cwd, timeout: timeout_ms,
+                    background: name == "native_start",
+                }).await
             }
             "http_fetch" => {
                 let req = HttpRequest {
@@ -259,7 +295,7 @@ impl McpServer {
                         .unwrap_or(true),
                 };
                 Ok(serde_json::to_value(
-                    self.kernel.http_fetch(&session, req).await?,
+                    self.kernel.http_binary(&session, req, serde_json::from_value(args.clone())?).await?,
                 )?)
             }
             "task_submit" => {
@@ -344,7 +380,17 @@ impl McpServer {
                 "sessions": self.kernel.list_sessions(),
             })),
             "adapters_list" => Ok(serde_json::to_value(self.kernel.adapters_list())?),
-            "mounts_list" => Ok(serde_json::to_value(self.kernel.mounts_list())?),
+            "mounts_list" => {
+                let policy = crate::host::load(&self.kernel.config().home)?;
+                let mut mounts = serde_json::to_value(self.kernel.mounts_list())?;
+                for item in mounts.as_array_mut().unwrap() {
+                    if let Some(project) = item["alias"].as_str().and_then(|a| policy.projects.get(a)) {
+                        item["writable"] = json!(true);
+                        item["ask"] = json!(project.ask);
+                    }
+                }
+                Ok(mounts)
+            }
             "skills_list" => Ok(serde_json::to_value(self.kernel.skills_list()?)?),
             "skills_get" => {
                 let name = require(&args, "name")?;
@@ -433,12 +479,9 @@ impl McpServer {
             "recorder_status" => Ok(serde_json::to_value(self.kernel.recorder().status())?),
             "recorder_save" | "recorder_export" => {
                 let skill_name = require(&args, "name")?;
-                let path = arg_str(&args, "path").map(std::path::PathBuf::from).unwrap_or_else(|| {
-                    crate::recorder::SessionRecorder::default_skill_path(
-                        &self.kernel.config().home,
-                        &skill_name,
-                    )
-                });
+                let path = crate::recorder::SessionRecorder::agent_skill_path(
+                    &self.kernel.config().home, &skill_name, arg_str(&args, "path").as_deref(),
+                )?;
                 let skill = self.kernel.recorder().export_to_path(
                     &skill_name,
                     &path,
@@ -454,6 +497,9 @@ impl McpServer {
             })),
             "approvals_decide" => {
                 let id = require(&args, "id")?;
+                if !self.kernel.approvals().pending().iter().any(|item| item.id == id && item.kind == "delete") {
+                    return Err(OsMiniError::Permission("only workspace deletes can be decided by MCP".into()));
+                }
                 let decision = match arg_str(&args, "decision").unwrap_or_default().as_str() {
                     "allow" | "approve" => crate::approvals::ApprovalDecision::Allow,
                     "undo" => crate::approvals::ApprovalDecision::Undo,
@@ -636,8 +682,11 @@ fn tool_catalog() -> Vec<Value> {
         }), &["message"]),
         tool("session_create", "Create an isolated agent session", json!({"id":{"type":"string"},"name":{"type":"string"},"read_only":{"type":"boolean"},"allow_net":{"type":"boolean"},"allow_exec":{"type":"boolean"},"allow_wasm":{"type":"boolean"}}), &[]),
         tool("session_list", "List agent sessions", json!({}), &[]),
+        tool("lock_acquire", "Acquire or renew a cooperative workspace lock. Omit path for the whole session. Use a unique owner.", json!({"session":session,"owner":{"type":"string"},"path":{"type":"string"},"ttl_secs":{"type":"integer","minimum":1,"maximum":86400,"default":300}}), &["owner"]),
+        tool("lock_release", "Release your lock using the same owner and path", json!({"session":session,"owner":{"type":"string"},"path":{"type":"string"}}), &["owner"]),
+        tool("lock_list", "List active workspace locks and expiry times", json!({"session":session}), &[]),
         tool("vfs_read", "Read a file from the session workspace", json!({"session": session, "path":{"type":"string"}}), &["path"]),
-        tool("vfs_write", "Write a file in the session workspace", json!({"session": session, "path":{"type":"string"},"content":{"type":"string"}}), &["path","content"]),
+        tool("vfs_write", "Write a workspace file or mounts/alias/file in a writable project", json!({"session": session, "path":{"type":"string"},"content":{"type":"string"}}), &["path","content"]),
         tool("vfs_append", "Append to a workspace file", json!({"session": session, "path":{"type":"string"},"content":{"type":"string"}}), &["path","content"]),
         tool("vfs_delete", "Delete a workspace file or directory", json!({"session": session, "path":{"type":"string"}}), &["path"]),
         tool("vfs_list", "List a workspace directory", json!({"session": session, "path":{"type":"string"}}), &[]),
@@ -650,9 +699,13 @@ fn tool_catalog() -> Vec<Value> {
         tool("snapshot_diff", "Diff two snapshots or a snapshot vs WORKSPACE", json!({"session": session, "left":{"type":"string"},"right":{"type":"string"}}), &["left"]),
         tool("snapshot_rollback", "Roll the workspace back to a snapshot", json!({"session": session, "id":{"type":"string"}}), &["id"]),
         tool("wasm_run", "Run a Wasm/WASI module in the session sandbox", json!({"session": session, "wat":{"type":"string"},"path":{"type":"string"},"func":{"type":"string"},"func_args":{"type":"array"},"fuel":{"type":"integer"},"timeout_ms":{"type":"integer"}}), &[]),
-        tool("native_run", "Run a policy-gated native command", json!({"session": session, "program":{"type":"string"},"args":{"type":"array"},"timeout_ms":{"type":"integer"}}), &["program"]),
-        tool("http_fetch", "Fetch HTTP(S) with domain policy and HTML-to-text", json!({"session": session, "url":{"type":"string"},"method":{"type":"string"},"body":{"type":"string"},"extract_text":{"type":"boolean"}}), &["url"]),
-        tool("task_submit", "Submit a scheduler task", json!({"session": session, "name":{"type":"string"},"priority":{"type":"integer"},"deps":{"type":"array"},"payload":{"type":"object"}}), &[]),
+        tool("native_run", "Run a policy-gated native command and wait for it. Killed after the Host settings timeout (default 10 minutes; 0 disables)", json!({"session": session, "cwd":{"type":"string","description":"mounts/alias[/subdir]"},"stdin":{"type":"string"},"program":{"type":"string"},"args":{"type":"array"},"timeout_ms":{"type":"integer","description":"Shorter limit in ms; cannot extend the Host settings timeout"}}), &["program"]),
+        tool("native_start", "Start a background policy-gated native command. It has no timeout and runs until it exits, native_stop stops it, or OSminiAI shuts down (at most 32 running at once)", json!({"session": session, "cwd":{"type":"string","description":"mounts/alias[/subdir]"},"stdin":{"type":"string"},"program":{"type":"string"},"args":{"type":"array"},"timeout_ms":{"type":"integer","description":"Optional limit in ms for this background command (default: none)"}}), &["program"]),
+        tool("native_list", "List this session's processes", json!({"session":session}), &[]),
+        tool("native_log", "Read bounded process logs", json!({"session":session,"id":{"type":"string"}}), &["id"]),
+        tool("native_stop", "Stop a process tree", json!({"session":session,"id":{"type":"string"}}), &["id"]),
+        tool("http_fetch", "Fetch HTTP(S) with domain policy and HTML-to-text", json!({"session": session, "url":{"type":"string"},"method":{"type":"string"},"body":{"type":"string"},"body_base64":{"type":"string"},"body_file":{"type":"string"},"response_base64":{"type":"boolean"},"save_to":{"type":"string"},"extract_text":{"type":"boolean"}}), &["url"]),
+        tool("task_submit", "Submit payload kind tool (tool, arguments), command (program, args), or skill (name, vars). Optional payload.schedule with interval_ms >= 1000 or five-field UTC cron persists in default session. Inspect runs with task_status.", json!({"session": session, "name":{"type":"string"},"priority":{"type":"integer"},"deps":{"type":"array"},"payload":{"type":"object"}}), &[]),
         tool("task_status", "Get task status", json!({"id":{"type":"string"}}), &["id"]),
         tool("task_list", "List tasks", json!({"session": session}), &[]),
         tool("task_cancel", "Cancel a task", json!({"id":{"type":"string"}}), &["id"]),
@@ -663,7 +716,7 @@ fn tool_catalog() -> Vec<Value> {
         tool("memory_search", "Search shared memory", json!({"session": session, "namespace":{"type":"string"},"query":{"type":"string"},"tag":{"type":"string"}}), &[]),
         tool("memory_publish", "Publish a pub/sub event", json!({"session": session, "topic":{"type":"string"},"payload":{} }), &["topic"]),
         tool("kernel_info", "Return kernel boot info and sessions", json!({}), &[]),
-        tool("mounts_list", "List read-only host folders mounted for this OSminiAI home", json!({}), &[]),
+        tool("mounts_list", "List projects and read-only host folders mounted for this OSminiAI home", json!({}), &[]),
         tool("skills_list", "List saved multi-step skills", json!({}), &[]),
         tool("skills_get", "Show a skill's inputs and steps", json!({"name":{"type":"string"}}), &["name"]),
         tool("skills_save", "Validate and save a skill recipe into this OSminiAI home", json!({"skill":{"type":"object"},"json":{"type":"string"},"name":{"type":"string"},"description":{"type":"string"},"inputs":{},"steps":{"type":"array"},"snapshot_before":{"type":"boolean"},"rollback_on_error":{"type":"boolean"}}), &[]),
@@ -679,12 +732,21 @@ fn tool_catalog() -> Vec<Value> {
         tool("recorder_status", "Show whether recording is on and how many actions were captured", json!({}), &[]),
         tool("recorder_save", "Save the recorded actions as a reusable skill JSON file", json!({"name":{"type":"string"},"path":{"type":"string"},"description":{"type":"string"}}), &["name"]),
         tool("approvals_list", "List pending and recent approval requests", json!({}), &[]),
-        tool("approvals_decide", "Allow, deny, or undo a waiting approval", json!({"id":{"type":"string"},"decision":{"type":"string"}}), &["id","decision"]),
+        tool("desktop_windows", "Windows only. List eligible desktop input targets and physical bounds while enabled", json!({}), &[]),
+        tool("desktop_screenshot", "Windows primary screen PNG. Unredacted pixels. Requires human approval for each capture and identical retry", json!({}), &[]),
+        tool("desktop_click", "Left click at physical primary screen coordinates. Copy target ID from desktop_windows. Human approval then identical retry", json!({"target":{"type":"string"},"x":{"type":"integer"},"y":{"type":"integer"}}), &["target","x","y"]),
+        tool("desktop_right_click", "Right click at physical primary screen coordinates. Human approval then identical retry", json!({"target":{"type":"string"},"x":{"type":"integer"},"y":{"type":"integer"}}), &["target","x","y"]),
+        tool("desktop_double_click", "Double left click at physical primary screen coordinates. Human approval then identical retry", json!({"target":{"type":"string"},"x":{"type":"integer"},"y":{"type":"integer"}}), &["target","x","y"]),
+        tool("desktop_scroll", "Scroll at physical primary screen coordinates, 1–10 wheel steps, positive up, negative down. Human approval then identical retry", json!({"target":{"type":"string"},"x":{"type":"integer"},"y":{"type":"integer"},"steps":{"type":"integer","minimum":-10,"maximum":10,"not":{"const":0}}}), &["target","x","y","steps"]),
+        tool("desktop_key", "Send one listed key to a desktop_windows target. Human approval then identical retry", json!({"target":{"type":"string"},"key":{"type":"string","enum":crate::desktop_control::KEYS}}), &["target","key"]),
+        tool("desktop_type", "Type literal single-line Unicode into target ID from desktop_windows. No chords. Human approval then identical retry", json!({"target":{"type":"string"},"text":{"type":"string","maxLength":256}}), &["target","text"]),
+        tool("approvals_decide", "Decide a waiting workspace delete", json!({"id":{"type":"string"},"decision":{"type":"string"}}), &["id","decision"]),
         tool("local_ai_status", "Show whether optional local Ollama AI is on and reachable", json!({}), &[]),
         tool("local_ai_summarize", "Write one plain-English line about recent work, using local AI when it is available", json!({"text":{"type":"string"}}), &[]),
         tool("local_ai_act", "Use a compact page map, and local AI when available, to click the control that matches a plain-English instruction", json!({"instruction":{"type":"string"},"url":{"type":"string"},"html_path":{"type":"string"}}), &["instruction"]),
     ]
     .into_iter()
     .chain(crate::adapters::adapter_tool_schemas())
+    .map(crate::mcp_catalog::annotate)
     .collect()
 }

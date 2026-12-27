@@ -1,5 +1,5 @@
-mod parse;
 use osminiai::companion::discovery;
+use osminiai::companion::parse::{self, Pending};
 use parse::{Kind, Update};
 use same_file::Handle;
 use std::{
@@ -17,6 +17,9 @@ use tokio::{sync::watch, time::Instant};
 pub(super) struct Args {
     #[arg(long, default_value = "Agent")]
     agent: String,
+    /// Automatically narrate live coder sessions
+    #[arg(long, conflicts_with_all=["command","stdin","file"])]
+    sessions: bool,
     /// Minimum seconds between reports (default 12, minimum 5)
     #[arg(long)]
     every: Option<u32>,
@@ -77,27 +80,6 @@ impl Mini {
             .json(&serde_json::json!({"agent":self.agent,"state":state,(field):text}))
             .send()
             .await;
-    }
-}
-
-#[derive(Default)]
-struct Pending {
-    last: String,
-    next: Option<Update>,
-}
-impl Pending {
-    fn offer(&mut self, update: Update) {
-        let key = update.key();
-        if !key.is_empty()
-            && (self.last.is_empty() || strsim::normalized_levenshtein(&key, &self.last) <= 0.8)
-        {
-            self.next = Some(update);
-        }
-    }
-    fn take(&mut self) -> Option<Update> {
-        let update = self.next.take()?;
-        self.last = update.key();
-        Some(update)
     }
 }
 
@@ -218,7 +200,11 @@ impl Feed {
 
     fn read(&self, args: Args) -> io::Result<i32> {
         if let Some(program) = args.command.first() {
-            let mut child = Command::new(program)
+            let mut cmd = Command::new(program);
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x08000000);
+            let mut child = cmd
+                .env(osminiai::native::AGENT_MARKER, "1")
                 .args(&args.command[1..])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -259,6 +245,36 @@ pub(super) async fn run(
 ) -> osminiai::Result<()> {
     let gap = interval(args.every, std::env::var("OSMINIAI_WATCH_EVERY").ok());
     let mini = Mini::discover(home, url, token, args.agent.clone());
+    if args.sessions {
+        let mut mini = mini.ok_or_else(|| io::Error::other("Cannot discover Mini"))?;
+        let mut scanner = osminiai::companion::sessions::Scanner::default();
+        let stop = tokio::signal::ctrl_c();
+        tokio::pin!(stop);
+        loop {
+            let events = scanner.poll(true, gap);
+            for event in events {
+                if event.state != "working" {
+                    eprintln!("{} {} {}", event.agent, event.folder, event.state);
+                }
+                if event.state == "started" {
+                    continue;
+                }
+                if args.agent == "Agent" {
+                    mini.agent = event.agent.into();
+                }
+                mini.post(event.state, event.field, &event.text).await;
+            }
+            tokio::select! {
+                _ = &mut stop => {
+                    for (agent, folder) in scanner.active() {
+                        eprintln!("{agent} {folder} stopped");
+                    }
+                    return Ok(())
+                }
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
+    }
     let (tx, rx) = watch::channel(None);
     let feed = Feed {
         tx,
@@ -372,8 +388,10 @@ mod tests {
                 .text,
             "Check the docs now."
         );
-        let text = parse::line(&"word ".repeat(40)).unwrap().text;
-        assert!(text.ends_with("word…") && text.chars().count() <= 120);
+        let text = parse::line(&"word ".repeat(48)).unwrap().text;
+        assert_eq!(text.chars().count(), 239);
+        let text = parse::line(&"word ".repeat(50)).unwrap().text;
+        assert!(text.ends_with("word…") && text.chars().count() == 240);
     }
 
     #[test]
@@ -410,6 +428,8 @@ mod tests {
         for args in [&[][..], &["-"], &["--file", "-"], &["--file", "log"]] {
             parse(args).unwrap();
         }
+        parse(&["--sessions", "--agent", "Laptop", "--every", "20"]).unwrap();
+        assert!(parse(&["--sessions", "--", "echo"]).is_err());
         assert!(parse(&["--file", "log", "--", "echo"]).is_err());
         let cli = parse(&[
             "--agent",

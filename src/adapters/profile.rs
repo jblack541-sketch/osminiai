@@ -169,7 +169,7 @@ fn read_lock_pid(path: &Path) -> Option<u32> {
     text.trim().parse().ok()
 }
 
-fn open_lock_file(path: &Path) -> Result<File> {
+pub(crate) fn open_lock_file(path: &Path) -> Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(windows)]
@@ -182,7 +182,7 @@ fn open_lock_file(path: &Path) -> Result<File> {
         .map_err(|err| OsMiniError::Other(format!("could not open profile lock: {err}")))
 }
 
-fn try_lock_file(file: &File) -> Result<bool> {
+pub(crate) fn try_lock_file(file: &File) -> Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
@@ -228,7 +228,7 @@ fn unlock_file(file: &File) -> Result<()> {
     Ok(())
 }
 
-fn pid_is_alive(pid: u32) -> bool {
+pub(crate) fn pid_is_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -388,5 +388,63 @@ mod tests {
         assert!(!is_headless_shell_binary(Path::new(
             "/usr/bin/google-chrome"
         )));
+    }
+}
+
+pub(crate) fn login_profile(home: &Path, session: &str) -> Result<ProfileLease> {
+    let root = super::login::directory(home, session)?;
+    crate::host::checked(&root, Path::new(PROFILE_LOCK_NAME))?;
+    let lock = try_lock_profile(&root)?;
+    let dir = crate::host::checked(&root, Path::new("data"))?;
+    super::login::private(&dir)?;
+    clear_stale_chrome_locks(&dir);
+    Ok(ProfileLease {
+        dir, mode: "login".into(), kind: ProfileKind::Persistent,
+        lock: Some(lock), cleanup_dir: None,
+    })
+}
+
+pub(crate) fn forget(home: &Path, session: &str) -> Result<()> {
+    let lease = login_profile(home, session)?;
+    fs::remove_dir_all(&lease.dir)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn login_is_private_exclusive_and_forgettable() {
+    let h = tempfile::tempdir().unwrap();
+    let h = h.path();
+    let lease = login_profile(h, "one").unwrap();
+    assert_ne!(lease.dir, login_profile(h, "two").unwrap().dir);
+    assert_ne!(lease.dir, acquire_profile(h, &Default::default()).unwrap().dir);
+    assert!(forget(h, "one").is_err());
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(lease.dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    let marker = lease.dir.join("cookie");
+    fs::write(&marker, "test").unwrap();
+    drop(lease);
+    assert!(login_profile(h, "one").unwrap().dir.join("cookie").exists());
+    forget(h, "one").unwrap();
+    assert!(!marker.exists());
+}
+
+#[cfg(test)]
+#[test]
+fn login_launch_keeps_canonical_lease_and_uses_compatible_args() {
+    use super::browser::{browser_base_args, interactive_args};
+    let home = tempfile::tempdir().unwrap();
+    let lease = login_profile(home.path(), "test").unwrap();
+    assert_eq!(lease.dir, lease.dir.canonicalize().unwrap());
+    let expected = format!("--user-data-dir={}", lease.dir.display());
+    #[cfg(windows)]
+    let expected = expected.replacen(r"\\?\", "", 1);
+    for args in [
+        browser_base_args(&lease.dir),
+        interactive_args(&lease.dir, Default::default()),
+    ] {
+        assert!(args.contains(&expected), "{args:?}");
     }
 }

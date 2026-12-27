@@ -66,6 +66,10 @@
       background: var(--surface-2); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px;
     }
     textarea { width: 100%; min-height: 220px; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    #agent-task, #agent-command {
+      flex: 1; min-width: 0; box-sizing: border-box; resize: none;
+      min-height: calc(3lh + 18px); max-height: calc(8lh + 18px);
+    }
     .table-wrap { overflow-x: auto; }
     table { width: 100%; border-collapse: collapse; min-width: 520px; }
     th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
@@ -159,6 +163,7 @@
           </div>
         </div>
         <div class="card" style="margin-top:14px">
+          <p><a href="/host" style="color:var(--emerald)">Host settings · Projects, commands, approvals and undo</a></p>
           <h2>Record as Skill</h2>
           <p class="muted">Turn recording on, use OSminiAI as usual, then save the captured steps as a skill you can run later without spending AI tokens.</p>
           <div class="row">
@@ -187,7 +192,54 @@
           </div>
         </div>
         <div class="card" style="margin-top:14px">
-          <h2>Desktop Mini</h2>
+          <div class="row"><h2>Desktop Mini</h2><button class="primary" id="open-agents">Agents</button></div>
+          <div id="agents" hidden style="scroll-margin-top:20px">
+            <h2>Agents</h2>
+            <div id="agent-list" aria-label="Recent agents"></div>
+            <h3>Live sessions</h3>
+            <label><input type="checkbox" id="auto-narrate"> Auto-narrate new sessions</label>
+            <div id="session-list"></div>
+            <h3>Background runs</h3>
+            <div id="run-list"></div>
+            <dialog id="output-dialog" style="background:var(--panel,#18202b);color:inherit;width:min(850px,90vw)">
+              <form method="dialog"><button class="ghost" style="float:right">Close</button></form>
+              <h3 id="output-title"></h3>
+              <pre id="run-output" tabindex="0" style="height:55vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+            </dialog>
+            <h3>Start an agent with Mini</h3>
+            <div class="row">
+              <select id="coder" aria-label="Installed coder"></select>
+              <textarea id="agent-task" rows="3" placeholder="Describe the task" aria-label="Task"></textarea>
+              <button class="primary" id="start-agent" disabled>Start</button>
+            </div>
+            <div id="auth-list"></div>
+            <p id="auth-status" role="status"></p>
+            <p id="install-status" role="status"></p>
+            <details id="install-options">
+              <summary>Install agents</summary>
+              <p class="muted" id="install-help"></p>
+              <div id="install-list"></div>
+            </details>
+            <details>
+              <summary>Add custom agent</summary>
+              <form id="custom-agent" class="row">
+                <input id="custom-name" required maxlength="40" placeholder="Agent name" aria-label="Agent name">
+                <input id="custom-template" required placeholder="tool -p {task}" aria-label="Command template">
+                <button class="primary" type="submit">Save agent</button>
+              </form>
+              <p class="muted">Use {task} for the prompt or leave it out to append the prompt. Quote paths with spaces. Use forward slashes on Windows. Saving an existing custom name replaces its command.</p>
+              <div id="custom-list"></div>
+            </details>
+            <h3>Narrate any command</h3>
+            <div class="row">
+              <textarea id="agent-command" rows="3" placeholder="cargo test" aria-label="Command and arguments"></textarea>
+              <button class="ghost" id="narrate">Narrate</button>
+            </div>
+            <p class="muted">Runs locally in the background. Output is saved under runs in your OSminiAI folder. Quote arguments with spaces. Shell operators are passed literally.</p>
+            <h3>Connect another computer</h3>
+            <p class="muted">Copied commands include your token. Prefer Tailscale. Plain HTTP exposes the token and messages.</p>
+            <div id="agent-links"></div>
+          </div>
           <p class="muted">On Windows, Mini floats on the desktop while OSminiAI is running. You can hide her, bring her back, or stop the program from here.</p>
           <details class="agent-help" id="agent-help">
             <summary>Connect Any Agent</summary>
@@ -559,6 +611,7 @@
         $("public-" + key).textContent = data.public_url ? remoteExamples(data.public_url, masked)[key] : "";
         $("copy-public-" + key).onclick = () => copyRemote(remoteExamples(data.public_url, data.token)[key]);
       }
+      renderConnections(data, masked);
       $("remote-token").textContent = masked || "—";
       $("remote-show").textContent = showToken ? "Hide" : "Show";
       $("remote-show").disabled = $("remote-copy").disabled = !data.token;
@@ -581,7 +634,7 @@
       try {
         remoteFeed = change ? await api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(change) }) : await api(path);
         if (!refresh) showToken = false;
-        if (remoteFeed.upnp_enabled && $("agent-help").open) {
+        if (remoteFeed.upnp_enabled && ($("agent-help").open || !$("agents").hidden)) {
           const pending = !remoteFeed.upnp_error && !remoteFeed.upnp_active;
           remoteRefresh = setTimeout(() => loadRemote(null, true), pending ? 1800 : 60000);
         }
@@ -611,7 +664,288 @@
       if (confirm("Rotate the token? All agents using the old token will lose access immediately.")) loadRemote({ rotate_token: true });
     };
 
+    const agentPath = "/api/companion/agents";
+    const launchPath = "/api/companion/launch";
+    async function agentPost(path, body) {
+      try {
+        const result = await api(path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+        if (result.command) toast("Started " + result.command);
+        await loadAgents();
+      } catch (err) { toast(err.message); }
+    }
+
+    function agentButton(parent, label, action) {
+      const button = document.createElement("button");
+      button.className = "ghost";
+      button.textContent = label;
+      button.onclick = action;
+      parent.append(button);
+    }
+
+    function agentMeta(item) {
+        const seconds = Math.max(0, Math.floor(Date.now()/1000) - item.updated_at);
+        const [unit, scale] = seconds < 60 ? ["s",1] : seconds < 3600 ? ["m",60] : seconds < 86400 ? ["h",3600] : ["d",86400];
+        return `${item.state} · ${item.source} · ${Math.floor(seconds/scale)}${unit} ago`;
+    }
+
+    const runsPath = "/api/companion/runs/";
+    $("auto-narrate").onchange = e => agentPost(agentPath,{auto:e.target.checked});
+    let viewer = 0;
+    $("output-dialog").onclose = () => ++viewer;
+    function viewOutput(run) {
+      const ticket = ++viewer;
+      const box = $("run-output");
+      $("output-title").textContent = run.agent + " · Output";
+      box.textContent = "";
+      $("output-dialog").showModal();
+      async function read(offset) {
+        if (ticket !== viewer) return;
+        try {
+          const chunk = await api(runsPath + run.id + "/log?offset=" + offset);
+          if (ticket !== viewer) return;
+          const follow = box.scrollHeight - box.clientHeight - box.scrollTop < 20;
+          if (chunk.text) box.append(chunk.text);
+          if (follow) box.scrollTop = box.scrollHeight;
+          setTimeout(() => read(chunk.offset), chunk.offset-offset >= 65536 ? 10 : 1000);
+        } catch (err) { if (ticket === viewer) box.append(err.message); }
+      }
+      read(0);
+    }
+    function jobRow(parent,text) {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.style.cssText = "margin:8px 0;overflow-wrap:anywhere";
+      row.append(text);
+      $(parent).append(row);
+      return row;
+    }
+    let lastAgents, lastJobs;
+    async function loadAgents() {
+      const {agents,sessions,runs,auto} = await api(agentPath);
+      $("auto-narrate").checked = auto;
+      const jobs = JSON.stringify([sessions,runs]);
+      if (jobs !== lastJobs) {
+        lastJobs = jobs;
+        $("session-list").textContent = sessions.length ? "" : "No recent sessions.";
+        for (const s of sessions) {
+          const row = jobRow("session-list",s.agent + " (live session, " + s.folder + ")");
+          const label = document.createElement("label");
+          const input = document.createElement("input");
+          input.type = "checkbox";
+          input.checked = s.on;
+          input.onchange = () => agentPost(agentPath,{session:s.id,on:input.checked});
+          label.append(input," Narrate");
+          row.append(label);
+        }
+        $("run-list").textContent = runs.length ? "" : "No runs yet.";
+        for (const run of runs.reverse()) {
+          const row = jobRow("run-list",[run.agent,run.task,run.status,new Date(run.started*1000).toLocaleString()].join(" · "));
+          agentButton(row,"View output",() => viewOutput(run));
+          if (run.status === "running") agentButton(row,"Stop",() => agentPost(runsPath+run.id+"/stop",{}));
+        }
+      }
+      const list = $("agent-list");
+      const snapshot = JSON.stringify(agents);
+      if (snapshot === lastAgents) {
+        list.querySelectorAll(".muted").forEach((meta, i) => meta.textContent = agentMeta(agents[i]));
+        return;
+      }
+      lastAgents = snapshot;
+      list.textContent = agents.length ? "" : "No reports yet. Start an agent below or connect another computer.";
+      for (const item of agents) {
+        const row = document.createElement("div");
+        row.className = "row";
+        row.style.cssText = "padding:10px 0;border-bottom:1px solid var(--line)";
+        const info = document.createElement("div");
+        info.style.cssText = "flex:1 1 220px;overflow-wrap:anywhere";
+        const title = document.createElement("strong");
+        title.textContent = item.agent + (item.muted ? " · Muted" : "");
+        const meta = document.createElement("div");
+        meta.className = "muted";
+        meta.textContent = agentMeta(item);
+        info.append(title, meta, item.message);
+        row.append(info);
+        agentButton(row, item.muted ? "Unmute" : "Mute", () => agentPost(agentPath,{agent:item.key,mute:!item.muted}));
+        agentButton(row, "Clear", () => agentPost(agentPath,{agent:item.key,clear:true}));
+        list.append(row);
+      }
+    }
+
+    function renderConnections(data, masked) {
+      const box = $("agent-links");
+      box.textContent = "";
+      if (!data.running) {
+        agentButton(box, "Feed off · Open Remote Agent Feed toggle", () => {
+          $("agent-help").open = true;
+          $("remote-toggle").scrollIntoView({block:"center"});
+        });
+        return;
+      }
+      const token = document.createElement("code");
+      token.textContent = masked;
+      box.append(token);
+      agentButton(box, showToken ? "Hide token" : "Show token", () => $("remote-show").click());
+      for (const [label,url] of [["Tailscale",data.urls.tailscale],["LAN",data.urls.lan],["Public",data.public_url]]) {
+        if (!url) continue;
+        const row = document.createElement("p");
+        row.textContent = label + " · " + url + " ";
+        const watch = 'osminiai companion watch --agent Codex -- codex exec --json "task"';
+        agentButton(row, "Copy Bash", () => copyRemote(`OSMINIAI_COMPANION_URL='${url}' OSMINIAI_TOKEN='${data.token}' ${watch}`));
+        agentButton(row, "Copy PowerShell", () => copyRemote(`$env:OSMINIAI_COMPANION_URL='${url}'; $env:OSMINIAI_TOKEN='${data.token}'; ${watch}`));
+        box.append(row);
+      }
+    }
+
+    const authPath = "/api/companion/auth";
+    let authTimer, authGeneration = 0;
+
+    async function refreshAuth(agents, start, provider) {
+      const generation = ++authGeneration;
+      clearTimeout(authTimer);
+      const list = $("auth-list");
+      let running = false;
+      try {
+        const flow = await (start
+          ? api(authPath, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({agent:start, provider})})
+          : api(authPath + "/status"));
+        if (generation !== authGeneration) return;
+        $("auth-status").textContent = flow.message;
+        running = flow.running;
+        if (running && list.childElementCount) return;
+        const states = await api(authPath);
+        if (generation !== authGeneration) return;
+        list.replaceChildren();
+        for (const {name, custom} of agents) {
+          const row = document.createElement("div");
+          row.className = "row";
+          const supported = !custom && Object.hasOwn(states, name);
+          const state = supported ? states[name] : "Unknown";
+          row.textContent = name + " · " + state;
+          if (supported && state !== "Signed in") {
+            let providers;
+            if (name === "OpenCode") {
+              providers = document.createElement("select");
+              providers.setAttribute("aria-label", "OpenCode provider");
+              for (const label of ["OpenAI", "GitHub Copilot"]) providers.add(new Option(label, label));
+              row.append(providers);
+            }
+            agentButton(row, "Sign in", () => refreshAuth(agents, name, providers?.value));
+            row.lastChild.setAttribute("aria-label", "Sign in to " + name);
+          }
+          list.append(row);
+        }
+      } catch (err) {
+        if (generation !== authGeneration) return;
+        $("auth-status").textContent = err.message === "Request failed: 409"
+          ? "A sign-in is already running. Please try again." : err.message;
+      } finally {
+        if (running && generation === authGeneration) {
+          authTimer = setTimeout(() => refreshAuth(agents), 1000);
+        }
+      }
+    }
+
+    const installPath = "/api/companion/install";
+    let installTimer;
+
+    function showInstall(status) {
+      clearTimeout(installTimer);
+      $("install-status").textContent = status.message;
+      if (!status.running) return;
+      for (const button of $("install-list").querySelectorAll("button")) button.disabled = true;
+      installTimer = setTimeout(async () => {
+        try {
+          const next = await api(installPath + "/status");
+          showInstall(next);
+          if (!next.running) await loadCoders();
+        } catch (err) { toast(err.message); }
+      }, 1200);
+    }
+
+    async function installAgent(agent) {
+      try {
+        showInstall(await api(installPath, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({agent})}));
+      } catch (err) { toast(err.message); }
+    }
+
+    function renderInstallers(data, agents) {
+      const list = $("install-list");
+      list.replaceChildren();
+      const needsNode = !data.node || !data.npm;
+      const notes = [];
+      if (needsNode) notes.push("Node.js and npm required. Install Node LTS first.");
+      if (data.windows && !data.winget) notes.push("winget is missing.");
+      $("install-help").textContent = notes.join(" ");
+      for (const {name,available,npm} of data.agents) {
+        const known = agents.find(a => !a.custom && a.name === name);
+        if (known?.launchable || (name === "Node LTS" && !needsNode)) continue;
+        const row = document.createElement("div");
+        row.className = "row";
+        row.textContent = name + (known ? " · " + known.note : "");
+        agentButton(row, "Install", () => installAgent(name));
+        row.lastChild.disabled = !available;
+        if (!available) row.append(npm ? "Requires Node.js and npm" : "Requires winget");
+        list.append(row);
+      }
+      $("install-options").hidden = !list.childElementCount;
+    }
+
+    async function loadCoders(preferred = $("coder").value) {
+      const {agents} = await api(launchPath);
+      const select = $("coder");
+      select.replaceChildren();
+      $("custom-list").replaceChildren();
+      for (const {name, launchable, note, custom} of agents) {
+        const option = new Option(note ? name + " — " + note : name, name);
+        option.disabled = !launchable;
+        select.add(option);
+        if (custom) agentButton($("custom-list"), "Remove " + name, () => saveCustom({name, remove:true}));
+      }
+      const enabled = agents.filter(a => a.launchable);
+      if (!agents.length) select.add(new Option("No agents detected", ""));
+      if (enabled.length) select.value = enabled.find(a => a.name === preferred)?.name ?? enabled[0].name;
+      else select.selectedIndex = 0;
+      $("start-agent").disabled = !enabled.length;
+      refreshAuth(agents);
+      renderInstallers(await api(installPath), agents);
+      showInstall(await api(installPath + "/status"));
+    }
+
+    async function saveCustom(body) {
+      try {
+        await api("/api/companion/custom", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+        if (!body.remove) $("custom-agent").reset();
+        await loadCoders(body.name);
+      } catch (err) { toast(err.message); }
+    }
+    $("custom-agent").onsubmit = e => {
+      e.preventDefault();
+      saveCustom({name:$("custom-name").value.trim(), template:$("custom-template").value});
+    };
+
+    async function openAgents() {
+      document.querySelector('[data-panel="overview"]').click();
+      $("agents").hidden = false;
+      $("agents").scrollIntoView();
+      loadRemote();
+      try {
+        await loadCoders();
+        await loadAgents();
+      } catch (err) { toast(err.message); }
+    }
+    $("open-agents").onclick = () => location.hash === "#agents" ? openAgents() : location.hash = "agents";
+    window.addEventListener("hashchange", () => { if (location.hash === "#agents") openAgents(); });
+    for (const field of [$("agent-task"), $("agent-command")]) {
+      field.addEventListener("input", () => {
+        field.style.height = "auto";
+        field.style.height = (field.scrollHeight + 2) + "px";
+      });
+    }
+    $("start-agent").onclick = () => agentPost(launchPath,{agent:$("coder").value,task:$("agent-task").value});
+    $("narrate").onclick = () => agentPost(launchPath,{command:$("agent-command").value});
+
     async function loadCompanion() {
+      if (!$("agents").hidden && state.panel === "overview") loadAgents().catch(err => toast(err.message));
       const data = await api("/api/companion");
       const endpoint = `http://${location.hostname === "[::1]" ? "[::1]" : "127.0.0.1"}:${data.port}/api/companion/status`;
       $("agent-examples").textContent = `${endpoint}
@@ -1270,6 +1604,7 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
       });
     });
 
+    if (location.hash === "#agents") openAgents();
     refreshAll();
     setInterval(() => {
       loadCompanion().catch(() => {});

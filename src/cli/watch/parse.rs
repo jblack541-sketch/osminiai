@@ -1,14 +1,14 @@
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum Kind {
+pub enum Kind {
     Step,
     Thinking,
     Said,
     Error,
 }
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Update {
+pub struct Update {
     pub kind: Kind,
     pub text: String,
 }
@@ -66,12 +66,15 @@ fn clean(raw: &str) -> String {
                 text.push(' ');
             }
             text.push_str(word);
-            if text.chars().count() > 120 {
-                let prefix: String = text.chars().take(119).collect();
-                return format!(
-                    "{}…",
-                    prefix.rsplit_once(' ').map_or(prefix.as_str(), |(s, _)| s)
-                );
+            if text.chars().count() > 240 {
+                let mut prefix: String = text.chars().take(240).collect();
+                if let Some(space) = prefix.rfind(' ') {
+                    prefix.truncate(space);
+                } else {
+                    prefix.pop();
+                }
+                prefix.push('…');
+                return prefix;
             }
             if word.ends_with(['.', '!', '?', '。']) {
                 return text;
@@ -81,7 +84,7 @@ fn clean(raw: &str) -> String {
     text
 }
 
-pub(super) fn line(raw: &str) -> Option<Update> {
+pub fn line(raw: &str) -> Option<Update> {
     use Kind::*;
     let make = |kind, text: &str| {
         let text = clean(text);
@@ -144,5 +147,41 @@ pub(super) fn line(raw: &str) -> Option<Update> {
         "result" => make(Said, item["result"].as_str()?),
         "task_complete" => make(Said, item["last_agent_message"].as_str()?),
         _ => None,
+    }
+}
+#[derive(Default)]
+pub struct Pending {
+    last: String,
+    pub next: Option<Update>,
+}
+impl Pending {
+    pub fn offer(&mut self, update: Update) {
+        let key = update.key();
+        if !key.is_empty()
+            && (self.last.is_empty() || strsim::normalized_levenshtein(&key, &self.last) <= 0.8)
+        {
+            self.next = Some(update);
+        }
+    }
+    pub fn take(&mut self) -> Option<Update> {
+        let update = self.next.take()?;
+        self.last = update.key();
+        Some(update)
+    }
+}
+
+#[derive(Default)]
+pub struct Throttle {
+    pub pending: Pending,
+    last: Option<std::time::Instant>,
+}
+impl Throttle {
+    pub fn ready(&mut self, gap: std::time::Duration) -> Option<Update> {
+        if self.last.is_some_and(|t| t.elapsed() < gap) {
+            return None;
+        }
+        let u = self.pending.take()?;
+        self.last = Some(std::time::Instant::now());
+        Some(u)
     }
 }

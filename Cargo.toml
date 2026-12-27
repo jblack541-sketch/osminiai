@@ -1,6 +1,6 @@
 [package]
 name = "osminiai"
-version = "1.8.4"
+version = "1.8.5"
 edition = "2021"
 rust-version = "1.86"
 description = "OSminiAI: a lightweight headless micro-kernel OS for AI agents"
@@ -25,7 +25,14 @@ path = "src/bin/osminiai_desktop.rs"
 desktop-gui = ["dep:tao", "dep:wry"]
 
 [dependencies]
+dunce = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+shlex = "2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+tempfile = "3"
 same-file = "1"
+fd-lock = "4"
+percent-encoding = "2"
 strsim = "0.11"
 axum = "0.8"
 clap = { version = "4.5", features = ["derive"] }
@@ -63,10 +70,15 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Security_Authorization", "Win32_Storage_FileSystem",
     "Win32_Graphics_Gdi",
+    "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_UI_HiDpi",
+    "Win32_Storage_Packaging_Appx",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_System_Console", "Win32_System_Pipes", "Win32_Security",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -79,7 +91,6 @@ winresource = "0.1"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
-tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 lzma-rs = "0.3"
 sevenz-rust = { version = "0.6", features = ["compress"] }

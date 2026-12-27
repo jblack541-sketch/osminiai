@@ -17,6 +17,8 @@ use tokio::sync::Mutex;
 use tokio::time::Instant;
 
 pub struct BrowserPool {
+    login: Option<String>,
+    profiles: SyncMutex<HashMap<String, Arc<BrowserPool>>>,
     enabled: AtomicBool,
     idle_ms: AtomicU64,
     home: SyncMutex<PathBuf>,
@@ -113,6 +115,8 @@ impl Default for BrowserPool {
 impl BrowserPool {
     pub fn new() -> Self {
         Self {
+            login: None,
+            profiles: SyncMutex::new(HashMap::new()),
             enabled: AtomicBool::new(false),
             idle_ms: AtomicU64::new(DEFAULT_BROWSER_IDLE_MS),
             home: SyncMutex::new(PathBuf::new()),
@@ -140,6 +144,29 @@ impl BrowserPool {
             }),
             watcher_started: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn for_login(&self, session: &str) -> Arc<Self> {
+        let mut profiles = self.profiles.lock();
+        let pool = profiles.entry(session.into()).or_insert_with(|| {
+            let mut pool = Self::new();
+            pool.login = Some(session.into());
+            pool.set_home(self.home_dir());
+            Arc::new(pool)
+        });
+        if self.is_enabled() {
+            pool.set_idle_ms(self.idle_ms());
+            pool.enable();
+            pool.start_idle_watcher();
+        }
+        pool.clone()
+    }
+
+    pub(super) fn acquire_profile(&self, launch: &BrowserLaunchOpts) -> Result<ProfileLease> {
+        if let Some(session) = self.login.as_deref().filter(|_| !launch.fresh_profile) {
+            return profile::login_profile(&self.home_dir(), session);
+        }
+        profile::acquire_profile(&self.home_dir(), launch)
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -179,10 +206,11 @@ impl BrowserPool {
         {
             return;
         }
-        let pool = Arc::clone(self);
+        let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
+                let Some(pool) = weak.upgrade() else { break };
                 if !pool.is_enabled() {
                     continue;
                 }
@@ -410,6 +438,7 @@ impl BrowserPool {
         // immediately so the fast cross-origin blank reset proceeds right away.
         if let Some(mut client) = page.take() {
             let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            let keep_login = self.login.is_some();
             let handle = tokio::spawn(async move {
                 if let Some(job) = telemetry {
                     tokio::select! {
@@ -435,7 +464,7 @@ impl BrowserPool {
                         }
                     }
                 }
-                if client.reset_warm_page().await.is_ok() {
+                if client.reset_warm_page(keep_login).await.is_ok() {
                     Some(client)
                 } else {
                     None
@@ -459,6 +488,13 @@ impl BrowserPool {
                 prev.abort();
             }
         }
+    }
+
+    pub(crate) async fn shutdown_logins(&self, session: Option<&str>) {
+        let pools: Vec<_> = self.profiles.lock().iter()
+            .filter(|(id, _)| session.is_none_or(|s| s == id.as_str()))
+            .map(|(_, p)| p.clone()).collect();
+        for pool in pools { pool.shutdown().await; }
     }
 
     pub async fn shutdown(&self) {
@@ -831,7 +867,7 @@ impl BrowserPool {
         viewport: Viewport,
         timeout_ms: u64,
     ) -> Result<()> {
-        let lease = profile::acquire_profile(&self.home_dir(), &launch)?;
+        let lease = self.acquire_profile(&launch)?;
         let profile = lease.dir.clone();
         // Use a short temporary directory for cwd/TMPDIR so Chromium's Unix
         // SingletonSocket path stays well below the 108-byte sun_path limit
@@ -893,7 +929,12 @@ impl BrowserPool {
         inner.live_tabs.clear();
         inner.live_tab_clients.clear();
         if let Some(mut child) = inner.child.take() {
-            crate::adapters::kill_process_tree(&mut child).await;
+            if self.login.is_some() {
+                if let Some(port) = inner.port { super::login::close(&mut child, port).await; }
+            }
+            if child.try_wait().ok().flatten().is_none() {
+                crate::adapters::kill_process_tree(&mut child).await;
+            }
             let _ = child.wait().await;
         }
         // Dropping the lease releases the lock. Persistent profiles stay on

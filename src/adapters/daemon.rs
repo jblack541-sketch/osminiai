@@ -102,12 +102,14 @@ pub fn idle_timeout_secs(raw: Option<u64>) -> u64 {
 }
 
 pub fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 {
+    if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
     #[cfg(unix)]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        // Signal zero checks existence without delivering a signal, including on macOS.
+        (unsafe { libc::kill(pid as i32, 0) } == 0)
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
     #[cfg(windows)]
     {
@@ -188,7 +190,7 @@ pub async fn spawn_daemon(home: &Path, idle_timeout_secs: u64) -> Result<DaemonM
         &abs_home,
         &[
             "--home".into(),
-            abs_home.display().to_string(),
+            dunce::simplified(&abs_home).display().to_string(),
             "--no-mini".into(),
             "--no-update-check".into(),
             "serve".into(),
@@ -412,7 +414,7 @@ async fn health_ok(bind: &str) -> bool {
 fn spawn_detached(exe: &Path, home: &Path, args: &[String]) -> Result<()> {
     #[cfg(windows)]
     {
-        spawn_detached_windows(exe, home, args)
+        spawn_detached_windows(dunce::simplified(exe), dunce::simplified(home), args)
     }
     #[cfg(not(windows))]
     {
@@ -609,6 +611,12 @@ mod tests {
         assert_eq!(idle_timeout_secs(None), 300);
         assert_eq!(idle_timeout_secs(Some(0)), 1);
         assert_eq!(idle_timeout_secs(Some(12)), 12);
+    }
+
+    #[test]
+    fn live_daemon_pid_without_procfs() {
+        assert!(pid_is_alive(std::process::id()));
+        assert!(!pid_is_alive(0));
     }
 
     #[test]

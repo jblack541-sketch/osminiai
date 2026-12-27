@@ -203,7 +203,7 @@ async fn listen(state: DashboardState, port: u16) -> std::io::Result<Running> {
     let (stop, mut rx) = watch::channel(false);
     let app = router(state, rx.clone());
     let task = tokio::spawn(async move {
-        let _ = axum::serve(socket, app)
+        let _ = axum::serve(socket, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .with_graceful_shutdown(async move {
                 let _ = rx.changed().await;
             })
@@ -215,6 +215,7 @@ async fn listen(state: DashboardState, port: u16) -> std::io::Result<Running> {
 fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
     let status = dashboard::apply_companion_status;
     Router::new()
+        .route("/mcp", post(crate::remote_mcp::handle))
         .route("/api/companion/status", post(status).delete(status))
         .route(
             "/api/companion",
@@ -441,7 +442,33 @@ async fn remote_routes_without_sockets() {
     let get = "/api/companion";
     let post = "/api/companion/status";
     for method in [Method::GET, Method::POST] {
+        for path in ["/api/companion/auth","/api/companion/auth/status","/api/companion/install","/api/companion/install/status","/api/companion/custom","/api/companion/runs","/api/companion/runs/test/log","/api/companion/runs/test/stop","/api/companion/launch", "/api/companion/agents"] {
+            let req = request(method.clone(), path, "", "{}");
+            assert_eq!(local.clone().oneshot(req).await.unwrap().status(), 403);
+            for (name, value) in [
+                ("x-osminiai-agent", "1"),
+                ("user-agent", "Mozilla/5.0 OSminiAI-Agent"),
+            ] {
+                let mut req = request(method.clone(), path, "", "{}");
+                req.headers_mut().insert(header::HOST, "localhost".parse().unwrap());
+                req.headers_mut().insert(name, value.parse().unwrap());
+                assert_eq!(local.clone().oneshot(req).await.unwrap().status(), 403, "{method} {path} {name}");
+            }
+            let req = request(method.clone(), path, &auth, "{}");
+            assert_eq!(remote.clone().oneshot(req).await.unwrap().status(), 404);
+        }
         let req = request(method, "/api/companion/remote", "", "{}");
+        assert_eq!(local.clone().oneshot(req).await.unwrap().status(), 403);
+    }
+    for path in ["/api/companion/launch", "/api/companion/agents"] {
+        let mut req = request(Method::GET, path, "", "");
+        req.headers_mut().insert(header::HOST, "localhost".parse().unwrap());
+        assert_eq!(local.clone().oneshot(req).await.unwrap().status(), 200);
+        let mut req = request(Method::POST, path, "", "{}");
+        req.headers_mut().insert(header::HOST, "localhost".parse().unwrap());
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            "10.0.0.1:4312".parse::<std::net::SocketAddr>().unwrap(),
+        ));
         assert_eq!(local.clone().oneshot(req).await.unwrap().status(), 403);
     }
     for upnp in [true, false] {
@@ -474,6 +501,8 @@ async fn remote_routes_without_sockets() {
         (Method::GET, "/api/companion/remote", &auth, "", 404),
         (Method::POST, "/api/shutdown", &auth, "", 404),
         (Method::GET, "/v1/status", &auth, "", 404),
+        (Method::POST, "/mcp", "", "", 401),
+        (Method::POST, "/mcp", "Bearer bad", "", 401),
         (Method::POST, "/mcp", &auth, "", 404),
         (Method::POST, post, &auth, r#"{"message":"Testing"}"#, 200),
         (Method::GET, get, &auth, "", 200),
@@ -485,7 +514,38 @@ async fn remote_routes_without_sockets() {
         let bytes = to_bytes(res.into_body(), 65536).await.unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains(token));
     }
+    let mut req = request(Method::POST, post, &auth, r#"{"agent":"Remote","message":"Testing"}"#);
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        "100.64.1.2:4312".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    assert_eq!(remote.clone().oneshot(req).await.unwrap().status(), 200);
+    assert_eq!(hub.history()[0]["source"], "remote 100.64.1.2");
+    crate::remote_mcp::check_routes(&state, &remote, &auth).await;
     rotate().await;
     let req = request(Method::GET, get, &auth, "");
     assert_eq!(remote.oneshot(req).await.unwrap().status(), 401);
+}
+
+#[tokio::test]
+async fn muted_reports_only_update_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let mut config = crate::config::KernelConfig::new(home.clone());
+    config.memory_only = true;
+    let kernel = crate::Kernel::boot(config).await.unwrap();
+    let hub = CompanionHub::new(home.clone(), false).0;
+    let post = json!({"agent":"Codex","message":"Working"});
+    hub.report(&kernel, post.clone()).unwrap();
+    hub.mute("Codex".into(), true);
+    assert!(hub.api_value()["external_active"].is_null());
+    let hub = CompanionHub::new(home, false).0;
+    let result = hub.report(&kernel, post.clone()).unwrap();
+    assert!(result["entry"].is_null());
+    assert!(result["external_active"].is_null());
+    assert_eq!(hub.history()[0]["muted"], true);
+    assert_eq!(hub.history()[0]["message"], "Working");
+    hub.mute("Codex".into(), false);
+    assert_eq!(hub.report(&kernel, post).unwrap()["entry"]["agent"], "Codex");
+    hub.report(&kernel, json!({"agent":"Codex","clear":true})).unwrap();
+    assert_eq!(hub.history(), json!([]));
 }

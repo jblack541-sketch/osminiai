@@ -606,7 +606,7 @@ pub async fn companion_status(
         )
             .into_response();
     }
-    apply_companion_status(State(state), headers, method, Query(query), body).await
+    apply_companion_status(State(state), headers, method, Query(query), None, body).await
 }
 
 pub(crate) async fn apply_companion_status(
@@ -614,6 +614,7 @@ pub(crate) async fn apply_companion_status(
     headers: axum::http::HeaderMap,
     method: axum::http::Method,
     Query(query): Query<AgentQuery>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     body: axum::body::Bytes,
 ) -> Response {
     let invalid = |error: String| {
@@ -651,7 +652,8 @@ pub(crate) async fn apply_companion_status(
             input["agent"] = json!(agent);
         }
     }
-    match state.companion.report(&state.kernel, input) {
+    let source = peer.map_or_else(|| "local".into(), |p| format!("remote {}", p.0.0.ip()));
+    match state.companion.report_from(&state.kernel, input, &source) {
         Ok(value) => Json(value).into_response(),
         Err(error) => invalid(error),
     }
@@ -852,16 +854,12 @@ pub async fn recorder_save(
     State(state): State<DashboardState>,
     Json(body): Json<RecorderSaveBody>,
 ) -> Response {
-    let path = body
-        .path
-        .as_deref()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            crate::recorder::SessionRecorder::default_skill_path(
-                &state.kernel.config().home,
-                &body.name,
-            )
-        });
+    let path = match crate::recorder::SessionRecorder::agent_skill_path(
+        &state.kernel.config().home, &body.name, body.path.as_deref(),
+    ) {
+        Ok(path) => path,
+        Err(err) => return api_error(err),
+    };
     match state.kernel.recorder().export_to_path(
         &body.name,
         &path,

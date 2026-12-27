@@ -30,7 +30,7 @@ pub struct ServeOptions {
     pub check_updates: bool,
     pub idle_timeout_secs: Option<u64>,
     pub ready_tx: Option<std::sync::mpsc::Sender<std::net::SocketAddr>>,
-    pub native_focus: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    pub native_focus: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
 }
 
 impl ServeOptions {
@@ -69,8 +69,22 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         updater,
     };
     let remote = crate::companion::remote::control;
+    use crate::companion::launch::{agents, coders, launch, update_agent};
     // Keep token controls outside the permissive CORS layer.
     let controls = Router::new()
+        .route("/api/companion/agents", get(agents).post(update_agent))
+        .route("/api/companion/auth", get(crate::companion::auth::list).post(crate::companion::auth::start))
+        .route("/api/companion/auth/status", get(crate::companion::auth::status))
+        .route("/api/companion/install", get(crate::companion::install::list).post(crate::companion::install::start))
+        .route("/api/companion/install/status", get(crate::companion::install::status))
+        .route("/api/companion/launch", get(coders).post(launch))
+        .route("/api/companion/custom", post(crate::companion::launch::save_custom))
+        .route("/api/companion/runs", get(crate::companion::launch::list))
+        .route("/api/companion/runs/{id}/log", get(crate::companion::launch::log))
+        .route("/api/companion/runs/{id}/stop", post(crate::companion::launch::stop))
+        .route_layer(middleware::from_fn(crate::companion::launch::local))
+        .route("/host", get(crate::host_ui::page))
+        .route("/api/host", post(crate::host_ui::handle))
         .route("/api/companion/remote", get(remote).post(remote))
         .with_state(dashboard_state.clone());
     let dashboard = Router::new()
@@ -168,6 +182,7 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         .layer(CorsLayer::permissive())
         .with_state(state)
         .merge(controls)
+        .layer(middleware::from_fn(crate::host_ui::exclude_agents))
 }
 
 async fn track_activity(State(hub): State<CompanionHub>, request: Request, next: Next) -> Response {
@@ -235,15 +250,17 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
             open_browser(&ui);
         }
     }
-    let mut runtime = match CompanionRuntime::start(hub.clone(), kernel, opts.launch_mini, updater.clone()) {
+    let mut runtime = match CompanionRuntime::start(hub.clone(), kernel.clone(), opts.launch_mini, updater.clone()) {
         Ok(runtime) => runtime,
         Err(error) => {
             hub.remote().stop().await;
             return Err(error);
         }
     };
+    crate::companion::sessions::start(hub.clone(), kernel.clone());
     let shutdown_hub = hub.clone();
     let idle_timeout_secs = opts.idle_timeout_secs;
+    let shutdown_kernel = kernel;
     let shutdown = async move {
         loop {
             if *shutdown_rx.borrow() {
@@ -270,11 +287,14 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
                 }
             }
         }
+        shutdown_kernel.processes().stop_all();
     };
-    let result = axum::serve(listener, app)
+    let result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(|e| crate::error::OsMiniError::Other(e.to_string()));
+    hub.request_shutdown();
+    crate::companion::launch::shutdown(&hub);
     hub.remote().stop().await;
     drop(discovery);
     runtime.stop();
@@ -352,8 +372,10 @@ fn open_browser(url: &str) {
     let result = {
         #[cfg(target_os = "windows")]
         {
+            use std::os::windows::process::CommandExt;
             std::process::Command::new("cmd")
                 .args(["/C", "start", "", url])
+                .creation_flags(0x0800_0000) // no console window
                 .spawn()
         }
         #[cfg(target_os = "macos")]
@@ -407,9 +429,16 @@ async fn adapters(State(state): State<AppState>) -> Json<Value> {
 
 async fn mcp_endpoint(
     headers: axum::http::HeaderMap,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    if body["params"]["name"].as_str().is_some_and(|n| n.starts_with("desktop_"))
+        && (!peer.is_some_and(|p| p.0.0.ip().is_loopback()) || !dashboard::localhost_request(&headers)
+            || headers.contains_key("origin"))
+    {
+        return (StatusCode::FORBIDDEN, Json(json!({"error":"local MCP client only"})));
+    }
     if body["method"] == "tools/call"
         && body["params"]["name"] == "companion_say"
         && !dashboard::localhost_request(&headers)
@@ -427,8 +456,9 @@ async fn mcp_endpoint(
 
 async fn rpc_endpoint(
     headers: axum::http::HeaderMap,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
     State(state): State<AppState>,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
-    mcp_endpoint(headers, State(state), Json(body)).await
+    mcp_endpoint(headers, peer, State(state), Json(body)).await
 }
