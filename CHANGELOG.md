@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v1.9.3
+
+- Phone speech now shares the desktop Mini voice engine and logs synthesis failures in voice.log.
+
 ## v1.9.2
 
 - Turning Route outputs to OSminiAI on for a bot, directly or through Route all, sends it one system Team message with the exact Route rule. Already-on bots are not messaged again. Wake bodies and route checks include `route_rule` while routing is on.

@@ -29,6 +29,7 @@ pub(crate) struct State {
     pub(crate) current: Mutex<Option<Arc<Bubble>>>,
     epoch: AtomicU64,
     availability: Mutex<Availability>,
+    standalone: Mutex<Standalone>,
     fallback: Mutex<Option<&'static str>>,
     pub(crate) playing: AtomicBool,
     pub(crate) page: Mutex<Option<Instant>>,
@@ -279,7 +280,7 @@ enum Availability {
     #[default]
     Idle,
     Preparing(String),
-    Ready,
+    Ready(std::sync::Weak<mpsc::Sender<Request>>),
     Failed(&'static str),
 }
 
@@ -295,7 +296,7 @@ impl State {
         }
         match &*self.availability.lock() {
             Availability::Preparing(s) => s.clone(),
-            Availability::Ready => match *self.fallback.lock() {
+            Availability::Ready(_) => match *self.fallback.lock() {
                 Some(reason) => format!("Using {SYSTEM}: {reason}"),
                 None => "Mini voice ready".into(),
             },
@@ -321,7 +322,7 @@ struct Request {
 }
 #[derive(Default)]
 struct Worker {
-    sender: Option<mpsc::Sender<Request>>,
+    sender: Option<Arc<mpsc::Sender<Request>>>,
     started: Option<Instant>,
 }
 impl Worker {
@@ -349,34 +350,51 @@ impl Worker {
         }
         self.started = Some(Instant::now());
         let (tx, rx) = mpsc::channel::<Request>();
+        let tx = Arc::new(tx);
+        let sender = Arc::downgrade(&tx);
         self.sender = Some(tx);
         *state.availability.lock() = Availability::Preparing("Checking Mini's voice…".into());
         let hub = hub.clone();
         std::thread::spawn(move || {
             let dir = hub.team().home.join("models/kokoro");
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut engine = download::prepare(
-                    &dir,
-                    || {
-                        cfg!(windows)
-                            && !cfg!(test)
-                            && mode != "log"
-                            && !hub.shutdown_requested()
-                            && wants_mini(&hub.prefs())
-                    },
-                    |s| *state.availability.lock() = Availability::Preparing(s),
-                )?;
+                // Preparing prevents new standalone loads. Wait for any in-flight
+                // phone synthesis and take ownership of its engine if present.
+                let cached = state.standalone.lock().engine.take();
+                let mut engine = match cached {
+                    Some(engine) => engine,
+                    None => download::prepare(
+                        &dir,
+                        || {
+                            cfg!(windows)
+                                && !cfg!(test)
+                                && mode != "log"
+                                && !hub.shutdown_requested()
+                                && wants_mini(&hub.prefs())
+                        },
+                        |s| *state.availability.lock() = Availability::Preparing(s),
+                    )?,
+                };
                 *state.fallback.lock() = None;
-                *state.availability.lock() = Availability::Ready;
+                *state.availability.lock() = Availability::Ready(sender);
                 for request in rx {
                     let audio = engine.synth(&request.line);
+                    if audio.is_none() {
+                        tts_error(&hub.team().dir(), NO_AUDIO);
+                    }
                     let _ = request.reply.send(audio);
                 }
                 Ok::<_, &'static str>(())
             }));
-            if let Err(reason) = result.unwrap_or(Err("ONNX Runtime failed")) {
-                *state.availability.lock() = Availability::Failed(reason);
-            }
+            let dir = hub.team().dir();
+            *state.availability.lock() = match result {
+                Ok(Ok(())) => Availability::Idle,
+                Ok(Err(reason)) => {
+                    tts_error(&dir, reason);
+                    Availability::Failed(reason)
+                }
+                Err(payload) => Availability::Failed(log_panic(&dir, payload)),
+            };
         });
     }
     fn request(
@@ -385,7 +403,7 @@ impl Worker {
         line: &str,
     ) -> Result<mpsc::Receiver<Option<Vec<u8>>>, &'static str> {
         match &*state.availability.lock() {
-            Availability::Ready => {}
+            Availability::Ready(_) => {}
             Availability::Preparing(_) if log_synth() => {}
             Availability::Preparing(_) => return Err("preparing"),
             Availability::Failed(reason) => return Err(reason),
@@ -404,66 +422,150 @@ impl Worker {
     }
 }
 
-/// Shared Kokoro engine for on-demand synthesis (the phone app's /api/team/tts).
-/// Loaded once per voice directory; a failed load is remembered for a minute so
-/// repeated requests do not re-hash the model on every call.
-struct Shared {
-    dir: std::path::PathBuf,
+#[derive(Default)]
+struct Standalone {
     engine: Option<kokoro::Engine>,
-    failed: Option<Instant>,
+    failed: Option<(Instant, &'static str)>,
 }
-static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 const UNAVAILABLE: &str = "Mini voice model not available on PC";
+const NO_AUDIO: &str = "Mini voice could not synthesize this text";
 
-fn synthesize_blocking(dir: std::path::PathBuf, text: &str) -> Result<Vec<u8>, String> {
-    if std::env::var("OSMINIAI_TTS").as_deref() == Ok("off") {
-        return Err(UNAVAILABLE.into());
-    }
-    let mut shared = SHARED.lock();
-    if shared.as_ref().is_none_or(|s| s.dir != dir) {
-        *shared = Some(Shared {
-            dir: dir.clone(),
-            engine: None,
-            failed: None,
-        });
-    }
-    let slot = shared.as_mut().ok_or(UNAVAILABLE)?;
-    if slot.engine.is_none() {
-        if slot
-            .failed
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
-        {
-            return Err(UNAVAILABLE.into());
-        }
-        // Never download from a request: use only files already on this PC.
-        let loaded = std::panic::catch_unwind(|| download::prepare(&dir, || false, |_| {}));
-        match loaded {
-            Ok(Ok(engine)) => slot.engine = Some(engine),
-            _ => {
-                slot.failed = Some(Instant::now());
-                return Err(UNAVAILABLE.into());
-            }
-        }
-    }
-    let engine = slot.engine.as_mut().ok_or(UNAVAILABLE)?;
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.synth(text))) {
-        Ok(Some(wav)) => Ok(wav),
-        Ok(None) => Err("Mini voice could not synthesize this text".into()),
-        Err(_) => {
-            slot.engine = None;
-            slot.failed = Some(Instant::now());
-            Err(UNAVAILABLE.into())
-        }
-    }
+fn tts_error(dir: &Path, reason: &str) {
+    let reason = match reason {
+        "system default" => "OSMINIAI_ORT_DYLIB is unset",
+        UNAVAILABLE => "Mini voice disabled or unavailable",
+        other => other,
+    };
+    let _ = std::fs::create_dir_all(dir);
+    log(dir, "voice.log", &format!("tts error: {reason}"));
 }
 
-/// Synthesize `text` with the Kokoro promo voice into a WAV file.
+fn log_panic(dir: &Path, payload: Box<dyn std::any::Any + Send>) -> &'static str {
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string payload");
+    tts_error(dir, &format!("panic: {message}"));
+    "Mini voice engine panicked"
+}
+
+fn synthesize_blocking(
+    state: &State,
+    model: &Path,
+    dir: &Path,
+    text: &str,
+) -> Result<Vec<u8>, &'static str> {
+    // Lock before checking availability so a starting worker cannot miss
+    // an engine being loaded here. Never hold this lock waiting for a reply.
+    let mut slot = state.standalone.lock();
+    let worker = match &*state.availability.lock() {
+        Availability::Ready(sender) => Some(sender.upgrade().ok_or("Mini voice worker offline")?),
+        Availability::Preparing(_) => return Err("Mini voice is preparing"),
+        _ => None,
+    };
+    if let Some(sender) = worker {
+        drop(slot);
+        let (reply, rx) = mpsc::channel();
+        sender
+            .send(Request {
+                line: text.into(),
+                reply,
+            })
+            .map_err(|_| "Mini voice worker offline")?;
+        return rx
+            .recv_timeout(Duration::from_secs(60))
+            .map_err(|error| match error {
+                mpsc::RecvTimeoutError::Timeout => "Mini voice synthesis timed out",
+                mpsc::RecvTimeoutError::Disconnected => "Mini voice worker stopped",
+            })?
+            .ok_or(NO_AUDIO);
+    }
+    if std::env::var("OSMINIAI_TTS").as_deref() == Ok("off") {
+        return Err(UNAVAILABLE);
+    }
+    if let Some((when, reason)) = slot.failed {
+        if when.elapsed() < Duration::from_secs(60) {
+            return Err(reason);
+        }
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if slot.engine.is_none() {
+            // Phone requests never initiate downloads.
+            slot.engine = Some(download::prepare(model, || false, |_| {})?);
+        }
+        slot.engine
+            .as_mut()
+            .ok_or(UNAVAILABLE)?
+            .synth(text)
+            .ok_or(NO_AUDIO)
+    }))
+    .unwrap_or_else(|payload| {
+        slot.engine = None;
+        Err(log_panic(dir, payload))
+    });
+    if let Err(reason) = &result {
+        if slot.engine.is_none() {
+            slot.failed = Some((Instant::now(), reason));
+        }
+    }
+    result
+}
+
 pub(crate) async fn synthesize_wav(hub: &CompanionHub, text: &str) -> Result<Vec<u8>, String> {
-    let dir = hub.team().home.join("models/kokoro");
+    let model = hub.team().home.join("models/kokoro");
+    let dir = hub.team().dir();
+    let state = hub.team().voice.clone();
     let text = text.to_owned();
-    tokio::task::spawn_blocking(move || synthesize_blocking(dir, &text))
+    let log_dir = dir.clone();
+    tokio::task::spawn_blocking(move || synthesize_blocking(&state, &model, &log_dir, &text))
         .await
-        .unwrap_or_else(|_| Err(UNAVAILABLE.into()))
+        .unwrap_or_else(|err| {
+            Err(if err.is_panic() {
+                log_panic(&dir, err.into_panic())
+            } else {
+                "Mini voice task cancelled"
+            })
+        })
+        .map_err(|reason| {
+            tts_error(&dir, reason);
+            match reason {
+                "voice files missing or invalid" | "system default" => UNAVAILABLE.into(),
+                _ => reason.into(),
+            }
+        })
+}
+
+#[test]
+fn phone_uses_ready_worker() {
+    let state = State::default();
+    let (tx, rx) = mpsc::channel::<Request>();
+    let tx = Arc::new(tx);
+    *state.availability.lock() = Availability::Ready(Arc::downgrade(&tx));
+    let worker = std::thread::spawn(move || {
+        let req = rx.recv().unwrap();
+        assert_eq!(req.line, "hello");
+        req.reply.send(Some(b"RIFF".to_vec())).unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        synthesize_blocking(&state, dir.path(), dir.path(), "hello").unwrap(),
+        b"RIFF"
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn panic_details_stay_in_voice_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let public = log_panic(
+        dir.path(),
+        Box::new(String::from("session initialization failed")),
+    );
+    assert!(!public.contains("session initialization failed"));
+    assert!(std::fs::read_to_string(dir.path().join("voice.log"))
+        .unwrap()
+        .contains("tts error: panic: session initialization failed"));
 }
 
 fn log(dir: &Path, name: &str, message: &str) {

@@ -15,7 +15,7 @@ Open a new terminal and run `osminiai --version`, `osminiai guide` and `osminiai
 
 Daily CLI update checks are off by default. Use `osminiai update --auto on` to stage verified releases for the next launch and `osminiai update --rollback` to restore the previous version. To remove the installation, run the installer with `--uninstall` or `-Uninstall`. Workspaces are preserved.
 
-## Team in v1.9.2
+## Team in v1.9.3
 
 - **Automatic Route rule.** When Route outputs to OSminiAI turns on for a bot, it receives one Team message with the rule: Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails. Repeating the toggle while on sends nothing. Wake bodies include `route_rule` while routing is on.
 - **`osminiai team route --all --json`** lists every bot's effective route state read-only, on the host or remotely with the bot token (GET `/api/team/routes`). `--all on|off` still configures the dashboard.
