@@ -15,7 +15,7 @@ $Stage = Join-Path $Root "dist\stage"
 $Releases = Join-Path $Root "releases"
 New-Item -ItemType Directory -Force -Path $Dist, $Stage, $Releases | Out-Null
 
-foreach ($Required in @("README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LICENSE.md", "adapters.json", "skills\page-snapshot.json", "skills\blender-preview.json")) {
+foreach ($Required in @("README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LICENSE.md", "THIRD_PARTY_NOTICES", "adapters.json", "skills\page-snapshot.json", "skills\blender-preview.json")) {
     if (-not (Test-Path (Join-Path $Root $Required))) {
         throw "missing required release file: $Required"
     }
@@ -50,7 +50,7 @@ if (Test-Path $Payload) {
 New-Item -ItemType Directory -Force -Path $Payload | Out-Null
 Copy-Item $Binary (Join-Path $Payload "osminiai.exe")
 Copy-Item $DesktopBinary (Join-Path $Payload "OSminiAI-Desktop.exe")
-Copy-Item "README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LICENSE.md", "adapters.json" $Payload
+Copy-Item "README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LICENSE.md", "THIRD_PARTY_NOTICES", "adapters.json" $Payload
 New-Item -ItemType Directory -Force -Path (Join-Path $Payload "skills") | Out-Null
 Copy-Item "skills\*.json" (Join-Path $Payload "skills")
 

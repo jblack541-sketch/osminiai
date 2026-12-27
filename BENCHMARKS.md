@@ -166,3 +166,26 @@ Headless Chrome on Linux rebuilds its fontconfig cache when the process cannot s
 OSminiAI still isolates each Chrome profile: `HOME`, `TMPDIR`/`TEMP`, and `--user-data-dir` stay inside a fresh temporary profile. On Linux/Unix the Chrome child also receives the host `XDG_CACHE_HOME` (or `<real HOME>/.cache` when that directory exists) plus any host `FONTCONFIG_PATH`, `FONTCONFIG_FILE`, and `FONTCONFIG_CACHE`. Chrome can then read the existing fontconfig cache instead of rebuilding it on every cold start. Temporary profile cleanup deletes only OSminiAI's isolated profile directory and never deletes or rewrites the host cache.
 
 The tables above are the previously recorded official run on this host. They were not re-measured for this note. Reproduce with the commands above; another machine will report its own times. If a machine has no host font cache yet, or `HOME/.cache` is missing, Chrome still builds the cache on first launch. A container without fonts, or a Windows host, will also report its own times.
+
+## Mini voice reference check
+
+The ignored `promo_wav` test uses Kokoro v1.0 int8, ONNX Runtime 1.32.0,
+the bundled style, British English and speed 1.0. The test line was
+“Gamemaker says: the new build is ready. Click me to pick a bot and chat.”
+
+On Linux x86-64 the Rust WAV lasted 3.989 s, compared with 4.011 s for
+`raw_int8.wav` from kokoro-onnx 0.6.1 (0.53% shorter). The Pearson
+correlation of the two log spectra was 0.9957. For each mono 24 kHz WAV,
+use 1024-sample Hann windows with a 256-sample hop, average the real FFT
+magnitudes across frames, then take the log after adding 1e-7. This measures
+overall spectral similarity and does not evaluate individual pronunciations.
+
+| Input | loqui-g2p 0.4.0 British | eSpeak en-gb reference |
+| --- | --- | --- |
+| Test line | ɡˈAmmˌAkə sˈɛz: ðə njˈuː bˈɪld ɪz ɹˈɛdi. klˈɪk mˌiː tə pˈɪk ɐ bˈɒt and ʧˈat. | ɡˈeɪmmeɪkə sˈɛz: ðə njˈuː bˈɪld ɪz ɹˈɛdi. klˈɪk mˌiː tə pˈɪk ɐ bˈɒt and tʃˈat. |
+| Gamemaker | ɡˈAmmˌAkə | ɡˈeɪmmeɪkə |
+| VFX & 3D | vˌiːˌɛfˈɛks and θɹˈiː dˈiː | vˌiːˌɛfˈɛks and θɹˈiː dˈiː |
+| OSminiAI | ˌɒsmɪnˈI | ˈəʊ smˈɪni ˌeɪˈaɪ |
+
+The speech input expands OSminiAI to “OS mini AI” (ˌQˈɛs mˈɪni ˈAˌI).
+Loqui uses Kokoro symbols such as A for eɪ and ʧ for tʃ.

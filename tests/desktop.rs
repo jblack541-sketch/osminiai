@@ -3,6 +3,7 @@ use std::process::Command;
 #[test]
 fn desktop_binary_stays_windows_only_on_linux() {
     let output = Command::new(env!("CARGO_BIN_EXE_OSminiAI-Desktop"))
+        .env("OSMINIAI_TTS", "off")
         .output()
         .unwrap();
     if cfg!(windows) {

@@ -279,6 +279,7 @@ async fn cli_ui_help_and_dashboard_boot() {
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
         .env("OSMINIAI_USER_DIR", dir.path().join("user"))
+        .env("OSMINIAI_TTS", "off")
         .args([
             "--home",
             dir.path().to_str().unwrap(),
@@ -325,6 +326,7 @@ async fn cli_no_args_starts_dashboard() {
     let dir = tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
         .env("OSMINIAI_USER_DIR", dir.path().join("user"))
+        .env("OSMINIAI_TTS", "off")
         .args([
             "--home",
             dir.path().to_str().unwrap(),
@@ -388,6 +390,7 @@ async fn headless_serve_still_exposes_health() {
     let bind = format!("127.0.0.1:{port}");
     let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
         .env("OSMINIAI_USER_DIR", dir.path().join("user"))
+        .env("OSMINIAI_TTS", "off")
         .args([
             "--home",
             dir.path().to_str().unwrap(),
@@ -429,17 +432,19 @@ async fn companion_and_shutdown_endpoints_are_localhost_controls() {
     assert_eq!(companion["visible"], true);
     assert_eq!(companion["bubble"], true);
     assert_eq!(companion["speak_team_replies"], true);
+    assert_eq!(companion["voice_engine"], "mini");
     assert!(companion["status"].as_str().unwrap().contains("Ready"));
 
     let (status, updated) = post_json(
         &format!("{base}/api/companion"),
-        json!({"visible": false, "bubble": false, "speak_team_replies": false}),
+        json!({"visible": false, "bubble": false, "speak_team_replies": false, "voice_engine": "windows"}),
     )
     .await;
     assert_eq!(status, 200);
     assert_eq!(updated["visible"], false);
     assert_eq!(updated["bubble"], false);
     assert_eq!(updated["speak_team_replies"], false);
+    assert_eq!(updated["voice_engine"], "windows");
 
     let (status, shown) = post_json(
         &format!("{base}/api/companion"),
@@ -475,6 +480,7 @@ async fn shutdown_endpoint_stops_ui_server() {
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
         .env("OSMINIAI_USER_DIR", dir.path().join("user"))
+        .env("OSMINIAI_TTS", "off")
         .args([
             "--home",
             dir.path().to_str().unwrap(),

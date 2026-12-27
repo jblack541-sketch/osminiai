@@ -322,6 +322,8 @@
             <button class="ghost" id="toggle-bubble">Hide Status Bubble</button>
             <button class="ghost" id="toggle-talking">Talking Summary: On</button>
             <button class="ghost" id="toggle-speak">Speak Team replies</button>
+            <label>Voice <select id="voice-engine"><option value="mini">Mini voice (default)</option><option value="windows">Windows voice</option></select></label>
+            <span id="voice-status" class="muted" role="status"></span>
             <button class="primary" id="chat-open">Message an agent</button>
             <button class="danger" id="stop-osminiai">Stop OSminiAI</button>
             <span id="mini-speech" class="muted" style="overflow-wrap:anywhere"></span>
@@ -1445,6 +1447,9 @@ osminiai companion say "Running tests" --agent Codex
 curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex","message":"Running tests"}'`;
       const miniBtn = $("toggle-mini");
       $("toggle-talking").textContent = "Talking Summary: " + (data.talking_summary ? "On" : "Off");
+      $("voice-engine").value=data.voice_engine;
+      $("voice-engine").options[1].textContent=data.system_voice;
+      $("voice-status").textContent=data.voice_status;
       $("toggle-speak").textContent="Speak Team replies: "+(data.speak_team_replies?"On":"Off");
       const mini=await pollMini().catch(()=>({}));
       const line=data.talking_summary?(mini.line||data.speech):"";
@@ -1960,6 +1965,12 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
         toast(err.message);
       }
     });
+    $("voice-engine").onchange=async event=>{
+      try{
+        await api("/api/companion",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({voice_engine:event.target.value})});
+      }catch(err){toast(err.message)}
+      await loadCompanion();
+    };
     $("toggle-speak").onclick=async()=>{
       try{
         const current=await api("/api/companion");

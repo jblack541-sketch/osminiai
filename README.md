@@ -2,7 +2,7 @@
 
 [![License: AGPL-3.0 / Commercial](https://img.shields.io/badge/license-AGPL--3.0%20%2F%20Commercial-blue.svg)](COMMERCIAL-LICENSE.md)
 [![Website: osminiai.org](https://img.shields.io/badge/website-osminiai.org-6f42c1.svg)](https://osminiai.org)
-[![Rust 1.86+](https://img.shields.io/badge/rust-1.86%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust 1.92+](https://img.shields.io/badge/rust-1.92%2B-orange.svg)](https://www.rust-lang.org)
 [![Windows & Linux](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey.svg)](https://github.com/jblack541-sketch/osminiai/releases/latest)
 
 ## Install
@@ -280,6 +280,25 @@ You can also set `OSMINIAI_NO_MINI=1`. Headless commands such as `osminiai mcp`,
 
 On the dashboard, use **Hide Mini** / **Show Mini** and **Stop OSminiAI**. Those controls stay on this computer.
 
+### Mini voice
+
+In Desktop Mini settings, choose **Mini voice** (default) or **Windows voice**.
+With Talking Summary and Speak Team replies enabled, Windows x64 fetches the
+Kokoro-82M int8 model and ONNX Runtime in the background (about 99 MB over
+the network, 113 MB installed under `models/kokoro/` in OSminiAI home).
+Speech is synthesized locally in British English. Windows speech covers
+setup or failure. If the runtime cannot load, check the Microsoft Visual C++
+x64 runtime. Muting leaves the bubble visible. The choice persists as
+`voice_engine` (`mini` or `windows`) in `companion.json`.
+
+Other platforms use system speech by default. For local testing, put
+`kokoro-v1.0.int8.onnx` in that directory and set `OSMINIAI_ORT_DYLIB` to
+the runtime library path. `OSMINIAI_TTS=log` skips downloads and playback.
+Add `OSMINIAI_TTS_SYNTH=1` to test synthesis with installed files. See
+`team/voice.log` for engine decisions. For a standalone WAV, also set
+`OSMINIAI_KOKORO_MODEL` and `OSMINIAI_WAV_OUT` to file paths and run
+`cargo test --lib promo_wav -- --ignored`. See [third-party notices](THIRD_PARTY_NOTICES).
+
 ## Automatic updates
 
 When you open the dashboard by double-clicking OSminiAI, or by running `osminiai` / `osminiai ui`, the program waits until the dashboard is up and then checks GitHub for a newer published release. The check uses a short timeout, so a missing internet connection does not slow startup.
@@ -348,7 +367,7 @@ Default data directory: `$OSMINIAI_HOME` or `./.osminiai`. `osminiai host` also 
 
 ## Build from source
 
-Rust 1.86 or newer is required.
+Rust 1.92 or newer is required.
 
 ### Linux
 

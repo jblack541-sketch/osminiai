@@ -1,7 +1,12 @@
-//! A single worker owns playback and decoding. Frames only clone the current Arc.
+//! The watch loop owns playback. A separate worker prepares the model and
+//! synthesizes audio so that mute never waits for inference or downloads.
+mod download;
+mod kokoro;
 use super::{Attachment, Team, MAX};
+use crate::companion::{hub::VoiceEngine, CompanionPrefs};
 use crate::companion::{CompanionHub, RgbaImage};
 use parking_lot::Mutex;
+use std::sync::{atomic::AtomicBool, mpsc};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::{Read, Write},
@@ -18,6 +23,9 @@ use std::{
 pub(crate) struct State {
     pub(crate) current: Mutex<Option<Arc<Bubble>>>,
     epoch: AtomicU64,
+    availability: Mutex<Availability>,
+    fallback: Mutex<Option<&'static str>>,
+    pub(crate) playing: AtomicBool,
     pub(crate) page: Mutex<Option<Instant>>,
 }
 impl State {
@@ -158,13 +166,21 @@ pub(crate) fn watch(hub: CompanionHub) -> std::thread::JoinHandle<()> {
         let state = &team.voice;
         let mut epoch = 0;
         let mut audio = Playback::default();
+        let mut worker = Worker::default();
+        let mut engine = hub.prefs().voice_engine;
         let mut until = Instant::now();
+        let mut reading_time = Duration::ZERO;
         let mut bot = String::new();
 
         while !hub.shutdown_requested() {
-            std::thread::sleep(Duration::from_millis(125));
+            std::thread::sleep(Duration::from_millis(60));
             let next = state.epoch.load(Ordering::SeqCst);
             let prefs = hub.prefs();
+            worker.prepare(&hub, &prefs);
+            if engine != prefs.voice_engine {
+                audio.stop();
+                engine = prefs.voice_engine;
+            }
             let enabled = prefs.talking_summary
                 && (hub.desktop_available()
                     || state
@@ -189,7 +205,15 @@ pub(crate) fn watch(hub: CompanionHub) -> std::thread::JoinHandle<()> {
             if priority || !prefs.speak_team_replies || prefs.muted_agents.contains(&bot) {
                 audio.stop();
             }
-            if audio.busy() || Instant::now() < until {
+            let waiting = audio.pending.is_some();
+            let busy = audio.busy(team);
+            if waiting && busy && audio.pending.is_none() {
+                until = Instant::now() + reading_time;
+            }
+            state
+                .playing
+                .store(busy && audio.pending.is_none(), Ordering::Relaxed);
+            if busy || Instant::now() < until {
                 continue;
             }
             state.current.lock().take();
@@ -211,10 +235,10 @@ pub(crate) fn watch(hub: CompanionHub) -> std::thread::JoinHandle<()> {
                 if epoch != state.epoch.load(Ordering::SeqCst) || !prefs.talking_summary {
                     continue;
                 }
-                until = Instant::now()
-                    + Duration::from_secs((line.chars().count() as u64 / 17).clamp(4, 12));
+                reading_time = Duration::from_secs((line.chars().count() as u64 / 17).clamp(4, 12));
+                until = Instant::now() + reading_time;
                 if prefs.speak_team_replies && !prefs.muted_agents.contains(&bot) {
-                    audio.start(&team.dir(), &line);
+                    audio.start(team, &line, &worker, prefs.voice_engine);
                 }
                 *state.current.lock() = Some(Arc::new(Bubble {
                     line,
@@ -232,10 +256,164 @@ const WINDOWS_SPEECH: &str = r#"[Console]::InputEncoding=[Text.UTF8Encoding]::ne
 Add-Type -AssemblyName System.Speech
 $s=New-Object System.Speech.Synthesis.SpeechSynthesizer
 $s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Female)
+try { $s.SelectVoice('Microsoft Zira Desktop') } catch {}
 $s.Speak([Console]::In.ReadToEnd())"#;
 
 #[derive(Default)]
-struct Playback(Option<(Child, Instant)>);
+enum Availability {
+    #[default]
+    Idle,
+    Preparing(String),
+    Ready,
+    Failed(&'static str),
+}
+
+const SYSTEM: &str = if cfg!(windows) {
+    "Windows voice"
+} else {
+    "system voice"
+};
+impl State {
+    pub(crate) fn status(&self, prefs: &CompanionPrefs) -> String {
+        if prefs.voice_engine == VoiceEngine::Windows {
+            return format!("Using {SYSTEM}");
+        }
+        match &*self.availability.lock() {
+            Availability::Preparing(s) => s.clone(),
+            Availability::Ready => match *self.fallback.lock() {
+                Some(reason) => format!("Using {SYSTEM}: {reason}"),
+                None => "Mini voice ready".into(),
+            },
+            Availability::Failed(reason) => format!("Using {SYSTEM}: {reason}"),
+            Availability::Idle if !prefs.speak_team_replies || !prefs.talking_summary => {
+                "Speech off".into()
+            }
+            Availability::Idle => format!("Using {SYSTEM}"),
+        }
+    }
+}
+
+fn wants_mini(p: &CompanionPrefs) -> bool {
+    p.speak_team_replies && p.talking_summary && p.voice_engine == VoiceEngine::Mini
+}
+fn log_synth() -> bool {
+    std::env::var("OSMINIAI_TTS").as_deref() == Ok("log")
+        && std::env::var("OSMINIAI_TTS_SYNTH").as_deref() == Ok("1")
+}
+struct Request {
+    line: String,
+    reply: mpsc::Sender<Option<Vec<u8>>>,
+}
+#[derive(Default)]
+struct Worker {
+    sender: Option<mpsc::Sender<Request>>,
+    started: Option<Instant>,
+}
+impl Worker {
+    fn prepare(&mut self, hub: &CompanionHub, prefs: &CompanionPrefs) {
+        let mode = std::env::var("OSMINIAI_TTS").unwrap_or_default();
+        if !wants_mini(prefs) {
+            self.started = None;
+            return;
+        }
+        if mode == "off"
+            || (mode == "log" && !log_synth())
+            || (cfg!(test) && !log_synth())
+            || (!cfg!(windows) && std::env::var_os("OSMINIAI_ORT_DYLIB").is_none())
+        {
+            return;
+        }
+        let state = hub.team().voice.clone();
+        if self.sender.is_some()
+            && (!matches!(*state.availability.lock(), Availability::Failed(_))
+                || self
+                    .started
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(300)))
+        {
+            return;
+        }
+        self.started = Some(Instant::now());
+        let (tx, rx) = mpsc::channel::<Request>();
+        self.sender = Some(tx);
+        *state.availability.lock() = Availability::Preparing("Checking Mini's voice…".into());
+        let hub = hub.clone();
+        std::thread::spawn(move || {
+            let dir = hub.team().home.join("models/kokoro");
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut engine = download::prepare(
+                    &dir,
+                    || {
+                        cfg!(windows)
+                            && !cfg!(test)
+                            && mode != "log"
+                            && !hub.shutdown_requested()
+                            && wants_mini(&hub.prefs())
+                    },
+                    |s| *state.availability.lock() = Availability::Preparing(s),
+                )?;
+                *state.fallback.lock() = None;
+                *state.availability.lock() = Availability::Ready;
+                for request in rx {
+                    let audio = engine.synth(&request.line);
+                    let _ = request.reply.send(audio);
+                }
+                Ok::<_, &'static str>(())
+            }));
+            if let Err(reason) = result.unwrap_or(Err("ONNX Runtime failed")) {
+                *state.availability.lock() = Availability::Failed(reason);
+            }
+        });
+    }
+    fn request(
+        &self,
+        state: &State,
+        line: &str,
+    ) -> Result<mpsc::Receiver<Option<Vec<u8>>>, &'static str> {
+        match &*state.availability.lock() {
+            Availability::Ready => {}
+            Availability::Preparing(_) if log_synth() => {}
+            Availability::Preparing(_) => return Err("preparing"),
+            Availability::Failed(reason) => return Err(reason),
+            Availability::Idle => return Err("unavailable"),
+        }
+        let (reply, rx) = mpsc::channel();
+        self.sender
+            .as_ref()
+            .ok_or("offline")?
+            .send(Request {
+                line: line.into(),
+                reply,
+            })
+            .map_err(|_| "offline")?;
+        Ok(rx)
+    }
+}
+
+fn log(dir: &Path, name: &str, message: &str) {
+    let path = dir.join(name);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{message}");
+    }
+}
+
+struct Pending {
+    line: String,
+    rx: mpsc::Receiver<Option<Vec<u8>>>,
+}
+#[derive(Default)]
+struct Playback {
+    child: Option<(Child, Instant)>,
+    pending: Option<Pending>,
+    #[cfg(windows)]
+    sound: Option<(Vec<u8>, Instant)>,
+}
 impl Drop for Playback {
     fn drop(&mut self) {
         self.stop();
@@ -243,13 +421,59 @@ impl Drop for Playback {
 }
 impl Playback {
     fn stop(&mut self) {
-        if let Some((mut child, _)) = self.0.take() {
+        // Dropping this receiver discards a late result, even after unmuting.
+        self.pending = None;
+        #[cfg(windows)]
+        if self.sound.is_some() {
+            unsafe {
+                windows_sys::Win32::Media::Audio::PlaySoundW(
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                );
+            }
+            self.sound = None;
+        }
+        if let Some((mut child, _)) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
     }
-    fn busy(&mut self) -> bool {
-        if let Some((child, start)) = &mut self.0 {
+    fn busy(&mut self, team: &Team) -> bool {
+        if let Some(job) = self.pending.take() {
+            match job.rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.pending = Some(job);
+                    return true;
+                }
+                result => {
+                    let reason = match result {
+                        Ok(Some(wav)) => {
+                            if log_synth() || self.play(wav) {
+                                None
+                            } else {
+                                Some("playback failed")
+                            }
+                        }
+                        _ => Some("synthesis failed"),
+                    };
+                    *team.voice.fallback.lock() = reason;
+                    if let Some(reason) = reason {
+                        self.system(&team.dir(), &job.line, reason)
+                    } else {
+                        log(&team.dir(), "voice.log", &format!("engine=kokoro line={}", job.line))
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        if let Some((_, end)) = &self.sound {
+            if Instant::now() < *end {
+                return true;
+            }
+            self.stop();
+        }
+        if let Some((child, start)) = &mut self.child {
             if start.elapsed().as_secs() < 35 && matches!(child.try_wait(), Ok(None)) {
                 return true;
             }
@@ -257,18 +481,69 @@ impl Playback {
         }
         false
     }
-    fn start(&mut self, dir: &Path, line: &str) {
-        let log = dir.join("speech.log");
-        if std::fs::metadata(&log).is_ok_and(|m| m.len() > 256 * 1024) {
-            let _ = std::fs::remove_file(&log);
-        }
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log)
+    #[cfg(windows)]
+    fn play(&mut self, wav: Vec<u8>) -> bool {
+        use windows_sys::Win32::Media::Audio::*;
+        // PlaySound borrows the heap allocation until stop(), including on drop.
+        if unsafe {
+            PlaySoundW(
+                wav.as_ptr().cast(),
+                std::ptr::null_mut(),
+                SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+            )
+        } == 0
         {
-            let _ = writeln!(f, "{line}");
+            return false;
         }
+        let duration = Duration::from_secs_f64((wav.len() - 44) as f64 / 48000.);
+        self.sound = Some((wav, Instant::now() + duration + Duration::from_millis(100)));
+        true
+    }
+    #[cfg(not(windows))]
+    fn play(&mut self, wav: Vec<u8>) -> bool {
+        use std::io::Seek;
+        let Ok(mut file) = tempfile::tempfile() else {
+            return false;
+        };
+        if file.write_all(&wav).and_then(|_| file.rewind()).is_err() {
+            return false;
+        }
+        if let Ok(child) = Command::new("aplay")
+            .stdin(file)
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            self.child = Some((child, Instant::now()));
+            return true;
+        }
+        false
+    }
+    fn start(&mut self, team: &Team, line: &str, worker: &Worker, engine: VoiceEngine) {
+        let dir = team.dir();
+        log(&dir, "speech.log", line);
+        let reason = if engine == VoiceEngine::Mini {
+            match worker.request(&team.voice, line) {
+                Ok(rx) => {
+                    self.pending = Some(Pending {
+                        line: line.into(),
+                        rx,
+                    });
+                    return;
+                }
+                Err(reason) => reason,
+            }
+        } else {
+            "selected"
+        };
+        self.system(&dir, line, reason);
+    }
+    fn system(&mut self, dir: &Path, line: &str, reason: &str) {
+        let engine = if cfg!(windows) { "windows" } else { "system" };
+        log(
+            dir,
+            "voice.log",
+            &format!("engine={engine} reason={reason}"),
+        );
         if cfg!(test) || matches!(std::env::var("OSMINIAI_TTS").as_deref(), Ok("off" | "log")) {
             return;
         }
@@ -306,7 +581,7 @@ impl Playback {
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = writeln!(stdin, "{line}");
                 }
-                self.0 = Some((child, Instant::now()));
+                self.child = Some((child, Instant::now()));
                 break;
             }
         }
@@ -545,4 +820,26 @@ fn windows_decodes_jpeg_and_gif() {
         let picture = thumbnail(dir.path(), &id).expect("decoded picture");
         assert_eq!((picture.width, picture.height), (96, 48));
     }
+}
+
+#[test]
+fn fallback_and_cancel_pending() {
+    let state = State::default();
+    let worker = Worker::default();
+    *state.availability.lock() = Availability::Failed("runtime missing");
+    assert_eq!(
+        worker.request(&state, "test").unwrap_err(),
+        "runtime missing"
+    );
+    assert!(state
+        .status(&CompanionPrefs::default())
+        .contains("runtime missing"));
+    let (tx, rx) = mpsc::channel();
+    let mut audio = Playback::default();
+    audio.pending = Some(Pending {
+        line: "test".into(),
+        rx,
+    });
+    audio.stop();
+    assert!(tx.send(Some(vec![])).is_err());
 }

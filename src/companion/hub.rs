@@ -8,6 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::watch;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="lowercase")]
+pub enum VoiceEngine {
+    #[default]
+    Mini,
+    Windows,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompanionPrefs {
     #[serde(default)]
@@ -32,6 +40,8 @@ pub struct CompanionPrefs {
     pub talking_summary: bool,
     #[serde(default = "default_true")]
     pub speak_team_replies: bool,
+    #[serde(default)]
+    pub voice_engine: VoiceEngine,
     pub x: Option<i32>,
     pub y: Option<i32>,
 }
@@ -54,6 +64,7 @@ impl Default for CompanionPrefs {
             bubble: true,
             talking_summary:true,
             speak_team_replies:true,
+            voice_engine:VoiceEngine::Mini,
             x: None,
             y: None,
         }
@@ -407,11 +418,17 @@ impl CompanionHub {
                 status.speech_text.clone_from(&item.line);
                 status.bubble_text.clone_from(&item.line);
                 status.bubble_agent.clear();
-                status.talking=true;
+                status.talking=self.team().voice.playing.load(Ordering::Relaxed);
                 status.announcement=Some(item);
             }
         }
         status
+    }
+
+    pub fn set_voice_engine(&self,engine:VoiceEngine){
+        let mut prefs=self.inner.prefs.lock();
+        prefs.voice_engine=engine;
+        prefs.save(&self.inner.home);
     }
 
     pub fn set_speak_team_replies(&self,on:bool){
@@ -570,6 +587,9 @@ impl CompanionHub {
             "bubble": self.bubble(),
             "talking_summary":status.talking_summary,
             "speak_team_replies":self.prefs().speak_team_replies,
+            "voice_engine":self.prefs().voice_engine,
+            "voice_status":self.team().voice.status(&self.prefs()),
+            "system_voice":if cfg!(windows) {"Windows voice"} else {"System voice"},
             "talking":status.talking,
             "speech":status.speech_text,
             "working": status.working,
