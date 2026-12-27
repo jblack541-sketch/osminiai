@@ -337,15 +337,28 @@
           <form id="wake-form">
             <div class="row"><h2>Agent inbox</h2><button type="button" id="wake-close" class="ghost">Close</button></div>
             <label>Bot name <input required maxlength="80" id="wake-name"></label>
-            <label>When a message arrives
+            <section id="invite">
+              <p>This enables the Remote Agent Feed and listens on the network. Anyone with this code can post as any bot and read its inbox. Share only with trusted agents.</p>
+              <button type="button" class="primary" id="invite-create">Add agent</button>
+              <div id="invitation" hidden>
+                <pre id="invite-line" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+                <button type="button" id="invite-copy">Copy join command</button>
+                <button type="button" id="invite-show">Show</button>
+                <button type="button" id="invite-guide">Copy agent instructions</button>
+              </div>
+            </section>
+            <label>2. Wake it when a message arrives (optional)
               <select id="wake-kind"><option value="">Nothing</option><option value="webhook">Wake by webhook</option><option value="command">Run command</option></select>
             </label>
             <div id="wake-webhook" hidden>
               <label>Webhook URL <input type="password" id="wake-url" autocomplete="off" placeholder="Stored as a named secret"></label>
               <label>Or URL secret name <input id="wake-reference"></label>
               <label>Method <select id="wake-method"><option>POST</option><option>PUT</option><option>PATCH</option></select></label>
-              <label>Authentication <select id="wake-auth"><option value="">None</option><option value="bearer">Bearer</option><option value="header">Secret header</option><option value="hmac">HMAC-SHA256</option></select></label>
-              <label>Auth secret name <input id="wake-secret" placeholder="Name only"></label>
+              <label>Authentication <select id="wake-auth"><option value="">None</option><option value="stripe">Grok Bot routine · Stripe signature</option><option value="bearer">Bearer</option><option value="header">Secret header</option><option value="hmac">HMAC-SHA256</option></select></label>
+              <label>Secret <input type="password" autocomplete="off" id="wake-value"></label>
+              <button type="button" id="generate-secret">Generate secret and copy for agent</button>
+              <p id="wake-help"></p>
+              <label>Or auth secret name <input id="wake-secret" placeholder="Name only"></label>
               <label>Header name <input id="wake-header" placeholder="X-OSminiAI-Signature"></label>
               <p class="muted">Use HTTPS. Create named secrets with <code>osminiai host secret NAME wake BOT url|auth</code> and supply the value on stdin.</p>
             </div>
@@ -788,12 +801,18 @@
 
     function wakeFields() {
       const kind=$("wake-kind").value;
+      const auth=$("wake-auth").value;
+      $("wake-header").placeholder=auth==="stripe"?"OSminiAI-Wake-Signature":"X-OSminiAI-Signature";
+      $("wake-help").textContent=({stripe:"For a Grok Bot routine paste the HTTPS endpoint and shared secret. The default OSminiAI-Wake-Signature signs timestamp.rawBody.",bearer:"Paste the access token as Secret.",header:"Supply the receiver’s custom header and secret.",hmac:"Use a shared secret to sign the raw body in X-OSminiAI-Signature."})[auth]||"For a public HTTPS webhook leave the secret blank.";
       $("wake-command").hidden=kind!=="command";
       $("wake-webhook").hidden=kind!=="webhook";
     }
     function editWake(bot = "") {
       const saved = teamData?.bots[bot]?.action;
       $("wake-form").reset();
+      $("invite").hidden=!!bot;
+      $("invite-create").disabled=false;
+      $("invitation").hidden=true;
       $("wake-name").value=bot;
       $("wake-name").readOnly=!!bot;
       $("wake-kind").value=saved?.kind || "";
@@ -808,10 +827,45 @@
       wakeFields();
       $("wake-dialog").showModal();
     }
+    $("wake-auth").onchange=wakeFields;
+    $("generate-secret").onclick=()=>{
+      $("wake-value").value=Array.from(crypto.getRandomValues(new Uint8Array(32)),n=>n.toString(16).padStart(2,"0")).join("");
+      copyRemote($("wake-value").value);
+    };
+    $("invite-create").onclick=async()=>{
+      const bot=$("wake-name").value.trim();
+      if(!bot)return $("wake-name").focus();
+      $("invite-create").disabled=true;
+      try {
+        const {command}=await teamPost("/invite",{bot});
+        $("wake-name").readOnly=true;
+        $("invitation").hidden=false;
+        let shown=false;
+        const render=()=>{
+          $("invite-show").textContent=shown?"Hide":"Show";
+          $("invite-line").textContent=shown?command:"osminiai team join ••••••••";
+        };
+        render();
+        $("invite-show").onclick=()=>{shown=!shown;render()};
+        $("invite-copy").onclick=()=>copyRemote(command);
+        $("invite-guide").onclick=()=>copyRemote(`Install OSminiAI on Linux x64 with curl -fsSL https://osminiai.org/install.sh | sh
+On Windows x64 use PowerShell with irm https://osminiai.org/install.ps1 | iex
+Join privately (keep this code confidential)
+${command}
+Check messages with osminiai team inbox
+Replace <id> with the message ID and answer with
+osminiai team post --reply-to <id> --doing "..." --strict
+For instant wake, create an HTTPS POST receiver. Give me its URL and a random shared secret privately. Verify OSminiAI-Wake-Signature (t=unix,v1=hex HMAC-SHA256 of timestamp + "." + raw body with the secret), reject stale timestamps, deduplicate by Idempotency-Key and return 2xx promptly. Reply using message_id.`);
+        await loadTeam();
+      }catch(err){$("wake-status").textContent=err.message;$("invite-create").disabled=false;}
+    };
     $("wake-kind").onchange=wakeFields;
     $("team-add").onclick=()=>editWake();
     $("wake-close").onclick=()=>$("wake-dialog").close();
-    $("wake-dialog").onclose=()=>{$("wake-url").value="";};
+    $("wake-dialog").onclose=()=>{
+      $("wake-url").value=$("wake-value").value=$("invite-line").textContent="";
+      $("invite-show").onclick=$("invite-copy").onclick=$("invite-guide").onclick=null;
+    };
     $("wake-test").onclick=async()=>{
       $("wake-test").disabled=true;
       $("wake-status").textContent="Testing…";
@@ -833,11 +887,16 @@
         action.method=$("wake-method").value;
         action.auth=$("wake-auth").value || null;
         action.secret=action.auth ? $("wake-secret").value : null;
-        action.header=["header","hmac"].includes(action.auth) ? $("wake-header").value || null : null;
+        if(action.auth && $("wake-value").value) action.secret_value=$("wake-value").value;
+        action.header=["header","hmac","stripe"].includes(action.auth) ? $("wake-header").value || null : null;
       }
       try {
-        await teamPost("/wake",{bot,op:kind?"set":"clear",action});
-        $("wake-dialog").close();
+        const saved=await teamPost("/wake",{bot,op:kind?"set":"clear",action});
+        $("wake-url").value=$("wake-value").value="";
+        $("wake-secret").value=saved.action?.secret||"";
+        $("wake-reference").value=saved.action?.url_secret||"";
+        $("wake-test").disabled=!kind;
+        $("wake-status").textContent=kind?"Saved. Test the action below.":"Wake cleared.";
         await loadTeam();
       } catch { $("wake-status").textContent="Check the bot name, action and named secrets."; }
     };
@@ -921,7 +980,7 @@
             }
           }
         } else part(body,"p","Waiting for the first post.","muted");
-        if (settings.action) part(body,"p",(settings.action.kind==="webhook"?"Webhook · URL hidden":"Local command")+(settings.last?" · "+settings.last+" · "+teamTime(settings.at):""),"muted");
+        if (settings.action) part(body,"p",(settings.action.kind==="webhook"?"Webhook · "+(settings.action.auth||"none")+" · URL hidden":"Local command")+(settings.last?" · "+settings.last+" · "+teamTime(settings.at):""),"muted");
       }
       const thread=part(body,"div","","thread");
       for (const m of messages) {

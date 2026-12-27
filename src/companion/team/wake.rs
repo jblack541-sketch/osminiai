@@ -39,6 +39,21 @@ fn signature(secret: &str, data: &[u8]) -> String {
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     format!("sha256={}", hex::encode(hmac::sign(&key, data)))
 }
+fn stripe(key: &str, t: u64, data: &[u8]) -> String {
+    let mut bytes = format!("{t}.").into_bytes();
+    bytes.extend_from_slice(data);
+    format!("t={t},v1={}", &signature(key, &bytes)[7..])
+}
+fn secure(u: &reqwest::Url) -> bool {
+    u.scheme() == "https"
+        || match u.host_str() {
+            Some("localhost" | "[::1]") => true,
+            Some(ip) => ip
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|i| i.is_loopback()),
+            _ => false,
+        }
+}
 fn endpoint(url: &str) -> Option<reqwest::Url> {
     web(url).filter(|u| u.fragment().is_none())
 }
@@ -77,6 +92,16 @@ fn generated(name: &str, bot: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
 }
 fn retire(home: &std::path::Path, bot: &str, old: Option<&Action>, keep: Option<&Action>) {
+    let auth = |a: Option<&Action>| match a {
+        Some(Action::Webhook { secret, .. }) => secret.clone(),
+        _ => None,
+    };
+    if let Some(name) = auth(old).filter(|n| {
+        n.starts_with(&format!("team-auth-{}-", host::digest(bot.as_bytes())))
+            && Some(n) != auth(keep).as_ref()
+    }) {
+        let _ = host::admin(home, host::Action::RemoveSecret { name });
+    }
     let url = |a: Option<&Action>| match a {
         Some(Action::Webhook { url_secret, .. }) => Some(url_secret.clone()),
         _ => None,
@@ -134,6 +159,7 @@ impl Action {
                         && store
                             .wake(url_secret, bot, "url")
                             .and_then(endpoint)
+                            .filter(|u| auth.as_deref() != Some("stripe") || secure(u))
                             .is_none()
                 {
                     return Err(BAD);
@@ -142,7 +168,7 @@ impl Action {
                     return Err(BAD);
                 }
                 if let Some(mode) = auth {
-                    if !matches!(mode.as_str(), "bearer" | "header" | "hmac")
+                    if !matches!(mode.as_str(), "bearer" | "header" | "hmac" | "stripe")
                         || secret
                             .as_deref()
                             .and_then(|n| store.wake(n, bot, "auth"))
@@ -208,6 +234,7 @@ impl Action {
                 let url = endpoint(store.wake(url_secret, bot, "url")?)?;
                 let client = reqwest::Client::builder()
                     .no_proxy()
+                    .timeout(Duration::from_secs(6))
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .ok()?;
@@ -219,6 +246,10 @@ impl Action {
                 if let Some(mode) = auth {
                     let key = store.wake(secret.as_ref()?, bot, "auth")?;
                     req = match mode.as_str() {
+                        "stripe" => req.header(
+                            header.as_deref().unwrap_or("OSminiAI-Wake-Signature"),
+                            stripe(key, now(), &data),
+                        ),
                         "bearer" => req.bearer_auth(key),
                         "header" => req.header(header.as_ref()?, key),
                         "hmac" => req.header(
@@ -241,9 +272,10 @@ impl Action {
     async fn fire(&self, team: &Team, bot: &str, mid: &str, text: &str) -> bool {
         self.allowed(&team.home, bot)
             && matches!(
-            tokio::time::timeout(Duration::from_secs(8), self.execute(team, bot, mid, text)).await,
-            Ok(Some(()))
-        )
+                tokio::time::timeout(Duration::from_secs(8), self.execute(team, bot, mid, text))
+                    .await,
+                Ok(Some(()))
+            )
     }
 }
 impl Settings {
@@ -291,8 +323,7 @@ impl Team {
         if let Ok(ids) = self.change(|log| {
             let mut ids = vec![];
             for m in &mut log.messages {
-                if startup && m.run.is_some() && matches!(m.status.as_str(), "queued" | "running")
-                {
+                if startup && m.run.is_some() && matches!(m.status.as_str(), "queued" | "running") {
                     m.status = "interrupted".into();
                 }
                 if let Some(p) = &m.wake {
@@ -413,7 +444,21 @@ pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<V
         .unwrap_or_default();
     let mut config = old.clone();
     // A URL secret created for this request, deleted again if it is not committed.
-    let mut fresh = None;
+    struct Fresh<'a> {
+        home: &'a std::path::Path,
+        names: Vec<String>,
+    }
+    impl Drop for Fresh<'_> {
+        fn drop(&mut self) {
+            for name in self.names.drain(..) {
+                let _ = host::admin(self.home, host::Action::RemoveSecret { name });
+            }
+        }
+    }
+    let mut fresh = Fresh {
+        home: &team.home,
+        names: vec![],
+    };
     match v["op"].as_str() {
         Some("show") => return Ok(Json(json!(config))),
         Some("test") => {
@@ -451,51 +496,39 @@ pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<V
         }
         Some("set") => {
             let a = &mut v["action"];
-            if let Some(url) = a.as_object_mut().and_then(|o| o.remove("url")) {
-                let url = url.as_str().filter(|u| endpoint(u).is_some()).ok_or(BAD)?;
-                // A new name per replacement: a wake still holding the old
-                // action keeps its own URL and credentials until it finishes.
-                let name = format!(
-                    "team-url-{}-{}",
-                    host::digest(bot.as_bytes()),
-                    Uuid::new_v4().simple()
-                );
-                // Check the entire replacement before saving the URL.
-                a["url_secret"] = json!(name);
-                let proposed: Action = serde_json::from_value(a.clone()).map_err(|_| BAD)?;
-                proposed.validate(&store, &bot, true)?;
-                host::admin(
-                    &team.home,
-                    host::Action::Secret {
-                        name: name.clone(),
-                        kind: "wake".into(),
-                        target: bot.clone(),
-                        key: "url".into(),
-                        value: url.into(),
-                    },
-                )
-                .map_err(|_| IO)?;
-                fresh = Some(name);
-            }
-            let checked = serde_json::from_value::<Action>(a.take())
-                .map_err(|_| BAD)
-                .and_then(|action| {
-                    action.validate(
-                        &secrets::Store::load(&team.home).map_err(|_| IO)?,
-                        &bot,
-                        false,
-                    )?;
-                    Ok(action)
-                });
-            let action = match checked {
-                Ok(action) => action,
-                Err(e) => {
-                    if let Some(name) = fresh {
-                        let _ = host::admin(&team.home, host::Action::RemoveSecret { name });
-                    }
-                    return Err(e);
+            let obj = a.as_object_mut().ok_or(BAD)?;
+            for (field, key, reference) in [
+                ("url", "url", "url_secret"),
+                ("secret_value", "auth", "secret"),
+            ] {
+                if let Some(value) = obj.remove(field) {
+                    let value = value.as_str().filter(|v| !v.is_empty()).ok_or(BAD)?;
+                    let name = format!(
+                        "team-{key}-{}-{}",
+                        host::digest(bot.as_bytes()),
+                        Uuid::new_v4().simple()
+                    );
+                    host::admin(
+                        &team.home,
+                        host::Action::Secret {
+                            name: name.clone(),
+                            kind: "wake".into(),
+                            target: bot.clone(),
+                            key: key.into(),
+                            value: value.into(),
+                        },
+                    )
+                    .map_err(|_| IO)?;
+                    fresh.names.push(name.clone());
+                    obj.insert(reference.into(), json!(name));
                 }
-            };
+            }
+            let action: Action = serde_json::from_value(a.take()).map_err(|_| BAD)?;
+            action.validate(
+                &secrets::Store::load(&team.home).map_err(|_| IO)?,
+                &bot,
+                false,
+            )?;
             config = Settings {
                 action: Some(action),
                 ..Default::default()
@@ -517,13 +550,14 @@ pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<V
             Ok(Json(json!(saved)))
         })
         .await;
-    match &result {
-        Ok(_) => retire(&team.home, &bot, old.action.as_ref(), config.action.as_ref()),
-        Err(_) => {
-            if let Some(name) = fresh {
-                let _ = host::admin(&team.home, host::Action::RemoveSecret { name });
-            }
-        }
+    if result.is_ok() {
+        fresh.names.clear();
+        retire(
+            &team.home,
+            &bot,
+            old.action.as_ref(),
+            config.action.as_ref(),
+        );
     }
     result
 }
@@ -531,6 +565,15 @@ pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<V
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stripe_bytes() {
+        assert_eq!(
+            stripe("key", 42, b"{}"),
+            format!("t=42,v1={}", &signature("key", b"42.{}")[7..])
+        );
+        assert!(!secure(&endpoint("http://example.org").unwrap()));
+        assert!(secure(&endpoint("http://127.0.0.1").unwrap()));
+    }
     #[test]
     fn hmac_vector() {
         assert_eq!(
@@ -621,9 +664,17 @@ mod tests {
         let bot = id();
         let marker = home.join("ran");
         let argv = if cfg!(windows) {
-            vec!["cmd".into(), "/c".into(), format!("echo>{}", marker.display())]
+            vec![
+                "cmd".into(),
+                "/c".into(),
+                format!("echo>{}", marker.display()),
+            ]
         } else {
-            vec!["sh".into(), "-c".into(), format!("touch '{}'", marker.display())]
+            vec![
+                "sh".into(),
+                "-c".into(),
+                format!("touch '{}'", marker.display()),
+            ]
         };
         // A prepared history with a command wake that this user never set up.
         let mut log = Log::default();
@@ -649,7 +700,11 @@ mod tests {
         assert!(!marker.exists());
         let saved = team.log.lock().clone().unwrap();
         assert!(saved.messages[0].wake.is_none());
-        assert!(saved.bots[&bot].last.as_deref().unwrap().starts_with("Blocked"));
+        assert!(saved.bots[&bot]
+            .last
+            .as_deref()
+            .unwrap()
+            .starts_with("Blocked"));
         let Json(row) = control(State(m.clone()), Json(json!({"op":"test","bot":bot})))
             .await
             .unwrap();
@@ -704,6 +759,14 @@ mod tests {
             .unwrap();
         assert_eq!(row["removed"], bot);
         assert!(secrets::Store::load(&home).unwrap().names().is_empty());
-        assert!(!s.companion.team().log.lock().as_ref().unwrap().bots.contains_key(&bot));
+        assert!(!s
+            .companion
+            .team()
+            .log
+            .lock()
+            .as_ref()
+            .unwrap()
+            .bots
+            .contains_key(&bot));
     }
 }

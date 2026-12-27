@@ -545,6 +545,24 @@ pub(crate) async fn view(State(s): State<DashboardState>) -> Reply {
         "messages":log.messages,"runs":runs,"port":hub.remote().port()
     })))
 }
+pub(crate) async fn invite(State(s):State<DashboardState>,Json(v):Json<Value>)->Reply{
+    let team=s.companion.team();
+    let bot=v["bot"].as_str().filter(|b|valid_bot(b)).ok_or(BAD)?.to_string();
+    if secrets::Store::load(&team.home).map_err(|_|IO)?.text(&bot)!=bot{return Err(BAD)}
+    let urls=s.companion.remote().invite(s.clone()).await.ok_or(IO)?;
+    team.write(move |log|{
+        log.register(&bot)?;
+        if log.token.is_none(){
+            let mut bytes=[0;32];
+            getrandom::fill(&mut bytes).map_err(|_|IO)?;
+            log.token=Some(hex::encode(bytes));
+        }
+        if log.address.as_deref().is_none_or(|a|a.starts_with("http://127.0.0.1:")){log.address=urls.first().cloned();}
+        let data=json!({"urls":urls,"token":log.token,"bot":bot});
+        let code=format!("osm1.{}",base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data.to_string()));
+        Ok(Json(json!({"code":code,"command":format!("osminiai team join {code}")})))
+    }).await
+}
 pub(crate) async fn settings(State(s): State<DashboardState>, Json(v): Json<Value>) -> Reply {
     let team = s.companion.team();
     team.write(move |log| {

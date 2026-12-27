@@ -77,6 +77,7 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         .route("/api/team/message",post(team::send))
         .route("/api/team/file/{id}",get(team::file))
         .route("/api/team/wake",post(team::wake::control))
+        .route("/api/team/invite",post(team::invite))
         .route("/api/team/open",post(team::open))
         .route_layer(middleware::from_fn(team::local_only))
         .route("/api/companion/agents", get(agents).post(update_agent))

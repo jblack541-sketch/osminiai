@@ -132,6 +132,19 @@ impl RemoteListener {
     pub(super) fn port(&self) -> u16 {
         self.port.load(std::sync::atomic::Ordering::Relaxed)
     }
+    pub(super) async fn invite(&self,state:DashboardState)->Option<Vec<String>>{
+        if self.port()==0{
+            self.configure(state,Some(Change{enabled:Some(true),upnp:Some(false),rotate_token:false})).await;
+        }
+        let port=self.port();
+        if port==0{return None}
+        let (ts,lan)=tokio::task::spawn_blocking(addresses).await.ok()?;
+        let ips=match std::env::var("OSMINIAI_FEED_BIND").ok().and_then(|v|v.parse::<std::net::IpAddr>().ok()).filter(|ip|!ip.is_unspecified()){
+            Some(ip)=>vec![ip],
+            None=>[ts,lan,Some(Ipv4Addr::LOCALHOST)].into_iter().flatten().map(Into::into).collect()
+        };
+        Some(ips.into_iter().map(|ip|format!("http://{}",std::net::SocketAddr::new(ip,port))).collect())
+    }
     async fn configure(&self, state: DashboardState, change: Option<Change>) -> Value {
         let mut listener = self.state.lock().await;
         let hub = &state.companion;
@@ -198,9 +211,10 @@ impl RemoteListener {
 }
 
 async fn listen(state: DashboardState, port: u16) -> std::io::Result<Running> {
-    let socket = match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await {
+    let bind=std::env::var("OSMINIAI_FEED_BIND").unwrap_or_else(|_|"0.0.0.0".into()).parse::<std::net::IpAddr>().map_err(std::io::Error::other)?;
+    let socket = match TcpListener::bind((bind, port)).await {
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await?
+            TcpListener::bind((bind, 0)).await?
         }
         result => result?,
     };
@@ -223,6 +237,7 @@ async fn listen(state: DashboardState, port: u16) -> std::io::Result<Running> {
 fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
     let status = dashboard::apply_companion_status;
     Router::new()
+        .route("/api/team/check",post(||async{Json(json!({"ok":true}))}))
         .route("/mcp", post(crate::remote_mcp::handle))
         .route("/api/companion/status", post(status).delete(status))
         .route(
@@ -256,7 +271,7 @@ async fn authorize(
     let given = headers
         .next()
         .and_then(|s| s.as_bytes().strip_prefix(b"Bearer "));
-    let team = matches!(request.uri().path(), "/api/team/post" | "/api/team/inbox");
+    let team = matches!(request.uri().path(), "/api/team/post" | "/api/team/inbox" | "/api/team/check");
     let token = if team {
         hub.team().token()
     } else {
