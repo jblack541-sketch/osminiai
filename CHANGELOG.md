@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v1.8.9
+
+- Mini shows and speaks the full Team reply instead of a short summary. The bubble grows to fit up to 8 lines, then pages through the rest while she speaks, and stays up until speech ends or for a reading time based on length when muted. Replies over about 4,000 characters end with "…full message in Team".
+
 ## v1.8.8
 
 - Mini announces new Team replies and updates with optional native speech, picture previews and an in-app viewer.

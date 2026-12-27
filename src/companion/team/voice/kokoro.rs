@@ -195,6 +195,19 @@ mod tests {
     use super::*;
     const LINE: &str = "Gamemaker says: the new build is ready. Click me to pick a bot and chat.";
     #[test]
+    fn long_batches_preserve_phonemes() {
+        let phones = "ˈɒ cat. ".repeat(600);
+        let parts = batches(&phones);
+        assert!(parts.len() > 2);
+        assert_eq!(parts.join(" "), phones.trim());
+        for part in parts {
+            let ids = tokens(&part);
+            assert!(ids.len() <= 512);
+            assert!(style(STYLE, ids.len() - 2).is_some());
+        }
+    }
+
+    #[test]
     fn styles_and_vocab() {
         assert_eq!(style(STYLE, 1).unwrap().len(), 256);
         assert_ne!(style(STYLE, 1), style(STYLE, 510));

@@ -42,7 +42,7 @@ pub(crate) struct Bubble {
     pub more: usize,
     pub chip: Option<String>,
 }
-fn summary(bot: &str, text: &str) -> String {
+fn full_text(bot: &str, text: &str) -> String {
     let clean = text
         .split("```")
         .step_by(2)
@@ -65,7 +65,7 @@ fn summary(bot: &str, text: &str) -> String {
     }
     plain.push_str(&clean[end..]);
     let mut line = format!("{bot} says:");
-    let mut sentences = 0;
+    let prefix_len = line.len();
     for word in plain.split_whitespace() {
         let lower = word.to_ascii_lowercase();
         if lower.contains("://") || lower.starts_with("www.") {
@@ -77,17 +77,26 @@ fn summary(bot: &str, text: &str) -> String {
             .unwrap_or(word);
         line.push(' ');
         line.push_str(word);
-        if word.ends_with(['.', '!', '?', '。', '！', '？']) {
-            sentences += 1;
-        }
-        if sentences == 2 {
-            break;
-        }
     }
-    if line.ends_with(" says:") {
+    if line.len() == prefix_len {
         line.push_str(" New attachment.");
     }
-    line.chars().take(220).collect()
+    const LIMIT: usize = 4000;
+    const END: &str = " …full message in Team";
+    if line.chars().count() > LIMIT {
+        let (boundary, next) = line
+            .char_indices()
+            .nth(LIMIT - END.chars().count())
+            .unwrap();
+        // Keep a Unicode-safe prefix if a single word fills the entire budget.
+        let cut = line[..boundary + next.len_utf8()]
+            .rfind(' ')
+            .filter(|&i| i > prefix_len)
+            .unwrap_or(boundary);
+        line.truncate(cut);
+        line.push_str(END);
+    }
+    line
 }
 struct Item {
     bot: String,
@@ -222,7 +231,7 @@ pub(crate) fn watch(hub: CompanionHub) -> std::thread::JoinHandle<()> {
             }
             if let Some(item) = queue.pending.pop_front() {
                 bot = item.bot;
-                let line = summary(&bot, &item.text);
+                let line = full_text(&bot, &item.text);
                 let images: Vec<_> = item.files.iter().filter(|f| f.image).collect();
                 let more = images.len().saturating_sub(2);
                 let pictures = images
@@ -235,7 +244,8 @@ pub(crate) fn watch(hub: CompanionHub) -> std::thread::JoinHandle<()> {
                 if epoch != state.epoch.load(Ordering::SeqCst) || !prefs.talking_summary {
                     continue;
                 }
-                reading_time = Duration::from_secs((line.chars().count() as u64 / 17).clamp(4, 12));
+                reading_time =
+                    Duration::from_secs((line.chars().count() as u64).div_ceil(15).clamp(4, 300));
                 until = Instant::now() + reading_time;
                 if prefs.speak_team_replies && !prefs.muted_agents.contains(&bot) {
                     audio.start(team, &line, &worker, prefs.voice_engine);
@@ -473,8 +483,8 @@ impl Playback {
             }
             self.stop();
         }
-        if let Some((child, start)) = &mut self.child {
-            if start.elapsed().as_secs() < 35 && matches!(child.try_wait(), Ok(None)) {
+        if let Some((child, deadline)) = &mut self.child {
+            if Instant::now() < *deadline && matches!(child.try_wait(), Ok(None)) {
                 return true;
             }
             self.stop();
@@ -513,7 +523,8 @@ impl Playback {
             .stderr(Stdio::null())
             .spawn()
         {
-            self.child = Some((child, Instant::now()));
+            let duration = Duration::from_secs_f64((wav.len() - 44) as f64 / 48000.);
+            self.child = Some((child, Instant::now() + duration + Duration::from_secs(10)));
             return true;
         }
         false
@@ -579,9 +590,14 @@ impl Playback {
                 .spawn()
             {
                 if let Some(mut stdin) = child.stdin.take() {
-                    let _ = writeln!(stdin, "{line}");
+                    // A UTF-8 reply can exceed the pipe buffer. Keep mute responsive.
+                    let line = line.to_owned();
+                    std::thread::spawn(move || {
+                        let _ = writeln!(stdin, "{line}");
+                    });
                 }
-                self.child = Some((child, Instant::now()));
+                let timeout = Duration::from_secs(35 + line.chars().count() as u64 / 5);
+                self.child = Some((child, Instant::now() + timeout));
                 break;
             }
         }
@@ -688,16 +704,16 @@ fn windows_selects_female_voice_before_speaking() {
 #[test]
 fn punctuation_and_links() {
     assert_eq!(
-        summary("A", "[label](url) (https://example.org/a(b))"),
+        full_text("A", "[label](url) (https://example.org/a(b))"),
         "A says: label"
     );
-    assert_eq!(summary("A", "Click me (Mini)"), "A says: Click me (Mini)");
+    assert_eq!(full_text("A", "Click me (Mini)"), "A says: Click me (Mini)");
     assert_eq!(
-        summary("A", "[x] <y> | + - #1!"),
+        full_text("A", "[x] <y> | + - #1!"),
         "A says: [x] <y> | + - #1!"
     );
     assert_eq!(
-        summary(
+        full_text(
             "A",
             "See [my page](https://example.org)! ( www.example.org ) https://example.org"
         ),
@@ -706,15 +722,28 @@ fn punctuation_and_links() {
 }
 
 #[test]
-fn short_and_bounded() {
+fn unicode_reply_limit() {
+    let exact = "猫".repeat(3992);
+    assert_eq!(full_text("A", &exact), format!("A says: {exact}"));
+    let words = "猫猫猫 ".repeat(1100);
+    let capped = full_text("A", &words);
+    assert!((3997..=4000).contains(&capped.chars().count()));
+    assert!(capped.ends_with(" 猫猫猫 …full message in Team"));
+}
+
+#[test]
+fn full_reply_and_cleanup() {
     assert_eq!(
-        summary(
+        full_text(
             "A",
             "**Done** [here](https://example.org) ```secret``` now. Good! Third."
         ),
-        "A says: Done here now. Good!"
+        "A says: Done here now. Good! Third."
     );
-    assert_eq!(summary("A", &"猫".repeat(300)).chars().count(), 220);
+    assert_eq!(
+        full_text("A", "```code``` www.test.org"),
+        "A says: New attachment."
+    );
     assert!(fit(8000, 8000).is_none());
     assert_eq!(fit(400, 200), Some((96, 48)));
 }

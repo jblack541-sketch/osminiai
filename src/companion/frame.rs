@@ -78,7 +78,6 @@ impl FrameRenderer {
         };
         self.hits.clear();
         let item = status.announcement.as_ref().filter(|_| speech);
-        let full;
         let mut media = 0;
         let lines = if let Some(item) = item {
             if !item.pictures.is_empty() {
@@ -87,8 +86,8 @@ impl FrameRenderer {
             if item.more > 0 || item.chip.is_some() {
                 media += 16;
             }
-            full = wrap(&item.line, ((win_w - 32) / 12) as usize);
-            full.as_slice()
+            self.pager
+                .page_rows(agent, &item.line, ((win_w - 32) / 12) as usize, dt, 8)
         } else if speech {
             self.pager
                 .page(agent, &status.bubble_text, ((win_w - 32) / 12) as usize, dt)
@@ -215,12 +214,24 @@ struct Pager {
     text: String,
     lines: Vec<String>,
     elapsed: f32,
+    rows: usize,
 }
 
 impl Pager {
     fn page(&mut self, agent: &str, text: &str, width: usize, dt: f32) -> &[String] {
-        const ROWS: usize = 6;
-        if self.lines.is_empty() || self.text != text || self.agent != agent {
+        self.page_rows(agent, text, width, dt, 6)
+    }
+
+    fn page_rows(
+        &mut self,
+        agent: &str,
+        text: &str,
+        width: usize,
+        dt: f32,
+        rows: usize,
+    ) -> &[String] {
+        if self.lines.is_empty() || self.text != text || self.agent != agent || self.rows != rows {
+            self.rows = rows;
             self.agent = agent.into();
             self.text = text.into();
             self.lines = wrap(text, width);
@@ -228,14 +239,24 @@ impl Pager {
         } else {
             self.elapsed += dt;
         }
-        let pages = self.lines.len().div_ceil(ROWS);
-        let start = (self.elapsed / 4.) as usize % pages * ROWS;
-        &self.lines[start..(start + ROWS).min(self.lines.len())]
+        let pages = self.lines.len().div_ceil(rows);
+        let start = (self.elapsed / 4.) as usize % pages * rows;
+        &self.lines[start..(start + rows).min(self.lines.len())]
     }
 }
 
 fn bubble_height(lines: &[String], agent: &str) -> u32 {
     BUBBLE_HEIGHT + 18 * (lines.len() as u32 - 1) + if agent.is_empty() { 0 } else { 14 }
+}
+
+#[test]
+fn announcement_pages_cover_all_lines() {
+    let mut pager = Pager::default();
+    let text = "One two three four five. ".repeat(100);
+    let lines = wrap(&text, 22);
+    for page in lines.chunks(8) {
+        assert_eq!(pager.page_rows("", &text, 22, 4., 8), page);
+    }
 }
 
 #[test]
