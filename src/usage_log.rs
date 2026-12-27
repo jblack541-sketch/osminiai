@@ -142,14 +142,7 @@ impl Destination {
         let dir = env::var_os("OSMINIAI_USAGE_DIR")
             .map(PathBuf::from)
             .or_else(|| s.dir.clone())
-            .unwrap_or_else(|| {
-                let team = Path::new("/home/box/game-team");
-                if cfg!(unix) && team.is_dir() {
-                    team.join("osminiai-usage")
-                } else {
-                    home.join("usage")
-                }
-            });
+            .unwrap_or_else(|| home.join("usage"));
         let dir = std::path::absolute(&dir).unwrap_or(dir);
         Self {
             dir: dunce::simplified(&dir).to_owned(),
@@ -207,6 +200,44 @@ fn load(path: &Path) -> crate::Result<Option<Settings>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+#[derive(Default, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Today {
+    date: NaiveDate,
+    commands: u64,
+    failures: u64,
+    duration_ms: u64,
+}
+pub(crate) fn today(home: &Path, bot: &str) -> Option<Today> {
+    let s = load(&home.join("usage-log.json")).ok()?.unwrap_or_default();
+    if !override_enabled().unwrap_or(s.enabled) {
+        return None;
+    }
+    let mut dest = Destination::resolve(home, &s);
+    dest.bot = sanitize(bot);
+    let mut t = Today {
+        date: Local::now().date_naive(),
+        ..Default::default()
+    };
+    if let Ok(file) = fs::File::open(dest.file(t.date)) {
+        for line in io::BufReader::new(file).lines().map_while(Result::ok) {
+            if let Ok(e) = serde_json::from_str::<Entry>(&line) {
+                if e.bot == dest.bot && e.ts.date_naive() == t.date && e.fields.kind == "command" {
+                    t.commands += 1;
+                    t.failures += u64::from(
+                        matches!(e.fields.status.as_deref(), Some("fail" | "error"))
+                            || e.fields.exit_code.is_some_and(|c| c != 0),
+                    );
+                    t.duration_ms = t
+                        .duration_ms
+                        .saturating_add(e.fields.duration_ms.unwrap_or_default());
+                }
+            }
+        }
+    }
+    Some(t)
 }
 pub struct Timer {
     dest: Destination,

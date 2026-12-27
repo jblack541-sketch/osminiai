@@ -27,6 +27,7 @@ pub(crate) fn update(
             return Err(invalid());
         }
         match kind.as_str() {
+            "wake" if matches!(key.as_str(), "url" | "auth") => {}
             "env" => {
                 target = host::name(&target)?;
                 if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
@@ -75,6 +76,28 @@ pub(crate) fn update(
 }
 
 impl Store {
+    pub(crate) fn wake(&self, name: &str, bot: &str, key: &str) -> Option<&str> {
+        self.0
+            .get(name)
+            .filter(|e| e.kind == "wake" && e.target == bot && e.key == key)
+            .map(|e| e.value.as_str())
+    }
+    /// Also redact active access tokens. The added entries use names that the
+    /// store never accepts, and this copy is never saved.
+    pub(crate) fn with_tokens(mut self, tokens: impl IntoIterator<Item = Option<String>>) -> Self {
+        for (i, value) in tokens.into_iter().flatten().enumerate() {
+            if !value.is_empty() {
+                let entry = Entry {
+                    kind: "token".into(),
+                    target: String::new(),
+                    key: String::new(),
+                    value,
+                };
+                self.0.insert(format!("\0token{i}"), entry);
+            }
+        }
+        self
+    }
     pub fn names(&self) -> Vec<&String> {
         self.0.keys().collect()
     }

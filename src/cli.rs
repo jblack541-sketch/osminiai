@@ -2,13 +2,13 @@ mod announce;
 mod watch;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
-use osminiai::usage_log;
 use osminiai::bench::{run_bench, BenchConfig};
 use osminiai::config::{default_home, Capabilities, KernelConfig};
 use osminiai::demo::{demo_config, run_demo};
 use osminiai::kernel::Kernel;
 use osminiai::mcp::McpServer;
 use osminiai::server::{serve_with, ui_bind, ServeOptions};
+use osminiai::usage_log;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -49,6 +49,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Pair, post updates, read an inbox or configure local wake actions
+    Team {
+        #[command(subcommand)]
+        action: osminiai::companion::team::Action,
+    },
     /// Manage the opt-in local usage log
     Usage {
         #[command(subcommand)]
@@ -704,7 +709,8 @@ async fn companion_command(
         CompanionAction::Clear { agent } => (Method::DELETE, json!({"agent":agent})),
         CompanionAction::Status => (Method::GET, json!({})),
     };
-    let data = osminiai::companion::discovery::request_with_token(url, home, method, body, token).await?;
+    let data =
+        osminiai::companion::discovery::request_with_token(url, home, method, body, token).await?;
     if json {
         println!("{data}");
     } else {
@@ -743,6 +749,9 @@ pub async fn run() -> osminiai::Result<()> {
     });
     let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
     let log_home = cli.home.clone().unwrap_or_else(default_home);
+    if let Some(Commands::Team { action }) = cli.command {
+        return osminiai::companion::team::run(log_home, action).await;
+    }
     if let Some(Commands::Usage { action }) = cli.command {
         return usage_log::run(log_home, action);
     }
@@ -770,7 +779,11 @@ async fn run_command(cli: Cli, code: &mut i32) -> osminiai::Result<()> {
     }
     let home = if is_host {
         let (home, source) = osminiai::config::host_home(cli.home.clone());
-        eprintln!("osminiai host: editing {} ({})", home.display(), source.describe());
+        eprintln!(
+            "osminiai host: editing {} ({})",
+            home.display(),
+            source.describe()
+        );
         home
     } else {
         cli.home.clone().unwrap_or_else(default_home)
@@ -781,13 +794,9 @@ async fn run_command(cli: Cli, code: &mut i32) -> osminiai::Result<()> {
     result
 }
 
-async fn dispatch(
-    cli: Cli,
-    home: PathBuf,
-    code: &mut i32,
-) -> osminiai::Result<()> {
+async fn dispatch(cli: Cli, home: PathBuf, code: &mut i32) -> osminiai::Result<()> {
     match resolved_command(cli.command) {
-        Commands::Usage { .. } => unreachable!(),
+        Commands::Team { .. } | Commands::Usage { .. } => unreachable!(),
         Commands::Host { mut action } => {
             if std::env::var_os(osminiai::native::AGENT_MARKER).is_some() {
                 return Err(host_refused());
@@ -803,7 +812,12 @@ async fn dispatch(
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
         }
-        Commands::Companion { action, url, token, json } => {
+        Commands::Companion {
+            action,
+            url,
+            token,
+            json,
+        } => {
             *code = companion_command(home, url, token, action, json).await?;
             Ok(())
         }
@@ -845,8 +859,7 @@ async fn dispatch(
                 },
             )
             .await;
-            if osminiai::adapters::daemon::load_daemon_meta(&home)
-                .map(|m| m.pid)
+            if osminiai::adapters::daemon::load_daemon_meta(&home).map(|m| m.pid)
                 == Some(std::process::id())
             {
                 let _ = std::fs::remove_file(osminiai::adapters::daemon::daemon_path(&home));
@@ -1305,8 +1318,7 @@ async fn handle_adapters(
                     );
                 }
             }
-            if is_browser_tool(&tool) && osminiai::adapters::daemon::daemon_requested(&args, home)
-            {
+            if is_browser_tool(&tool) && osminiai::adapters::daemon::daemon_requested(&args, home) {
                 let meta = osminiai::adapters::daemon::ensure_daemon(
                     home,
                     osminiai::adapters::daemon::DEFAULT_DAEMON_IDLE_SECS,
@@ -1730,7 +1742,7 @@ async fn handle_browser(
                 osminiai::adapters::daemon::save_settings(home, &settings)?;
                 println!("{}", serde_json::to_string_pretty(&settings)?);
             }
-        }
+        },
     }
     Ok(())
 }
@@ -2109,7 +2121,9 @@ mod tests {
 
         let browser = Cli::try_parse_from(["osminiai", "ui", "--browser", "--no-open"]).unwrap();
         match browser.command {
-            Some(Commands::Ui { browser, no_open, .. }) => {
+            Some(Commands::Ui {
+                browser, no_open, ..
+            }) => {
                 assert!(browser);
                 assert!(no_open);
             }
@@ -2132,9 +2146,9 @@ mod tests {
         .unwrap();
         match cli.command {
             Some(Commands::Adapters { action }) => match *action {
-                AdapterCmd::Run {
-                    cpu_renderer, ..
-                } => assert_eq!(cpu_renderer.as_deref(), Some("vrooom")),
+                AdapterCmd::Run { cpu_renderer, .. } => {
+                    assert_eq!(cpu_renderer.as_deref(), Some("vrooom"))
+                }
                 other => panic!("expected adapters run, got {other:?}"),
             },
             other => panic!("expected adapters, got {other:?}"),

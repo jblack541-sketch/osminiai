@@ -71,7 +71,14 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
     let remote = crate::companion::remote::control;
     use crate::companion::launch::{agents, coders, launch, update_agent};
     // Keep token controls outside the permissive CORS layer.
+    use crate::companion::team;
     let controls = Router::new()
+        .route("/api/team",get(team::view).post(team::settings))
+        .route("/api/team/message",post(team::send))
+        .route("/api/team/file/{id}",get(team::file))
+        .route("/api/team/wake",post(team::wake::control))
+        .route("/api/team/open",post(team::open))
+        .route_layer(middleware::from_fn(team::local_only))
         .route("/api/companion/agents", get(agents).post(update_agent))
         .route("/api/companion/auth", get(crate::companion::auth::list).post(crate::companion::auth::start))
         .route("/api/companion/auth/status", get(crate::companion::auth::status))

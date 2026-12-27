@@ -20,6 +20,8 @@ const INSTALLERS: &[(&str, Installer)] = &[
     ("Claude", Npm("@anthropic-ai/claude-code")),
     ("Gemini", Npm("@google/gemini-cli")),
     ("OpenCode", Npm("opencode-ai")),
+    ("Grok", Npm("@xai-official/grok")),
+    ("Copilot", Npm("@github/copilot")),
     ("Qwen", Npm("@qwen-code/qwen-code")),
     ("Cline", Npm("cline")),
     ("Continue", Npm("@continuedev/cli")),
@@ -161,7 +163,7 @@ pub(crate) async fn start(
     let (name, installer) = input["agent"]
         .as_str()
         .and_then(lookup)
-        .ok_or((StatusCode::BAD_REQUEST, "Unknown installer"))?;
+        .ok_or((StatusCode::BAD_REQUEST, "No installer for this agent"))?;
     let mut cmd = Tools::detect()
         .command(installer)
         .ok_or((StatusCode::BAD_REQUEST, "Installer unavailable"))?;
@@ -191,6 +193,7 @@ pub(crate) async fn start(
             Err(e) => (false, format!("{name} install failed: {e}")),
         };
         report(if ok { "done" } else { "error" }, &message);
+        s.companion.auth().invalidate();
         *s.companion.install().lock() = Status {
             running: false,
             message,
@@ -218,8 +221,10 @@ fn installer_arguments_are_separate() {
         pipx: None,
     };
     let cmd = tools.command(lookup("Codex").unwrap().1).unwrap();
-    assert!(cmd.as_std().get_envs().any(|(key, value)| key == crate::native::AGENT_MARKER
-        && value == Some("1".as_ref())));
+    assert!(cmd
+        .as_std()
+        .get_envs()
+        .any(|(key, value)| key == crate::native::AGENT_MARKER && value == Some("1".as_ref())));
     assert_eq!(cmd.as_std().get_program(), "node.exe");
     assert!(cmd.as_std().get_args().eq([
         "path with spaces/npm-cli.js",
