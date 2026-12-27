@@ -132,20 +132,23 @@ main() {
   dest=$root/versions/$v
   prev=$(cat "$root/current/.osminiai-version" 2>/dev/null || :)
 
-  if [ ! -x "$dest/osminiai" ] || [ ! -f "$dest/.osminiai-version" ]; then
-    [ ! -e "$dest" ] || die "Unmanaged directory: $dest"
+  # Always fetch the published checksums, even when this version is cached,
+  # so a corrupt or tampered release can never be activated from the cache.
+  curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/sums" || die "Could not fetch SHA256SUMS.txt for v$v; refusing to install"
+  expected=$(awk -v a="$asset" '
+    {
+      sub(/\r$/, "")
+      f = $2
+      sub(/^\*/, "", f)
+      sub(/^\.\//, "", f)
+      if (f == a) { print tolower($1); exit }
+    }
+  ' "$tmp/sums")
+  [ -n "$expected" ] || die "Missing checksum for $asset in SHA256SUMS.txt"
+
+  # Download the archive, verify it against $expected and extract it to $tmp/$name.
+  fetch_verified() {
     curl -fsSL "$base/$asset" -o "$tmp/$asset"
-    curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/sums"
-    expected=$(awk -v a="$asset" '
-      {
-        sub(/\r$/, "")
-        f = $2
-        sub(/^\*/, "", f)
-        sub(/^\.\//, "", f)
-        if (f == a) { print tolower($1); exit }
-      }
-    ' "$tmp/sums")
-    [ -n "$expected" ] || die "Missing checksum for $asset in SHA256SUMS.txt"
     if command -v sha256sum >/dev/null 2>&1; then
       hash=$(sha256sum < "$tmp/$asset")
     elif command -v shasum >/dev/null 2>&1; then
@@ -154,11 +157,33 @@ main() {
       die 'Neither sha256sum nor shasum is available to verify checksums'
     fi
     actual=$(printf '%s' "${hash%% *}" | tr '[:upper:]' '[:lower:]')
-    [ "$actual" = "$expected" ] || die 'SHA256 mismatch'
+    [ "$actual" = "$expected" ] || die "SHA256 mismatch for $asset; refusing to install"
     tar -xzf "$tmp/$asset" -C "$tmp"
     [ -x "$tmp/$name/osminiai" ] || die 'Missing executable'
     printf '%s\n' "$v" > "$tmp/$name/.osminiai-version"
+    printf '%s\n' "$actual" > "$tmp/$name/.osminiai-archive-sha256"
+  }
+
+  if [ ! -x "$dest/osminiai" ] || [ ! -f "$dest/.osminiai-version" ]; then
+    [ ! -e "$dest" ] || die "Unmanaged directory: $dest"
+    fetch_verified
     mv "$tmp/$name" "$dest"
+  elif [ -f "$dest/.osminiai-archive-sha256" ]; then
+    recorded=$(tr -d '[:space:]' < "$dest/.osminiai-archive-sha256" | tr '[:upper:]' '[:lower:]')
+    [ "$recorded" = "$expected" ] || die "Cached OSminiAI $v does not match the published SHA256SUMS.txt; refusing to activate it"
+  else
+    # Cached by an older installer without a recorded hash: verify a fresh download.
+    fetch_verified
+    if [ "$prev" = "$v" ]; then
+      # Already the active version; keep it and record the verified hash.
+      cp "$tmp/$name/.osminiai-archive-sha256" "$dest/.osminiai-archive-sha256"
+    else
+      mv "$dest" "$tmp/old-cache"
+      mv "$tmp/$name" "$dest" || {
+        mv "$tmp/old-cache" "$dest"
+        die "Could not replace cached $dest"
+      }
+    fi
   fi
 
   if [ "$prev" != "$v" ] || [ ! -x "$root/current/osminiai" ]; then

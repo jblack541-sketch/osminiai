@@ -106,28 +106,72 @@ param(
     [IO.Directory]::CreateDirectory($tmp) | Out-Null
 
     try {
-        if (-not (Test-Path -LiteralPath (Join-Path $dest '.osminiai-version'))) {
-            if (Test-Path -LiteralPath $dest) { throw "Unmanaged directory $dest" }
-            $zip = Join-Path $tmp "$name.zip"
-            $sums = Join-Path $tmp 'sums'
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/v$v/$name.zip" -OutFile $zip
+        $previous = Get-Content -LiteralPath (Join-Path $current '.osminiai-version') -ErrorAction SilentlyContinue
+        if ($previous) { $previous = ([string]@($previous)[0]).Trim() }
+
+        # Always fetch the published checksums, even when this version is cached,
+        # so a corrupt or tampered release can never be activated from the cache.
+        $zipName = "$name.zip"
+        $sums = Join-Path $tmp 'sums'
+        try {
             Invoke-WebRequest -UseBasicParsing -Uri "$base/v$v/SHA256SUMS.txt" -OutFile $sums
-            $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
-            $pattern = "^" + [regex]::Escape($hash) + "\s+\*?(\./)?" + [regex]::Escape("$name.zip") + "\s*$"
-            if (-not (Get-Content -LiteralPath $sums | Where-Object { $_ -match $pattern })) {
-                throw 'SHA256 mismatch or missing checksum'
-            }
+        } catch {
+            throw "Could not fetch SHA256SUMS.txt for v${v}; refusing to install. $($_.Exception.Message)"
+        }
+        $expected = $null
+        $pattern = '^([0-9A-Fa-f]{64})\s+\*?(\./)?' + [regex]::Escape($zipName) + '\s*$'
+        foreach ($line in @(Get-Content -LiteralPath $sums)) {
+            $m = [regex]::Match([string]$line, $pattern)
+            if ($m.Success) { $expected = $m.Groups[1].Value.ToLowerInvariant(); break }
+        }
+        if (-not $expected) { throw "Missing checksum for $zipName in SHA256SUMS.txt" }
+
+        $marker = '.osminiai-archive-sha256'
+        $extracted = Join-Path $tmp $name
+        # Download the archive, verify it against $expected and extract it to $extracted.
+        $fetchVerified = {
+            $zip = Join-Path $tmp $zipName
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/v$v/$zipName" -OutFile $zip
+            $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "SHA256 mismatch for $zipName; refusing to install" }
             Expand-Archive -LiteralPath $zip -DestinationPath $tmp
-            $extracted = Join-Path $tmp $name
             foreach ($file in 'osminiai.exe', 'OSminiAI-Desktop.exe') {
                 if (-not (Test-Path -LiteralPath (Join-Path $extracted $file))) { throw "Missing $file" }
             }
             Set-Content -LiteralPath (Join-Path $extracted '.osminiai-version') -Value $v -Encoding ASCII
-            [IO.Directory]::Move($extracted, $dest)
+            Set-Content -LiteralPath (Join-Path $extracted $marker) -Value $actual -Encoding ASCII
         }
 
-        $previous = Get-Content -LiteralPath (Join-Path $current '.osminiai-version') -ErrorAction SilentlyContinue
-        if ($previous) { $previous = $previous.Trim() }
+        $destMarker = Join-Path $dest $marker
+        if (-not (Test-Path -LiteralPath (Join-Path $dest '.osminiai-version'))) {
+            if (Test-Path -LiteralPath $dest) { throw "Unmanaged directory $dest" }
+            . $fetchVerified
+            [IO.Directory]::Move($extracted, $dest)
+        } elseif (Test-Path -LiteralPath $destMarker) {
+            $recorded = ''
+            $markerLines = @(Get-Content -LiteralPath $destMarker)
+            if ($markerLines.Count -gt 0) { $recorded = ([string]$markerLines[0]).Trim().ToLowerInvariant() }
+            if ($recorded -ne $expected) {
+                throw "Cached OSminiAI $v does not match the published SHA256SUMS.txt; refusing to activate it"
+            }
+        } else {
+            # Cached by an older installer without a recorded hash: verify a fresh download.
+            . $fetchVerified
+            if ($previous -eq $v) {
+                # Already the active version; keep it and record the verified hash.
+                Copy-Item -LiteralPath (Join-Path $extracted $marker) -Destination $destMarker -Force
+            } else {
+                $oldCache = Join-Path $tmp 'old-cache'
+                [IO.Directory]::Move($dest, $oldCache)
+                try {
+                    [IO.Directory]::Move($extracted, $dest)
+                } catch {
+                    [IO.Directory]::Move($oldCache, $dest)
+                    throw "Could not replace cached $dest. $($_.Exception.Message)"
+                }
+            }
+        }
+
         if ($previous -ne $v) {
             Assert-Closed
             $next = Join-Path $tmp 'next'
