@@ -62,6 +62,7 @@ const WINDOW_TITLE: &[u16] = &[
 ];
 const TRAY_MSG: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
+const MENU_SPEAK: usize = 1012;
 const MENU_TALKING: usize = 1011;
 const MENU_HEADER: usize = 1000;
 const MENU_AGENTS: usize = 1020;
@@ -84,6 +85,7 @@ struct HostState {
     updater: UpdateHub,
     kernel: Kernel,
     renderer: FrameRenderer,
+    picture:Option<String>,
     dragging: bool,
     moved: bool,
     drag_dx: i32,
@@ -199,6 +201,7 @@ fn run_message_loop(
             updater,
             kernel,
             renderer,
+            picture:None,
             dragging: false,
             moved: false,
             drag_dx: 0,
@@ -288,6 +291,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             state.down_y = pt.y;
             state.drag_dx = pt.x - rect.left;
             state.drag_dy = pt.y - rect.top;
+            state.picture=state.renderer.picture_at(state.drag_dx,state.drag_dy);
             SetCapture(hwnd);
             0
         }
@@ -335,7 +339,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 state.hub.set_position(rect.left, rect.top);
                 if !state.moved {
                     state.renderer.animator_mut().trigger_wink();
-                    open_dashboard(state.hub.port(), false);
+                    let handled=if let Some(id)=state.picture.take(){
+                        state.hub.team().show(serde_json::json!({"picture":id}));
+                        state.hub.request_dashboard_focus(false)
+                    }else if state.hub.focus(super::hub::Focus::Chat(rect.left,rect.top,rect.right,rect.bottom)){
+                        true
+                    }else{
+                        state.hub.team().show(serde_json::json!({"chat":true}));
+                        false
+                    };
+                    // Without the desktop app, an open dashboard page handles the click.
+                    // If there is none, open the dashboard as a click did before.
+                    let page_open=state.hub.team().voice.page.lock().is_some_and(|t|t.elapsed().as_secs()<10);
+                    if !handled && !page_open {
+                        open_dashboard(state.hub.port(), false);
+                    }
                 }
             }
             0
@@ -358,6 +376,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             match wparam & 0xFFFF {
                 MENU_AGENTS => open_dashboard(state.hub.port(), true),
                 MENU_OPEN => open_dashboard(state.hub.port(), false),
+                MENU_SPEAK => state.hub.set_speak_team_replies(!state.hub.prefs().speak_team_replies),
                 MENU_TALKING => state.hub.set_talking_summary(!state.hub.talking_summary()),
                 MENU_BUBBLE => state.hub.set_bubble(!state.hub.bubble()),
                 MENU_MINI => state.hub.set_visible(!state.hub.visible()),
@@ -442,6 +461,12 @@ unsafe fn paint_layered(hwnd: HWND, state: &mut HostState) {
     GetWindowRect(hwnd, &mut rect);
     if (rect.right - rect.left) != width as i32 || (rect.bottom - rect.top) != height as i32 {
         rect.top = rect.bottom - height as i32;
+        use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow,GetMonitorInfoW,MONITORINFO,MONITOR_DEFAULTTONEAREST};
+        let mut info:MONITORINFO=std::mem::zeroed();
+        info.cbSize=std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&mut info)!=0{
+            rect.top=rect.top.max(info.rcWork.top);
+        }
         SetWindowPos(
             hwnd,
             std::ptr::null_mut(),
@@ -579,6 +604,8 @@ unsafe fn show_menu(hwnd: HWND, state: &mut HostState) {
     append_menu(menu, MF_STRING, MENU_AGENTS, "Agents…");
     let checked = if state.hub.talking_summary() { MF_CHECKED } else { 0 };
     append_menu(menu, MF_STRING | checked, MENU_TALKING, "Talking Summary");
+    let checked=if state.hub.prefs().speak_team_replies {MF_CHECKED}else{0};
+    append_menu(menu, MF_STRING | checked, MENU_SPEAK, "Speak Team replies");
     if state.hub.bubble() {
         append_menu(menu, MF_STRING, MENU_BUBBLE, "Hide Status Bubble");
     } else {

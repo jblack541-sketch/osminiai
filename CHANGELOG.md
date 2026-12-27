@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## v1.8.8
+
+- Mini announces new Team replies and updates with optional native speech, picture previews and an in-app viewer.
+- Click Mini or use the dashboard picker to message bots and local runs, see unread replies and open full cards.
+- Add agent creates a reusable join code. Joining checks connectivity without collecting inbox messages and remembers the bot name.
+- Added Stripe-style wake signatures, secret input by file or stdin, and the OSMINIAI_FEED_BIND listener setting.
+- Mini speaks Team replies in the promo voice (Kokoro int8, downloaded on first use), with a Voice on/off toggle and a Mini voice / Windows voice choice.
+- Disclaimer: Mini's promo voice needs the Microsoft Visual C++ Redistributable (x64, https://aka.ms/vs/17/release/vc_redist.x64.exe). Without it, Mini uses the Windows voice.
+
 ## v1.8.7 — 2026-12-26
 
 - Agents now explains detection, setup, sign-in and local model status. Antigravity uses a single agy entry.

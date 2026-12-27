@@ -13,6 +13,22 @@ use std::{
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
+    /// Check an invitation and save a private Team connection
+    Join {
+        #[arg(conflicts_with = "code_stdin")]
+        code: Option<String>,
+        #[arg(long)]
+        code_stdin: bool,
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        proxy: Option<String>,
+    },
+    /// Enable the feed and print a private join command from the local dashboard
+    Invite {
+        #[arg(long)]
+        bot: String,
+    },
     Connect {
         url: Option<String>,
         #[arg(long, conflicts_with = "token_stdin")]
@@ -68,6 +84,10 @@ pub enum Wake {
         auth: Option<String>,
         #[arg(long)]
         secret: Option<String>,
+        #[arg(long, conflicts_with_all=["secret","command"])]
+        secret_file: Option<String>,
+        #[arg(long,value_parser=["stripe"],conflicts_with_all=["auth","command"])]
+        sign: Option<String>,
         #[arg(long)]
         header: Option<String>,
         #[arg(long,num_args=1..,allow_hyphen_values=true)]
@@ -87,8 +107,8 @@ pub enum Wake {
     },
 }
 impl Wake {
-    fn body(self) -> Value {
-        match self {
+    fn body(self) -> Result<Value> {
+        Ok(match self {
             Self::Clear { bot } => json!({"op":"clear","bot":bot}),
             Self::Show { bot } => json!({"op":"show","bot":bot}),
             Self::Test { bot } => json!({"op":"test","bot":bot}),
@@ -99,10 +119,24 @@ impl Wake {
                 method,
                 auth,
                 secret,
+                secret_file,
+                sign,
                 header,
                 command,
             } => {
+                let auth = sign.or(auth);
                 let mut a = json!({"kind":"webhook","url_secret":url_secret,"method":method,"auth":auth,"secret":secret,"header":header});
+                if let Some(path) = secret_file {
+                    let mut value = String::new();
+                    if path == "-" {
+                        std::io::stdin().read_line(&mut value)?;
+                    } else {
+                        value = fs::read_to_string(path)?;
+                    }
+                    a["secret_value"] = json!(value
+                        .trim_start_matches('\u{feff}')
+                        .trim_end_matches(['\r', '\n']));
+                }
                 if !command.is_empty() {
                     a = json!({"kind":"command","argv":command})
                 } else if let Some(url) = url {
@@ -110,11 +144,12 @@ impl Wake {
                 }
                 json!({"op":"set","bot":bot,"action":a})
             }
-        }
+        })
     }
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Connection {
+    bot: Option<String>,
     url: String,
     token: String,
     proxy: Option<String>,
@@ -133,8 +168,9 @@ fn config(home: &Path) -> PathBuf {
 pub(crate) fn credentials_dir(home: &Path) -> PathBuf {
     config(home).parent().unwrap().to_owned()
 }
-fn bot_name(bot: Option<String>) -> Result<String> {
+fn bot_name(bot: Option<String>, saved: Option<String>) -> Result<String> {
     bot.or_else(|| env::var("OSMINIAI_BOT").ok())
+        .or(saved)
         .filter(|s| super::valid_bot(s))
         .ok_or_else(|| E::msg("Set --bot or OSMINIAI_BOT"))
 }
@@ -225,7 +261,14 @@ async fn local(home: PathBuf, body: Value) -> Result<Value> {
     }
     let (url, _) = discovery::discover(home)?;
     let res = client(None, 12)?
-        .post(format!("{url}/api/team/wake"))
+        .post(format!(
+            "{url}/api/team/{}",
+            if body["op"] == "invite" {
+                "invite"
+            } else {
+                "wake"
+            }
+        ))
         .json(&body)
         .send()
         .await
@@ -248,12 +291,105 @@ fn redact(p: &mut Post, store: &crate::secrets::Store) -> Result<()> {
     }
     Ok(())
 }
+#[derive(Deserialize)]
+struct Invite {
+    urls: Vec<String>,
+    token: String,
+    bot: String,
+}
+/// Windows PowerShell can prefix piped text with a byte order mark.
+fn clean(input: &str) -> &str {
+    input.trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
+}
+async fn join(code: &str, bot: Option<String>, proxy: Option<String>) -> Result<Connection> {
+    let bad = || E::msg("Invalid Team join code");
+    if code.len() > 65536 {
+        return Err(bad());
+    }
+    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(code.strip_prefix("osm1.").ok_or_else(bad)?)
+        .map_err(|_| bad())?;
+    let invite: Invite = serde_json::from_slice(&data).map_err(|_| bad())?;
+    let name = bot.unwrap_or(invite.bot);
+    if !super::valid_bot(&name) || invite.urls.is_empty() || invite.urls.len() > 12 {
+        return Err(bad());
+    }
+    let mut attempts = vec![];
+    let mut fallback = vec![];
+    for url in invite.urls {
+        let c = Connection {
+            url,
+            token: invite.token.clone(),
+            bot: Some(name.clone()),
+            proxy: proxy.clone(),
+        };
+        c.validate().map_err(|_| bad())?;
+        if proxy.is_none()
+            && web(&c.url)
+                .and_then(|u| u.host_str()?.parse().ok())
+                .is_some_and(super::super::remote::is_tailscale)
+        {
+            let mut proxies = vec![];
+            for p in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]
+                .into_iter()
+                .filter_map(|k| env::var(k).ok())
+                .chain(["http://127.0.0.1:1055".into()])
+            {
+                if p.starts_with("http://") && !proxies.contains(&p) {
+                    proxies.push(p)
+                }
+            }
+            for p in proxies {
+                fallback.push(Connection {
+                    proxy: Some(p),
+                    ..c.clone()
+                });
+            }
+        }
+        attempts.push(c);
+    }
+    for c in attempts.into_iter().chain(fallback) {
+        if c.request("check", &json!({}), 0)
+            .await
+            .is_ok_and(|v| v["ok"] == true)
+        {
+            return Ok(c);
+        }
+    }
+    Err(E::msg(
+        "Team offline or code revoked. Check the feed and network.",
+    ))
+}
 pub async fn run(home: PathBuf, action: Action) -> Result<()> {
     let path = config(&home);
     match action {
+        Action::Invite { bot } => println!(
+            "{}",
+            local(home, json!({"op":"invite","bot":bot})).await?["command"]
+                .as_str()
+                .ok_or_else(|| E::msg("Invite failed"))?
+        ),
+        Action::Join {
+            code,
+            code_stdin,
+            bot,
+            proxy,
+        } => {
+            let mut code = code.unwrap_or_default();
+            if code_stdin {
+                std::io::stdin().read_line(&mut code)?;
+            }
+            let c = join(clean(&code), bot, proxy).await?;
+            let dir = path.parent().unwrap();
+            fs::create_dir_all(dir.parent().unwrap())?;
+            crate::adapters::login::private(dir)?;
+            host::save(&path, &c)?;
+            let name = serde_json::to_string(&c.bot)?;
+            println!("osminiai team inbox --bot {name}\nosminiai team post --bot {name} --reply-to <id> --doing \"...\" --strict");
+        }
         Action::Wake { action } => {
             let testing = matches!(action, Wake::Test { .. });
-            let result = local(home, action.body()).await?;
+            let result = local(home, action.body()?).await?;
             println!("{result}");
             if testing && result["last"] != "Test succeeded" {
                 return Err(E::msg("Wake test failed"));
@@ -271,9 +407,10 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
             if token_stdin {
                 let mut line = String::new();
                 std::io::stdin().read_line(&mut line)?;
-                token = Some(line.trim().into());
+                token = Some(clean(&line).into());
             }
             let c = Connection {
+                bot: None,
                 url: url.or_else(|| var("URL")).unwrap_or_default(),
                 token: token.or_else(|| var("TOKEN")).unwrap_or_default(),
                 proxy: proxy.or_else(|| var("PROXY")),
@@ -291,13 +428,14 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
                 .and_then(|v| serde_json::from_slice(&v).ok())
                 .unwrap_or_default();
             let c = Connection {
+                bot: saved.bot,
                 url: var("URL").unwrap_or(saved.url),
                 token: var("TOKEN").unwrap_or(saved.token),
                 proxy: var("PROXY").or(saved.proxy),
             };
             match action {
                 Action::Inbox { bot, wait } => {
-                    let bot = bot_name(bot)?;
+                    let bot = bot_name(bot, c.bot.clone())?;
                     let rows = c
                         .request("inbox", &json!({"bot":bot,"wait":wait}), wait)
                         .await?;
@@ -310,8 +448,7 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
                         .filter_map(|r| r["id"].as_str())
                         .collect();
                     if !ack.is_empty() {
-                        c.request("inbox", &json!({"bot":bot,"ack":ack}), 0)
-                            .await?;
+                        c.request("inbox", &json!({"bot":bot,"ack":ack}), 0).await?;
                     }
                 }
                 Action::Post {
@@ -325,7 +462,7 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
                     if !strict && c.validate().is_err() {
                         return Ok(());
                     }
-                    let bot = bot_name(bot)?;
+                    let bot = bot_name(bot, c.bot.clone())?;
                     let mut p = Post {
                         usage: usage_log::today(&home, &bot),
                         bot,
@@ -352,6 +489,10 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn piped_text_drops_byte_order_mark() {
+        assert_eq!(clean("\u{feff}osm1.abc\r\n"), "osm1.abc");
+    }
     #[test]
     fn posts_never_carry_sender_secrets() {
         let dir = tempfile::tempdir().unwrap();

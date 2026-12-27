@@ -30,7 +30,7 @@ pub struct ServeOptions {
     pub check_updates: bool,
     pub idle_timeout_secs: Option<u64>,
     pub ready_tx: Option<std::sync::mpsc::Sender<std::net::SocketAddr>>,
-    pub native_focus: Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>,
+    pub native_focus: Option<std::sync::Arc<dyn Fn(crate::companion::hub::Focus) + Send + Sync>>,
 }
 
 impl ServeOptions {
@@ -77,6 +77,10 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         .route("/api/team/message",post(team::send))
         .route("/api/team/file/{id}",get(team::file))
         .route("/api/team/wake",post(team::wake::control))
+        .route("/ui/mini-chat",get(team::chat_page))
+        .route("/api/team/chat",get(team::chat))
+        .route("/api/team/mini",get(team::mini).post(team::focus))
+        .route("/api/team/invite",post(team::invite))
         .route("/api/team/open",post(team::open))
         .route_layer(middleware::from_fn(team::local_only))
         .route("/api/companion/agents", get(agents).post(update_agent))
@@ -266,6 +270,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
             return Err(error);
         }
     };
+    let speech=crate::companion::team::voice::watch(hub.clone());
     crate::companion::sessions::start(hub.clone(), kernel.clone());
     let shutdown_hub = hub.clone();
     let idle_timeout_secs = opts.idle_timeout_secs;
@@ -307,6 +312,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
     hub.remote().stop().await;
     drop(discovery);
     runtime.stop();
+    let _=speech.join();
     result?;
     if updater.should_relaunch() {
         updater::spawn_relaunch(updater.original_args())?;

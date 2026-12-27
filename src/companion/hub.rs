@@ -8,6 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::watch;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="lowercase")]
+pub enum VoiceEngine {
+    #[default]
+    Mini,
+    Windows,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompanionPrefs {
     #[serde(default)]
@@ -30,6 +38,10 @@ pub struct CompanionPrefs {
     pub bubble: bool,
     #[serde(default = "default_true")]
     pub talking_summary: bool,
+    #[serde(default = "default_true")]
+    pub speak_team_replies: bool,
+    #[serde(default)]
+    pub voice_engine: VoiceEngine,
     pub x: Option<i32>,
     pub y: Option<i32>,
 }
@@ -51,6 +63,8 @@ impl Default for CompanionPrefs {
             visible: true,
             bubble: true,
             talking_summary:true,
+            speak_team_replies:true,
+            voice_engine:VoiceEngine::Mini,
             x: None,
             y: None,
         }
@@ -83,6 +97,7 @@ fn prefs_path(home: &Path) -> PathBuf {
 
 #[derive(Debug, Clone)]
 pub struct CompanionStatus {
+    pub(crate) announcement:Option<Arc<super::team::voice::Bubble>>,
     pub talking_summary:bool,
     pub talking:bool,
     pub speech_text:String,
@@ -101,6 +116,7 @@ impl CompanionStatus {
     pub fn idle(port: u16) -> Self {
         let bubble = format!("Ready · :{port}");
         Self {
+            announcement:None,
             talking_summary:true,talking:false,speech_text:"Ready when you are".into(),changed:None,
             working: false,
             port,
@@ -117,6 +133,12 @@ impl CompanionStatus {
 #[derive(Clone)]
 pub struct CompanionHub {
     inner: Arc<CompanionInner>,
+}
+
+#[derive(Debug,Clone,Copy)]
+pub enum Focus {
+    Dashboard(bool),
+    Chat(i32,i32,i32,i32),
 }
 
 struct CompanionInner {
@@ -141,7 +163,7 @@ struct CompanionInner {
     update_message: Mutex<Option<String>>,
     shutdown_tx: watch::Sender<bool>,
     native_desktop: AtomicBool,
-    focus_handler: Mutex<Option<std::sync::Arc<dyn Fn(bool) + Send + Sync>>>,
+    focus_handler: Mutex<Option<std::sync::Arc<dyn Fn(Focus) + Send + Sync>>>,
 }
 
 impl CompanionHub {
@@ -325,12 +347,12 @@ impl CompanionHub {
     }
 
     pub fn request_shutdown(&self) {
-        let _ = self.inner.shutdown_tx.send(true);
+        self.inner.shutdown_tx.send_replace(true);
     }
 
     pub fn set_native_desktop_focus(
         &self,
-        handler: std::sync::Arc<dyn Fn(bool) + Send + Sync>,
+        handler: std::sync::Arc<dyn Fn(Focus) + Send + Sync>,
     ) {
         self.inner.native_desktop.store(true, Ordering::SeqCst);
         *self.inner.focus_handler.lock() = Some(handler);
@@ -341,9 +363,12 @@ impl CompanionHub {
     }
 
     pub fn request_dashboard_focus(&self, agents: bool) -> bool {
+        self.focus(Focus::Dashboard(agents))
+    }
+    pub(super) fn focus(&self,target:Focus)->bool{
         let handler = self.inner.focus_handler.lock().clone();
         if let Some(handler) = handler {
-            handler(agents);
+            handler(target);
             true
         } else {
             false
@@ -359,10 +384,10 @@ impl CompanionHub {
     }
 
     pub fn snapshot_status(&self) -> CompanionStatus {
-        self.snapshot_with(self.inner.feed.lock().live().first())
+        self.snapshot_with(self.inner.feed.lock().live().first(),true)
     }
 
-    fn snapshot_with(&self, entry: Option<&super::feed::Entry>) -> CompanionStatus {
+    fn snapshot_with(&self, entry: Option<&super::feed::Entry>, local:bool) -> CompanionStatus {
         let mut status = self.inner.status.lock().clone();
         let approval = status.last_event.starts_with("Approve?");
         let updating = self.update_message().is_some();
@@ -388,13 +413,35 @@ impl CompanionHub {
                 status.bubble_text = status.speech_text.clone();
             }
         }
+        if local && status.talking_summary && !approval && !updating {
+            if let Some(item)=self.team().voice.current.lock().clone(){
+                status.speech_text.clone_from(&item.line);
+                status.bubble_text.clone_from(&item.line);
+                status.bubble_agent.clear();
+                status.talking=self.team().voice.playing.load(Ordering::Relaxed);
+                status.announcement=Some(item);
+            }
+        }
         status
+    }
+
+    pub fn set_voice_engine(&self,engine:VoiceEngine){
+        let mut prefs=self.inner.prefs.lock();
+        prefs.voice_engine=engine;
+        prefs.save(&self.inner.home);
+    }
+
+    pub fn set_speak_team_replies(&self,on:bool){
+        let mut prefs=self.inner.prefs.lock();
+        prefs.speak_team_replies=on;
+        prefs.save(&self.inner.home);
     }
 
     pub fn talking_summary(&self)->bool{self.inner.prefs.lock().talking_summary}
     pub fn set_talking_summary(&self,on:bool){
         let mut prefs=self.inner.prefs.lock();
         prefs.talking_summary=on;
+        if !on {self.team().voice.stop();}
         prefs.save(&self.inner.home);
         self.pulse_highlight();
     }
@@ -528,7 +575,7 @@ impl CompanionHub {
     pub fn api_value(&self) -> serde_json::Value {
         let mut feed = self.inner.feed.lock();
         let entries = feed.live();
-        let status = self.snapshot_with(entries.first());
+        let status = self.snapshot_with(entries.first(),false);
         let agents: Vec<_> = entries.iter().map(|entry| entry.value()).collect();
         json!({
             "ok": true,
@@ -539,6 +586,10 @@ impl CompanionHub {
             "visible": self.visible(),
             "bubble": self.bubble(),
             "talking_summary":status.talking_summary,
+            "speak_team_replies":self.prefs().speak_team_replies,
+            "voice_engine":self.prefs().voice_engine,
+            "voice_status":self.team().voice.status(&self.prefs()),
+            "system_voice":if cfg!(windows) {"Windows voice"} else {"System voice"},
             "talking":status.talking,
             "speech":status.speech_text,
             "working": status.working,

@@ -53,7 +53,17 @@
     #team-cards .row { margin:8px 0; }
     #team-cards .thread { overflow:auto; max-height:260px; margin-top:10px; }
     #team-cards a, #team-cards summary { color:var(--emerald); cursor:pointer; }
-    #wake-dialog { width:min(480px,96vw); }
+    #mini-speech img {max-width:100px;max-height:74px;vertical-align:middle}
+    #mini-speech button,#team-cards button.photo {padding:4px;cursor:zoom-in}
+    #mini-speech.speaking:before {content:"";display:inline-block;width:10px;height:8px;margin-right:6px;background:var(--emerald);border-radius:50%;animation:mouth .4s infinite alternate}
+    @keyframes mouth {to{transform:scaleY(.25)}}
+    #mini-chat {padding:0;width:min(360px,94vw);height:min(480px,92vh);border:none;background:#0b1220}
+    #mini-chat iframe {width:100%;height:100%;border:none}
+    #picture {padding:0;border:0;background:transparent;cursor:zoom-out}
+    #picture img {display:block;max-width:94vw;max-height:92vh;object-fit:contain}
+    #picture::backdrop,#mini-chat::backdrop {background:#000c}
+    #wake-dialog { width:min(480px,96vw); max-height:92vh; overflow:auto; color:var(--text); background:var(--surface); }
+    #wake-dialog summary { cursor:pointer; color:var(--emerald); margin:12px 0; }
     #wake-dialog::backdrop { background:#0009; }
     #wake-dialog label { display:grid; gap:4px; margin:12px 0; }
     #wake-dialog textarea { min-height:100px; }
@@ -117,6 +127,8 @@
   </style>
 </head>
 <body>
+  <dialog id="picture" aria-label="Full picture. Click or press Escape to close"><img alt="Team attachment"></dialog>
+  <dialog id="mini-chat" aria-label="Mini chat"><iframe title="Message a Team agent"></iframe></dialog>
   <header>
     <div class="logo">
       <div class="mark" aria-hidden="true"></div>
@@ -309,6 +321,10 @@
             <button class="ghost" id="toggle-mini">Hide Mini</button>
             <button class="ghost" id="toggle-bubble">Hide Status Bubble</button>
             <button class="ghost" id="toggle-talking">Talking Summary: On</button>
+            <button class="ghost" id="toggle-speak">Speak Team replies</button>
+            <label>Voice <select id="voice-engine"><option value="mini">Mini voice (default)</option><option value="windows">Windows voice</option></select></label>
+            <span id="voice-status" class="muted" role="status"></span>
+            <button class="primary" id="chat-open">Message an agent</button>
             <button class="danger" id="stop-osminiai">Stop OSminiAI</button>
             <span id="mini-speech" class="muted" style="overflow-wrap:anywhere"></span>
             <span id="mini-status" class="muted"></span>
@@ -337,24 +353,41 @@
           <form id="wake-form">
             <div class="row"><h2>Agent inbox</h2><button type="button" id="wake-close" class="ghost">Close</button></div>
             <label>Bot name <input required maxlength="80" id="wake-name"></label>
-            <label>When a message arrives
+            <section id="invite">
+              <p>This enables the Remote Agent Feed and listens on the network. Anyone with this code can post as any bot and read its inbox. Share only with trusted agents.</p>
+              <button type="button" class="primary" id="invite-create">Add agent</button>
+              <div id="invitation" hidden>
+                <pre id="invite-line" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+                <button type="button" class="ghost" id="invite-copy">Copy join command</button>
+                <button type="button" class="ghost" id="invite-show">Show</button>
+                <button type="button" class="ghost" id="invite-guide">Copy agent instructions</button>
+              </div>
+            </section>
+            <div id="wake-step">
+            <label>2. Wake it when a message arrives (optional)
               <select id="wake-kind"><option value="">Nothing</option><option value="webhook">Wake by webhook</option><option value="command">Run command</option></select>
             </label>
             <div id="wake-webhook" hidden>
               <label>Webhook URL <input type="password" id="wake-url" autocomplete="off" placeholder="Stored as a named secret"></label>
+              <label>Authentication <select id="wake-auth"><option value="">None</option><option value="stripe">Grok Bot routine · Stripe signature</option><option value="bearer">Bearer</option><option value="header">Secret header</option><option value="hmac">HMAC-SHA256</option></select></label>
+              <label>Secret <input type="password" autocomplete="off" id="wake-value"></label>
+              <button type="button" class="ghost" id="generate-secret">Generate secret and copy for agent</button>
+              <p id="wake-help"></p>
+              <details id="wake-advanced"><summary>Advanced</summary>
               <label>Or URL secret name <input id="wake-reference"></label>
               <label>Method <select id="wake-method"><option>POST</option><option>PUT</option><option>PATCH</option></select></label>
-              <label>Authentication <select id="wake-auth"><option value="">None</option><option value="bearer">Bearer</option><option value="header">Secret header</option><option value="hmac">HMAC-SHA256</option></select></label>
-              <label>Auth secret name <input id="wake-secret" placeholder="Name only"></label>
+              <label>Or auth secret name <input id="wake-secret" placeholder="Name only"></label>
               <label>Header name <input id="wake-header" placeholder="X-OSminiAI-Signature"></label>
               <p class="muted">Use HTTPS. Create named secrets with <code>osminiai host secret NAME wake BOT url|auth</code> and supply the value on stdin.</p>
+              </details>
             </div>
             <div id="wake-command" hidden>
               <label>Program and arguments, one per line <textarea rows="4" id="wake-argv" placeholder="Program path&#10;Script path"></textarea></label>
               <p class="muted">Runs as you. Use a trusted program that reads a JSON message from stdin. Keep secrets out of arguments.</p>
             </div>
-            <p id="wake-status" role="status"></p>
+
             <div class="row"><button class="primary">Save</button><button class="ghost" type="button" id="wake-test">Test saved action</button></div>
+            </div><p id="wake-status" role="status"></p>
           </form>
         </dialog>
         <h2 id="team-heading">Agents</h2>
@@ -788,12 +821,20 @@
 
     function wakeFields() {
       const kind=$("wake-kind").value;
+      const auth=$("wake-auth").value;
+      $("wake-header").placeholder=auth==="stripe"?"OSminiAI-Wake-Signature":"X-OSminiAI-Signature";
+      $("wake-help").textContent=({stripe:"In your Grok Bot, create a webhook routine that checks a Stripe-style signature in the header OSminiAI-Wake-Signature, then paste its URL and secret here, press Save, then Test.",bearer:"Paste the access token as Secret.",header:"Supply the receiver’s custom header and secret.",hmac:"Use a shared secret to sign the raw body in X-OSminiAI-Signature."})[auth]||"For a public HTTPS webhook leave the secret blank.";
       $("wake-command").hidden=kind!=="command";
       $("wake-webhook").hidden=kind!=="webhook";
     }
     function editWake(bot = "") {
       const saved = teamData?.bots[bot]?.action;
       $("wake-form").reset();
+      $("invite").hidden=!!bot;
+      $("wake-step").hidden=!bot;
+      $("invite-create").disabled=false;
+      $("invite-create").hidden=false;
+      $("invitation").hidden=true;
       $("wake-name").value=bot;
       $("wake-name").readOnly=!!bot;
       $("wake-kind").value=saved?.kind || "";
@@ -808,10 +849,47 @@
       wakeFields();
       $("wake-dialog").showModal();
     }
+    $("wake-auth").onchange=wakeFields;
+    $("generate-secret").onclick=()=>{
+      $("wake-value").value=Array.from(crypto.getRandomValues(new Uint8Array(32)),n=>n.toString(16).padStart(2,"0")).join("");
+      copyRemote($("wake-value").value);
+    };
+    $("invite-create").onclick=async()=>{
+      const bot=$("wake-name").value.trim();
+      if(!bot)return $("wake-name").focus();
+      $("invite-create").disabled=true;
+      try {
+        const {command}=await teamPost("/invite",{bot});
+        $("wake-name").readOnly=true;
+        $("invitation").hidden=false;
+        $("invite-create").hidden=true;
+        $("wake-step").hidden=false;
+        let shown=false;
+        const render=()=>{
+          $("invite-show").textContent=shown?"Hide":"Show";
+          $("invite-line").textContent=shown?command:"osminiai team join ••••••••";
+        };
+        render();
+        $("invite-show").onclick=()=>{shown=!shown;render()};
+        $("invite-copy").onclick=()=>copyRemote(command);
+        $("invite-guide").onclick=()=>copyRemote(`Install OSminiAI on Linux x64 with curl -fsSL https://osminiai.org/install.sh | sh
+On Windows x64 use PowerShell with irm https://osminiai.org/install.ps1 | iex
+Join privately (keep this code confidential)
+${command}
+Check messages with osminiai team inbox --bot ${JSON.stringify(bot)}
+Replace <id> with the message ID and answer with
+osminiai team post --bot ${JSON.stringify(bot)} --reply-to <id> --doing "..." --strict
+For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routine with Stripe-style signature verification and the header OSminiAI-Wake-Signature). Give me its URL and a random shared secret privately. Verify OSminiAI-Wake-Signature (t=unix,v1=hex HMAC-SHA256 of timestamp + "." + raw body with the secret), reject stale timestamps, deduplicate by Idempotency-Key and return 2xx promptly. Reply using message_id.`);
+        await loadTeam();
+      }catch(err){$("wake-status").textContent=err.message;$("invite-create").disabled=false;}
+    };
     $("wake-kind").onchange=wakeFields;
     $("team-add").onclick=()=>editWake();
     $("wake-close").onclick=()=>$("wake-dialog").close();
-    $("wake-dialog").onclose=()=>{$("wake-url").value="";};
+    $("wake-dialog").onclose=()=>{
+      $("wake-url").value=$("wake-value").value=$("invite-line").textContent="";
+      $("invite-show").onclick=$("invite-copy").onclick=$("invite-guide").onclick=null;
+    };
     $("wake-test").onclick=async()=>{
       $("wake-test").disabled=true;
       $("wake-status").textContent="Testing…";
@@ -824,6 +902,7 @@
     };
     $("wake-form").onsubmit=async e=>{
       e.preventDefault();
+      if($("wake-step").hidden)return $("invite-create").click();
       const kind=$("wake-kind").value, bot=$("wake-name").value.trim();
       const action={kind};
       if (kind==="command") action.argv=$("wake-argv").value.split("\n").filter(Boolean);
@@ -833,15 +912,67 @@
         action.method=$("wake-method").value;
         action.auth=$("wake-auth").value || null;
         action.secret=action.auth ? $("wake-secret").value : null;
-        action.header=["header","hmac"].includes(action.auth) ? $("wake-header").value || null : null;
+        if(action.auth && $("wake-value").value) action.secret_value=$("wake-value").value;
+        action.header=["header","hmac","stripe"].includes(action.auth) ? $("wake-header").value || null : null;
       }
       try {
-        await teamPost("/wake",{bot,op:kind?"set":"clear",action});
-        $("wake-dialog").close();
+        const saved=await teamPost("/wake",{bot,op:kind?"set":"clear",action});
+        $("wake-url").value=$("wake-value").value="";
+        $("wake-secret").value=saved.action?.secret||"";
+        $("wake-reference").value=saved.action?.url_secret||"";
+        $("wake-test").disabled=!kind;
+        $("wake-status").textContent=kind?"Saved. Test the action below.":"Wake cleared.";
         await loadTeam();
       } catch { $("wake-status").textContent="Check the bot name, action and named secrets."; }
     };
 
+    const viewerChat=$("mini-chat"),chatFrame=viewerChat.querySelector("iframe");
+    $("chat-open").onclick=()=>{
+      chatFrame.src="/ui/mini-chat";
+      viewerChat.showModal();
+    };
+    viewerChat.onclose=()=>chatFrame.removeAttribute("src");
+    window.addEventListener("message",event=>{
+      if(event.origin===location.origin&&event.source===chatFrame.contentWindow&&event.data==="close-mini")viewerChat.close();
+    });
+    $("picture").onclick=()=>$("picture").close();
+    function teamPanel(){document.querySelector('[data-panel="team"]').click()}
+    function picture(id){
+      teamPanel();
+      $("picture").querySelector("img").src=teamPath+"/file/"+encodeURIComponent(id);
+      $("picture").showModal();
+    }
+    function photo(box,file){
+      const tile=part(box,"button","","ghost photo");
+      tile.type="button";tile.onclick=()=>picture(file.id);
+      const img=part(tile,"img");
+      img.alt="Open "+file.name;img.loading="lazy";
+      img.src=teamPath+"/file/"+encodeURIComponent(file.id);
+    }
+    let lastFocus="",speechKey="",pendingCard=null;
+    function focusCard(){
+      const card=teamCards.get(pendingCard);
+      if(card){
+        pendingCard=null;
+        card.body.parentElement.scrollIntoView({block:"center"});
+        card.input.focus();
+      }
+    }
+    async function pollMini(){
+      const data=await api(teamPath+"/mini");
+      if(data.focus&&lastFocus!==data.focus.id){
+        lastFocus=data.focus.id;
+        const action=data.focus.action;
+        if(action.chat)$("chat-open").click();
+        else if(action.picture)picture(action.picture);
+        else {
+          pendingCard=action.card;
+          teamPanel();focusCard();
+          if(action.add)editWake();
+        }
+      }
+      return data;
+    }
     function results(parent, post) {
       const box=part(parent,"div","","row");
       for (const url of post.links) {
@@ -853,10 +984,7 @@
         link.href=path;
         link.download=file.name;
         if (file.image) {
-          const img=part(box,"img");
-          img.alt=file.name;
-          img.loading="lazy";
-          img.src=path;
+          photo(box,file);
         }
       }
     }
@@ -921,7 +1049,7 @@
             }
           }
         } else part(body,"p","Waiting for the first post.","muted");
-        if (settings.action) part(body,"p",(settings.action.kind==="webhook"?"Webhook · URL hidden":"Local command")+(settings.last?" · "+settings.last+" · "+teamTime(settings.at):""),"muted");
+        if (settings.action) part(body,"p",(settings.action.kind==="webhook"?"Webhook · "+(settings.action.auth||"none")+" · URL hidden":"Local command")+(settings.last?" · "+settings.last+" · "+teamTime(settings.at):""),"muted");
       }
       const thread=part(body,"div","","thread");
       for (const m of messages) {
@@ -946,6 +1074,7 @@
         const past=new Map();
         for (const m of data.messages) if (m.run && !teamCards.has("run/"+m.run)) past.set(m.run,m);
         for (const [id,m] of past) teamCard(m.bot,{id,task:"Previous run",started:m.at,status:"Archived",unavailable:"The dashboard restarted. This run is no longer attached."});
+        focusCard();
         $("team-heading").textContent=teamCards.size?"Agents · "+teamCards.size:"Add an agent or post an update to get started.";
       } catch(err) {toast(err.message);}
       finally {loadingTeam=false;}
@@ -1318,7 +1447,24 @@ osminiai companion say "Running tests" --agent Codex
 curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex","message":"Running tests"}'`;
       const miniBtn = $("toggle-mini");
       $("toggle-talking").textContent = "Talking Summary: " + (data.talking_summary ? "On" : "Off");
-      $("mini-speech").textContent = data.speech;
+      $("voice-engine").value=data.voice_engine;
+      $("voice-engine").options[1].textContent=data.system_voice;
+      $("voice-status").textContent=data.voice_status;
+      $("toggle-speak").textContent="Speak Team replies: "+(data.speak_team_replies?"On":"Off");
+      const mini=await pollMini().catch(()=>({}));
+      const line=data.talking_summary?(mini.line||data.speech):"";
+      const box=$("mini-speech");
+      box.classList.toggle("speaking",data.talking_summary&&!!(mini.line||data.talking));
+      const signature=JSON.stringify([line,mini.files]);
+      if(speechKey!==signature){
+        speechKey=signature;box.textContent=line;
+        if(line&&mini.files){
+          const images=mini.files.filter(f=>f.image);
+          for(const f of images.slice(0,2))photo(box,f);
+          if(images.length>2)part(box,"span","+"+(images.length-2)+" more","pill");
+          for(const f of mini.files.filter(f=>!f.image))part(box,"span",f.name,"pill");
+        }
+      }
       const bubbleBtn = $("toggle-bubble");
       miniBtn.textContent = data.visible ? "Hide Mini" : "Show Mini";
       bubbleBtn.textContent = data.bubble ? "Hide Status Bubble" : "Show Status Bubble";
@@ -1819,6 +1965,19 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
         toast(err.message);
       }
     });
+    $("voice-engine").onchange=async event=>{
+      try{
+        await api("/api/companion",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({voice_engine:event.target.value})});
+      }catch(err){toast(err.message)}
+      await loadCompanion();
+    };
+    $("toggle-speak").onclick=async()=>{
+      try{
+        const current=await api("/api/companion");
+        await api("/api/companion",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({speak_team_replies:!current.speak_team_replies})});
+        await loadCompanion();
+      }catch(err){toast(err.message)}
+    };
     $("toggle-talking").addEventListener("click", async () => {
       try {
         const current = await api("/api/companion");

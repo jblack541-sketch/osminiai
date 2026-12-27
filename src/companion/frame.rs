@@ -14,6 +14,7 @@ pub struct FrameRenderer {
     animator: Animator,
     phase: f32,
     pager: Pager,
+    hits: Vec<(i32, i32, String)>,
 }
 
 impl FrameRenderer {
@@ -23,7 +24,17 @@ impl FrameRenderer {
             animator: Animator::new(),
             phase: 0.,
             pager: Pager::default(),
+            hits: vec![],
         })
+    }
+
+    pub fn picture_at(&self, x: i32, y: i32) -> Option<String> {
+        self.hits
+            .iter()
+            .find(|(left, top, _)| {
+                (*left..*left + 96).contains(&x) && (*top..*top + 66).contains(&y)
+            })
+            .map(|(_, _, id)| id.clone())
     }
 
     pub fn animator_mut(&mut self) -> &mut Animator {
@@ -65,14 +76,27 @@ impl FrameRenderer {
         } else {
             ""
         };
-        let lines = if speech {
+        self.hits.clear();
+        let item = status.announcement.as_ref().filter(|_| speech);
+        let full;
+        let mut media = 0;
+        let lines = if let Some(item) = item {
+            if !item.pictures.is_empty() {
+                media += 74;
+            }
+            if item.more > 0 || item.chip.is_some() {
+                media += 16;
+            }
+            full = wrap(&item.line, ((win_w - 32) / 12) as usize);
+            full.as_slice()
+        } else if speech {
             self.pager
                 .page(agent, &status.bubble_text, ((win_w - 32) / 12) as usize, dt)
         } else {
             self.pager = Pager::default();
             std::slice::from_ref(&status.bubble_text)
         };
-        let extra = bubble_height(lines, agent) - BUBBLE_HEIGHT;
+        let extra = bubble_height(lines, agent) - BUBBLE_HEIGHT + media;
         let mut frame = RgbaImage::new(win_w, win_h + extra);
         let mini_x = ((win_w as i32) - (mini_w as i32)) / 2;
         let mini_y = if show_bubble {
@@ -85,7 +109,61 @@ impl FrameRenderer {
             draw_status_dot(&mut frame, mini_x + mini_w as i32 - 18, mini_y + 10, true);
         }
         if show_bubble {
-            draw_bubble(&mut frame, lines, agent, speech, highlight || pose.working);
+            draw_bubble(
+                &mut frame,
+                lines,
+                agent,
+                speech,
+                highlight || pose.working,
+                media,
+            );
+            if let Some(item) = item {
+                let mut y = bubble_height(lines, agent) as i32;
+                let left = win_w as i32 / 2 - item.pictures.len() as i32 * 52;
+                for (i, (id, pic)) in item.pictures.iter().enumerate() {
+                    let x = left + 4 + i as i32 * 104;
+                    self.hits.push((x, y, id.clone()));
+                    for dy in 0..66 {
+                        for dx in 0..96 {
+                            super::compositor::blend_pixel_public(
+                                &mut frame,
+                                (x + dx) as u32,
+                                (y + dy) as u32,
+                                [36, 58, 78, 255],
+                            );
+                        }
+                    }
+                    if let Some(pic) = pic {
+                        blit_over(
+                            &mut frame,
+                            pic,
+                            x + (96 - pic.width as i32) / 2,
+                            y + (66 - pic.height as i32) / 2,
+                        );
+                    } else {
+                        draw_text(
+                            &mut frame,
+                            "Picture",
+                            x + 6,
+                            y + 26,
+                            2,
+                            [226, 252, 245, 255],
+                        );
+                    }
+                }
+                if !item.pictures.is_empty() {
+                    y += 74;
+                }
+                let mut label = String::new();
+                if item.more > 0 {
+                    label = format!("+{} more  ", item.more);
+                }
+                if let Some(name) = &item.chip {
+                    label.push_str("File: ");
+                    label.extend(name.chars().take(22));
+                }
+                draw_text(&mut frame, &label, 20, y, 1, [148, 199, 192, 255]);
+            }
         }
         frame
     }
@@ -187,6 +265,7 @@ fn draw_bubble(
     agent: &str,
     speech: bool,
     highlight: bool,
+    media: u32,
 ) {
     let scale = 2;
     let pad_x = 12u32;
@@ -196,10 +275,14 @@ fn draw_bubble(
         .max()
         .unwrap()
         .max(text_width(agent, 1));
-    let bubble_w = (text_w + pad_x * 2)
-        .min(frame.width.saturating_sub(8))
-        .max(120);
-    let bubble_h = bubble_height(lines, agent);
+    let bubble_w = if media > 0 {
+        frame.width - 8
+    } else {
+        (text_w + pad_x * 2)
+            .min(frame.width.saturating_sub(8))
+            .max(120)
+    };
+    let bubble_h = bubble_height(lines, agent) + media;
     let x0 = ((frame.width - bubble_w) / 2) as i32;
     let y0 = 4i32;
     let radius = 12i32;
@@ -304,4 +387,27 @@ fn agent_header_preserves_six_body_rows() {
         frame.height,
         FrameRenderer::window_size(true).1 + 5 * 18 + 14
     );
+}
+#[test]
+fn mini_bubble() {
+    let mut renderer = FrameRenderer::load().unwrap();
+    let mut status = CompanionStatus::idle(1234);
+    status.talking = true;
+    let icon = super::decode_png(super::assets::TRAY_PNG).unwrap();
+    status.announcement=Some(std::sync::Arc::new(super::team::voice::Bubble{
+        line:"Atlas says: I finished the first pass and checked the results against your examples. The picture below shows the new icon, with a brighter outline and a softer shadow so you can see it against a dark background.".into(),
+        pictures:vec![("icon".into(),Some(scale_rgba(&icon,64,64)))],..Default::default()
+    }));
+    let frame = renderer.render(0.15, &status, true, false);
+    let (x, y, _) = renderer.hits[0];
+    assert_eq!(renderer.picture_at(x + 5, y + 5).as_deref(), Some("icon"));
+    assert!(y > 6 * 18 && y + 66 < frame.height as i32 - DISPLAY_HEIGHT as i32);
+    if let Some(dir) = std::env::var_os("OSMINIAI_SHOT_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join("mini-bubble.png"),
+            super::encode_png(&frame).unwrap(),
+        )
+        .unwrap();
+    }
 }

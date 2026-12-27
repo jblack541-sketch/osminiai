@@ -98,7 +98,7 @@ pub async fn ui_page() -> Response {
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'",
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-src 'self'; base-uri 'none'; form-action 'none'",
         ),
     );
     headers.insert(
@@ -585,6 +585,8 @@ pub struct CompanionBody {
     pub visible: Option<bool>,
     pub bubble: Option<bool>,
     pub talking_summary: Option<bool>,
+    pub speak_team_replies: Option<bool>,
+    pub voice_engine: Option<crate::companion::hub::VoiceEngine>,
 }
 
 #[derive(Deserialize)]
@@ -674,6 +676,8 @@ pub async fn companion_set(
     if let Some(visible) = body.visible {
         state.companion.set_visible(visible);
     }
+    if let Some(engine)=body.voice_engine {state.companion.set_voice_engine(engine);}
+    if let Some(on)=body.speak_team_replies {state.companion.set_speak_team_replies(on);}
     if let Some(on) = body.talking_summary {
         state.companion.set_talking_summary(on);
     }
