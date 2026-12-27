@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.8.7 — 2026-12-26
+
 - Agents now explains detection, setup, sign-in and local model status. Antigravity uses a single agy entry.
 - Added Team pairing with a separate revocable credential, updates with files and optional daily totals, inboxes, replies and queued follow-ups for resumable local runs.
 - Added optional local command and signed webhook wakes with named secrets, bounded retries and delivery status.
