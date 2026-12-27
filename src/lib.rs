@@ -1,3 +1,8 @@
+extern crate self as osminiai;
+pub mod cli;
+pub mod connect;
+pub mod guide;
+pub mod auto_update;
 pub mod activity;
 pub mod adapters;
 pub mod approvals;

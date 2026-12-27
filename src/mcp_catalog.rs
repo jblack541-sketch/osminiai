@@ -6,7 +6,8 @@ use std::{fs::File, io::Read, path::Path};
 use walkdir::WalkDir;
 
 const MAX: usize = 1024 * 1024;
-const PROMPTS: [(&str, &str); 3] = [
+const PROMPTS: [(&str, &str); 4] = [
+    ("osminiai_guide","Read the OSminiAI command and tool guide."),
     ("workspace-review", "Inspect the workspace with vfs_list and vfs_read. Summarize its structure and flag risks with file references. Make no changes."),
     ("change-plan", "Use vfs_search and vfs_read to identify affected files. Propose a minimal change plan and concrete verification steps. Wait for confirmation before edits."),
     ("skill-match", "Use skills_list to find relevant skills. Explain the best match, required inputs and possible side effects. Do not run it.")
@@ -98,6 +99,11 @@ pub fn dispatch(k: &Kernel, method: &str, p: &Value) -> std::result::Result<Valu
             .clean(&mut result);
         return Ok(result);
     }
+    if method == "resources/read" && p["uri"] == "osminiai://guide" {
+        return Ok(
+            json!({"contents":[{"uri":p["uri"],"mimeType":"text/markdown","text":crate::guide::render(false)}]}),
+        );
+    }
     resources(k, method, p).map_err(
         |_| json!({"code":-32002,"message":"Workspace resource unavailable or exceeds 1 MiB"}),
     )
@@ -118,7 +124,11 @@ fn prompts(method: &str, p: &Value) -> std::result::Result<Value, Value> {
             .iter()
             .find(|(name, _)| p["name"] == *name)
             .ok_or_else(|| invalid.clone())?;
-        let mut text = description.to_string();
+        let mut text = if p["name"] == "osminiai_guide" {
+            crate::guide::render(false)
+        } else {
+            description.to_string()
+        };
         if let Some(args) = p.get("arguments") {
             for (key, value) in args.as_object().ok_or_else(|| invalid.clone())? {
                 if key != "goal" {
@@ -240,5 +250,7 @@ fn resources(k: &Kernel, method: &str, p: &Value) -> Result<Value> {
             files.push(json!({"uri":uri(&id,&path),"name":path}));
         }
     }
+    files
+        .push(json!({"uri":"osminiai://guide","name":"OSminiAI guide","mimeType":"text/markdown"}));
     Ok(json!({"resources":files}))
 }

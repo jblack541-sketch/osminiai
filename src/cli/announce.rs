@@ -88,7 +88,7 @@ fn named(label: &str, name: &str) -> String {
 fn summary(command: &Commands) -> Option<[String; 3]> {
     use Commands::*;
     let (verb, object) = match command {
-        Usage { .. } | Host { .. } | Companion { .. } | Serve { .. } | Ui { .. } | Mcp => return None,
+        Connect(_) | Disconnect(_) | Guide { .. } | Usage { .. } | Host { .. } | Companion { .. } | Serve { .. } | Ui { .. } | Mcp => return None,
         Vfs { action } => match action {
             VfsCmd::Read { path } => ("read", named("file", path)),
             VfsCmd::Write { path, .. } => ("write", named("file", path)),
@@ -161,7 +161,7 @@ fn summary(command: &Commands) -> Option<[String; 3]> {
             ),
             ToolCmd::Remove { name } => ("remove", named("tool", name)),
         },
-        Update { check: true } => ("check", "for updates".into()),
+        Update { check: true, .. } => ("check", "for updates".into()),
         Update { .. } => ("update", "OSminiAI".into()),
         Doctor { .. } => ("run", "diagnostics".into()),
         Browser { action } => match action {

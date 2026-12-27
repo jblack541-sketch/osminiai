@@ -75,6 +75,8 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         .route("/api/companion/agents", get(agents).post(update_agent))
         .route("/api/companion/auth", get(crate::companion::auth::list).post(crate::companion::auth::start))
         .route("/api/companion/auth/status", get(crate::companion::auth::status))
+        .route("/api/companion/connect", get(crate::connect::list).post(crate::connect::connect))
+        .route("/api/companion/disconnect", post(crate::connect::disconnect))
         .route("/api/companion/install", get(crate::companion::install::list).post(crate::companion::install::start))
         .route("/api/companion/install/status", get(crate::companion::install::status))
         .route("/api/companion/launch", get(coders).post(launch))

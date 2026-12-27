@@ -646,11 +646,11 @@ pub fn resolve_release(release: &Value) -> Result<ReleaseInfo> {
     })
 }
 
-struct DownloadedArchive {
-    archive_path: PathBuf,
+pub(crate) struct DownloadedArchive {
+    pub(crate) archive_path: PathBuf,
 }
 
-async fn download_verified_archive<F>(
+pub(crate) async fn download_verified_archive<F>(
     info: &ReleaseInfo,
     work: &Path,
     mut progress: F,
@@ -768,7 +768,7 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
             .by_index(i)
             .map_err(|e| OsMiniError::Invalid(e.to_string()))?;
         let name = entry.name().replace('\\', "/");
-        if name.ends_with('/') {
+        if entry.is_dir() || name.ends_with('/') {
             fs::create_dir_all(safe_join(dest, name.trim_end_matches('/'))?)?;
             continue;
         }
@@ -778,6 +778,51 @@ fn extract_zip(archive: &Path, dest: &Path) -> Result<()> {
         }
         let mut out = File::create(&out_path)?;
         std::io::copy(&mut entry, &mut out)?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = if mode & 0o111 != 0 {
+                (mode & 0o777) | 0o700
+            } else {
+                (mode & 0o777) | 0o600
+            };
+            out.set_permissions(fs::Permissions::from_mode(perms))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn safe_symlink_target(dest: &Path, out_path: &Path, link: &Path) -> Result<()> {
+    use std::path::Component;
+    if link.is_absolute() {
+        return Err(OsMiniError::Invalid(
+            "archive symlink target cannot be absolute".into(),
+        ));
+    }
+    let rel_parent = out_path
+        .parent()
+        .and_then(|p| p.strip_prefix(dest).ok())
+        .unwrap_or_else(|| Path::new(""));
+    let mut depth: isize = 0;
+    for comp in rel_parent.components().chain(link.components()) {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(OsMiniError::Invalid(
+                        "archive symlink target escapes destination".into(),
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(OsMiniError::Invalid(
+                    "archive symlink target cannot be absolute".into(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -788,9 +833,43 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
     let mut tar = tar::Archive::new(decoder);
     for entry in tar.entries()? {
         let mut entry = entry?;
+        let entry_type = entry.header().entry_type();
         let path = entry.path()?.to_string_lossy().replace('\\', "/");
-        if path.ends_with('/') {
-            fs::create_dir_all(safe_join(dest, path.trim_end_matches('/'))?)?;
+        if entry_type.is_dir() || path.ends_with('/') {
+            let trimmed = path.trim_end_matches('/');
+            if !trimmed.is_empty() && trimmed != "." {
+                fs::create_dir_all(safe_join(dest, trimmed)?)?;
+            }
+            continue;
+        }
+        if entry_type.is_symlink() {
+            let out_path = safe_join(dest, &path)?;
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            #[cfg(unix)]
+            if let Some(link) = entry.link_name()? {
+                safe_symlink_target(dest, &out_path, &link)?;
+                let _ = fs::remove_file(&out_path);
+                std::os::unix::fs::symlink(link, &out_path)?;
+            }
+            continue;
+        }
+        if entry_type.is_hard_link() {
+            let out_path = safe_join(dest, &path)?;
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if let Some(link) = entry.link_name()? {
+                let target = safe_join(dest, &link.to_string_lossy().replace('\\', "/"))?;
+                let _ = fs::remove_file(&out_path);
+                if fs::hard_link(&target, &out_path).is_err() && target.exists() {
+                    fs::copy(&target, &out_path)?;
+                }
+            }
+            continue;
+        }
+        if !(entry_type.is_file() || entry_type.is_gnu_sparse() || entry_type.is_contiguous()) {
             continue;
         }
         let out_path = safe_join(dest, &path)?;
@@ -799,6 +878,16 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
         }
         let mut out = File::create(&out_path)?;
         std::io::copy(&mut entry, &mut out)?;
+        #[cfg(unix)]
+        if let Ok(mode) = entry.header().mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = if mode & 0o111 != 0 {
+                (mode & 0o777) | 0o700
+            } else {
+                (mode & 0o777) | 0o600
+            };
+            out.set_permissions(fs::Permissions::from_mode(perms))?;
+        }
     }
     Ok(())
 }
@@ -845,13 +934,12 @@ fn find_extracted_binary(root: &Path) -> Result<PathBuf> {
 }
 
 fn find_file_named(root: &Path, name: &str) -> Option<PathBuf> {
-    let walker = walkdir::WalkDir::new(root).into_iter().flatten();
-    for entry in walker {
-        if entry.file_type().is_file() && entry.file_name() == name {
-            return Some(entry.path().to_path_buf());
-        }
-    }
-    None
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.file_type().is_file() && entry.file_name() == name)
+        .map(|entry| entry.into_path())
+        .min_by_key(|p| p.components().count())
 }
 
 fn expected_binary_name() -> &'static str {

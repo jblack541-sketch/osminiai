@@ -671,7 +671,7 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     })
 }
 
-fn tool_catalog() -> Vec<Value> {
+pub(crate) fn tool_catalog() -> Vec<Value> {
     let session = json!({"type":"string","description":"Session id (default: default)"});
     vec![
         tool("companion_say", "Show a short progress or completion message on the local Desktop Mini. Reuse the same agent name to replace its previous status.", json!({
