@@ -39,9 +39,11 @@ fn payload(team: &Team, bot: &str, mid: &str, text: &str) -> Option<Value> {
     let guard = team.log.lock();
     let log = guard.as_ref()?;
     let reply_url = log.address.as_ref().map(|a| format!("{a}/api/team/post"));
-    Some(
-        json!({"bot":bot,"text":text,"route_outputs":log.route(bot),"message_id":mid,"reply_url":reply_url}),
-    )
+    let mut v = json!({"bot":bot,"text":text,"route_outputs":log.route(bot),"message_id":mid,"reply_url":reply_url});
+    if log.route(bot) {
+        v["route_rule"] = json!(super::route_rule(bot));
+    }
+    Some(v)
 }
 #[test]
 fn webhook_route() {
@@ -51,6 +53,7 @@ fn webhook_route() {
         payload(&team, "Bot", "id", "text").unwrap()["route_outputs"],
         false
     );
+    assert!(payload(&team, "Bot", "id", "text").unwrap()["route_rule"].is_null());
     team.change(|log| {
         log.all = true;
         Ok(())
@@ -59,6 +62,10 @@ fn webhook_route() {
     assert_eq!(
         payload(&team, "Bot", "id", "text").unwrap()["route_outputs"],
         true
+    );
+    assert_eq!(
+        payload(&team, "Bot", "id", "text").unwrap()["route_rule"],
+        super::route_rule("Bot")
     );
 }
 fn signature(secret: &str, data: &[u8]) -> String {

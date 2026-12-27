@@ -15,6 +15,10 @@ small{display:block;color:#a2b9cd}p{white-space:pre-wrap;margin:2px 0 10px}
 .mine{color:#99f6e4}textarea{resize:none;flex:1;min-width:0}form button{background:#5eead4;color:#092630;font-weight:bold}
 main button.photo{display:inline-block;width:auto;margin-right:4px;padding:3px}img{max-width:118px;max-height:92px}
 #notice{color:#ffcb91}#notice:empty{display:none}
+.needs{border:2px solid #f59e0b;border-radius:10px;padding:8px 10px;margin:2px 0 10px;background:rgba(245,158,11,.1)}
+.badge{display:inline-block;background:#f59e0b;color:#1f1300;font-weight:bold;border-radius:999px;padding:1px 9px;font-size:12px}
+.needs .question{font-weight:bold;font-size:15px}.callout{color:#fde68a;border-left:3px solid #f59e0b;padding-left:8px}
+main .needs button{display:inline-block;width:auto;margin:3px 5px 3px 0;border-color:#f59e0b}.answered{color:#99f6e4}
 </style>
 <header><button id="back" hidden aria-label="Back to agents">←</button><strong id="title">Message an agent</strong><button id="voice" aria-pressed="false" disabled>Voice off</button><button id="close" aria-label="Close Mini chat">✕</button></header>
 <main aria-label="Agents and messages" id="list"></main>
@@ -24,7 +28,7 @@ main button.photo{display:inline-block;width:auto;margin-right:4px;padding:3px}i
 <form hidden><textarea rows="2" required maxlength="8192" placeholder="Message · Shift+Enter for a new line" aria-label="Message"></textarea><button>Send</button></form>
 <script>
 const $=id=>document.getElementById(id), list=$("list"), form=document.querySelector("form"), input=form.querySelector("textarea");
-let active=false, key=null, rows=[], snapshot="", fetching=false, sending=false;
+let active=false, key=null, rows=[], snapshot="", fetching=false, sending=false, replyTo=null;
 function add(parent,tag,text,cls=""){
   const el=document.createElement(tag);
   el.textContent=text;el.className=cls;parent.append(el);return el;
@@ -64,7 +68,7 @@ function row(data,bot,run){
   const id=run?"run/"+run.id:"bot/"+bot;
   const posts=run?[]:data.posts.filter(p=>p.bot===bot);
   const messages=data.messages.filter(m=>run?m.run===run.id:!m.run&&m.bot===bot);
-  const events=posts.map(p=>({at:p.at,text:p.doing,files:p.files}));
+  const events=posts.map(p=>({at:p.at,text:p.doing,files:p.files,post:p.needs_you?{...p,answers:messages.filter(m=>m.reply_to===p.id).map(m=>m.text)}:null}));
   for(const m of messages){
     events.push({at:m.at,text:m.text,mine:true,status:m.status});
     for(const text of m.replies){
@@ -77,6 +81,37 @@ function row(data,bot,run){
   const stamp=last?last.id+"/"+last.replies.length+"/"+(posts.filter(p=>p.reply_to).at(-1)?.id||""):"";
   return {id,bot,run,events:events.slice(-24),stamp,at:latest?.at||run?.started,
     text:latest?.text||run?.task||"Waiting for an update",status:run?.status||messages.at(-1)?.status||(latest?"Posted":"Ready")};
+}
+async function reply(bot,post,text){
+  if(sending||!text.trim())return;
+  sending=true;
+  try{
+    await api("/api/team/message",{bot,text,reply_to:post.id});
+    $("notice").textContent="Answer sent to "+bot+": "+text;await refresh();
+  }catch(e){$("notice").textContent=e.message}
+  finally{sending=false}
+}
+function setReply(post){
+  replyTo=post?{id:post.id,question:post.question||post.text}:null;
+  input.placeholder=replyTo?"Answer: "+replyTo.question.slice(0,60):"Message · Shift+Enter for a new line";
+}
+// A post where the bot is waiting on the user: a question or an approval prompt.
+function needsYou(bot,m){
+  const p=m.post, approval=p.needs_you_kind==="approval", box=add(list,"div","","needs");
+  add(box,"span",approval?"Approval needed":"Needs you","badge");
+  const question=(p.question||m.text).trim();
+  add(box,"p",question,"question");
+  if(m.text.trim()!==question)add(box,"p",m.text);
+  for(const a of p.answers)add(box,"p","You answered · "+a,"answered");
+  if(approval){
+    const note=add(box,"p","Approval cards can't be answered remotely — open in chat to approve","callout");
+    note.setAttribute("role","alert");
+  }else{
+    for(const option of p.options||[])add(box,"button",option).onclick=()=>reply(bot,p,option);
+    add(box,"button","Answer…").onclick=()=>{setReply({...p,text:m.text});input.focus()};
+  }
+  for(const url of (p.links||[]).filter(u=>/^https?:\/\//i.test(u)))
+    add(box,"button","Open "+url.replace(/^https?:\/\//i,"").slice(0,48)).onclick=()=>api("/api/team/open",{url}).catch(e=>{$("notice").textContent=e.message});
 }
 function render(focus=false){
   const selected=rows.find(r=>r.id===key);
@@ -99,7 +134,7 @@ function render(focus=false){
       button.dataset.key=r.id;
       add(button,"small",r.status+" · "+clock(r.at));
       add(button,"div",r.text.slice(0,82));
-      button.onclick=()=>{key=r.id;input.value="";render(true)};
+      button.onclick=()=>{key=r.id;input.value="";setReply(null);render(true)};
     }
     if(focus||prev)(Array.from(list.children).find(b=>b.dataset.key===prev&&prev)||list.querySelector("button"))?.focus();
     return;
@@ -108,7 +143,8 @@ function render(focus=false){
   if(!selected.events.length)add(list,"p",selected.text);
   for(const m of selected.events){
     add(list,"small",(m.mine?"You · "+m.status:selected.bot)+" · "+clock(m.at));
-    add(list,"p",m.text,m.mine?"mine":"");
+    if(m.post)needsYou(selected.bot,m);
+    else add(list,"p",m.text,m.mine?"mine":"");
     for(const file of (m.files||[]).filter(f=>f.image)){
       const tile=add(list,"button","","photo");
       const image=add(tile,"img","");
@@ -134,7 +170,7 @@ async function refresh(){
   finally{fetching=false}
 }
 function openPicker(){active=true;key=null;snapshot="";$("notice").textContent="";refresh()}
-$("back").onclick=()=>{const old=key;key=null;render(true);Array.from(list.children).find(b=>b.dataset.key===old)?.focus()};
+$("back").onclick=()=>{const old=key;key=null;setReply(null);render(true);Array.from(list.children).find(b=>b.dataset.key===old)?.focus()};
 $("close").onclick=closeChat;
 $("clear").onclick=async()=>{
   const r=rows.find(row=>row.id===key);
@@ -158,8 +194,9 @@ form.onsubmit=async e=>{
   if(!r||sending||!text.trim()||input.disabled)return;
   sending=true;form.querySelector("button").disabled=true;
   try{
-    await api("/api/team/message",{bot:r.bot,run:r.run?.id,text});
+    await api("/api/team/message",{bot:r.bot,run:r.run?.id,text,reply_to:r.run?undefined:replyTo?.id});
     if(key===r.id&&input.value===text)input.value="";
+    setReply(null);
     $("notice").textContent="";await refresh();
   }catch(e){$("notice").textContent=e.message}
   finally{sending=false;form.querySelector("button").disabled=input.disabled}

@@ -10,6 +10,14 @@
 
 Run osminiai guide --format json for the installed tool reference. Keep join codes private. Confirm Team replies once and stop.
 
+## v1.9.2
+
+- Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails.
+- A bot receives that rule once in a system Team message whenever its routing turns on. Wake bodies carry route_rule while routing is on.
+- osminiai team route --all --json lists every bot's route state read-only, on the host or with the bot token.
+- Forward chat prompts to Mini with osminiai team post --needs-you --question "..." --option A --option B --link URL, or --approval --question "..." --link URL for approvals answered in your own chat. Read answers with team inbox; they carry reply_to.
+- Pair the Mini Android app with Team → Pair phone.
+
 ## v1.9.1
 
 - Team inbox reads active messages only. On the host PC use team route, status, sent and inbox directly without team join. Specify --bot NAME on shared connections.

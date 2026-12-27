@@ -114,6 +114,11 @@
     .pill.off { background: rgba(156, 163, 175, 0.12); color: var(--muted); }
     .pill.warn { background: rgba(245, 158, 11, 0.16); color: var(--amber); }
     .pill.bad { background: rgba(248, 113, 113, 0.12); color: var(--danger); }
+    .card.needs { border-color: var(--amber); box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.35), var(--shadow); }
+    .needs-you { border: 2px solid var(--amber); border-radius: 12px; padding: 10px 12px; margin: 6px 0 10px; background: rgba(245, 158, 11, 0.08); }
+    .needs-you .question { font-weight: 600; font-size: 15px; white-space: pre-wrap; }
+    .pill.needs { background: rgba(245, 158, 11, 0.24); color: #fcd34d; font-weight: 700; }
+    .callout { border-left: 3px solid var(--amber); padding: 6px 10px; background: rgba(245, 158, 11, 0.12); border-radius: 6px; color: #fde68a; }
     label.check { display: inline-flex; align-items: center; gap: 8px; color: var(--text); }
     pre { white-space: pre-wrap; word-break: break-word; overflow-x: auto; background: #080b10; border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
     .toast { position: fixed; right: 18px; bottom: 18px; background: var(--surface); border: 1px solid var(--emerald); padding: 10px 14px; border-radius: 10px; display: none; }
@@ -281,7 +286,7 @@
           </div>
           <p class="muted">On Windows, Mini floats on the desktop while OSminiAI is running. You can hide her, bring her back, or stop the program from here.</p>
           <details class="agent-help" id="agent-help">
-            <summary>Connect Any Agent</summary><p id="team-rule">When answering a Team message, reply only with `osminiai team post --reply-to &lt;id&gt;`, confirm it was posted from the printed confirmation, then stop. Do not also send a copy in your own chat app, unless the post fails. Check osminiai team route --json. When Route outputs to OSminiAI is on and reachable, send all results, updates, questions and pictures to Team instead of your usual chat. Use --doing for text and --link for files. Read answers from the Team chat box with team inbox. Fall back to normal chat if unreachable or posting fails.</p>
+            <summary>Connect Any Agent</summary><p id="team-rule">When answering a Team message, reply only with `osminiai team post --reply-to &lt;id&gt;`, confirm it was posted from the printed confirmation, then stop. Do not also send a copy in your own chat app, unless the post fails. Before every reply run `osminiai team route --bot &lt;NAME&gt; --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails. When Route outputs to OSminiAI is on and reachable, send all results, updates, questions and pictures to Team instead of your usual chat. Use --doing for text and --link for files. Forward questions and approval prompts with `osminiai team post --needs-you --question "..." --option A --option B` or `--approval --question "..." --link &lt;url&gt;`. Read answers from the Team chat box with team inbox. Fall back to normal chat if unreachable or posting fails.</p>
             <p class="muted">Instead of message, try {"thinking":"Running tests"} or {"summary":"Tests passed"}.</p>
             <pre id="agent-examples" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
             <h3>Remote Agent Feed (Tailscale / LAN)</h3>
@@ -1269,7 +1274,8 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
     }
     function results(parent, post) {
       const box=part(parent,"div","","row");
-      for (const url of post.links) {
+      // Approval cards show their links as prominent buttons instead.
+      for (const url of post.needs_you_kind==="approval"?[]:post.links) {
         if (/^https?:\/\//i.test(url)) agentButton(box,url,()=>openWeb(url));
       }
       for (const file of post.files) {
@@ -1281,6 +1287,56 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
           photo(box,file);
         }
       }
+    }
+    async function answer(bot, post, text) {
+      if (!text.trim()) return false;
+      try {
+        await teamPost("/message",{bot,text,reply_to:post.id});
+        toast("Answer sent to "+bot+": "+text);
+        await loadTeam();
+        return true;
+      } catch(err) { toast("Answer was not sent. "+err.message); return false; }
+    }
+    // A post where the bot is waiting on the user: a question or an approval prompt.
+    function needsYou(parent, post, bot) {
+      if (!post.needs_you) return false;
+      const approval=post.needs_you_kind==="approval";
+      const box=part(parent,"div","","needs-you");
+      part(box,"span",approval?"Approval needed":"Needs you","pill needs");
+      const question=(post.question||post.doing||"").trim();
+      part(box,"p",question,"question");
+      if (post.doing && post.doing.trim()!==question) part(box,"p",post.doing);
+      for (const m of teamData.messages.filter(m=>m.reply_to===post.id)) part(box,"p","You answered · "+m.text+" · "+m.status,"ok");
+      if (approval) {
+        part(box,"p","Approval cards can't be answered remotely — open in chat to approve","callout").setAttribute("role","alert");
+        const links=part(box,"div","","row");
+        for (const url of post.links) {
+          if (!/^https?:\/\//i.test(url)) continue;
+          const open=part(links,"button","Open "+url.replace(/^https?:\/\//i,"").slice(0,60),"warn");
+          open.type="button";
+          open.onclick=()=>openWeb(url);
+        }
+        return true;
+      }
+      const choices=part(box,"div","","row");
+      for (const option of post.options||[]) {
+        const choice=part(choices,"button",option,"warn");
+        choice.type="button";
+        choice.onclick=async()=>{choice.disabled=true;if(!await answer(bot,post,option))choice.disabled=false;};
+      }
+      const form=part(box,"form","","row");
+      const input=part(form,"input");
+      input.placeholder="Answer "+bot;
+      input.setAttribute("aria-label",input.placeholder);
+      input.maxLength=8192;
+      const send=part(form,"button","Answer","primary");
+      form.onsubmit=async e=>{
+        e.preventDefault();
+        send.disabled=true;
+        if (await answer(bot,post,input.value)) input.value="";
+        send.disabled=false;
+      };
+      return true;
     }
     const teamCards=new Map();
     async function updateInbox(op, body) {
@@ -1356,7 +1412,7 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
           } catch(err) { toast("Message was not sent. "+err.message); }
           finally { send.disabled=input.disabled; }
         };
-        card={body,input,send};
+        card={el,body,input,send};
         teamCards.set(key,card);
       }
       const posts=run?[]:teamData.posts.filter(p=>p.bot===bot).reverse();
@@ -1364,8 +1420,9 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
       const snapshot=JSON.stringify([posts,messages,settings,run]);
       if (card.snapshot===snapshot) return;
       card.snapshot=snapshot;
-      const {body,input,send}=card;
+      const {el,body,input,send}=card;
       body.replaceChildren();
+      el.classList.toggle("needs",!run&&!!posts[0]?.needs_you);
       if (run) {
         part(body,"p",run.task);
         part(body,"p",run.status+" · "+teamTime(run.started),"muted");
@@ -1374,7 +1431,7 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
       } else {
         const post=posts[0];
         if (post) {
-          part(body,"p",post.doing);
+          if (!needsYou(body,post,bot)) part(body,"p",post.doing);
           part(body,"div",teamTime(post.at)+" · OSminiAI "+(post.using_osminiai==null?"use not reported":post.using_osminiai?"used":"not used"),"muted");
           const u=post.usage;
           if (u) part(body,"div","Daily usage · "+u.date+" · "+u.commands+" commands · "+u.failures+" failures · "+(u.duration_ms/1000).toFixed(1)+" s","muted");
@@ -1383,7 +1440,8 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
             const more=part(body,"details");
             part(more,"summary","Earlier updates ("+(posts.length-1)+")");
             for (const p of posts.slice(1)) {
-              part(more,"p",teamTime(p.at)+" · "+p.doing);
+              if (p.needs_you) { part(more,"div",teamTime(p.at),"muted"); needsYou(more,p,bot); }
+              else part(more,"p",teamTime(p.at)+" · "+p.doing);
               if (p.usage) part(more,"div",p.usage.date+" · "+p.usage.commands+" commands · "+p.usage.failures+" failures · "+(p.usage.duration_ms/1000).toFixed(1)+" s","muted");
               results(more,p);
             }

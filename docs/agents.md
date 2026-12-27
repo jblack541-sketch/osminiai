@@ -61,15 +61,17 @@ Supply the webhook secret through stdin. For a command wake put --yes --json bef
 osminiai team join CODE --yes --json
 osminiai team join --code-stdin --yes --json
 osminiai team route --json
+osminiai team route --all --json
 osminiai team inbox --wait 30 --json
 osminiai team post --doing "Done" --reply-to ID --json
+osminiai team post --needs-you --question "Which one?" --option A --option B --json
 osminiai team status ID --json
 osminiai team sent --limit 20 --json
 ```
 
 Prefer stdin for the private code. Use --bot NAME to override the saved bot. A route query returns 0 for on, 3 for off, 1 on connection failure. When route_outputs is true and reachable, send **all** results, updates, questions and pictures to Team instead of your chat app. Attach each picture with --link PATH. The user can answer questions in the Team chat box. Read those answers with team inbox. Fall back to normal chat if unreachable or posting fails. Wake bodies and post receipts carry route_outputs. Inbox keeps its JSON array unchanged and reports route_outputs on stderr.
 
-When answering a Team message, reply only with `osminiai team post --reply-to <id>`, confirm it was posted from the printed confirmation, then stop. Do not also send a copy in your own chat app, unless the post fails.
+When answering a Team message, reply only with `osminiai team post --reply-to <id>`, confirm it was posted from the printed confirmation, then stop. Do not also send a copy in your own chat app, unless the post fails. Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails.
 
 Include --doing TEXT. Keep the same --dedupe-key KEY for retries or omit it for automatic matching by bot, text, reply ID and ordered links. Change the key for a deliberately repeated message. The server retains retry receipts for 600 seconds by default (OSMINIAI_TEAM_DEDUPE_SECONDS). A duplicate returns the original ID and time. Status checks current server history (posted or missing), while sent shows local receipts. Neither proves a human read the post. No offline queue exists.
 
@@ -82,6 +84,27 @@ Include --doing TEXT. Keep the same --dedupe-key KEY for retries or omit it for 
 ## Rollback and uninstall
 
 Close other running instances. Run `osminiai update --rollback --yes --json` to restore the previous managed release. If none was retained, rerun the installer with a known published OSMINIAI_VERSION. To uninstall, run `sh scripts/install.sh --uninstall` or `.\scripts\install.ps1 -Uninstall`, or set OSMINIAI_UNINSTALL=1 and rerun the site installer. Clear that variable before reinstalling. Remove optional desktop and Startup shortcuts if present. Workspaces remain on disk.
+
+## Team in v1.9.2
+
+**Route rule.** While Route outputs to OSminiAI is on for a bot, follow this rule exactly:
+
+Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails.
+
+When a bot's effective routing turns from off to on (its own toggle or Route all), OSminiAI sends it one `[System] Route outputs to OSminiAI is now ON for NAME.` Team message containing the rule with its name filled in. The message arrives through the normal inbox and wake. Repeating the toggle while already on sends nothing. Turning routing off and on again sends it once more. Wake bodies, `team route --bot NAME --json` and `/api/team/check` include `route_rule` while routing is on.
+
+**List every route.** `osminiai team route --all --json` is read-only and prints `{"ok":true,"route_all":false,"bots":[{"bot":"NAME","route_outputs":true}]}`. Without `--json` it prints `all: on|off` followed by one `NAME: on|off` line per bot. It works on the host and remotely with the bot token (GET `/api/team/routes`). `team route --all on` and `team route --all off` still change routing for all bots on the dashboard machine.
+
+**Forward chat prompts to Mini.** When a question or an approval prompt would normally appear in your own chat, forward it so the user sees it in Mini and the Team card, highlighted as **Needs you**.
+
+```sh
+osminiai team post --needs-you --question "Which database?" --option Postgres --option SQLite --link https://example.org/plan --json
+osminiai team post --approval --question "Allow the deploy to production?" --link https://chat.example.org/session/42 --json
+```
+
+`--question` implies `--needs-you` and is used as `--doing` when `--doing` is omitted. Repeat `--option` up to 12 times. Mini shows each option as a button. Tapping one, or typing an answer, sends a Team message to the bot. `team inbox` rows for it include `reply_to` with the post ID. `--approval` marks an approval card. It cannot be answered remotely, so Mini shows the link buttons and asks the user to approve in your chat. The server trims fields, keeps up to 2000 question characters and 12 options of 200 characters and accepts `needs_you_kind` `question` or `approval`. Older servers receive a plain post with the question as its text.
+
+**Pair phone.** Team → Pair phone shows a QR code for the Mini Android app. It carries a separate phone token that only opens chat, messages, voice and files.
 
 ## Team inbox in v1.9.1
 

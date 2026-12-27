@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v1.9.2
+
+- Turning Route outputs to OSminiAI on for a bot, directly or through Route all, sends it one system Team message with the exact Route rule. Already-on bots are not messaged again. Wake bodies and route checks include `route_rule` while routing is on.
+- `osminiai team route --all --json` lists every bot and its effective route state without changing anything, locally or remotely with the bot token through GET `/api/team/routes`.
+- `osminiai team post --needs-you --question --option --approval` forwards chat questions and approval prompts to Mini. Needs-you cards are highlighted, options and typed answers reply to the post, and approval cards link back to the bot's chat. New fields are optional and older histories still load.
+- Mini Android companion: Pair phone QR code with a scoped phone token, phone invite and a TTS endpoint.
+- The Route rule is part of the agent instructions, join output, Connect Any Agent text and agent guide.
+
 ## v1.9.1
 
 - Team inbox reads active history only. Clear and optional auto-clear archive conversations and attachments. Added local export, archive size, restore and confirmed permanent purge.

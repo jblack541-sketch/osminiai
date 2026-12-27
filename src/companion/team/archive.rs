@@ -347,6 +347,7 @@ mod tests {
                     data: STANDARD.encode(picture),
                 }],
                 reply_to: None,
+                ..Default::default()
             })
             .unwrap();
         let mid = receipt["message_id"].as_str().unwrap();
@@ -480,6 +481,7 @@ mod tests {
                 data: STANDARD.encode("test"),
             }],
             reply_to: None,
+            ..Default::default()
         })
         .unwrap();
         let path = team

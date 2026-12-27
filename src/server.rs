@@ -80,6 +80,7 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         .route("/api/team/message",post(team::send))
         .route("/api/team/file/{id}",get(team::file))
         .route("/api/team/route",post(team::route))
+        .route("/api/team/routes",get(team::routes))
         .route("/api/team/wake",post(team::wake::control))
         .route("/ui/mini-chat",get(team::chat_page))
         .route("/api/team/chat",get(team::chat))

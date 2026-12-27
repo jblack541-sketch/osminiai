@@ -265,6 +265,8 @@ fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
             axum::routing::get(super::team::archive::list).post(super::team::archive::action),
         )
         .route("/api/team/check", post(super::team::check))
+        // Read-only route list for bots; changing routes stays dashboard-only.
+        .route("/api/team/routes", get(super::team::routes))
         // Mini phone app, authorized by the scoped phone token.
         .route("/api/team/chat", get(super::team::chat))
         .route("/api/team/tts", post(super::team::tts))
@@ -312,7 +314,7 @@ impl Scope {
         if path.starts_with("/api/team/inbox/")
             || matches!(
                 path,
-                "/api/team/post" | "/api/team/inbox" | "/api/team/check"
+                "/api/team/post" | "/api/team/inbox" | "/api/team/check" | "/api/team/routes"
             )
         {
             Scope::Bot
@@ -610,6 +612,41 @@ async fn remote_routes_without_sockets() {
             );
         }
     }
+    // Bots can list every route state with their own token, read-only.
+    let _ = super::team::route(
+        State(state.clone()),
+        Json(json!({"bot":"Routed","on":true})),
+    )
+    .await
+    .unwrap();
+    for (credential, expected) in [(&auth, 401), (&limited, 200)] {
+        let req = request(Method::GET, "/api/team/routes", credential, "");
+        let res = remote.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), expected);
+        if expected == 200 {
+            let v: Value =
+                serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap()).unwrap();
+            assert_eq!(v["ok"], true);
+            assert_eq!(v["route_all"], false);
+            let bots = v["bots"].as_array().unwrap();
+            assert!(bots.contains(&json!({"bot":"Routed","route_outputs":true})));
+            assert!(bots.iter().all(|b| b["route_outputs"].is_boolean()));
+        }
+    }
+    // Needs-you posts through the bot token.
+    let ask = json!({"bot":"Routed","doing":"Pick","needs_you":true,"question":"Pick",
+        "options":["A","B"],"links":["https://example.org/"]});
+    let req = request(Method::POST, "/api/team/post", &limited, &ask.to_string());
+    assert_eq!(remote.clone().oneshot(req).await.unwrap().status(), 200);
+    let bad = json!({"bot":"Routed","doing":"Pick","needs_you_kind":"vote"});
+    let req = request(Method::POST, "/api/team/post", &limited, &bad.to_string());
+    assert_eq!(remote.clone().oneshot(req).await.unwrap().status(), 400);
+    let Json(view) = super::team::view(State(state.clone())).await.unwrap();
+    let post = view["posts"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(post["needs_you_kind"], "question");
+    assert_eq!(post["options"], json!(["A", "B"]));
+    let req = request(Method::POST, "/api/team/routes", &limited, "{}");
+    assert_ne!(remote.clone().oneshot(req).await.unwrap().status(), 200);
     for (op, body, expected) in [
         ("clear", json!({"all":true}), 200),
         ("purge", json!({"all":true}), 400),
@@ -747,6 +784,7 @@ fn token_scopes() {
         "/api/team/inbox",
         "/api/team/inbox/clear",
         "/api/team/check",
+        "/api/team/routes",
     ] {
         assert_eq!(Scope::of(path), Scope::Bot, "{path}");
     }

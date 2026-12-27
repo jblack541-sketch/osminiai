@@ -834,6 +834,7 @@ fn history_is_silent_and_shared_writes_are_seen() {
                 usage: None,
                 using_osminiai: None,
                 reply_to: None,
+                ..Default::default()
             })
             .unwrap()
     };
@@ -882,6 +883,7 @@ fn check_bubble(speak: bool) {
             usage: None,
             using_osminiai: None,
             reply_to: None,
+            ..Default::default()
         })
         .unwrap();
     for _ in 0..50 {

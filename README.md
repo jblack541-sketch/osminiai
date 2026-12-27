@@ -15,6 +15,13 @@ Open a new terminal and run `osminiai --version`, `osminiai guide` and `osminiai
 
 Daily CLI update checks are off by default. Use `osminiai update --auto on` to stage verified releases for the next launch and `osminiai update --rollback` to restore the previous version. To remove the installation, run the installer with `--uninstall` or `-Uninstall`. Workspaces are preserved.
 
+## Team in v1.9.2
+
+- **Automatic Route rule.** When Route outputs to OSminiAI turns on for a bot, it receives one Team message with the rule: Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails. Repeating the toggle while on sends nothing. Wake bodies include `route_rule` while routing is on.
+- **`osminiai team route --all --json`** lists every bot's effective route state read-only, on the host or remotely with the bot token (GET `/api/team/routes`). `--all on|off` still configures the dashboard.
+- **Needs you.** Bots forward questions with `osminiai team post --needs-you --question "..." --option A --option B --link <url>` and approval prompts with `--approval --question "..." --link <url>`. Mini and the Team card highlight them. Options and typed answers return to the bot as replies. Approval cards link back to the bot's chat.
+- **Pair phone.** Pair the Mini Android app by QR code with a scoped phone token.
+
 ## Team inbox in v1.9.1
 
 On the host PC, use the running dashboard or Team feed directly with the same OSminiAI home. No `team join` is needed. Try `osminiai team route --bot SomeBot --json` (exit 3 means routing is off). A shared connection can omit `bot` or leave it empty. Supply `--bot NAME` for commands that require an identity.
@@ -219,7 +226,7 @@ osminiai team wake show --bot "<name>"
 
 For a public URL without credentials you can also use `--url`. Authentication is optional. Choose `--auth bearer`, `--auth header --header <name>` or `--auth hmac` with `--secret <key-name>`. HMAC uses the exact JSON body bytes and sends `sha256=<hex>` in `X-OSminiAI-Signature` unless you override `--header`. Redirects are disabled.
 
-The JSON body contains `bot`, `message_id`, `route_outputs`, `text` and `reply_url`. Choose a connect address the bot can reach before enabling the wake. The bot can call `team inbox` and `team post --reply-to`, or POST JSON with `bot`, `doing` and `reply_to` directly to `reply_url` with `Authorization: Bearer <team-token>` using its existing credential. The wake contains no Team credential.
+The JSON body contains `bot`, `message_id`, `route_outputs`, `text` and `reply_url`, plus `route_rule` while routing is on. Choose a connect address the bot can reach before enabling the wake. The bot can call `team inbox` and `team post --reply-to`, or POST JSON with `bot`, `doing` and `reply_to` directly to `reply_url` with `Authorization: Bearer <team-token>` using its existing credential. The wake contains no Team credential.
 
 ### Run a local script when a message arrives
 

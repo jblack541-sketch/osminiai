@@ -17,12 +17,25 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 pub(crate) use client::credentials_dir;
 pub(crate) use client::reachable;
 pub use client::{run, Action};
-pub const INSTRUCTIONS: &str = "When answering a Team message, reply only with `osminiai team post --reply-to <id>`, confirm it was posted from the printed confirmation, then stop. Do not also send a copy in your own chat app, unless the post fails. Check osminiai team route --json. When Route outputs to OSminiAI is on and reachable, send all results, updates, questions and pictures to Team instead of your usual chat. Use --doing for text and --link for files. Read answers from the Team chat box with team inbox. Fall back to normal chat if unreachable or posting fails.";
+/// The rule every bot follows while Route outputs to OSminiAI is on.
+pub const ROUTE_RULE: &str = "Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails.";
+pub const INSTRUCTIONS: &str = "When answering a Team message, reply only with `osminiai team post --reply-to <id>`, confirm it was posted from the printed confirmation, then stop. Do not also send a copy in your own chat app, unless the post fails. Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails. When Route outputs to OSminiAI is on and reachable, send all results, updates, questions and pictures to Team instead of your usual chat. Use --doing for text and --link for files. Forward questions and approval prompts with `osminiai team post --needs-you --question \"...\" --option A --option B` or `--approval --question \"...\" --link <url>`. Read answers from the Team chat box with team inbox. Fall back to normal chat if unreachable or posting fails.";
+/// The Route rule written for one bot, with its name quoted for the shell.
+pub(crate) fn route_rule(bot: &str) -> String {
+    let name = serde_json::to_string(bot).unwrap_or_default();
+    ROUTE_RULE.replace("--bot <NAME>", &format!("--bot {name}"))
+}
+fn route_notice(bot: &str) -> String {
+    format!(
+        "[System] Route outputs to OSminiAI is now ON for {bot}. {}",
+        route_rule(bot)
+    )
+}
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     path::PathBuf,
     sync::Arc,
@@ -100,7 +113,7 @@ pub(crate) struct Upload {
     name: String,
     data: String,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Post {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,8 +127,18 @@ pub(crate) struct Post {
     #[serde(default)]
     files: Vec<Upload>,
     reply_to: Option<String>,
+    /// The bot is waiting on the user: a question or an approval prompt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    needs_you: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    question: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    options: Vec<String>,
+    /// "question" or "approval".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    needs_you_kind: Option<String>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Update {
     #[serde(default)]
     id: String,
@@ -127,6 +150,63 @@ struct Update {
     links: Vec<String>,
     files: Vec<Attachment>,
     reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    needs_you: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    question: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    needs_you_kind: Option<String>,
+}
+const QUESTION: usize = 2000;
+const OPTIONS: usize = 12;
+const OPTION: usize = 200;
+fn cap(text: &str, max: usize) -> String {
+    text.trim()
+        .chars()
+        .take(max)
+        .collect::<String>()
+        .trim_end()
+        .into()
+}
+/// Normalized "needs you" fields of a post.
+#[derive(Debug, Default, PartialEq)]
+struct NeedsYou {
+    needs_you: bool,
+    question: Option<String>,
+    options: Vec<String>,
+    kind: Option<String>,
+}
+impl NeedsYou {
+    fn of(p: &Post, store: &secrets::Store) -> Result<Self> {
+        let kind = p.needs_you_kind.as_deref().map(str::trim);
+        if kind.is_some_and(|k| !matches!(k, "question" | "approval")) {
+            return Err(BAD);
+        }
+        let question = p
+            .question
+            .as_deref()
+            .map(|q| cap(&store.text(q), QUESTION))
+            .filter(|q| !q.is_empty());
+        let options: Vec<String> = p
+            .options
+            .iter()
+            .map(|o| cap(&store.text(o), OPTION))
+            .filter(|o| !o.is_empty())
+            .take(OPTIONS)
+            .collect();
+        let needs_you = p.needs_you || kind.is_some() || question.is_some() || !options.is_empty();
+        if !needs_you {
+            return Ok(Self::default());
+        }
+        Ok(Self {
+            needs_you,
+            question,
+            options,
+            kind: Some(kind.unwrap_or("question").into()),
+        })
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Message {
@@ -178,6 +258,9 @@ struct Log {
     all: bool,
     #[serde(default)]
     routes: BTreeMap<String, bool>,
+    /// Bots already sent the Route rule for their current ON state.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    route_notified: BTreeSet<String>,
     #[serde(default)]
     receipts: BTreeMap<String, (String, String, u64)>,
     token: Option<String>,
@@ -215,6 +298,7 @@ impl Log {
                 .map(|(b, _)| b.clone())
                 .ok_or(StatusCode::INSUFFICIENT_STORAGE)?;
             self.routes.remove(&idle);
+            self.route_notified.remove(&idle);
             self.bots.remove(&idle);
         }
         Ok(self.bots.entry(bot.into()).or_default())
@@ -222,6 +306,7 @@ impl Log {
     /// Forget a bot, its posts and its inbox. Runs are not affected.
     fn remove(&mut self, bot: &str) {
         self.routes.remove(bot);
+        self.route_notified.remove(bot);
         self.receipts.retain(|_, r| r.0 != bot);
         self.bots.remove(bot);
         self.posts.retain(|p| p.bot != bot);
@@ -241,6 +326,47 @@ impl Log {
         }
         self.messages.push(m);
         Ok(())
+    }
+    /// Every known bot with its effective route state.
+    fn route_states(&self) -> BTreeMap<String, bool> {
+        self.bots
+            .keys()
+            .chain(self.routes.keys())
+            .map(|b| (b.clone(), self.route(b)))
+            .collect()
+    }
+    /// Send the Route rule once to each bot whose routing just turned on.
+    /// Returns the ids of new messages that should wake their bot.
+    fn notify_routes(&mut self, before: &BTreeMap<String, bool>) -> Result<Vec<String>> {
+        let mut wake = vec![];
+        for (bot, on) in self.route_states() {
+            if !on {
+                self.route_notified.remove(&bot);
+                continue;
+            }
+            if before.get(&bot) == Some(&true) || self.route_notified.contains(&bot) {
+                continue;
+            }
+            let mid = id();
+            let action = self.bots.get(&bot).is_some_and(|s| s.action.is_some());
+            self.append(Message {
+                id: mid.clone(),
+                bot: bot.clone(),
+                text: route_notice(&bot),
+                at: now(),
+                status: "pending".into(),
+                run: None,
+                replies: vec![],
+                wake: action.then(wake::Pending::default),
+                lease: None,
+                reply_to: None,
+            })?;
+            self.route_notified.insert(bot);
+            if action {
+                wake.push(mid);
+            }
+        }
+        Ok(wake)
     }
     fn attachments(&self) -> impl Iterator<Item = &Attachment> {
         self.posts.iter().flat_map(|p| &p.files)
@@ -430,6 +556,8 @@ impl Team {
         {
             return Err(BAD);
         }
+        let store = secrets::Store::load(&self.home).map_err(|_| IO)?;
+        let needs = NeedsYou::of(&p, &store)?;
         let mut total = 0;
         let mut decoded = vec![];
         for upload in p.files {
@@ -438,7 +566,6 @@ impl Team {
             transfer::check(total, MAX).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
             decoded.push((safe_name(&upload.name), data));
         }
-        let store = secrets::Store::load(&self.home).map_err(|_| IO)?;
         let doing = store.text(&p.doing);
         if doing.len() > 8192 {
             return Err(BAD);
@@ -506,6 +633,10 @@ impl Team {
                 links: p.links,
                 files,
                 reply_to: p.reply_to,
+                needs_you: needs.needs_you,
+                question: needs.question,
+                options: needs.options,
+                needs_you_kind: needs.kind,
             });
             while log.posts.len() > 128
                 || log.attachments().map(|a| a.size).sum::<usize>() > 8 * MAX
@@ -546,6 +677,14 @@ pub(crate) async fn check(State(s): State<DashboardState>, Json(q): Json<Value>)
     let mut v = json!({"ok":true});
     if let Some(bot) = q["bot"].as_str() {
         v["route_outputs"] = json!(log.route(bot));
+        if log.route(bot) {
+            v["route_rule"] = json!(route_rule(bot));
+        }
+    }
+    if q["all"] == true {
+        let all = routes_json(log);
+        v["route_all"] = all["route_all"].clone();
+        v["bots"] = all["bots"].clone();
     }
     if let Some(limit) = q["sent"].as_u64() {
         let sent: Vec<_> = log
@@ -568,9 +707,10 @@ pub(crate) async fn check(State(s): State<DashboardState>, Json(q): Json<Value>)
 }
 pub(crate) async fn route(State(s): State<DashboardState>, Json(q): Json<Value>) -> Reply {
     let on = q["on"].as_bool().ok_or(BAD)?;
-    s.companion
-        .team()
+    let team = s.companion.team();
+    let wake = team
         .write(move |log| {
+            let before = log.route_states();
             if let Some(bot) = q["bot"].as_str() {
                 log.register(bot)?;
                 log.routes.insert(bot.into(), on);
@@ -580,10 +720,30 @@ pub(crate) async fn route(State(s): State<DashboardState>, Json(q): Json<Value>)
             } else {
                 return Err(BAD);
             }
-            Ok(())
+            log.notify_routes(&before)
         })
         .await?;
+    for mid in wake {
+        team.wake_up(mid);
+    }
+    team.changed.send_replace(());
     Ok(Json(json!({"ok":true,"route_outputs":on})))
+}
+/// Read-only list of every known bot and its effective route state.
+pub(crate) async fn routes(State(s): State<DashboardState>) -> Reply {
+    let team = s.companion.team();
+    team.refresh();
+    let guard = team.log.lock();
+    let log = guard.as_ref().ok_or(IO)?;
+    Ok(Json(routes_json(log)))
+}
+fn routes_json(log: &Log) -> Value {
+    let bots: Vec<_> = log
+        .route_states()
+        .into_iter()
+        .map(|(bot, on)| json!({"bot":bot,"route_outputs":on}))
+        .collect();
+    json!({"ok":true,"route_all":log.all,"bots":bots})
 }
 #[derive(Deserialize)]
 pub(crate) struct Inbox {
@@ -670,7 +830,12 @@ async fn deliver(s: DashboardState, headers: Option<axum::http::HeaderMap>, q: I
                             // Delivered only once the bot acknowledges these ids.
                             m.lease = Some(now() + LEASE);
                             m.cancel_retry();
-                            rows.push(json!({"id":m.id,"text":m.text,"at":m.at}));
+                            let mut row = json!({"id":m.id,"text":m.text,"at":m.at});
+                            // Answers to a "needs you" post name the post they answer.
+                            if let Some(post) = &m.reply_to {
+                                row["reply_to"] = json!(post);
+                            }
+                            rows.push(row);
                         }
                     }
                     Ok(rows)
@@ -1059,6 +1224,7 @@ pub(crate) mod tests {
                 name: "file".into(),
                 data: STANDARD.encode(vec![0; MAX + 1]),
             }],
+            ..Default::default()
         };
         assert_eq!(team.add(post), Err(StatusCode::PAYLOAD_TOO_LARGE));
         assert!(!team.dir().exists());
@@ -1139,6 +1305,7 @@ pub(crate) mod tests {
             links: vec![],
             reply_to: Some(sent["id"].as_str().unwrap().into()),
             files: vec![],
+            ..Default::default()
         };
         assert_eq!(
             team.add(serde_json::from_value(json!(p)).unwrap()),
@@ -1334,6 +1501,276 @@ pub(crate) mod tests {
         let reply = &log.as_ref().unwrap().messages[0].replies[0];
         assert_eq!(reply, "[REDACTED] and [REDACTED]");
     }
+    fn rule_messages(team: &Team, bot: &str) -> Vec<String> {
+        team.log
+            .lock()
+            .as_ref()
+            .unwrap()
+            .messages
+            .iter()
+            .filter(|m| m.bot == bot && m.text.starts_with("[System] Route outputs"))
+            .map(|m| m.text.clone())
+            .collect()
+    }
+    #[test]
+    fn route_rule_text_is_everywhere() {
+        let rule = "Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails.";
+        assert_eq!(ROUTE_RULE, rule);
+        assert!(INSTRUCTIONS.contains(rule));
+        let html = rule.replace('<', "&lt;").replace('>', "&gt;");
+        assert!(include_str!("../../ui.html").contains(&html));
+        assert!(include_str!("../../../docs/agents.md").contains(rule));
+        assert_eq!(
+            route_rule("My bot"),
+            "Before every reply run `osminiai team route --bot \"My bot\" --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails."
+        );
+        assert_eq!(
+            route_notice("Bee"),
+            format!(
+                "[System] Route outputs to OSminiAI is now ON for Bee. {}",
+                route_rule("Bee")
+            )
+        );
+    }
+    #[tokio::test]
+    async fn route_flip_on_sends_the_rule_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path()).await;
+        let team = s.companion.team();
+        let set = |body: Value| {
+            let s = s.clone();
+            async move { route(State(s), Json(body)).await.map(|_| ()) }
+        };
+        // Per-bot toggle: one message per OFF -> ON flip, none while already on.
+        set(json!({"bot":"Alpha","on":true})).await.unwrap();
+        assert_eq!(rule_messages(&team, "Alpha"), [route_notice("Alpha")]);
+        set(json!({"bot":"Alpha","on":true})).await.unwrap();
+        assert_eq!(rule_messages(&team, "Alpha").len(), 1, "already on");
+        let m = team.log.lock().clone().unwrap().messages;
+        assert_eq!(m[0].status, "pending");
+        assert!(m[0].text.contains("--bot \"Alpha\" --json"));
+        assert!(team
+            .log
+            .lock()
+            .as_ref()
+            .unwrap()
+            .route_notified
+            .contains("Alpha"));
+        set(json!({"bot":"Alpha","on":false})).await.unwrap();
+        assert!(!team
+            .log
+            .lock()
+            .as_ref()
+            .unwrap()
+            .route_notified
+            .contains("Alpha"));
+        set(json!({"bot":"Alpha","on":true})).await.unwrap();
+        assert_eq!(
+            rule_messages(&team, "Alpha").len(),
+            2,
+            "a new flip notifies again"
+        );
+        // route_all: only bots whose effective state flips are notified.
+        team.change(|log| log.register("Beta").map(|_| ())).unwrap();
+        set(json!({"bot":"Gamma","on":false})).await.unwrap();
+        set(json!({"all":true,"on":true})).await.unwrap();
+        assert_eq!(
+            rule_messages(&team, "Alpha").len(),
+            2,
+            "Alpha was already on"
+        );
+        assert_eq!(rule_messages(&team, "Beta"), [route_notice("Beta")]);
+        assert_eq!(rule_messages(&team, "Gamma"), [route_notice("Gamma")]);
+        set(json!({"all":true,"on":true})).await.unwrap();
+        for bot in ["Beta", "Gamma"] {
+            assert_eq!(rule_messages(&team, bot).len(), 1, "{bot} already on");
+        }
+        // The rule is delivered through the normal inbox.
+        let Json(rows) = local_inbox(
+            State(s.clone()),
+            Json(Inbox {
+                bot: "Beta".into(),
+                wait: 0,
+                ack: vec![],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows[0]["text"], route_notice("Beta"));
+        // Turning all off and on again notifies every bot once more.
+        set(json!({"all":true,"on":false})).await.unwrap();
+        assert!(team.log.lock().as_ref().unwrap().route_notified.is_empty());
+        set(json!({"all":true,"on":true})).await.unwrap();
+        for (bot, count) in [("Alpha", 3), ("Beta", 2), ("Gamma", 2)] {
+            assert_eq!(rule_messages(&team, bot).len(), count, "{bot}");
+        }
+        // Read-only listing.
+        let Json(list) = routes(State(s.clone())).await.unwrap();
+        assert_eq!(
+            list,
+            json!({"ok":true,"route_all":true,"bots":[
+                {"bot":"Alpha","route_outputs":true},
+                {"bot":"Beta","route_outputs":true},
+                {"bot":"Gamma","route_outputs":true}]})
+        );
+        let Json(checked) = check(State(s.clone()), Json(json!({"bot":"Beta","all":true})))
+            .await
+            .unwrap();
+        assert_eq!(checked["route_rule"], route_rule("Beta"));
+        assert_eq!(checked["bots"], list["bots"]);
+        set(json!({"bot":"Beta","on":false})).await.unwrap();
+        let Json(list) = routes(State(s.clone())).await.unwrap();
+        assert_eq!(list["bots"][1], json!({"bot":"Beta","route_outputs":false}));
+        let Json(checked) = check(State(s.clone()), Json(json!({"bot":"Beta"})))
+            .await
+            .unwrap();
+        assert!(checked.get("route_rule").is_none() && checked.get("bots").is_none());
+        // Removing a bot forgets that it was notified.
+        team.change(|log| {
+            log.remove("Alpha");
+            Ok(())
+        })
+        .unwrap();
+        assert!(!team
+            .log
+            .lock()
+            .as_ref()
+            .unwrap()
+            .route_notified
+            .contains("Alpha"));
+        // Histories saved before 1.9.2 load without the notification set.
+        let old: Log = serde_json::from_value(
+            json!({"all":true,"routes":{},"token":null,"address":null,"bots":{},"posts":[],"messages":[]}),
+        )
+        .unwrap();
+        assert!(old.route_notified.is_empty());
+        assert!(json!(old).get("route_notified").is_none());
+    }
+    fn ask(bot: &str) -> Post {
+        Post {
+            bot: bot.into(),
+            doing: "Which colour?".into(),
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn needs_you_posts_are_validated_and_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = Team::new(dir.path().into());
+        let last = || {
+            team.log
+                .lock()
+                .as_ref()
+                .unwrap()
+                .posts
+                .last()
+                .cloned()
+                .unwrap()
+        };
+        // A question with options and a link.
+        team.add(Post {
+            needs_you: true,
+            question: Some("  Which colour?  ".into()),
+            options: vec![" Red ".into(), "".into(), "Blue".into()],
+            links: vec!["https://example.org/pr/1".into()],
+            ..ask("Bee")
+        })
+        .unwrap();
+        let p = last();
+        assert!(p.needs_you);
+        assert_eq!(p.question.as_deref(), Some("Which colour?"));
+        assert_eq!(p.options, ["Red", "Blue"]);
+        assert_eq!(p.needs_you_kind.as_deref(), Some("question"));
+        assert_eq!(p.links, ["https://example.org/pr/1"]);
+        // Approval cards.
+        team.add(Post {
+            needs_you_kind: Some("approval".into()),
+            question: Some("Allow rm -rf build?".into()),
+            ..ask("Bee")
+        })
+        .unwrap();
+        let p = last();
+        assert!(p.needs_you);
+        assert_eq!(p.needs_you_kind.as_deref(), Some("approval"));
+        // A question alone implies needs_you.
+        team.add(Post {
+            question: Some("Ship it?".into()),
+            ..ask("Bee")
+        })
+        .unwrap();
+        assert!(last().needs_you);
+        // Caps: 2000 chars, 12 options of 200 chars.
+        team.add(Post {
+            needs_you: true,
+            question: Some("q".repeat(5000)),
+            options: (0..20).map(|i| format!("{i}{}", "o".repeat(500))).collect(),
+            ..ask("Bee")
+        })
+        .unwrap();
+        let p = last();
+        assert_eq!(p.question.unwrap().chars().count(), 2000);
+        assert_eq!(p.options.len(), 12);
+        assert!(p.options.iter().all(|o| o.chars().count() == 200));
+        assert!(p.options[11].starts_with("11"));
+        // Bad kinds are rejected.
+        for kind in ["", "vote", "APPROVAL"] {
+            let post = Post {
+                needs_you: true,
+                needs_you_kind: Some(kind.into()),
+                ..ask("Bee")
+            };
+            assert_eq!(team.add(post), Err(BAD), "{kind}");
+        }
+        // Plain posts stay plain and omit the new fields when saved.
+        team.add(ask("Bee")).unwrap();
+        let p = last();
+        assert!(!p.needs_you && p.question.is_none() && p.options.is_empty());
+        assert_eq!(p.needs_you_kind, None);
+        let saved = json!(p);
+        for key in ["needs_you", "question", "options", "needs_you_kind"] {
+            assert!(saved.get(key).is_none(), "{key}");
+        }
+        let sent = json!(ask("Bee"));
+        for key in ["needs_you", "question", "options", "needs_you_kind"] {
+            assert!(sent.get(key).is_none(), "{key}");
+        }
+    }
+    #[test]
+    fn legacy_history_without_needs_you_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("team")).unwrap();
+        let legacy = json!({"all":false,"routes":{"Bee":true},"token":null,"address":null,
+            "bots":{"Bee":{}},"messages":[],
+            "posts":[{"id":"p1","bot":"Bee","doing":"Old","using_osminiai":null,"usage":null,
+                      "at":1,"links":[],"files":[],"reply_to":null}]});
+        fs::write(dir.path().join("team/history.json"), legacy.to_string()).unwrap();
+        let team = Team::new(dir.path().into());
+        let log = team.log.lock().clone().unwrap();
+        let p = &log.posts[0];
+        assert!(!p.needs_you && p.question.is_none() && p.options.is_empty());
+        assert!(p.needs_you_kind.is_none());
+        assert!(log.route("Bee"));
+        // Older clients still post without the new fields.
+        let old: Post = serde_json::from_value(
+            json!({"bot":"Bee","doing":"hi","using_osminiai":null,"usage":null,"reply_to":null}),
+        )
+        .unwrap();
+        assert!(!old.needs_you);
+        team.add(old).unwrap();
+        // New fields round-trip.
+        let new: Post = serde_json::from_value(json!({"bot":"Bee","doing":"hi","needs_you":true,
+            "question":"Q","options":["A"],"needs_you_kind":"approval"}))
+        .unwrap();
+        team.add(new).unwrap();
+        let saved: Value =
+            serde_json::from_slice(&fs::read(dir.path().join("team/history.json")).unwrap())
+                .unwrap();
+        let p = &saved["posts"][2];
+        assert_eq!(p["needs_you"], true);
+        assert_eq!(p["question"], "Q");
+        assert_eq!(p["options"], json!(["A"]));
+        assert_eq!(p["needs_you_kind"], "approval");
+    }
     #[test]
     fn idle_bots_make_room_and_can_be_removed() {
         let mut log = Log::default();
@@ -1349,6 +1786,7 @@ pub(crate) mod tests {
                 links: vec![],
                 files: vec![],
                 reply_to: None,
+                ..Default::default()
             });
         }
         // bot0 is the oldest but has a message waiting, so bot1 goes instead.

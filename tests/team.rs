@@ -62,7 +62,18 @@ async fn join_checks_without_reading_and_remembers_the_bot() {
     let invite = json!({"bot":"Test bot","token":token,"urls":["http://127.0.0.1:0",url]});
     let code = format!("osm1.{}", URL_SAFE_NO_PAD.encode(invite.to_string()));
     let expected = format!("Bearer {token}");
+    let listed = expected.clone();
     let app = Router::new()
+        .route(
+            "/api/team/routes",
+            axum::routing::get(move |headers: HeaderMap| async move {
+                if headers["authorization"] != listed.as_str() {
+                    return Err(axum::http::StatusCode::UNAUTHORIZED);
+                }
+                Ok(Json(json!({"ok":true,"route_all":false,"bots":[
+                    {"bot":"On","route_outputs":true},{"bot":"Test bot","route_outputs":false}]})))
+            }),
+        )
         .route(
             "/api/team/check",
             post(move |headers: HeaderMap,Json(q):Json<Value>| async move {
@@ -74,6 +85,19 @@ async fn join_checks_without_reading_and_remembers_the_bot() {
             post(|Json(body): Json<Value>| async move {
                 assert_eq!(body["bot"], "Test bot");
                 assert!(body["dedupe_key"].is_string());
+                if body["doing"] == "Pick one" {
+                    assert_eq!(body["needs_you"], true);
+                    assert_eq!(body["question"], "Pick one");
+                    assert_eq!(body["options"], json!(["A", "B"]));
+                    assert_eq!(body["needs_you_kind"], "question");
+                } else if body["doing"] == "Approve?" {
+                    assert_eq!(body["needs_you_kind"], "approval");
+                    assert_eq!(body["links"], json!(["https://example.org/chat"]));
+                } else {
+                    for key in ["needs_you", "question", "options", "needs_you_kind"] {
+                        assert!(body.get(key).is_none(), "{key}");
+                    }
+                }
  Json(json!({"ok":true,"message_id":"abc","duplicate":false,"time":"2026-01-01T00:00:00Z","route_outputs":false}))
             }),
         );
@@ -97,6 +121,9 @@ async fn join_checks_without_reading_and_remembers_the_bot() {
     let out = String::from_utf8(result.stdout).unwrap();
     assert!(!out.contains(&token) && !out.contains(&code));
     assert!(out.contains("osminiai team inbox --bot \"Test bot\""));
+    assert!(out.contains(
+        "Before every reply run `osminiai team route --bot \"Test bot\" --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails."
+    ));
     assert!(run(&["post", "--doing", "Done", "--strict"])
         .status
         .success());
@@ -116,6 +143,55 @@ async fn join_checks_without_reading_and_remembers_the_bot() {
     assert_eq!(run(&["route"]).status.code(), Some(3));
     assert_eq!(run(&["route", "--bot", "On"]).stdout, b"on\n");
     assert_eq!(parse(&["route", "--json"])["route_outputs"], false);
+    // Read-only list of every bot, through the bot token.
+    let all = run(&["route", "--all", "--json"]);
+    assert_eq!(all.status.code(), Some(0));
+    let all: Value = serde_json::from_slice(&all.stdout).unwrap();
+    assert_eq!(all["bots"][0], json!({"bot":"On","route_outputs":true}));
+    assert_eq!(all["route_all"], false);
+    assert_eq!(
+        run(&["route", "--all"]).stdout,
+        b"all: off\nOn: on\nTest bot: off\n"
+    );
+    let r = parse(&["route", "--bot", "On", "--json"]);
+    assert!(r["route_rule"]
+        .as_str()
+        .unwrap()
+        .contains("--bot \"On\" --json"));
+    assert!(parse(&["route", "--json"]).get("route_rule").is_none());
+    // Forward chat prompts to Mini.
+    let asked = parse(&[
+        "post",
+        "--needs-you",
+        "--question",
+        "Pick one",
+        "--option",
+        "A",
+        "--option",
+        "B",
+        "--json",
+    ]);
+    assert_eq!(asked["ok"], true);
+    let approval = parse(&[
+        "post",
+        "--approval",
+        "--question",
+        "Approve?",
+        "--link",
+        "https://example.org/chat",
+        "--json",
+    ]);
+    assert_eq!(approval["ok"], true);
+    let missing = run(&["post", "--needs-you"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Set --doing or --question"));
+    let mut many = vec!["post", "--question", "Too many?"];
+    for _ in 0..13 {
+        many.extend(["--option", "x"]);
+    }
+    let many = run(&many);
+    assert!(!many.status.success());
+    assert!(String::from_utf8_lossy(&many.stderr).contains("at most 12"));
     assert_eq!(
         parse(&["post", "--doing", "Hi", "--link", "//bad", "--json"])["ok"],
         false
@@ -243,6 +319,13 @@ async fn host_inbox_lifecycle() {
         .status()
         .is_success());
     assert_eq!(cli(&["route", "--bot", "SomeBot"])["route_outputs"], true);
+    // Turning routing on delivered the Route rule once.
+    let rule = cli(&["inbox", "--bot", "SomeBot"]);
+    assert_eq!(rule.as_array().unwrap().len(), 1);
+    assert!(rule[0]["text"].as_str().unwrap().starts_with(
+        "[System] Route outputs to OSminiAI is now ON for SomeBot. Before every reply run"
+    ));
+    assert_eq!(cli(&["remove", "--bot", "SomeBot"])["removed"], "SomeBot");
     assert_eq!(cli(&["status", "absent"])["exists"], false);
     assert_eq!(cli(&["sent"]), json!([]));
     for bot in ["SomeBot", "Other", "SomeBot"] {
@@ -352,4 +435,155 @@ fn doctor_without_runtime() {
             .as_str()
             .unwrap()
             .contains("https://aka.ms/vs/17/release/vc_redist.x64.exe")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_route_list_and_answers() {
+    use serde_json::{json, Value};
+    use std::fs;
+    let home = tempfile::tempdir().unwrap();
+    // A history saved by v1.9.1, without any of the 1.9.2 fields.
+    fs::create_dir_all(home.path().join("team")).unwrap();
+    fs::write(
+        home.path().join("team/history.json"),
+        json!({"all":false,"routes":{},"token":null,"address":null,"bots":{"Zed":{}},"messages":[],
+            "posts":[{"id":"old","bot":"Zed","doing":"Legacy","using_osminiai":null,"usage":null,
+                      "at":1,"links":[],"files":[],"reply_to":null}]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut config = osminiai::KernelConfig::new(home.path().to_owned());
+    config.memory_only = true;
+    let app = osminiai::server::router(osminiai::Kernel::boot(config).await.unwrap());
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    fs::write(
+        home.path().join("desktop.json"),
+        json!({"url":url,"port":addr.port()}).to_string(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_osminiai"))
+            .env("OSMINIAI_HOME", home.path())
+            .env("OSMINIAI_USER_DIR", home.path())
+            .env_remove("OSMINIAI_TEAM_TOKEN")
+            .env_remove("OSMINIAI_TEAM_URL")
+            .env_remove("OSMINIAI_BOT")
+            .arg("team")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let cli = |args: &[&str]| {
+        let out = run(&[args, &["--json"]].concat());
+        assert!(out.status.success(), "{args:?} {out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let client = reqwest::Client::new();
+    let view = || async {
+        client
+            .get(format!("{url}/api/team"))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let rules = |bot: &str| {
+        let bot = bot.to_owned();
+        async move {
+            view().await["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["bot"] == bot && m["text"].as_str().unwrap().starts_with("[System]"))
+                .count()
+        }
+    };
+    assert_eq!(
+        cli(&["route", "--all"]),
+        json!({"ok":true,"route_all":false,"bots":[{"bot":"Zed","route_outputs":false}]})
+    );
+    let legacy = view().await["posts"][0].clone();
+    assert_eq!(legacy["doing"], "Legacy");
+    for key in ["needs_you", "question", "options", "needs_you_kind"] {
+        assert!(legacy.get(key).is_none(), "{key}");
+    }
+    // Setting a bot off registers it without sending anything.
+    cli(&["route", "--set", "off", "--bot", "Ann", "--yes"]);
+    cli(&["route", "--set", "off", "--bot", "Bob", "--yes"]);
+    assert_eq!((rules("Ann").await, rules("Bob").await), (0, 0));
+    assert_eq!(
+        cli(&["route", "--all"]),
+        json!({"ok":true,"route_all":false,"bots":[
+            {"bot":"Ann","route_outputs":false},{"bot":"Bob","route_outputs":false},
+            {"bot":"Zed","route_outputs":false}]})
+    );
+    // Per-bot toggle sends the rule once.
+    cli(&["route", "--set", "on", "--bot", "Ann", "--yes"]);
+    cli(&["route", "--set", "on", "--bot", "Ann", "--yes"]);
+    assert_eq!(rules("Ann").await, 1);
+    assert_eq!(rules("Bob").await, 0);
+    // The read-only listing changes nothing.
+    let before = view().await;
+    assert_eq!(
+        cli(&["route", "--all"])["bots"][0],
+        json!({"bot":"Ann","route_outputs":true})
+    );
+    assert_eq!(
+        run(&["route", "--all"]).stdout,
+        b"all: off\nAnn: on\nBob: off\nZed: off\n"
+    );
+    assert_eq!(view().await["messages"], before["messages"]);
+    // Route all notifies only bots that flip.
+    assert_eq!(
+        cli(&["route", "--all", "on", "--yes"])["route_outputs"],
+        true
+    );
+    assert_eq!(
+        (rules("Ann").await, rules("Bob").await, rules("Zed").await),
+        (1, 1, 1)
+    );
+    assert_eq!(
+        cli(&["route", "--all", "on", "--yes"])["route_outputs"],
+        true
+    );
+    assert_eq!(
+        (rules("Ann").await, rules("Bob").await, rules("Zed").await),
+        (1, 1, 1)
+    );
+    assert_eq!(cli(&["route", "--all"])["route_all"], true);
+    let inbox = cli(&["inbox", "--bot", "Bob"]);
+    assert_eq!(
+        inbox[0]["text"],
+        "[System] Route outputs to OSminiAI is now ON for Bob. Before every reply run `osminiai team route --bot \"Bob\" --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails."
+    );
+    assert_eq!(run(&["route", "--all", "off"]).stdout, b"off\n");
+    assert_eq!(cli(&["route", "--all"])["route_all"], false);
+    // An answer from Mini reaches the bot with reply_to.
+    client
+        .post(format!("{url}/api/team/message"))
+        .json(&json!({"bot":"Ann","text":"Red","reply_to":"post-1"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let inbox = cli(&["inbox", "--bot", "Ann"]);
+    let answer = inbox
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["text"] == "Red")
+        .unwrap();
+    assert_eq!(answer["reply_to"], "post-1");
+    assert!(inbox
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["text"] == "Red" || r.get("reply_to").is_none()));
+    server.abort();
 }

@@ -45,13 +45,14 @@ pub enum Action {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// Read routing (exit 3 when off), or configure the local dashboard
+    /// Read routing (exit 3 when off), list every bot with bare --all, or
+    /// configure the local dashboard with --set or --all on|off
     Route {
         #[arg(long)]
         bot: Option<String>,
         #[arg(long,value_parser=["on","off"])]
         set: Option<String>,
-        #[arg(long,value_parser=["on","off"],conflicts_with_all=["bot","set"])]
+        #[arg(long,num_args=0..=1,default_missing_value="list",value_parser=["list","on","off"],conflicts_with_all=["bot","set"])]
         all: Option<String>,
     },
     Post {
@@ -59,8 +60,21 @@ pub enum Action {
         dedupe_key: Option<String>,
         #[arg(long)]
         bot: Option<String>,
+        /// Update text. Defaults to --question when omitted.
         #[arg(long)]
-        doing: String,
+        doing: Option<String>,
+        /// Mark the post as waiting on the user (shown as "Needs you" in Mini)
+        #[arg(long)]
+        needs_you: bool,
+        /// The question or prompt to forward to Mini; implies --needs-you
+        #[arg(long)]
+        question: Option<String>,
+        /// An answer the user can tap (repeat up to 12 times); implies --needs-you
+        #[arg(long = "option")]
+        option: Vec<String>,
+        /// An approval prompt that must be answered in the bot's own chat; implies --needs-you
+        #[arg(long)]
+        approval: bool,
         #[arg(long,value_parser=["yes","no"])]
         using_osminiai: Option<String>,
         #[arg(long)]
@@ -226,6 +240,23 @@ impl Connection {
         }
         Ok(())
     }
+    async fn get(&self, route: &str) -> Result<Value> {
+        self.validate()?;
+        let req = client(self.proxy.as_deref(), 4)?.get(format!(
+            "{}/api/team/{route}",
+            self.url.trim_end_matches('/')
+        ));
+        let req = if self.dashboard {
+            req
+        } else {
+            req.bearer_auth(&self.token)
+        };
+        let res = req
+            .send()
+            .await
+            .map_err(|_| E::msg("Team is offline or timed out"))?;
+        response(res).await
+    }
     async fn request(&self, route: &str, body: &impl Serialize, wait: u64) -> Result<Value> {
         self.validate()?;
         let req = client(self.proxy.as_deref(), wait + 4)?.post(format!(
@@ -310,6 +341,10 @@ async fn local(home: PathBuf, body: Value) -> Result<Value> {
 // The receiver cannot recognize secrets that exist only on this machine.
 fn redact(p: &mut Post, store: &crate::secrets::Store) -> Result<()> {
     p.doing = store.text(&p.doing);
+    p.question = p.question.as_deref().map(|q| store.text(q));
+    for o in &mut p.options {
+        *o = store.text(o);
+    }
     let names = p.files.iter().map(|f| &f.name);
     if std::iter::once(&p.bot)
         .chain(&p.reply_to)
@@ -322,6 +357,35 @@ fn redact(p: &mut Post, store: &crate::secrets::Store) -> Result<()> {
         ));
     }
     Ok(())
+}
+/// Build the text and "needs you" fields of a post from the CLI flags.
+fn prompt(
+    doing: Option<String>,
+    needs_you: bool,
+    question: Option<String>,
+    options: Vec<String>,
+    approval: bool,
+) -> Result<Post> {
+    let question = question.filter(|q| !q.trim().is_empty());
+    if options.len() > super::OPTIONS {
+        return Err(E::msg("Use at most 12 --option values"));
+    }
+    if options.iter().any(|o| o.trim().is_empty()) {
+        return Err(E::msg("Empty --option"));
+    }
+    let doing = doing
+        .filter(|d| !d.trim().is_empty())
+        .or_else(|| question.clone())
+        .ok_or_else(|| E::msg("Set --doing or --question"))?;
+    let needs_you = needs_you || approval || question.is_some() || !options.is_empty();
+    Ok(Post {
+        doing,
+        needs_you,
+        question,
+        options,
+        needs_you_kind: needs_you.then(|| if approval { "approval" } else { "question" }.into()),
+        ..Default::default()
+    })
 }
 #[derive(Deserialize)]
 struct Invite {
@@ -636,6 +700,10 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
             println!("{}", super::INSTRUCTIONS);
             let name = serde_json::to_string(&c.bot)?;
             println!("osminiai team inbox --bot {name}\nosminiai team post --bot {name} --reply-to <id> --doing \"...\" --strict");
+            println!(
+                "{}",
+                super::route_rule(c.bot.as_deref().unwrap_or_default())
+            );
         }
         Action::Wake { action } => {
             let testing = matches!(action, Wake::Test { .. });
@@ -718,6 +786,29 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
                     }
                     println!("{v}")
                 }
+                Action::Route {
+                    bot: None,
+                    set: None,
+                    all: Some(mode),
+                } if mode == "list" => {
+                    let v = c.get("routes").await?;
+                    let bots = v["bots"]
+                        .as_array()
+                        .ok_or_else(|| E::msg("Team route list unsupported"))?;
+                    if machine {
+                        println!("{v}")
+                    } else {
+                        let state = |on: &Value| if *on == true { "on" } else { "off" };
+                        println!("all: {}", state(&v["route_all"]));
+                        for b in bots {
+                            println!(
+                                "{}: {}",
+                                b["bot"].as_str().unwrap_or_default(),
+                                state(&b["route_outputs"])
+                            );
+                        }
+                    }
+                }
                 Action::Route { bot, set, all } => {
                     if let Some(mode) = set.as_ref().or(all.as_ref()) {
                         let name = if all.is_some() {
@@ -740,10 +831,12 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
                         let r = c.request("check", &json!({"bot":name}), 0).await;
                         let on = r.as_ref().is_ok_and(|v| v["route_outputs"] == true);
                         if machine {
-                            println!(
-                                "{}",
-                                json!({"bot":name,"reachable":r.is_ok(),"route_outputs":on})
-                            )
+                            let mut v =
+                                json!({"bot":name,"reachable":r.is_ok(),"route_outputs":on});
+                            if on {
+                                v["route_rule"] = json!(super::route_rule(&name));
+                            }
+                            println!("{v}")
                         } else {
                             println!("{}", if on { "on" } else { "off" })
                         }
@@ -787,6 +880,10 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
                 Action::Post {
                     bot,
                     doing,
+                    needs_you,
+                    question,
+                    option,
+                    approval,
                     using_osminiai,
                     link,
                     reply_to,
@@ -796,14 +893,11 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
                     c.validate()?;
                     let bot = bot_name(bot, c.bot.clone())?;
                     let mut p = Post {
-                        dedupe_key: None,
                         usage: usage_log::today(&home, &bot),
                         bot,
-                        doing,
                         using_osminiai: using_osminiai.map(|s| s == "yes"),
-                        links: vec![],
-                        files: vec![],
                         reply_to,
+                        ..prompt(doing, needs_you, question, option, approval)?
                     };
                     use sha2::{Digest, Sha256};
                     p.dedupe_key = Some(match dedupe_key {
@@ -811,14 +905,43 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
                         Some(k) => format!("user:{:x}", Sha256::digest(k)),
                         None => format!(
                             "auto:{:x}",
-                            Sha256::digest(json!([p.bot, p.doing, p.reply_to, link]).to_string())
+                            Sha256::digest(if p.needs_you {
+                                json!([
+                                    p.bot,
+                                    p.doing,
+                                    p.reply_to,
+                                    link,
+                                    p.question,
+                                    p.options,
+                                    p.needs_you_kind
+                                ])
+                                .to_string()
+                            } else {
+                                json!([p.bot, p.doing, p.reply_to, link]).to_string()
+                            })
                         ),
                     });
                     attach(&mut p, link)?;
                     redact(&mut p, &crate::secrets::Store::load(&home)?)?;
+                    let rejected = |e: &E| e.to_string().contains("(422");
                     let mut v = match c.request("post", &p, 0).await {
+                        // Servers older than 1.9.2 reject the needs-you fields; the
+                        // question is still in doing, so send a plain post instead.
+                        Err(e) if rejected(&e) && p.needs_you => {
+                            p.needs_you = false;
+                            p.question = None;
+                            p.options.clear();
+                            p.needs_you_kind = None;
+                            match c.request("post", &p, 0).await {
+                                Err(e) if rejected(&e) => {
+                                    p.dedupe_key = None;
+                                    c.request("post", &p, 0).await?
+                                }
+                                other => other?,
+                            }
+                        }
                         // Servers older than 1.9.0 reject the dedupe_key field and answer {"ok":true} only.
-                        Err(e) if e.to_string().contains("(422") => {
+                        Err(e) if rejected(&e) => {
                             p.dedupe_key = None;
                             c.request("post", &p, 0).await?
                         }
@@ -885,6 +1008,7 @@ mod tests {
             links: vec![],
             files: vec![],
             reply_to: None,
+            ..Default::default()
         };
         let mut p = post();
         redact(&mut p, &store).unwrap();
