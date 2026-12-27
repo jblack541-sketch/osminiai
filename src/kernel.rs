@@ -305,11 +305,22 @@ impl Kernel {
     fn safe_mounts(&self) -> Result<MountTable> {
         let mut mounts = self.inner.mounts.read().clone();
         let home = &self.config().home;
-        if home.join("private-secrets").try_exists()? || crate::host::load(home)?.remote_mcp {
-            let root = home.canonicalize()?;
+        let mut roots = vec![];
+        // Team history holds its token, messages and wake settings.
+        if home.join("private-secrets").try_exists()?
+            || home.join("team").try_exists()?
+            || crate::host::load(home)?.remote_mcp
+        {
+            roots.push(home.canonicalize()?);
+        }
+        let client = crate::companion::team::credentials_dir(home);
+        if client.try_exists()? {
+            roots.push(client.canonicalize()?);
+        }
+        if !roots.is_empty() {
             for m in mounts.list() {
                 let path = std::path::Path::new(&m.host_path).canonicalize()?;
-                if path.starts_with(&root) || root.starts_with(path) {
+                if roots.iter().any(|root| path.starts_with(root) || root.starts_with(&path)) {
                     mounts.remove(&m.alias)?;
                 }
             }

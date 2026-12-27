@@ -1,4 +1,20 @@
 use std::process::Command;
+#[tokio::test]
+async fn team_storage_is_hidden_from_overlapping_mounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let mut cfg = osminiai::KernelConfig::new(home.clone());
+    cfg.memory_only = true;
+    let k = osminiai::Kernel::boot(cfg).await.unwrap();
+    k.mount_add(dir.path().to_str().unwrap(), "parent", false)
+        .unwrap();
+    let path = "mounts/parent/home/team/history.json";
+    std::fs::create_dir_all(home.join("team")).unwrap();
+    std::fs::write(home.join("team/history.json"), "{}").unwrap();
+    // No named secrets and remote MCP off: Team storage alone must hide the mount.
+    assert!(!home.join("private-secrets").exists());
+    assert!(k.vfs_read("default", path).is_err());
+}
 #[test]
 fn offline_exit() {
     let dir = tempfile::tempdir().unwrap();

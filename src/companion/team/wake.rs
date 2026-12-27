@@ -42,7 +42,65 @@ fn signature(secret: &str, data: &[u8]) -> String {
 fn endpoint(url: &str) -> Option<reqwest::Url> {
     web(url).filter(|u| u.fragment().is_none())
 }
+// The home may be a folder someone else supplied. A wake only runs when this
+// user saved exactly the same action on this computer, recorded outside the home.
+fn trust_file(home: &std::path::Path) -> Option<PathBuf> {
+    let dir = if cfg!(test) {
+        Some(home.join("trusted"))
+    } else {
+        super::super::discovery::user_dir()
+    }?;
+    let key = host::digest(home.canonicalize().ok()?.to_string_lossy().as_bytes());
+    Some(dir.join("team-wake").join(format!("{key}.json")))
+}
+fn trusted(home: &std::path::Path) -> BTreeMap<String, String> {
+    trust_file(home)
+        .and_then(|p| fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+fn trust(home: &std::path::Path, bot: &str, fingerprint: Option<String>) -> Result<()> {
+    let path = trust_file(home).ok_or(IO)?;
+    let mut map = trusted(home);
+    match fingerprint {
+        Some(f) => map.insert(bot.into(), f),
+        None => map.remove(bot),
+    };
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir.parent().unwrap()).map_err(|_| IO)?;
+    crate::adapters::login::private(dir).map_err(|_| IO)?;
+    host::save(&path, &map).map_err(|_| IO)
+}
+// Names created by `set --url`. Older versions used the name without a suffix.
+fn generated(name: &str, bot: &str) -> bool {
+    name.strip_prefix(&format!("team-url-{}", host::digest(bot.as_bytes())))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+fn retire(home: &std::path::Path, bot: &str, old: Option<&Action>, keep: Option<&Action>) {
+    let url = |a: Option<&Action>| match a {
+        Some(Action::Webhook { url_secret, .. }) => Some(url_secret.clone()),
+        _ => None,
+    };
+    if let Some(name) = url(old).filter(|n| generated(n, bot) && Some(n) != url(keep).as_ref()) {
+        let _ = host::admin(home, host::Action::RemoveSecret { name });
+    }
+}
 impl Action {
+    fn fingerprint(&self, store: &secrets::Store, bot: &str) -> String {
+        let mut v = json!({"bot":bot,"action":self});
+        if let Self::Webhook {
+            url_secret, secret, ..
+        } = self
+        {
+            v["url"] = json!(store.wake(url_secret, bot, "url"));
+            v["auth"] = json!(secret.as_deref().and_then(|n| store.wake(n, bot, "auth")));
+        }
+        host::digest(v.to_string().as_bytes())
+    }
+    fn allowed(&self, home: &std::path::Path, bot: &str) -> bool {
+        secrets::Store::load(home)
+            .is_ok_and(|s| trusted(home).get(bot) == Some(&self.fingerprint(&s, bot)))
+    }
     fn validate(&self, store: &secrets::Store, bot: &str, supplied_url: bool) -> Result<()> {
         match self {
             Self::Command { argv } => {
@@ -181,7 +239,8 @@ impl Action {
         }
     }
     async fn fire(&self, team: &Team, bot: &str, mid: &str, text: &str) -> bool {
-        matches!(
+        self.allowed(&team.home, bot)
+            && matches!(
             tokio::time::timeout(Duration::from_secs(8), self.execute(team, bot, mid, text)).await,
             Ok(Some(()))
         )
@@ -209,16 +268,31 @@ fn finish(log: &mut Log, mid: &str, ok: bool) -> Result<bool> {
 }
 impl Team {
     pub(crate) fn recover(&self) {
-        if !self.dir().exists() {
+        self.adopt(true);
+    }
+    // Called with a new pending wake. Another live server may own the wakes;
+    // it notices the saved message through its watcher.
+    pub(super) fn wake_up(&self, mid: String) {
+        if self.owns() {
+            self.dispatch(mid)
+        } else {
+            self.adopt(false)
+        }
+    }
+    fn adopt(&self, startup: bool) {
+        if !self.dir().exists() || self.owns() || !self.claim_owner() {
             return;
         }
         self.clean_files();
         // A crash after dispatch but before recording success is ambiguous. Do
         // not replay a claimed action. Only unclaimed attempts can be restarted.
+        // Runs belong to the process that launched them, so only a fresh start
+        // marks them interrupted.
         if let Ok(ids) = self.change(|log| {
             let mut ids = vec![];
             for m in &mut log.messages {
-                if m.run.is_some() && matches!(m.status.as_str(), "queued" | "running") {
+                if startup && m.run.is_some() && matches!(m.status.as_str(), "queued" | "running")
+                {
                     m.status = "interrupted".into();
                 }
                 if let Some(p) = &m.wake {
@@ -238,10 +312,34 @@ impl Team {
                 self.dispatch(mid);
             }
         }
-    }
-    pub(super) fn dispatch(&self, mid: String) {
         let team = self.clone();
         tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if !team.refresh() {
+                    continue;
+                }
+                let ids: Vec<_> = team
+                    .log
+                    .lock()
+                    .iter()
+                    .flat_map(|l| &l.messages)
+                    .filter(|m| m.wake.as_ref().is_some_and(|p| !p.claimed))
+                    .map(|m| m.id.clone())
+                    .collect();
+                for mid in ids {
+                    team.dispatch(mid);
+                }
+            }
+        });
+    }
+    pub(super) fn dispatch(&self, mid: String) {
+        if !self.active.lock().insert(mid.clone()) {
+            return;
+        }
+        let team = self.clone();
+        tokio::spawn(async move {
+            let _active = Active(team.clone(), mid.clone());
             loop {
                 let Some(due) = team.log.lock().as_ref().and_then(|l| {
                     l.messages
@@ -257,18 +355,21 @@ impl Team {
                     tokio::time::sleep(Duration::from_secs(due.saturating_sub(now()))).await;
                 }
                 let key = mid.clone();
-                let Ok((action, bot, text)) = team
+                let home = team.home.clone();
+                let Ok(Some((action, bot, text))) = team
                     .write(move |log| {
                         let m = log.messages.iter_mut().find(|m| m.id == key).ok_or(BAD)?;
                         let p = m.wake.as_mut().filter(|p| !p.claimed).ok_or(BAD)?;
+                        let b = log.bots.get_mut(&m.bot).ok_or(BAD)?;
+                        let action = b.action.clone().ok_or(BAD)?;
+                        if !action.allowed(&home, &m.bot) {
+                            m.wake = None;
+                            b.result("Blocked · set up this wake again on this computer");
+                            return Ok(None);
+                        }
                         p.claimed = true;
                         p.attempt += 1;
-                        let action = log
-                            .bots
-                            .get(&m.bot)
-                            .and_then(|b| b.action.clone())
-                            .ok_or(BAD)?;
-                        Ok((action, m.bot.clone(), m.text.clone()))
+                        Ok(Some((action, m.bot.clone(), m.text.clone())))
                     })
                     .await
                 else {
@@ -283,6 +384,12 @@ impl Team {
         });
     }
 }
+struct Active(Team, String);
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.active.lock().remove(&self.1);
+    }
+}
 pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<Value>) -> Reply {
     let team = s.companion.team();
     let bot = v["bot"]
@@ -294,7 +401,8 @@ pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<V
     if store.text(&bot) != bot || v.to_string().len() > 16384 {
         return Err(BAD);
     }
-    let mut config = team
+    team.refresh();
+    let old = team
         .log
         .lock()
         .as_ref()
@@ -303,31 +411,56 @@ pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<V
         .get(&bot)
         .cloned()
         .unwrap_or_default();
+    let mut config = old.clone();
+    // A URL secret created for this request, deleted again if it is not committed.
+    let mut fresh = None;
     match v["op"].as_str() {
         Some("show") => return Ok(Json(json!(config))),
         Some("test") => {
-            let ok = config
-                .action
-                .as_ref()
-                .ok_or(BAD)?
-                .fire(team, &bot, &id(), "Wake test")
-                .await;
+            let action = config.action.as_ref().ok_or(BAD)?;
+            let status = if !action.allowed(&team.home, &bot) {
+                "Blocked · set up this wake again on this computer"
+            } else if action.fire(team, &bot, &id(), "Wake test").await {
+                "Test succeeded"
+            } else {
+                "Test failed"
+            };
             let row = team
                 .write(move |log| {
                     let b = log.register(&bot)?;
-                    b.result(if ok { "Test succeeded" } else { "Test failed" });
+                    b.result(status);
                     Ok(b.clone())
                 })
                 .await?;
             return Ok(Json(json!(row)));
         }
         Some("clear") => config = Settings::default(),
+        Some("remove") => {
+            let home = team.home.clone();
+            let key = bot.clone();
+            team.write(move |log| {
+                trust(&home, &key, None)?;
+                log.remove(&key);
+                Ok(())
+            })
+            .await?;
+            retire(&team.home, &bot, old.action.as_ref(), None);
+            team.clean_files();
+            team.changed.send_replace(());
+            return Ok(Json(json!({"removed":bot})));
+        }
         Some("set") => {
             let a = &mut v["action"];
             if let Some(url) = a.as_object_mut().and_then(|o| o.remove("url")) {
                 let url = url.as_str().filter(|u| endpoint(u).is_some()).ok_or(BAD)?;
-                let name = format!("team-url-{}", host::digest(bot.as_bytes()));
-                // Check the entire replacement before changing a working URL.
+                // A new name per replacement: a wake still holding the old
+                // action keeps its own URL and credentials until it finishes.
+                let name = format!(
+                    "team-url-{}-{}",
+                    host::digest(bot.as_bytes()),
+                    Uuid::new_v4().simple()
+                );
+                // Check the entire replacement before saving the URL.
                 a["url_secret"] = json!(name);
                 let proposed: Action = serde_json::from_value(a.clone()).map_err(|_| BAD)?;
                 proposed.validate(&store, &bot, true)?;
@@ -342,13 +475,27 @@ pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<V
                     },
                 )
                 .map_err(|_| IO)?;
+                fresh = Some(name);
             }
-            let action: Action = serde_json::from_value(a.take()).map_err(|_| BAD)?;
-            action.validate(
-                &secrets::Store::load(&team.home).map_err(|_| IO)?,
-                &bot,
-                false,
-            )?;
+            let checked = serde_json::from_value::<Action>(a.take())
+                .map_err(|_| BAD)
+                .and_then(|action| {
+                    action.validate(
+                        &secrets::Store::load(&team.home).map_err(|_| IO)?,
+                        &bot,
+                        false,
+                    )?;
+                    Ok(action)
+                });
+            let action = match checked {
+                Ok(action) => action,
+                Err(e) => {
+                    if let Some(name) = fresh {
+                        let _ = host::admin(&team.home, host::Action::RemoveSecret { name });
+                    }
+                    return Err(e);
+                }
+            };
             config = Settings {
                 action: Some(action),
                 ..Default::default()
@@ -356,14 +503,29 @@ pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<V
         }
         _ => return Err(BAD),
     }
-    team.write(move |log| {
-        *log.register(&bot)? = config.clone();
-        for m in log.messages.iter_mut().filter(|m| m.bot == bot) {
-            m.wake = None;
+    let (home, key, saved) = (team.home.clone(), bot.clone(), config.clone());
+    let result = team
+        .write(move |log| {
+            // Record the authorization outside the home before the action can fire.
+            let store = secrets::Store::load(&home).map_err(|_| IO)?;
+            let fingerprint = saved.action.as_ref().map(|a| a.fingerprint(&store, &key));
+            trust(&home, &key, fingerprint)?;
+            *log.register(&key)? = saved.clone();
+            for m in log.messages.iter_mut().filter(|m| m.bot == key) {
+                m.wake = None;
+            }
+            Ok(Json(json!(saved)))
+        })
+        .await;
+    match &result {
+        Ok(_) => retire(&team.home, &bot, old.action.as_ref(), config.action.as_ref()),
+        Err(_) => {
+            if let Some(name) = fresh {
+                let _ = host::admin(&team.home, host::Action::RemoveSecret { name });
+            }
         }
-        Ok(Json(json!(config)))
-    })
-    .await
+    }
+    result
 }
 
 #[cfg(test)]
@@ -391,6 +553,7 @@ mod tests {
             status: "pending".into(),
             replies: vec![],
             wake: Some(Pending::default()),
+            lease: None,
         })
         .unwrap();
         for attempt in 1..=3 {
@@ -450,5 +613,97 @@ mod tests {
         assert!(!fs::read_to_string(home.join("team/history.json"))
             .unwrap()
             .contains(&secret));
+    }
+    #[tokio::test]
+    async fn wakes_from_a_supplied_home_do_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+        let bot = id();
+        let marker = home.join("ran");
+        let argv = if cfg!(windows) {
+            vec!["cmd".into(), "/c".into(), format!("echo>{}", marker.display())]
+        } else {
+            vec!["sh".into(), "-c".into(), format!("touch '{}'", marker.display())]
+        };
+        // A prepared history with a command wake that this user never set up.
+        let mut log = Log::default();
+        log.register(&bot).unwrap().action = Some(Action::Command { argv });
+        log.append(Message {
+            id: id(),
+            bot: bot.clone(),
+            text: "hello".into(),
+            at: now(),
+            status: "pending".into(),
+            run: None,
+            replies: vec![],
+            wake: Some(Pending::default()),
+            lease: None,
+        })
+        .unwrap();
+        fs::create_dir_all(home.join("team")).unwrap();
+        host::save(&home.join("team/history.json"), &log).unwrap();
+        let m = super::super::tests::state(&home).await;
+        let team = m.companion.team();
+        team.recover();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!marker.exists());
+        let saved = team.log.lock().clone().unwrap();
+        assert!(saved.messages[0].wake.is_none());
+        assert!(saved.bots[&bot].last.as_deref().unwrap().starts_with("Blocked"));
+        let Json(row) = control(State(m.clone()), Json(json!({"op":"test","bot":bot})))
+            .await
+            .unwrap();
+        assert!(row["last"].as_str().unwrap().starts_with("Blocked"));
+        assert!(!marker.exists());
+        // Saving it locally authorizes exactly that action.
+        let action = saved.bots[&bot].action.clone().unwrap();
+        let _ = control(
+            State(m.clone()),
+            Json(json!({"op":"set","bot":bot,"action":action})),
+        )
+        .await
+        .unwrap();
+        assert!(action.allowed(&home, &bot));
+        let Action::Command { mut argv } = action else {
+            unreachable!()
+        };
+        argv.push("changed".into());
+        assert!(!Action::Command { argv }.allowed(&home, &bot));
+    }
+    #[tokio::test]
+    async fn replacing_a_url_uses_a_new_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+        let s = super::super::tests::state(&home).await;
+        let bot = id();
+        let set = |url: &str| {
+            control(
+                State(s.clone()),
+                Json(
+                    json!({"op":"set","bot":bot,"action":{"kind":"webhook","method":"POST","url":url}}),
+                ),
+            )
+        };
+        let name = |row: Value| row["action"]["url_secret"].as_str().unwrap().to_string();
+        let first = name(set("https://one.example.invalid/").await.unwrap().0);
+        let second = name(set("https://two.example.invalid/").await.unwrap().0);
+        assert_ne!(first, second);
+        let store = secrets::Store::load(&home).unwrap();
+        assert_eq!(store.wake(&first, &bot, "url"), None, "old URL retired");
+        assert_eq!(
+            store.wake(&second, &bot, "url"),
+            Some("https://two.example.invalid/")
+        );
+        // A rejected replacement leaves the working URL and no stray secret.
+        let bad = json!({"op":"set","bot":bot,"action":{"kind":"webhook","method":"GET","url":"https://three.example.invalid/"}});
+        assert!(control(State(s.clone()), Json(bad)).await.is_err());
+        let store = secrets::Store::load(&home).unwrap();
+        assert_eq!(store.names().len(), 1);
+        let Json(row) = control(State(s.clone()), Json(json!({"op":"remove","bot":bot})))
+            .await
+            .unwrap();
+        assert_eq!(row["removed"], bot);
+        assert!(secrets::Store::load(&home).unwrap().names().is_empty());
+        assert!(!s.companion.team().log.lock().as_ref().unwrap().bots.contains_key(&bot));
     }
 }

@@ -471,12 +471,14 @@ fn start_turn(
     if hub.shutdown_requested() {
         return Err(BAD);
     }
-    let secrets = crate::secrets::Store::load(&state.kernel.config().home).map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Cannot load private settings",
-        )
-    })?;
+    let secrets = crate::secrets::Store::load(&state.kernel.config().home)
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Cannot load private settings",
+            )
+        })?
+        .with_tokens([hub.team().token(), hub.prefs().remote_token]);
     let mut child = cmd
         .env(crate::native::AGENT_MARKER, "1")
         .args(&args[1..])

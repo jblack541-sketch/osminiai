@@ -237,7 +237,8 @@ fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
         )
         .route(
             "/api/team/inbox",
-            post(super::team::inbox).layer(DefaultBodyLimit::max(2048)),
+            // Room to acknowledge every message the bounded history can hold.
+            post(super::team::inbox).layer(DefaultBodyLimit::max(16384)),
         )
         .layer(middleware::from_fn_with_state(
             (state.companion.clone(), rx),

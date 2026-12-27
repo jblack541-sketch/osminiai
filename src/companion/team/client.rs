@@ -47,6 +47,11 @@ pub enum Action {
         #[command(subcommand)]
         action: Wake,
     },
+    /// Forget a bot, its posts and its inbox on the local dashboard only
+    Remove {
+        #[arg(long)]
+        bot: String,
+    },
 }
 #[derive(Debug, Subcommand)]
 pub enum Wake {
@@ -124,6 +129,9 @@ fn config(home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.to_owned())
         .join("team-client")
         .join("connection.json")
+}
+pub(crate) fn credentials_dir(home: &Path) -> PathBuf {
+    config(home).parent().unwrap().to_owned()
 }
 fn bot_name(bot: Option<String>) -> Result<String> {
     bot.or_else(|| env::var("OSMINIAI_BOT").ok())
@@ -211,26 +219,48 @@ fn attach(p: &mut Post, links: Vec<String>) -> Result<()> {
     }
     Ok(())
 }
+async fn local(home: PathBuf, body: Value) -> Result<Value> {
+    if env::var_os(crate::native::AGENT_MARKER).is_some() {
+        return Err(E::msg("Local dashboard access required"));
+    }
+    let (url, _) = discovery::discover(home)?;
+    let res = client(None, 12)?
+        .post(format!("{url}/api/team/wake"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|_| E::msg("Local dashboard unavailable"))?;
+    response(res).await
+}
+// The receiver cannot recognize secrets that exist only on this machine.
+fn redact(p: &mut Post, store: &crate::secrets::Store) -> Result<()> {
+    p.doing = store.text(&p.doing);
+    let names = p.files.iter().map(|f| &f.name);
+    if std::iter::once(&p.bot)
+        .chain(&p.reply_to)
+        .chain(&p.links)
+        .chain(names)
+        .any(|s| store.text(s) != *s)
+    {
+        return Err(E::msg(
+            "A bot name, reply id, link or file name contains a saved secret",
+        ));
+    }
+    Ok(())
+}
 pub async fn run(home: PathBuf, action: Action) -> Result<()> {
     let path = config(&home);
     match action {
         Action::Wake { action } => {
-            if env::var_os(crate::native::AGENT_MARKER).is_some() {
-                return Err(E::msg("Local dashboard access required"));
-            }
-            let (url, _) = discovery::discover(home)?;
             let testing = matches!(action, Wake::Test { .. });
-            let res = client(None, 12)?
-                .post(format!("{url}/api/team/wake"))
-                .json(&action.body())
-                .send()
-                .await
-                .map_err(|_| E::msg("Local dashboard unavailable"))?;
-            let result = response(res).await?;
+            let result = local(home, action.body()).await?;
             println!("{result}");
             if testing && result["last"] != "Test succeeded" {
                 return Err(E::msg("Wake test failed"));
             }
+        }
+        Action::Remove { bot } => {
+            println!("{}", local(home, json!({"op":"remove","bot":bot})).await?)
         }
         Action::Connect {
             url,
@@ -266,11 +296,24 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
                 proxy: var("PROXY").or(saved.proxy),
             };
             match action {
-                Action::Inbox { bot, wait } => println!(
-                    "{}",
-                    c.request("inbox", &json!({"bot":bot_name(bot)?,"wait":wait}), wait)
-                        .await?
-                ),
+                Action::Inbox { bot, wait } => {
+                    let bot = bot_name(bot)?;
+                    let rows = c
+                        .request("inbox", &json!({"bot":bot,"wait":wait}), wait)
+                        .await?;
+                    println!("{rows}");
+                    // Unacknowledged messages are offered again after a short lease.
+                    let ack: Vec<_> = rows
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|r| r["id"].as_str())
+                        .collect();
+                    if !ack.is_empty() {
+                        c.request("inbox", &json!({"bot":bot,"ack":ack}), 0)
+                            .await?;
+                    }
+                }
                 Action::Post {
                     bot,
                     doing,
@@ -293,6 +336,7 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
                         reply_to,
                     };
                     attach(&mut p, link)?;
+                    redact(&mut p, &crate::secrets::Store::load(&home)?)?;
                     let result = c.request("post", &p, 0).await;
                     if strict {
                         result?;
@@ -303,4 +347,41 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn posts_never_carry_sender_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let value = uuid::Uuid::new_v4().to_string();
+        let setting = ("env".into(), "fake".into(), "KEY".into(), value.clone());
+        crate::secrets::update(dir.path(), "sample".into(), Some(setting)).unwrap();
+        let store = crate::secrets::Store::load(dir.path()).unwrap();
+        let post = || Post {
+            bot: "bot".into(),
+            doing: format!("token is {value}"),
+            using_osminiai: None,
+            usage: None,
+            links: vec![],
+            files: vec![],
+            reply_to: None,
+        };
+        let mut p = post();
+        redact(&mut p, &store).unwrap();
+        assert_eq!(p.doing, "token is [REDACTED]");
+        let mut p = post();
+        p.links.push(format!("https://example.invalid/?k={value}"));
+        assert!(redact(&mut p, &store).is_err());
+        let mut p = post();
+        p.files.push(Upload {
+            name: format!("{value}.txt"),
+            data: String::new(),
+        });
+        assert!(redact(&mut p, &store).is_err());
+        let mut p = post();
+        p.bot = value;
+        assert!(redact(&mut p, &store).is_err());
+    }
 }
