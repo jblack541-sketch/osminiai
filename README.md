@@ -434,6 +434,48 @@ osminiai ai summarize
 
 Global flags: `--home <dir>`, `--session <id>`, `--memory-only`, `--no-mini`, `--no-update-check`.
 
+## Browser QA and long runs
+
+Use these options with `adapters run headless_browser_interact`. The JSON names work in both `--json` and MCP arguments. The CLI prints a result envelope whose `stdout` string contains the interaction JSON.
+
+| CLI | JSON | Behavior |
+| --- | --- | --- |
+| `--console-log` | `console_log: true` | Return `console` and uncaught `page_errors`, including load events. |
+| `--network-log` | `network_log: true` | Return `network.failed` for transport errors and HTTP status 400 or higher. Use `--network-log all` or JSON `"all"` for `network.requests` too. Explicit `true` and `false` are accepted. |
+| `--chrome-args=--mute-audio` | `chrome_args` | Repeat the flag or supply a string or string array of allowed Chrome switches. |
+| `--autoplay` | `autoplay: true` | Add `--autoplay-policy=no-user-gesture-required`. |
+| `--max-ms 15000` | `max_ms: 15000` | Include launch time in the budget. Return status 0, completed steps, partial samples and `timed_out: true` at the cap, or `timed_out: false` on completion. Cancellation can close a live tab. An earlier `timeout_ms` remains an error. |
+
+Logging defaults to off. Live tabs retain each log since its last requested return, including activity between calls. Each queue holds up to 2,000 entries. Watch for `console_truncated` or `network_truncated`. One-shot logs cover only the current call.
+
+Chrome switches apply at launch. Repeat the same switches for a live tab or close the tabs or browser before changing them. Use a leading `--` and optional `=value` without line breaks. Allowed names are `autoplay-policy`, `mute-audio`, `lang`, `accept-lang`, `window-size`, `force-device-scale-factor`, `disable-features`, `enable-features`, `disable-background-timer-throttling`, `disable-renderer-backgrounding`, `disable-backgrounding-occluded-windows`, `use-fake-ui-for-media-stream`, `use-fake-device-for-media-stream`, `disable-notifications`, `hide-scrollbars` and `force-prefers-reduced-motion`.
+
+After navigating to the application, use steps such as these.
+
+```json
+[
+  {"action":"save_storage","output":"state.json","origin":"https://example.com"},
+  {"action":"sample","expression":"document.body.childElementCount","interval_ms":250,"duration_ms":10000,"count":40},
+  {"action":"restore_storage","path":"state.json"}
+]
+```
+
+`sample` evaluates immediately and returns `samples` as elapsed milliseconds and value pairs, plus `interval_ms` and actual `count`. Exceptions produce an error object for that sample. The interval defaults to 250 ms with a 10 ms minimum. Supply a positive count or duration or both. The first limit reached wins. Neither limit may imply more than 500 samples.
+
+`save_storage` writes version 1 JSON in the session VFS. Optional `origin` must match the page. Treat this file as sensitive. `restore_storage` accepts `output` as an alias for `path` and checks the saved origin before writing. It replaces local and session storage and the records in each saved IndexedDB store. Missing stores and their indexes are recreated. Other stores, databases and existing schemas remain in place. Close other database connections before schema upgrades. Results report the path and counts of keys, databases, records and unsupported value placeholders. Dates and binary values use tagged JSON. Unsupported values restore as null.
+
+### Remote Windows headless job
+
+Run the CLI directly from the job folder in PowerShell 7.3 or later with standard native argument passing. Do not start the desktop app. The global `--no-mini` flag prevents the desktop Mini companion from launching. The adapter already launches Chrome headlessly, so no browser window opens. Give the job its own `OSMINIAI_HOME`. Keep the steps in a single-quoted PowerShell string to preserve JSON double quotes.
+
+```powershell
+$env:OSMINIAI_HOME = Join-Path $PWD 'job-home'
+$steps = '[{"action":"navigate","url":"https://example.com"},{"action":"dump_dom"}]'
+osminiai.exe --no-mini adapters run headless_browser_interact --console-log --steps $steps > result.json
+```
+
+Copy `result.json` from the job folder back to the runner.
+
 ## MCP
 
 ### Resources, prompts and cooperative locks

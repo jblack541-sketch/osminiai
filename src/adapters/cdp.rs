@@ -1,3 +1,4 @@
+mod capture;
 mod input;
 use crate::adapters::browser::{
     file_url, init_scripts_from_args, wait_until_from_args, BrowserLaunchOpts, Viewport, WaitUntil,
@@ -89,6 +90,9 @@ pub struct BrowserStep {
     pub force_reload: Option<bool>,
     #[serde(default)]
     pub interval_ms: Option<u64>,
+    pub count: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub origin: Option<String>,
     #[serde(default)]
     pub polling: Option<Value>,
 }
@@ -156,6 +160,10 @@ pub struct StepResult {
 
 #[derive(Debug, Clone)]
 pub struct InteractOptions {
+    pub console_log: bool,
+    pub network_log: bool,
+    pub network_all: bool,
+    pub max_ms: Option<u64>,
     pub wait_ms: u64,
     pub wait_until: WaitUntil,
     pub viewport: Viewport,
@@ -174,6 +182,26 @@ impl InteractOptions {
             init_scripts.insert(0, REDUCED_MOTION_SCRIPT.to_string());
         }
         Ok(Self {
+            console_log: args["console_log"].as_bool().unwrap_or(false),
+            network_all: args["network_log"] == "all",
+            network_log: match args.get("network_log") {
+                None => false,
+                Some(Value::Bool(v)) => *v,
+                Some(v) if v == "all" => true,
+                _ => {
+                    return Err(OsMiniError::Invalid(
+                        "network_log expects true, false or all".into(),
+                    ))
+                }
+            },
+            max_ms: args
+                .get("max_ms")
+                .map(|v| {
+                    v.as_u64().ok_or_else(|| {
+                        OsMiniError::Invalid("max_ms requires unsigned milliseconds".into())
+                    })
+                })
+                .transpose()?,
             wait_ms: launch.wait_ms,
             wait_until: wait_until_from_args(args)?,
             viewport: Viewport::from_args(args)?,
@@ -218,6 +246,25 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
             if let Some(wait_until) = &step.wait_until {
                 WaitUntil::parse(Some(wait_until))?;
             }
+        }
+        "sample" => {
+            let interval = step.interval_ms.unwrap_or(250);
+            if step.expression.as_deref().unwrap_or("").trim().is_empty()
+                || interval < 10
+                || (step.count.is_none() && step.duration_ms.is_none())
+                || step.count == Some(0)
+                || step.duration_ms == Some(0)
+            {
+                return Err(OsMiniError::Invalid("sample requires expression, interval_ms >= 10 and positive count or duration_ms".into()));
+            }
+            if step.count.unwrap_or(0) > 500
+                || step.duration_ms.unwrap_or(0).div_ceil(interval) > 500
+            {
+                return Err(OsMiniError::Invalid("sample limit is 500 samples".into()));
+            }
+        }
+        "save_storage" | "restore_storage" => {
+            storage_path(step)?;
         }
         "close_tab" | "list_tabs" => {}
         "wait_ms" | "wait" => {
@@ -521,6 +568,7 @@ pub struct CdpClient {
     ws: WsStream,
     next_id: u64,
     session_id: Option<String>,
+    capture: capture::Capture,
     events: VecDeque<Value>,
     saw_dom_content: bool,
     saw_load: bool,
@@ -549,6 +597,7 @@ impl CdpClient {
             ws,
             next_id: 1,
             session_id: None,
+            capture: Default::default(),
             events: VecDeque::new(),
             saw_dom_content: false,
             saw_load: false,
@@ -720,6 +769,7 @@ impl CdpClient {
             }
         }
         let method = value.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        self.capture.event(method, &value["params"]);
         match method {
             "Page.domContentEventFired" => self.saw_dom_content = true,
             "Page.loadEventFired" => {
@@ -1309,13 +1359,71 @@ fn first_navigation_before_dom_access(
     Ok(None)
 }
 
+fn storage_path(step: &BrowserStep) -> Result<&str> {
+    let path = if step.action == "save_storage" {
+        step.output.as_deref()
+    } else {
+        step.path.as_deref().or(step.output.as_deref())
+    };
+    path.filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| OsMiniError::Invalid(format!("{} requires an output path", step.action)))
+}
+
+pub fn empty_logs(options: &InteractOptions) -> Value {
+    capture::Capture::default().take(options)
+}
+
+#[derive(Default)]
+pub struct Progress {
+    pub results: Vec<StepResult>,
+    pub outputs: Vec<String>,
+    pub dom: String,
+}
+
+impl CdpClient {
+    pub fn take_logs(&mut self, options: &InteractOptions) -> Value {
+        self.capture.take(options)
+    }
+    async fn drain_events(&mut self) {
+        self.collect_until(Instant::now() + Duration::from_millis(3))
+            .await;
+    }
+    async fn collect_until(&mut self, until: Instant) {
+        if !self.capture.console_enabled && !self.capture.network_enabled {
+            tokio::time::sleep_until(until).await;
+            return;
+        }
+        while Instant::now() < until {
+            match tokio::time::timeout_at(until, self.recv_value()).await {
+                Ok(Ok(event)) => self.note_event(&event),
+                Ok(Err(_)) => {
+                    tokio::time::sleep_until(until).await;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
 pub async fn run_steps(
     client: &mut CdpClient,
     ctx: &InteractContext<'_>,
     steps: &[BrowserStep],
     options: &InteractOptions,
-) -> Result<(Vec<StepResult>, Vec<String>, String)> {
-    let need_network = options.wait_until == WaitUntil::NetworkIdle
+    progress: &mut Progress,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    if !options.live_tab {
+        client.capture = Default::default();
+    }
+    client.capture.console_enabled = options.console_log || options.live_tab;
+    client.capture.network_enabled = options.network_log || options.live_tab;
+    if options.live_tab && (options.console_log || options.network_log) {
+        client.drain_events().await;
+    }
+    let need_network = client.capture.network_enabled
+        || options.wait_until == WaitUntil::NetworkIdle
         || !options.launch.block_urls.is_empty()
         || steps.iter().any(|step| {
             step.action == "navigate"
@@ -1343,14 +1451,95 @@ pub async fn run_steps(
             .navigate_and_wait("about:blank", WaitUntil::DomContentLoaded, 5_000)
             .await?;
     }
-    let mut results = Vec::new();
-    let mut outputs = Vec::new();
-    let mut last_dom = String::new();
+    let Progress {
+        results,
+        outputs,
+        dom: last_dom,
+    } = progress;
     let nav_timeout = options.timeout_ms.min(DEFAULT_NAV_TIMEOUT_MS).max(1);
 
     for step in steps {
         let step_started = Instant::now();
+        if deadline.is_some_and(|d| step_started >= d) {
+            break;
+        }
         match step.action.as_str() {
+            "sample" => {
+                let interval = step.interval_ms.unwrap_or(250);
+                let count = step.count.unwrap_or(500);
+                results.push(ok_step(
+                    step,
+                    Some(json!({"samples":[],"interval_ms":interval,"count":0})),
+                    None,
+                ));
+                let result = results.last_mut().unwrap();
+                let series = result.value.as_mut().unwrap();
+                for n in 0..count {
+                    let target = n.saturating_mul(interval);
+                    if step.duration_ms.is_some_and(|ms| target >= ms) {
+                        break;
+                    }
+                    if n > 0 {
+                        let due = step_started
+                            .checked_add(Duration::from_millis(target))
+                            .ok_or_else(|| {
+                                OsMiniError::Invalid("sample interval out of range".into())
+                            })?;
+                        client.collect_until(due).await;
+                    }
+                    let t = if n == 0 {
+                        0
+                    } else {
+                        step_started.elapsed().as_millis() as u64
+                    };
+                    if deadline.is_some_and(|d| Instant::now() >= d)
+                        || step.duration_ms.is_some_and(|ms| t >= ms)
+                    {
+                        break;
+                    }
+                    let value = client
+                        .evaluate(step.expression.as_deref().unwrap())
+                        .await
+                        .unwrap_or_else(|e| json!({"error":e.to_string()}));
+                    series["samples"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!([t, value]));
+                    series["count"] = json!(n + 1);
+                    result.duration_ms = Some(step_started.elapsed().as_millis() as u64);
+                }
+            }
+            "save_storage" | "restore_storage" => {
+                let path = storage_path(step)?;
+                let save = step.action == "save_storage";
+                let state = if save {
+                    Value::Null
+                } else {
+                    let value: Value = serde_json::from_slice(&ctx.vfs.read(path)?)?;
+                    if !value.is_object() {
+                        return Err(OsMiniError::Invalid("Invalid storage snapshot".into()));
+                    }
+                    value
+                };
+                let expression = format!(
+                    "{}(JSON.parse({}),{})",
+                    include_str!("cdp/storage.js"),
+                    json!(state.to_string()),
+                    json!(step.origin)
+                );
+                let mut response = client.evaluate(&expression).await?;
+                if save {
+                    ctx.vfs
+                        .write(path, &serde_json::to_vec(&response["state"])?)?;
+                    outputs.push(path.into());
+                }
+                response["summary"]["output"] = json!(path);
+                results.push(ok_step(
+                    step,
+                    Some(response["summary"].take()),
+                    save.then(|| path.into()),
+                ));
+            }
             "navigate" => {
                 let target = resolve_navigate_target(ctx, step)?;
                 let wait_until = match &step.wait_until {
@@ -1374,7 +1563,11 @@ pub async fn run_steps(
                         .navigate_and_wait(&target, wait_until, nav_timeout)
                         .await?;
                     let wait = step.ms.unwrap_or(options.wait_ms);
-                    host_sleep_ms(wait).await;
+                    if wait > 0 {
+                        client
+                            .collect_until(Instant::now() + Duration::from_millis(wait))
+                            .await;
+                    }
                 }
                 if step.wait_stable.unwrap_or(options.launch.wait_stable) {
                     let timeout = step
@@ -1400,7 +1593,11 @@ pub async fn run_steps(
                     .unwrap_or(0)
                     .min(crate::adapters::browser::MAX_WAIT_MS);
                 // Sleep on the Rust host so a busy page cannot stretch the wait.
-                host_sleep_ms(ms).await;
+                if ms > 0 {
+                    client
+                        .collect_until(Instant::now() + Duration::from_millis(ms))
+                        .await;
+                }
                 results.push(ok_step(step, None, None));
             }
             "wait_stable" => {
@@ -1554,7 +1751,7 @@ pub async fn run_steps(
                 let html = client
                     .evaluate("document.documentElement ? document.documentElement.outerHTML : ''")
                     .await?;
-                last_dom = html.as_str().unwrap_or("").to_string();
+                *last_dom = html.as_str().unwrap_or("").to_string();
                 let mut output_name = None;
                 if let Some(output) = &step.output {
                     ctx.vfs.write(output, last_dom.as_bytes())?;
@@ -1569,7 +1766,10 @@ pub async fn run_steps(
             last.duration_ms = Some(step_started.elapsed().as_millis() as u64);
         }
     }
-    Ok((results, outputs, last_dom))
+    if options.console_log || options.network_log {
+        client.drain_events().await;
+    }
+    Ok(())
 }
 
 pub async fn host_sleep_ms(ms: u64) {
@@ -2668,5 +2868,30 @@ mod tests {
         assert!(first_navigation_before_dom_access(&ctx, &eval_first)
             .unwrap()
             .is_none());
+    }
+}
+
+#[test]
+fn qa_options_and_steps() {
+    let opts = InteractOptions::from_args(
+        &json!({"network_log":"all","console_log":true,"max_ms":50}),
+        100,
+    )
+    .unwrap();
+    assert!(opts.network_all && opts.network_log && opts.console_log && opts.max_ms == Some(50));
+    let off = InteractOptions::from_args(&json!({}), 100).unwrap();
+    assert_eq!(capture::Capture::default().take(&off), json!({}));
+    assert!(off.max_ms.is_none());
+    parse_steps(&json!({"steps":[{"action":"save_storage","output":"s"},{"action":"restore_storage","path":"s"},{"action":"sample","count":500,"expression":"1"}]})).unwrap();
+    for invalid in [
+        json!({"count":501}),
+        json!({"interval_ms":10,"duration_ms":5001}),
+        json!({"count":1,"interval_ms":9}),
+        json!({}),
+    ] {
+        let mut step = invalid;
+        step["action"] = json!("sample");
+        step["expression"] = json!("1");
+        assert!(parse_steps(&json!({"steps":[step]})).is_err());
     }
 }

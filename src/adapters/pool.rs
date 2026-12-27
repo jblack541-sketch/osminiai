@@ -297,6 +297,12 @@ impl BrowserPool {
         let mut inner = self.inner.lock().await;
         inner.viewport = viewport;
         inner.timeout_ms = timeout_ms;
+        if inner.launch_key.chrome_args != launch.chrome_args
+            && !inner.live_tabs.is_empty()
+            && self.process_alive(&mut inner).await
+        {
+            return Err(OsMiniError::Invalid("Chrome flags differ from the running browser. Close live tabs or the browser first.".into()));
+        }
         // Keep an already-open live tab on its existing browser pool when --auto
         // changes launch options (e.g. WARP -> GPU) mid-session.
         if !checkout.explicit_launch_override
@@ -557,6 +563,12 @@ impl BrowserPool {
         viewport: Viewport,
         timeout_ms: u64,
     ) -> Result<bool> {
+        if inner.launch_key.chrome_args != launch.chrome_args
+            && !inner.live_tabs.is_empty()
+            && self.process_alive(inner).await
+        {
+            return Err(OsMiniError::Invalid("Chrome flags differ from the running browser. Close live tabs or the browser first.".into()));
+        }
         if self.process_alive(inner).await
             && inner.binary.as_deref() == Some(binary)
             && inner.gpu == launch.gpu
@@ -806,6 +818,24 @@ impl BrowserPool {
 
     pub async fn list_live_tabs(&self) -> Vec<crate::adapters::live_tabs::LiveTabInfo> {
         self.inner.lock().await.live_tabs.list()
+    }
+
+    // Remove a cancelled checkout without making the dirty target available for reuse.
+    pub(super) async fn discard_live_tab(&self, name: &str, target: &str) {
+        let mut inner = self.inner.lock().await;
+        if !inner
+            .live_tabs
+            .get(name)
+            .is_some_and(|tab| tab.target_id == target)
+        {
+            return;
+        }
+        inner.busy_tabs = inner.busy_tabs.saturating_sub(1);
+        inner.live_tabs.remove(name);
+        inner.live_tab_clients.remove(name);
+        if let Some(browser) = inner.browser.as_mut() {
+            let _ = browser.close_page_target(target).await;
+        }
     }
 
     pub async fn close_live_tab(&self, name: &str) -> Result<bool> {

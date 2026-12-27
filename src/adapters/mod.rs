@@ -502,23 +502,33 @@ impl AdapterRegistry {
         let stage = StageDir::create_short()?;
         link_mounts_into_stage(&stage, mounts)?;
         let started = std::time::Instant::now();
-        let mut session = self
-            .open_cdp_session(
-                &binary,
-                launch.clone(),
-                options.viewport,
-                timeout_ms,
-                &stage,
-                args,
-            )
-            .await?;
-        let cmd_args = session.cmd_args.clone();
-        let profile_mode = session.profile_mode.clone();
-        let launch_ms = session.browser_launch_ms;
-        let outcome = async {
+        let deadline = options.max_ms.and_then(|ms| {
+            tokio::time::Instant::from_std(started).checked_add(Duration::from_millis(ms))
+        });
+        let mut progress = cdp::Progress::default();
+        let mut opened = None;
+        let mut connect_ms = 0;
+        let run_call = async {
+            if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                return Ok(());
+            }
+            opened = Some(
+                self.open_cdp_session(
+                    &binary,
+                    launch.clone(),
+                    options.viewport,
+                    timeout_ms,
+                    &stage,
+                    args,
+                )
+                .await?,
+            );
+            let session = opened.as_mut().unwrap();
             let connect_started = std::time::Instant::now();
-            let mut client = session.connect_page().await?;
-            let connect_ms = connect_started.elapsed().as_millis() as u64;
+            let page = session.connect_page().await?;
+            let can_defer = session.can_defer_telemetry();
+            let client = session.page.insert(page);
+            connect_ms = connect_started.elapsed().as_millis() as u64;
             let resolve_html = |path: &str| resolve_input_file(vfs, mounts, &stage, path);
             let ctx = cdp::InteractContext {
                 home: &self.home,
@@ -526,7 +536,7 @@ impl AdapterRegistry {
                 vfs,
                 resolve_html: &resolve_html,
             };
-            let run = cdp::run_steps(&mut client, &ctx, &steps, &options);
+            let run = cdp::run_steps(client, &ctx, &steps, &options, &mut progress, deadline);
             let result = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), run)
                 .await
                 .map_err(|_| OsMiniError::Timeout(timeout_ms))?;
@@ -534,7 +544,7 @@ impl AdapterRegistry {
                 if let Some(url) = url_hint.as_deref() {
                     if site_profiles::should_collect_telemetry(&self.home, url, session.reused_live)
                     {
-                        if session.can_defer_telemetry() {
+                        if can_defer {
                             session.deferred_telemetry = Some(pool::BackgroundTelemetry {
                                 home: self.home.clone(),
                                 url: url.to_string(),
@@ -572,13 +582,53 @@ impl AdapterRegistry {
             } else {
                 known_url
             };
-            session.page = Some(client);
-            Ok::<_, OsMiniError>((result?, connect_ms))
+            result
+        };
+        let outcome = match deadline {
+            Some(end) => tokio::time::timeout_at(end, run_call).await.ok(),
+            None => Some(run_call.await),
+        };
+        let timed_out =
+            outcome.is_none() || deadline.is_some_and(|end| tokio::time::Instant::now() >= end);
+        let mut logs = cdp::empty_logs(&options);
+        let mut cmd_args = Vec::new();
+        let mut profile_mode = String::new();
+        let mut launch_ms = started.elapsed().as_millis() as u64;
+        if let Some(mut session) = opened {
+            cmd_args = session.cmd_args.clone();
+            profile_mode = session.profile_mode.clone();
+            launch_ms = session.browser_launch_ms;
+            if timed_out || matches!(outcome, Some(Ok(()))) {
+                if let Some(client) = session.page.as_mut() {
+                    logs = client.take_logs(&options);
+                }
+            }
+            let discard = timed_out || matches!(outcome, Some(Err(OsMiniError::Timeout(_))));
+            if discard {
+                session.page.take();
+                if session.tab_checked_out {
+                    if let (Some(pool), Some(name), Some(target)) =
+                        (&session.pool, &session.live_name, &session.target_id)
+                    {
+                        pool.discard_live_tab(name, target).await;
+                        session.tab_checked_out = false;
+                    }
+                }
+            }
+            session.close().await;
         }
-        .await;
-        session.close().await;
-        let ((mut step_results, outputs, last_dom), connect_ms) = outcome?;
-        for step in &steps {
+        if !timed_out {
+            outcome.unwrap()?;
+        }
+        if options.max_ms.is_some() {
+            logs["timed_out"] = json!(timed_out);
+        }
+        let cdp::Progress {
+            results: mut step_results,
+            outputs,
+            dom: last_dom,
+        } = progress;
+        for step in steps.iter().take(step_results.len()) {
             if step.action == "list_tabs" {
                 let tabs = self.pool.list_live_tabs().await;
                 if let Some(result) = step_results.iter_mut().find(|r| r.action == "list_tabs") {
@@ -614,19 +664,17 @@ impl AdapterRegistry {
             .filter(|step| step.action == "screenshot")
             .filter_map(|step| step.output.clone())
             .collect();
+        let mut body = json!({"steps":step_results,"dom":last_dom,"screenshots":screenshots,"outputs":outputs,"timings":timings});
+        if let Value::Object(fields) = logs {
+            body.as_object_mut().unwrap().extend(fields);
+        }
         Ok(AdapterRunResult {
             adapter: "browser".into(),
             tool: "headless_browser_interact".into(),
             binary: binary.display().to_string(),
             args: cmd_args,
             status: 0,
-            stdout: serde_json::to_string_pretty(&json!({
-                "steps": step_results,
-                "dom": last_dom,
-                "screenshots": screenshots,
-                "outputs": outputs,
-                "timings": timings,
-            }))?,
+            stdout: serde_json::to_string_pretty(&body)?,
             stderr: String::new(),
             outputs,
             snapshot_id,
@@ -2092,7 +2140,10 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
             "name": "headless_browser_interact",
             "description": "Drive headless Chrome over the DevTools Protocol with JSON steps including click, type, press (key, modifiers), hover, scroll (delta_y), upload (selector, path) and download (url, output)",
             "inputSchema": {"type":"object","properties":{
-                "session": session, "steps":{"type":"array"}, "gpu":{"type":"boolean"},
+                "session": session, "steps":{"type":"array","description":"Includes sample (expression, interval_ms, count or duration_ms), save_storage (output, optional origin), restore_storage (path or output)"}, "gpu":{"type":"boolean"},
+                "console_log":{"type":"boolean"}, "network_log":{"enum":[true,false,"all"]},
+                "max_ms":{"type":"integer","minimum":0}, "autoplay":{"type":"boolean"},
+                "chrome_args":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},
                 "wait_ms":{"type":"integer"}, "wait_until":{"type":"string"},
                 "width":{"type":"integer"}, "height":{"type":"integer"},
                 "device_scale_factor":{"type":"number"}, "init_script":{"type":"string"},

@@ -379,8 +379,12 @@ impl Kernel {
         let mut registry = self.inner.adapters.read().clone();
         if tool.starts_with("headless_browser_") {
             registry.select_session(session_id)?;
-            if tool == "headless_browser_interact" && !session.caps.vfs_read &&
-                crate::adapters::cdp::parse_steps(&args)?.iter().any(|s| s.action == "upload") {
+            if tool == "headless_browser_interact"
+                && !session.caps.vfs_read
+                && crate::adapters::cdp::parse_steps(&args)?
+                    .iter()
+                    .any(|s| matches!(s.action.as_str(), "upload" | "restore_storage"))
+            {
                 Self::require(&session, false, "vfs_read")?;
             }
         }

@@ -480,7 +480,7 @@ enum AdapterCmd {
         /// JavaScript to run before page scripts on every navigation
         #[arg(long)]
         init_script: Option<String>,
-        /// JSON array of interactive browser steps
+        /// JSON array of interactive browser steps including sample, save_storage and restore_storage
         #[arg(long)]
         steps: Option<String>,
         /// AI-native headless speed mode
@@ -501,6 +501,21 @@ enum AdapterCmd {
         /// Extra URL patterns to block, e.g. *://example.com/editor.js
         #[arg(long = "block-urls", num_args = 1..)]
         block_urls: Vec<String>,
+        /// Return browser console messages and uncaught page errors
+        #[arg(long)]
+        console_log: bool,
+        /// Report failed requests (true), all requests (all), or disable (false)
+        #[arg(long, num_args=0..=1, default_missing_value="true", value_parser=["true","all","false"])]
+        network_log: Option<String>,
+        /// Return partial results successfully after this many milliseconds
+        #[arg(long)]
+        max_ms: Option<u64>,
+        /// Extra allowlisted Chrome switch, repeat for each switch
+        #[arg(long, allow_hyphen_values = true)]
+        chrome_args: Vec<String>,
+        /// Allow media autoplay without a user gesture
+        #[arg(long)]
+        autoplay: bool,
         /// Wait until two consecutive frames match instead of a fixed sleep
         #[arg(long = "wait-stable")]
         wait_stable: bool,
@@ -1146,6 +1161,11 @@ async fn handle_adapters(
             cpu_renderer,
             fresh_profile,
             block_media,
+            console_log,
+            network_log,
+            max_ms,
+            chrome_args,
+            autoplay,
             block_urls,
             wait_stable,
             timings,
@@ -1241,6 +1261,28 @@ async fn handle_adapters(
                 }
                 if block_media {
                     obj.insert("block_media".into(), serde_json::Value::Bool(true));
+                }
+                if console_log {
+                    obj.insert("console_log".into(), true.into());
+                }
+                if autoplay {
+                    obj.insert("autoplay".into(), true.into());
+                }
+                if let Some(ms) = max_ms {
+                    obj.insert("max_ms".into(), ms.into());
+                }
+                if !chrome_args.is_empty() {
+                    obj.insert("chrome_args".into(), serde_json::json!(chrome_args));
+                }
+                if let Some(mode) = network_log {
+                    obj.insert(
+                        "network_log".into(),
+                        if mode == "all" {
+                            mode.into()
+                        } else {
+                            (mode == "true").into()
+                        },
+                    );
                 }
                 if !block_urls.is_empty() {
                     obj.insert(
@@ -2049,6 +2091,14 @@ mod tests {
             "adapters",
             "run",
             "headless_browser_interact",
+            "--console-log",
+            "--network-log",
+            "--max-ms",
+            "800",
+            "--chrome-args",
+            "--mute-audio",
+            "--chrome-args=--lang=en",
+            "--autoplay",
             "--tab",
             "scene",
             "--reuse-tab",
@@ -2062,6 +2112,11 @@ mod tests {
         match cli.command {
             Some(Commands::Adapters { action }) => match *action {
                 AdapterCmd::Run {
+                    console_log,
+                    network_log,
+                    max_ms,
+                    chrome_args,
+                    autoplay,
                     tab,
                     reuse_tab,
                     force_reload,
@@ -2069,6 +2124,10 @@ mod tests {
                     daemon,
                     ..
                 } => {
+                    assert!(console_log && autoplay);
+                    assert_eq!(network_log.as_deref(), Some("true"));
+                    assert_eq!(max_ms, Some(800));
+                    assert_eq!(chrome_args, ["--mute-audio", "--lang=en"]);
                     assert_eq!(tab.as_deref(), Some("scene"));
                     assert!(reuse_tab);
                     assert!(force_reload);
