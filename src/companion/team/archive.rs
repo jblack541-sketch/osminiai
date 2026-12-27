@@ -42,7 +42,7 @@ impl Team {
     // Each record is self-contained, including file bytes. The history rename
     // commits membership only after every record has been saved.
     fn pack(&self, mut row: Value) -> Result<Value> {
-        if let Some(files) = row["files"].as_array_mut() {
+        if let Some(files) = row.get_mut("files").and_then(Value::as_array_mut) {
             for file in files {
                 let id = file["id"].as_str().ok_or(IO)?;
                 Uuid::parse_str(id).map_err(|_| IO)?;
@@ -129,30 +129,40 @@ impl Team {
         log.skip_auto = false;
         Ok(())
     }
+    fn restore_files(&self, row: &Value, files: &[Attachment]) -> Result<()> {
+        for (i, file) in files.iter().enumerate() {
+            Uuid::parse_str(&file.id).map_err(|_| IO)?;
+            let bytes = STANDARD
+                .decode(row["files"][i]["data"].as_str().ok_or(IO)?)
+                .map_err(|_| IO)?;
+            if bytes.len() != file.size {
+                return Err(IO);
+            }
+            let mut tmp = tempfile::NamedTempFile::new_in(self.dir()).map_err(|_| IO)?;
+            std::io::Write::write_all(&mut tmp, &bytes).map_err(|_| IO)?;
+            tmp.persist(self.dir().join(&file.id)).map_err(|_| IO)?;
+        }
+        Ok(())
+    }
     fn recover_row(&self, log: &mut Log, row: &Value) -> Result<()> {
         let mid = row["id"].as_str().ok_or(IO)?;
         if log.messages.iter().any(|m| m.id == mid) || log.posts.iter().any(|p| p.id == mid) {
             return Ok(());
         }
         if row.get("text").is_some() {
-            let mut m: Message = serde_json::from_value(row.clone()).map_err(|_| IO)?;
+            // Older archive writers inserted null when packing a text-only row.
+            let mut saved = row.clone();
+            if saved["files"].is_null() {
+                saved["files"] = json!([]);
+            }
+            let mut m: Message = serde_json::from_value(saved).map_err(|_| IO)?;
             m.lease = None;
             m.wake = None;
+            self.restore_files(row, &m.files)?;
             log.messages.push(m);
         } else {
             let p: Update = serde_json::from_value(row.clone()).map_err(|_| IO)?;
-            for (i, file) in p.files.iter().enumerate() {
-                Uuid::parse_str(&file.id).map_err(|_| IO)?;
-                let bytes = STANDARD
-                    .decode(row["files"][i]["data"].as_str().ok_or(IO)?)
-                    .map_err(|_| IO)?;
-                if bytes.len() != file.size {
-                    return Err(IO);
-                }
-                let mut tmp = tempfile::NamedTempFile::new_in(self.dir()).map_err(|_| IO)?;
-                std::io::Write::write_all(&mut tmp, &bytes).map_err(|_| IO)?;
-                tmp.persist(self.dir().join(&file.id)).map_err(|_| IO)?;
-            }
+            self.restore_files(row, &p.files)?;
             log.posts.push(p)
         }
         Ok(())
@@ -233,7 +243,7 @@ impl Team {
                     self.recover_row(log, &row)?
                 } else {
                     if op == "archive" {
-                        if let Some(files) = row["files"].as_array_mut() {
+                        if let Some(files) = row.get_mut("files").and_then(Value::as_array_mut) {
                             for file in files {
                                 file.as_object_mut().ok_or(IO)?.remove("data");
                             }
@@ -388,11 +398,33 @@ mod tests {
         request("purge", json!({"bot":"bot","confirm_permanent":true})).unwrap();
         assert!(!file.exists());
     }
+    #[tokio::test]
+    async fn archive_message_picture() {
+        let home = tempfile::tempdir().unwrap();
+        let state = super::super::tests::state(home.path()).await;
+        let team = state.companion.team();
+        let input=serde_json::from_value(json!({"bot":"bot","text":"","files":[{"name":"a.gif","data":STANDARD.encode(b"GIF89a")}]})).unwrap();
+        let Json(sent) = send(State(state.clone()), Json(input)).await.unwrap();
+        let request = |op: &str, q: Value| team.change(|log| team.manage(log, op, q, false));
+        let copy = request("clear", json!({"bot":"bot","copy":true})).unwrap();
+        let path = team
+            .dir()
+            .join(copy["items"][0]["files"][0]["id"].as_str().unwrap());
+        assert!(!path.exists());
+        request(
+            "restore",
+            json!({"archive":format!("{}.json",sent["id"].as_str().unwrap())}),
+        )
+        .unwrap();
+        team.clean_files();
+        assert_eq!(fs::read(path).unwrap(), b"GIF89a");
+    }
     #[test]
     fn shared_feed_cannot_access_local_runs() {
         let home = tempfile::tempdir().unwrap();
         let team = Team::new(home.path().into());
         let local = Message {
+            files: vec![],
             id: id(),
             bot: "bot".into(),
             run: Some(id()),
@@ -438,6 +470,7 @@ mod tests {
             };
             log.skip_auto = true;
             log.append(Message {
+                files: vec![],
                 id: id(),
                 bot: "bot".into(),
                 run: None,

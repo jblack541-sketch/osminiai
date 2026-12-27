@@ -607,7 +607,7 @@ mod tests {
             s.tail(&p).unwrap();
             assert!(s.throttle.ready(GAP).is_none());
             assert_eq!(s.throttle.ready(Duration::ZERO).unwrap().text, "Other work");
-            fs::File::open(&p)
+            fs::OpenOptions::new().write(true).open(&p)
                 .unwrap()
                 .set_modified(SystemTime::now() - Duration::from_secs(121))
                 .unwrap();

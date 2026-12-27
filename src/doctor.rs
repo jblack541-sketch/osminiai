@@ -370,7 +370,7 @@ mod tests {
         assert_eq!(vrooom.get("usable").and_then(Value::as_bool), Some(true));
         assert_eq!(
             vrooom.get("icd_path").and_then(Value::as_str),
-            Some("/opt/osminiai/vrooom/vrooom_icd.json")
+            std::path::absolute("/opt/osminiai/vrooom").unwrap().join("vrooom_icd.json").to_str()
         );
         assert!(vrooom.get("missing").unwrap().is_array());
         let libs = vrooom.get("required_libs").unwrap().as_object().unwrap();

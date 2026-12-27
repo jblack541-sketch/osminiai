@@ -155,7 +155,7 @@ impl RemoteListener {
             .filter(|ip| !ip.is_unspecified())
         {
             Some(ip) => vec![ip],
-            None => [ts, lan, Some(Ipv4Addr::LOCALHOST)]
+            None => [ts, lan]
                 .into_iter()
                 .flatten()
                 .map(Into::into)
@@ -163,6 +163,7 @@ impl RemoteListener {
         };
         Some(
             ips.into_iter()
+                .filter(|ip| !ip.is_loopback())
                 .map(|ip| format!("http://{}", std::net::SocketAddr::new(ip, port)))
                 .collect(),
         )
@@ -281,7 +282,7 @@ fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
         .layer(DefaultBodyLimit::max(16 * 1024))
         .route(
             "/api/team/message",
-            post(super::team::send).layer(DefaultBodyLimit::max(64 * 1024)),
+            post(super::team::send).layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
         )
         .route(
             "/api/team/post",
@@ -886,7 +887,7 @@ async fn phone_token_is_scoped() {
     assert_eq!((status, &body[..]), (200, &b"GIF89apicture"[..]));
     let (status, _, _) = call(Method::GET, "/api/team/file/missing", &phone, Value::Null).await;
     assert_eq!(status, 404);
-    let message = json!({"bot":"bot","text":format!("hi {phone_token}"),"reply_to":post_id});
+    let message = json!({"bot":"bot","text":format!("hi {phone_token}"),"reply_to":post_id,"files":[{"name":"reply.gif","data":"R0lGODlhcGljdHVyZQ=="}]});
     let (status, _, body) = call(Method::POST, "/api/team/message", &phone, message.clone()).await;
     assert_eq!(status, 200);
     let mid = serde_json::from_slice::<Value>(&body).unwrap()["id"].clone();
@@ -900,6 +901,12 @@ async fn phone_token_is_scoped() {
         .unwrap();
     assert_eq!(sent["reply_to"], post_id.as_str());
     assert_eq!(sent["text"], "hi [REDACTED]");
+    let reply_file = format!(
+        "/api/team/file/{}",
+        sent["files"][0]["id"].as_str().unwrap()
+    );
+    let (status, _, body) = call(Method::GET, &reply_file, &phone, Value::Null).await;
+    assert_eq!((status, &body[..]), (200, &b"GIF89apicture"[..]));
     let (status, _, body) = call(Method::POST, "/api/team/tts", &phone, json!({"text":"  "})).await;
     assert_eq!(status, 400);
     assert_eq!(

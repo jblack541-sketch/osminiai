@@ -2,13 +2,13 @@ use std::process::Command;
 
 #[test]
 fn desktop_binary_stays_windows_only_on_linux() {
+    if cfg!(windows) {
+        return;
+    }
     let output = Command::new(env!("CARGO_BIN_EXE_OSminiAI-Desktop"))
         .env("OSMINIAI_TTS", "off")
         .output()
         .unwrap();
-    if cfg!(windows) {
-        return;
-    }
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

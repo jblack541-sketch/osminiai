@@ -210,6 +210,8 @@ impl NeedsYou {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Message {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<Attachment>,
     id: String,
     bot: String,
     text: String,
@@ -350,6 +352,7 @@ impl Log {
             let mid = id();
             let action = self.bots.get(&bot).is_some_and(|s| s.action.is_some());
             self.append(Message {
+                files: vec![],
                 id: mid.clone(),
                 bot: bot.clone(),
                 text: route_notice(&bot),
@@ -369,7 +372,10 @@ impl Log {
         Ok(wake)
     }
     fn attachments(&self) -> impl Iterator<Item = &Attachment> {
-        self.posts.iter().flat_map(|p| &p.files)
+        self.posts
+            .iter()
+            .flat_map(|p| &p.files)
+            .chain(self.messages.iter().flat_map(|m| &m.files))
     }
 }
 type Stamp = Option<(SystemTime, u64)>;
@@ -534,6 +540,24 @@ impl Team {
             .await
             .map_err(|_| IO)?
     }
+    fn store_files(
+        &self,
+        decoded: Vec<(String, Vec<u8>)>,
+        store: &secrets::Store,
+    ) -> Result<Vec<Attachment>> {
+        let mut files = vec![];
+        for (name, data) in decoded {
+            let file = Attachment {
+                id: id(),
+                name: safe_name(&store.text(&name)),
+                size: data.len(),
+                image: image(&data).is_some(),
+            };
+            fs::write(self.dir().join(&file.id), data).map_err(|_| IO)?;
+            files.push(file);
+        }
+        Ok(files)
+    }
     fn clean_files(&self) {
         let guard = self.log.lock();
         // Another server may have just saved an attachment this copy does not know.
@@ -612,17 +636,7 @@ impl Team {
                 }
                 message.replies.push(doing.clone());
             }
-            let mut files = vec![];
-            for (name, data) in decoded {
-                let file = Attachment {
-                    id: id(),
-                    name: safe_name(&store.text(&name)),
-                    size: data.len(),
-                    image: image(&data).is_some(),
-                };
-                fs::write(self.dir().join(&file.id), data).map_err(|_| IO)?;
-                files.push(file);
-            }
+            let files = self.store_files(decoded, &store)?;
             log.posts.push(Update {
                 id: mid.clone(),
                 bot: p.bot,
@@ -639,7 +653,13 @@ impl Team {
                 needs_you_kind: needs.kind,
             });
             while log.posts.len() > 128
-                || log.attachments().map(|a| a.size).sum::<usize>() > 8 * MAX
+                || log
+                    .posts
+                    .iter()
+                    .flat_map(|p| &p.files)
+                    .map(|a| a.size)
+                    .sum::<usize>()
+                    > 8 * MAX
             {
                 let old = log.posts.remove(0);
                 if log.auto_clear.enabled {
@@ -831,6 +851,9 @@ async fn deliver(s: DashboardState, headers: Option<axum::http::HeaderMap>, q: I
                             m.lease = Some(now() + LEASE);
                             m.cancel_retry();
                             let mut row = json!({"id":m.id,"text":m.text,"at":m.at});
+                            if !m.files.is_empty() {
+                                row["files"] = json!(m.files);
+                            }
                             // Answers to a "needs you" post name the post they answer.
                             if let Some(post) = &m.reply_to {
                                 row["reply_to"] = json!(post);
@@ -880,8 +903,12 @@ pub(crate) async fn chat(state: State<DashboardState>) -> Reply {
     ))
 }
 pub(crate) async fn chat_page() -> Response {
-    let mut res = axum::response::Html(include_str!("../../mini_chat.html")).into_response();
-    res.headers_mut().insert(header::CONTENT_SECURITY_POLICY,header::HeaderValue::from_static("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"));
+    let mut res = axum::response::Html(include_str!("../../mini_chat.html").replace(
+        "/* picture picker */",
+        include_str!("../../chat_pictures.js"),
+    ))
+    .into_response();
+    res.headers_mut().insert(header::CONTENT_SECURITY_POLICY,header::HeaderValue::from_static("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"));
     res
 }
 impl Team {
@@ -1028,6 +1055,8 @@ pub(crate) async fn settings(State(s): State<DashboardState>, Json(v): Json<Valu
 }
 #[derive(Deserialize)]
 pub(crate) struct SendMessage {
+    #[serde(default)]
+    files: Vec<Upload>,
     bot: Option<String>,
     run: Option<String>,
     text: String,
@@ -1036,7 +1065,9 @@ pub(crate) struct SendMessage {
     reply_to: Option<String>,
 }
 pub(crate) async fn send(State(s): State<DashboardState>, Json(input): Json<SendMessage>) -> Reply {
-    if input.text.trim().is_empty()
+    if (input.text.trim().is_empty() && input.files.is_empty())
+        || input.files.len() > 4
+        || (input.run.is_some() && !input.files.is_empty())
         || input.text.len() > 8192
         || input
             .reply_to
@@ -1064,6 +1095,15 @@ pub(crate) async fn send(State(s): State<DashboardState>, Json(input): Json<Send
     }
     let mid = id();
     let reply_to = input.reply_to;
+    let mut decoded = Vec::new();
+    let mut total = 0;
+    for upload in input.files {
+        let bytes = STANDARD.decode(upload.data).map_err(|_| BAD)?;
+        total += bytes.len();
+        transfer::check(total, MAX).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        image(&bytes).ok_or(BAD)?;
+        decoded.push((safe_name(&upload.name), bytes));
+    }
     if let Some(run) = input.run {
         launch::queue(&s, &run, &mid, text)?;
         if let Some(reply_to) = reply_to {
@@ -1079,10 +1119,13 @@ pub(crate) async fn send(State(s): State<DashboardState>, Json(input): Json<Send
     } else {
         let bot = input.bot.filter(|b| secrets.text(b) == *b).ok_or(BAD)?;
         let key = mid.clone();
+        let has_files = !decoded.is_empty();
+        let storage = team.clone();
         let wake = team
             .write(move |log| {
                 let wake = log.register(&bot)?.action.is_some();
                 log.append(Message {
+                    files: storage.store_files(decoded, &secrets)?,
                     id: key,
                     bot,
                     text,
@@ -1096,8 +1139,11 @@ pub(crate) async fn send(State(s): State<DashboardState>, Json(input): Json<Send
                 })?;
                 Ok(wake)
             })
-            .await?;
-        if wake {
+            .await;
+        if has_files {
+            team.clean_files();
+        }
+        if wake? {
             team.wake_up(mid.clone());
         }
         team.changed.send_replace(());
@@ -1156,6 +1202,7 @@ impl Team {
     pub(super) fn queue(&self, run: &str, bot: &str, mid: &str, text: &str) -> Result<()> {
         self.change(|log| {
             log.append(Message {
+                files: vec![],
                 id: mid.into(),
                 bot: bot.into(),
                 text: text.into(),
@@ -1267,6 +1314,10 @@ pub(crate) mod tests {
         let Json(sent) = send(
             State(s.clone()),
             Json(SendMessage {
+                files: vec![Upload {
+                    name: "test.gif".into(),
+                    data: STANDARD.encode(b"GIF89a"),
+                }],
                 bot: Some(bot.clone()),
                 text: "hello".into(),
                 run: None,
@@ -1277,6 +1328,8 @@ pub(crate) mod tests {
         .unwrap();
         let Json(rows) = wait.await.unwrap().unwrap();
         assert_eq!(sent["id"], rows[0]["id"]);
+        assert_eq!(rows[0]["files"][0]["name"], "test.gif");
+        assert_eq!(rows[0]["files"][0]["size"], 6);
         assert_eq!(query(0).await.unwrap().0, json!([]));
         let team = s.companion.team();
         let status = || team.log.lock().as_ref().unwrap().messages[0].status.clone();
@@ -1331,10 +1384,59 @@ pub(crate) mod tests {
         assert_eq!(m.replies, ["answer"]);
     }
     #[tokio::test]
+    async fn message_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path()).await;
+        let send_files = |bytes: &[u8], n: usize| {
+            send(
+                State(s.clone()),
+                Json(SendMessage {
+                    bot: Some("bot".into()),
+                    run: None,
+                    text: String::new(),
+                    reply_to: None,
+                    files: (0..n)
+                        .map(|_| Upload {
+                            name: "photo.gif".into(),
+                            data: STANDARD.encode(bytes),
+                        })
+                        .collect(),
+                }),
+            )
+        };
+        for (bytes, n) in [(b"notgif", 1), (b"GIF89a", 5), (b"GIF89a", 0)] {
+            assert_eq!(send_files(bytes, n).await.unwrap_err(), BAD);
+        }
+        let mut large = vec![0; MAX / 2 + 1];
+        large[..6].copy_from_slice(b"GIF89a");
+        assert_eq!(
+            send_files(&large, 2).await.unwrap_err(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let _ = send_files(b"GIF89a", 1).await.unwrap();
+        let Json(data) = chat(State(s.clone())).await.unwrap();
+        let file = &data["messages"][0]["files"][0];
+        assert_eq!(file["image"], true);
+        let team = s.companion.team();
+        team.change(|_| Ok(())).unwrap();
+        team.clean_files();
+        assert_eq!(
+            fs::read(team.dir().join(file["id"].as_str().unwrap())).unwrap(),
+            b"GIF89a"
+        );
+        team.change(|log| {
+            log.messages.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert!(!team.dir().join(file["id"].as_str().unwrap()).exists());
+    }
+    #[tokio::test]
     async fn send_stores_reply_to() {
         let dir = tempfile::tempdir().unwrap();
         let s = state(dir.path()).await;
         let message = |reply_to: Option<&str>| SendMessage {
+            files: vec![],
             bot: Some("bot".into()),
             run: None,
             text: "hello".into(),
@@ -1359,6 +1461,7 @@ pub(crate) mod tests {
         let saved = json!(find(&b));
         assert!(saved.get("reply_to").is_none());
         let old: Message = serde_json::from_value(saved).unwrap();
+        assert!(old.files.is_empty());
         assert_eq!(old.reply_to, None);
         let input: SendMessage = serde_json::from_value(json!({"bot":"b","text":"t"})).unwrap();
         assert_eq!(input.reply_to, None);
@@ -1425,7 +1528,11 @@ pub(crate) mod tests {
         assert_eq!(data["v"], 1);
         assert_eq!(data["token"], token);
         assert_eq!(data["urls"], first["urls"]);
-        assert!(!data["urls"].as_array().unwrap().is_empty());
+        assert!(data["urls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|url| !url.as_str().unwrap().contains("127.0.0.1")));
         assert_eq!(first["host"], first["urls"][0]);
         assert!(!code.contains(&bot));
         // The dashboard view never lists the phone token.
@@ -1443,6 +1550,7 @@ pub(crate) mod tests {
     }
     fn message(bot: &str, status: &str) -> Message {
         Message {
+            files: vec![],
             id: id(),
             bot: bot.into(),
             text: "hello".into(),

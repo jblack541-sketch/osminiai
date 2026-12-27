@@ -264,9 +264,25 @@ pub fn browser_standard_locations() -> Vec<PathBuf> {
 }
 
 pub fn blender_standard_locations() -> Vec<PathBuf> {
+    fn scan(out: &mut Vec<PathBuf>, root: &Path, prefix: &str, suffix: &str, exe: &str) {
+        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(prefix) && name.ends_with(suffix) && entry.path().is_dir() {
+                out.push(entry.path().join(exe));
+            }
+        }
+    }
     let mut out = Vec::new();
     #[cfg(unix)]
     {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            scan(&mut out, &home, "blender-", "-linux-x64", "blender");
+            let local = home.join(".local/share/blender");
+            out.push(local.join("blender"));
+            scan(&mut out, &local, "", "", "blender");
+        }
+        scan(&mut out, Path::new("/opt"), "blender-", "", "blender");
         out.extend(
             [
                 "/usr/bin/blender",
@@ -280,6 +296,18 @@ pub fn blender_standard_locations() -> Vec<PathBuf> {
     }
     #[cfg(windows)]
     {
+        if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            scan(&mut out, &home, "blender-", "-windows-x64", "blender.exe");
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            scan(
+                &mut out,
+                &local.join("Programs/Blender Foundation"),
+                "Blender",
+                "",
+                "blender.exe",
+            );
+        }
         let program_files =
             std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
         let foundation = PathBuf::from(format!(r"{program_files}\Blender Foundation"));

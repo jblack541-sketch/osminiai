@@ -1032,7 +1032,7 @@ mod tests {
         if std::env::var_os("OPENCODE_DB").is_none() {
             let cmd = command(&["opencode".into()], METHODS[3], home.path()).unwrap();
             assert!(cmd.get_envs().any(|(key, value)| key == "OPENCODE_DB"
-                && value == Some(home.path().join("opencode/opencode.db").as_os_str())));
+                && value == Some(home.path().join("opencode").join("opencode.db").as_os_str())));
         }
     }
     #[test]

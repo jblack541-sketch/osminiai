@@ -14,7 +14,7 @@ main button{display:block;width:100%;text-align:left;margin-bottom:8px}
 small{display:block;color:#a2b9cd}p{white-space:pre-wrap;margin:2px 0 10px}
 .mine{color:#99f6e4}textarea{resize:none;flex:1;min-width:0}form button{background:#5eead4;color:#092630;font-weight:bold}
 main button.photo{display:inline-block;width:auto;margin-right:4px;padding:3px}img{max-width:118px;max-height:92px}
-#notice{color:#ffcb91}#notice:empty{display:none}
+.pill{display:inline-block;background:#233952;padding:4px 9px;border-radius:16px;margin:3px}#notice{color:#ffcb91}#notice:empty{display:none}
 .needs{border:2px solid #f59e0b;border-radius:10px;padding:8px 10px;margin:2px 0 10px;background:rgba(245,158,11,.1)}
 .badge{display:inline-block;background:#f59e0b;color:#1f1300;font-weight:bold;border-radius:999px;padding:1px 9px;font-size:12px}
 .needs .question{font-weight:bold;font-size:15px}.callout{color:#fde68a;border-left:3px solid #f59e0b;padding-left:8px}
@@ -25,9 +25,12 @@ main .needs button{display:inline-block;width:auto;margin:3px 5px 3px 0;border-c
 <div role="status" id="notice"></div>
 <button id="clear" hidden>Clear</button>
 <button id="card" hidden>Open full card</button>
-<form hidden><textarea rows="2" required maxlength="8192" placeholder="Message · Shift+Enter for a new line" aria-label="Message"></textarea><button>Send</button></form>
+<form hidden><textarea rows="2" maxlength="8192" placeholder="Message · Shift+Enter for a new line" aria-label="Message"></textarea><button type="submit">Send</button></form>
 <script>
+/* picture picker */
 const $=id=>document.getElementById(id), list=$("list"), form=document.querySelector("form"), input=form.querySelector("textarea");
+const submit=form.querySelector('[type="submit"]');
+const pictures=picturePicker(form,input,msg=>$("notice").textContent=msg,document.body);
 let active=false, key=null, rows=[], snapshot="", fetching=false, sending=false, replyTo=null;
 function add(parent,tag,text,cls=""){
   const el=document.createElement(tag);
@@ -70,7 +73,7 @@ function row(data,bot,run){
   const messages=data.messages.filter(m=>run?m.run===run.id:!m.run&&m.bot===bot);
   const events=posts.map(p=>({at:p.at,text:p.doing,files:p.files,post:p.needs_you?{...p,answers:messages.filter(m=>m.reply_to===p.id).map(m=>m.text)}:null}));
   for(const m of messages){
-    events.push({at:m.at,text:m.text,mine:true,status:m.status});
+    events.push({at:m.at,text:m.text,files:m.files,mine:true,status:m.status});
     for(const text of m.replies){
       if(!posts.some(p=>p.reply_to===m.id&&p.doing===text))events.push({at:m.at,text});
     }
@@ -80,7 +83,7 @@ function row(data,bot,run){
   const last=messages.filter(m=>m.replies.length).at(-1);
   const stamp=last?last.id+"/"+last.replies.length+"/"+(posts.filter(p=>p.reply_to).at(-1)?.id||""):"";
   return {id,bot,run,events:events.slice(-24),stamp,at:latest?.at||run?.started,
-    text:latest?.text||run?.task||"Waiting for an update",status:run?.status||messages.at(-1)?.status||(latest?"Posted":"Ready")};
+    text:latest?.text||latest?.files?.[0]?.name||run?.task||"Waiting for an update",status:run?.status||messages.at(-1)?.status||(latest?"Posted":"Ready")};
 }
 async function reply(bot,post,text){
   if(sending||!text.trim())return;
@@ -115,6 +118,7 @@ function needsYou(bot,m){
 }
 function render(focus=false){
   const selected=rows.find(r=>r.id===key);
+  pictures.enable(!!selected&&!selected.run);
   if(!selected)key=null;
   const prev=document.activeElement?.dataset.key;
   const next=JSON.stringify([rows,key]);
@@ -145,7 +149,8 @@ function render(focus=false){
     add(list,"small",(m.mine?"You · "+m.status:selected.bot)+" · "+clock(m.at));
     if(m.post)needsYou(selected.bot,m);
     else add(list,"p",m.text,m.mine?"mine":"");
-    for(const file of (m.files||[]).filter(f=>f.image)){
+    for(const file of m.files||[]){
+      if(!file.image){add(list,"span",file.name,"pill");continue}
       const tile=add(list,"button","","photo");
       const image=add(tile,"img","");
       image.alt=file.name;image.src="/api/team/file/"+encodeURIComponent(file.id);
@@ -154,7 +159,7 @@ function render(focus=false){
   }
   list.scrollTop=list.scrollHeight;
   input.disabled=!!selected.run?.unavailable;
-  form.querySelector("button").disabled=input.disabled||sending;
+  submit.disabled=input.disabled||sending;
   if(input.disabled)add(list,"p",selected.run.unavailable);
   if(focus)(input.disabled?$("card"):input).focus();
 }
@@ -191,15 +196,19 @@ document.onkeydown=e=>{
 form.onsubmit=async e=>{
   e.preventDefault();
   const r=rows.find(r=>r.id===key),text=input.value;
-  if(!r||sending||!text.trim()||input.disabled)return;
-  sending=true;form.querySelector("button").disabled=true;
+  if(!r||sending||input.disabled)return;
+  const files=pictures.files();
+  if(!files||(!files.length&&!text.trim()))return;
+  pictures.lock(true);
+  sending=true;submit.disabled=true;
   try{
-    await api("/api/team/message",{bot:r.bot,run:r.run?.id,text,reply_to:r.run?undefined:replyTo?.id});
+    await api("/api/team/message",{bot:r.bot,run:r.run?.id,text,files,reply_to:r.run?undefined:replyTo?.id});
+    pictures.clear();
     if(key===r.id&&input.value===text)input.value="";
     setReply(null);
     $("notice").textContent="";await refresh();
   }catch(e){$("notice").textContent=e.message}
-  finally{sending=false;form.querySelector("button").disabled=input.disabled}
+  finally{pictures.lock(false);sending=false;submit.disabled=input.disabled}
 };
 setInterval(refresh,1200);
 if(location.hash!=="#popup")openPicker();

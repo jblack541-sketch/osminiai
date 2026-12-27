@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v1.9.6
+
+- Send up to four pictures per bot message from Mini chat or the Team tab, including by paste or drag and drop. Preview pictures in both directions. Chat history, inbox delivery and archives retain image attachments.
+- Install portable Blender 5.3.1 on Linux and Windows with pinned checksums. Discovery checks more local installation folders. Custom portable installs can detect a single executable automatically.
+- Approval requests stay visible across dashboard tabs, and Tools shows when an install is waiting for a decision.
+- Phone invites omit loopback addresses. Windows tests use native paths and a writable timestamp handle, and the desktop test skips GUI startup on Windows.
+
 ## v1.9.5
 
 - Menu cleanup (option A): the duplicate "Route outputs to OSminiAI" control is removed from Overview → Settings and stays in the Team tab. Agents setup and the Remote Agent Feed move into the Team tab, and Record as Skill moves from Overview into Skills. Existing element ids are unchanged, and the Overview Agents button opens the Team tab.

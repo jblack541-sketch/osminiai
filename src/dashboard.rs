@@ -89,7 +89,11 @@ pub struct SkillExportQuery {
 }
 
 pub async fn ui_page() -> Response {
-    let mut response = Html(DASHBOARD_HTML).into_response();
+    let mut response = Html(DASHBOARD_HTML.replace(
+        "/* picture picker */",
+        include_str!("chat_pictures.js"),
+    ))
+    .into_response();
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,

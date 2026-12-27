@@ -123,7 +123,7 @@
     pre { white-space: pre-wrap; word-break: break-word; overflow-x: auto; background: #080b10; border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
     .toast { position: fixed; right: 18px; bottom: 18px; background: var(--surface); border: 1px solid var(--emerald); padding: 10px 14px; border-radius: 10px; display: none; }
     .banner { display: none; margin: 0 0 16px; padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12); }
-    .banner.show { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+    .banner.show { position:sticky;top:0;z-index:20;background:#392e1c; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
     @media (max-width: 860px) {
       .layout, .split { grid-template-columns: minmax(0, 1fr); }
       nav { display: flex; gap: 6px; overflow: auto; border-right: 0; border-bottom: 1px solid var(--line); }
@@ -166,6 +166,17 @@
       <button data-panel="adapters">Adapters &amp; AI apps</button>
     </nav>
     <main>
+        <div class="banner" id="approval-banner">
+          <div>
+            <strong>Approval needed</strong>
+            <div class="muted" id="approval-text">A risky action is waiting.</div>
+          </div>
+          <div class="row">
+            <button class="primary" id="approve-latest">Allow</button>
+            <button class="danger" id="deny-latest">Deny</button>
+            <button class="warn" id="undo-latest">Undo</button>
+          </div>
+        </div>
       <section id="overview" class="panel active">
         <h1>See what OSminiAI is doing</h1>
         <p class="lead">This page talks only to the OSminiAI program running on your computer. You can browse files, save restore points, and watch assistant activity as it happens.</p>
@@ -185,17 +196,6 @@
             <label class="check"><input type="checkbox" id="auto-update"> Auto-update</label>
             <button class="primary" id="check-update">Check / Install Update</button>
             <span id="update-status" class="muted"></span>
-          </div>
-        </div>
-        <div class="banner" id="approval-banner">
-          <div>
-            <strong>Approval needed</strong>
-            <div class="muted" id="approval-text">A risky action is waiting.</div>
-          </div>
-          <div class="row">
-            <button class="primary" id="approve-latest">Allow</button>
-            <button class="danger" id="deny-latest">Deny</button>
-            <button class="warn" id="undo-latest">Undo</button>
           </div>
         </div>
         <div class="card" style="margin-top:14px">
@@ -604,6 +604,7 @@
   </div>
   <div class="toast" id="toast"></div>
   <script>
+/* picture picker */
     const state = {
       session: "default",
       file: null,
@@ -1402,18 +1403,23 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
         const input=part(form,"input");
         input.placeholder="Message "+bot;
         input.setAttribute("aria-label",input.placeholder);
-        input.required=true;
+        const pictures=run?null:picturePicker(form,input,toast,el);
+        input.required=!!run;
         input.maxLength=8192;
         const send=part(form,"button","Send","primary");
         form.onsubmit=async e=>{
           e.preventDefault();
+          const files=pictures?pictures.files():[];
+          if(send.disabled||!files||(!files.length&&!input.value.trim()))return;
           send.disabled=true;
+          pictures?.lock(true);
           try {
-            await teamPost("/message",{bot,run:run?.id,text:input.value});
+            await teamPost("/message",{bot,run:run?.id,text:input.value,files});
+            pictures?.clear();
             input.value="";
             await loadTeam();
           } catch(err) { toast("Message was not sent. "+err.message); }
-          finally { send.disabled=input.disabled; }
+          finally { pictures?.lock(false); send.disabled=input.disabled; }
         };
         card={el,body,input,send};
         teamCards.set(key,card);
@@ -1456,6 +1462,7 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
       for (const m of messages) {
         part(thread,"div","You · "+teamTime(m.at)+" · "+m.status,"muted");
         part(thread,"p",m.text);
+        for(const file of m.files||[]) if(file.image) photo(thread,file);
         if (m.status==="pending") part(thread,"p",bot+" will see this the next time it checks its inbox.","muted");
         for (const reply of m.replies) part(thread,"p",bot+" · "+reply,"ok");
         for (const p of posts.filter(p=>p.reply_to===m.id)) results(thread,p);
@@ -2283,6 +2290,10 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
           ? "Approvals are on"
           : "Approvals are off";
         const pending = approvals.pending || [];
+        const waiting = "Waiting for approval — use Allow or Deny on the banner";
+        const status = $("tool-status");
+        if (status.textContent === "Installing…" || status.textContent === waiting)
+          status.textContent = pending.some(p=>p.kind==="install" || p.summary?.startsWith("Install ")) ? waiting : "Installing…";
         if (pending.length) {
           $("approval-banner").classList.add("show");
           $("approval-text").textContent = pending[0].summary || "A risky action is waiting.";

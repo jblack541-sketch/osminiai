@@ -624,7 +624,7 @@ mod tests {
         assert_eq!(vk_icd_manifest_from(true, &vrooom_decision, &usable), None);
         assert_eq!(
             vk_icd_manifest_from(false, &vrooom_decision, &usable),
-            Some("/opt/vrooom/vrooom_icd.json".into())
+            Some(absolute_dir(Path::new("/opt/vrooom")).join(VROOOM_MANIFEST_NAME))
         );
         assert_eq!(vk_icd_manifest_from(false, &swiftshader_decision, &usable), None);
     }

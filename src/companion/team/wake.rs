@@ -609,6 +609,7 @@ mod tests {
         let mid = id();
         l.register(&bot).unwrap();
         l.append(Message {
+            files: vec![],
             id: mid.clone(),
             bot: bot.clone(),
             at: now(),
@@ -671,6 +672,7 @@ mod tests {
         let _ = send(
             State(s.clone()),
             Json(SendMessage {
+                files: vec![],
                 bot: Some(id()),
                 text: url,
                 run: None,
@@ -712,6 +714,7 @@ mod tests {
         let mut log = Log::default();
         log.register(&bot).unwrap().action = Some(Action::Command { argv });
         log.append(Message {
+            files: vec![],
             id: id(),
             bot: bot.clone(),
             text: "hello".into(),

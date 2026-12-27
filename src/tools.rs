@@ -300,13 +300,13 @@ pub fn builtin_catalog() -> Vec<ToolCatalogEntry> {
         catalog_entry(
             "blender",
             "Portable Blender for headless renders.",
-            Some("blender/blender"),
             None,
-            None,
-            None,
-            None,
-            Some("blender"),
-            Some("blender.exe"),
+            Some("blender-5.3.1-linux-x64.tar.xz"),
+            Some("blender-5.3.1-windows-x64.zip"),
+            Some("32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe"),
+            Some("7545c1e6e505297e8ba63d2cd6939daeba6c90c91946a8f6b7ef741e334b8005"),
+            Some("blender-5.3.1-linux-x64/blender"),
+            Some("blender-5.3.1-windows-x64/blender.exe"),
             Some("blender"),
             &[],
             Some("BlenderFoundation.Blender"),
@@ -353,6 +353,8 @@ fn catalog_entry(
         apt_pkg: apt_pkg.map(|s| s.to_string()),
         resolver: if name == "node" {
             Some(NODEJS_RESOLVER.into())
+        } else if name == "blender" {
+            Some("blender-dist".into())
         } else {
             None
         },
@@ -714,6 +716,15 @@ async fn resolve_catalog_asset(
     os: ToolOs,
     allow_http: bool,
 ) -> Result<(String, String, Option<String>)> {
+    if entry.resolver.as_deref() == Some("blender-dist") {
+        let asset = asset_for_os(entry, os)
+            .ok_or_else(|| OsMiniError::Invalid("missing Blender asset".into()))?;
+        let digest = checksum_for_os(entry, os)
+            .filter(|s| is_sha256(s))
+            .ok_or_else(|| OsMiniError::Invalid("missing Blender checksum".into()))?;
+        let url = format!("https://download.blender.org/release/Blender5.3/{asset}");
+        return Ok((asset, url, Some(digest)));
+    }
     if uses_nodejs_dist(entry) {
         resolve_nodejs_asset(policy, os, allow_http).await
     } else {
@@ -1186,8 +1197,29 @@ fn find_installed_binary(root: &Path, name: &str, hint: Option<&str>) -> Result<
             return Ok(found);
         }
     }
+    if hint.is_none() {
+        let mut programs = walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                if !entry.file_type().is_file() {
+                    return false;
+                }
+                let file = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if cfg!(windows) {
+                    return file.ends_with(".exe");
+                }
+                !file.ends_with(".so")
+                    && !file.contains(".so.")
+                    && !file.ends_with(".dylib")
+                    && crate::adapters::discover::is_executable(entry.path())
+            });
+        if let (Some(program), None) = (programs.next(), programs.next()) {
+            return Ok(program.into_path());
+        }
+    }
     Err(OsMiniError::NotFound(format!(
-        "could not find a binary for tool {name}"
+        r#"could not find a binary for tool {name}; fill in the "binary path" field with the program's path inside the archive"#
     )))
 }
 
@@ -1375,6 +1407,39 @@ mod tests {
         assert!(globbed.is_some());
     }
 
+    #[test]
+    fn custom_binary_must_be_unambiguous() {
+        let root = tempfile::tempdir().unwrap();
+        for file in ["app.exe", "helper.exe"] {
+            let path = root.path().join(file);
+            fs::write(&path, b"").unwrap();
+            make_executable(&path).unwrap();
+            let result = find_installed_binary(root.path(), "other", None);
+            if file == "app.exe" {
+                assert_eq!(result.unwrap(), path);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("binary path"));
+            }
+        }
+    }
+    #[tokio::test]
+    async fn blender_downloads_are_pinned() {
+        let entry = builtin_catalog()
+            .into_iter()
+            .find(|e| e.name == "blender")
+            .unwrap();
+        for os in [ToolOs::LinuxX86_64, ToolOs::WindowsX86_64] {
+            let (asset, url, sha) =
+                resolve_catalog_asset(&ToolsPolicy::default(), &entry, os, false)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                url,
+                format!("https://download.blender.org/release/Blender5.3/{asset}")
+            );
+            assert!(is_sha256(&sha.unwrap()));
+        }
+    }
     #[test]
     fn parses_checksum_lines() {
         let text =
