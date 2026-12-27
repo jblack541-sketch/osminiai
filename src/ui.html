@@ -200,15 +200,7 @@
         </div>
         <div class="card" style="margin-top:14px">
           <p><a href="/host" style="color:var(--emerald)">Host settings · Projects, commands, approvals and undo</a></p>
-          <h2>Settings</h2><button class="ghost" id="setup-ai">Let your AI set this up</button><h3>Route outputs to OSminiAI</h3><p>All agents resets individual choices. You can then override each agent.</p><div class="routing"></div></div><div class="card"><h2>Record as Skill</h2>
-          <p class="muted">Turn recording on, use OSminiAI as usual, then save the captured steps as a skill you can run later without spending AI tokens.</p>
-          <div class="row">
-            <label class="check"><input type="checkbox" id="record-toggle"> Record as Skill</label>
-            <input id="record-name" placeholder="skill-name">
-            <button class="primary" id="record-save">Save skill</button>
-            <span id="record-status" class="muted"></span>
-          </div>
-        </div>
+          <h2>Settings</h2><button class="ghost" id="setup-ai">Let your AI set this up</button></div>
         <div class="card" style="margin-top:14px">
           <h2>Ask before risky actions</h2>
           <p class="muted">This stays off for scripts and command-line work. Turn it on if you want Mini and this dashboard to ask before deletes, tool installs, or writes outside the workspace.</p>
@@ -229,103 +221,7 @@
         </div>
         <div class="card" style="margin-top:14px">
           <div class="row"><h2>Desktop Mini</h2><button class="primary" id="open-agents">Agents</button></div>
-          <div id="agents" hidden style="scroll-margin-top:20px">
-            <h2>Agents</h2>
-            <div id="agent-list" aria-label="Recent agents"></div>
-            <h3>Live sessions</h3>
-            <label><input type="checkbox" id="auto-narrate"> Auto-narrate new sessions</label>
-            <div id="session-list"></div>
-            <h3>Background runs</h3>
-            <div id="run-list"></div>
-            <dialog id="output-dialog" style="background:var(--panel,#18202b);color:inherit;width:min(850px,90vw)">
-              <form method="dialog"><button class="ghost" style="float:right">Close</button></form>
-              <h3 id="output-title"></h3>
-              <pre id="run-output" tabindex="0" style="height:55vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>
-            </dialog>
-            <h3>Start an agent with Mini</h3>
-            <div class="row">
-              <select id="coder" aria-label="Installed coder"></select>
-              <textarea id="agent-task" rows="3" placeholder="Describe the task" aria-label="Task"></textarea>
-              <button class="primary" id="start-agent" disabled>Start</button>
-            </div>
-            <div id="auth-list"></div>
-            <p id="auth-status" role="status"></p>
-            <p id="install-status" role="status"></p>
-            <details id="connections">
-              <summary>Connect to OSminiAI</summary>
-              <p class="muted">Connect an agent to give it access to OSminiAI tools over MCP. Restart the agent after changing its settings. Connect all uses detected agents only.</p>
-              <label><input type="checkbox" id="connect-instructions"> Also add short usage instructions to the agent's instructions file</label>
-              <button id="connect-all">Connect all</button>
-              <div id="connection-list"></div>
-              <p id="connection-status" role="status"></p>
-            </details>
-            <details id="install-options">
-              <summary>Install agents</summary>
-              <p class="muted" id="install-help"></p>
-              <div id="install-list"></div>
-            </details>
-            <details>
-              <summary>Add custom agent</summary>
-              <form id="custom-agent" class="row">
-                <input id="custom-name" required maxlength="40" placeholder="Agent name" aria-label="Agent name">
-                <input id="custom-template" required placeholder="tool -p {task}" aria-label="Command template">
-                <button class="primary" type="submit">Save agent</button>
-              </form>
-              <p class="muted">Use {task} for the prompt or leave it out to append the prompt. Quote paths with spaces. Use forward slashes on Windows. Saving an existing custom name replaces its command.</p>
-              <div id="custom-list"></div>
-            </details>
-            <h3>Narrate any command</h3>
-            <div class="row">
-              <textarea id="agent-command" rows="3" placeholder="cargo test" aria-label="Command and arguments"></textarea>
-              <button class="ghost" id="narrate">Narrate</button>
-            </div>
-            <p class="muted">Runs locally in the background. Output is saved under runs in your OSminiAI folder. Quote arguments with spaces. Shell operators are passed literally.</p>
-            <h3>Connect another computer</h3>
-            <p class="muted">Copied commands include your token. Prefer Tailscale. Plain HTTP exposes the token and messages.</p>
-            <div id="agent-links"></div>
-          </div>
           <p class="muted">On Windows, Mini floats on the desktop while OSminiAI is running. You can hide her, bring her back, or stop the program from here.</p>
-          <details class="agent-help" id="agent-help">
-            <summary>Connect Any Agent</summary><p id="team-rule">When answering a Team message, reply only with `osminiai team post --reply-to &lt;id&gt;`, confirm it was posted from the printed confirmation, then stop. Do not also send a copy in your own chat app, unless the post fails. Before every reply run `osminiai team route --bot &lt;NAME&gt; --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails. When Route outputs to OSminiAI is on and reachable, send all results, updates, questions and pictures to Team instead of your usual chat. Use --doing for text and --link for files. Forward questions and approval prompts with `osminiai team post --needs-you --question "..." --option A --option B` or `--approval --question "..." --link &lt;url&gt;`. Read answers from the Team chat box with team inbox. Fall back to normal chat if unreachable or posting fails.</p>
-            <p class="muted">Instead of message, try {"thinking":"Running tests"} or {"summary":"Tests passed"}.</p>
-            <pre id="agent-examples" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
-            <h3>Remote Agent Feed (Tailscale / LAN)</h3>
-            <p class="muted">Off by default. Only companion status endpoints are reachable remotely, and they require the token. Tailscale encrypts traffic. Plain LAN HTTP exposes the token and messages to anyone monitoring the connection.</p>
-            <div class="row">
-              <button class="primary" id="remote-toggle" disabled>Enable</button>
-              <strong id="remote-status">Off</strong>
-            </div>
-            <p id="remote-tailscale"></p>
-            <div id="tailscale-install" hidden>
-              <a href="https://tailscale.com/download" target="_blank" rel="noopener noreferrer">Install Tailscale</a>
-              <code id="tailscale-command">winget install Tailscale.Tailscale</code>
-              <button class="ghost" id="copy-install">Copy install command</button>
-            </div>
-            <p id="remote-lan"></p>
-            <p>Bearer token <code id="remote-token">—</code></p>
-            <div class="row">
-              <button class="ghost" id="remote-show" disabled>Show</button>
-              <button class="ghost" id="remote-copy" disabled>Copy</button>
-              <button class="warn" id="remote-rotate" disabled>Rotate Token</button>
-            </div>
-            <p class="muted">Auto Port Forward exposes the feed over plain HTTP, including the token. Use Tailscale for encrypted traffic.</p>
-            <button class="ghost" id="upnp-toggle" aria-pressed="false" disabled>Auto Port Forward (UPnP, PCP, NAT-PMP)</button>
-            <span id="upnp-status" aria-live="polite">Off</span>
-            <div id="public-examples" hidden>
-              <pre id="public-say"></pre>
-              <button class="ghost" id="copy-public-say">Copy public CLI command</button>
-              <pre id="public-curl"></pre>
-              <button class="ghost" id="copy-public-curl">Copy public curl command</button>
-            </div>
-            <div id="remote-examples" hidden>
-              <pre id="remote-say"></pre>
-              <button class="ghost" id="copy-say">Copy CLI command</button>
-              <pre id="remote-curl"></pre>
-              <button class="ghost" id="copy-curl">Copy curl command</button>
-              <pre id="remote-env"></pre>
-              <button class="ghost" id="copy-env">Copy environment variables</button>
-            </div>
-          </details>
           <div class="row">
             <button class="ghost" id="toggle-mini">Hide Mini</button>
             <button class="ghost" id="toggle-bubble">Hide Status Bubble</button>
@@ -427,6 +323,104 @@
           <button id="delete-archive" class="ghost">Delete archive permanently</button>
         </details>
         <div id="team-cards"></div>
+        <div class="card">
+          <div id="agents" style="scroll-margin-top:20px">
+            <h2>Agents</h2>
+            <div id="agent-list" aria-label="Recent agents"></div>
+            <h3>Live sessions</h3>
+            <label><input type="checkbox" id="auto-narrate"> Auto-narrate new sessions</label>
+            <div id="session-list"></div>
+            <h3>Background runs</h3>
+            <div id="run-list"></div>
+            <dialog id="output-dialog" style="background:var(--panel,#18202b);color:inherit;width:min(850px,90vw)">
+              <form method="dialog"><button class="ghost" style="float:right">Close</button></form>
+              <h3 id="output-title"></h3>
+              <pre id="run-output" tabindex="0" style="height:55vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+            </dialog>
+            <h3>Start an agent with Mini</h3>
+            <div class="row">
+              <select id="coder" aria-label="Installed coder"></select>
+              <textarea id="agent-task" rows="3" placeholder="Describe the task" aria-label="Task"></textarea>
+              <button class="primary" id="start-agent" disabled>Start</button>
+            </div>
+            <div id="auth-list"></div>
+            <p id="auth-status" role="status"></p>
+            <p id="install-status" role="status"></p>
+            <details id="connections">
+              <summary>Connect to OSminiAI</summary>
+              <p class="muted">Connect an agent to give it access to OSminiAI tools over MCP. Restart the agent after changing its settings. Connect all uses detected agents only.</p>
+              <label><input type="checkbox" id="connect-instructions"> Also add short usage instructions to the agent's instructions file</label>
+              <button id="connect-all">Connect all</button>
+              <div id="connection-list"></div>
+              <p id="connection-status" role="status"></p>
+            </details>
+            <details id="install-options">
+              <summary>Install agents</summary>
+              <p class="muted" id="install-help"></p>
+              <div id="install-list"></div>
+            </details>
+            <details>
+              <summary>Add custom agent</summary>
+              <form id="custom-agent" class="row">
+                <input id="custom-name" required maxlength="40" placeholder="Agent name" aria-label="Agent name">
+                <input id="custom-template" required placeholder="tool -p {task}" aria-label="Command template">
+                <button class="primary" type="submit">Save agent</button>
+              </form>
+              <p class="muted">Use {task} for the prompt or leave it out to append the prompt. Quote paths with spaces. Use forward slashes on Windows. Saving an existing custom name replaces its command.</p>
+              <div id="custom-list"></div>
+            </details>
+            <h3>Narrate any command</h3>
+            <div class="row">
+              <textarea id="agent-command" rows="3" placeholder="cargo test" aria-label="Command and arguments"></textarea>
+              <button class="ghost" id="narrate">Narrate</button>
+            </div>
+            <p class="muted">Runs locally in the background. Output is saved under runs in your OSminiAI folder. Quote arguments with spaces. Shell operators are passed literally.</p>
+            <h3>Connect another computer</h3>
+            <p class="muted">Copied commands include your token. Prefer Tailscale. Plain HTTP exposes the token and messages.</p>
+            <div id="agent-links"></div>
+          </div>
+          <details class="agent-help" id="agent-help">
+            <summary>Connect Any Agent</summary><p id="team-rule">When answering a Team message, reply only with `osminiai team post --reply-to &lt;id&gt;`, confirm it was posted from the printed confirmation, then stop. Do not also send a copy in your own chat app, unless the post fails. Before every reply run `osminiai team route --bot &lt;NAME&gt; --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails. When Route outputs to OSminiAI is on and reachable, send all results, updates, questions and pictures to Team instead of your usual chat. Use --doing for text and --link for files. Forward questions and approval prompts with `osminiai team post --needs-you --question "..." --option A --option B` or `--approval --question "..." --link &lt;url&gt;`. Read answers from the Team chat box with team inbox. Fall back to normal chat if unreachable or posting fails.</p>
+            <p class="muted">Instead of message, try {"thinking":"Running tests"} or {"summary":"Tests passed"}.</p>
+            <pre id="agent-examples" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+            <h3>Remote Agent Feed (Tailscale / LAN)</h3>
+            <p class="muted">Off by default. Only companion status endpoints are reachable remotely, and they require the token. Tailscale encrypts traffic. Plain LAN HTTP exposes the token and messages to anyone monitoring the connection.</p>
+            <div class="row">
+              <button class="primary" id="remote-toggle" disabled>Enable</button>
+              <strong id="remote-status">Off</strong>
+            </div>
+            <p id="remote-tailscale"></p>
+            <div id="tailscale-install" hidden>
+              <a href="https://tailscale.com/download" target="_blank" rel="noopener noreferrer">Install Tailscale</a>
+              <code id="tailscale-command">winget install Tailscale.Tailscale</code>
+              <button class="ghost" id="copy-install">Copy install command</button>
+            </div>
+            <p id="remote-lan"></p>
+            <p>Bearer token <code id="remote-token">—</code></p>
+            <div class="row">
+              <button class="ghost" id="remote-show" disabled>Show</button>
+              <button class="ghost" id="remote-copy" disabled>Copy</button>
+              <button class="warn" id="remote-rotate" disabled>Rotate Token</button>
+            </div>
+            <p class="muted">Auto Port Forward exposes the feed over plain HTTP, including the token. Use Tailscale for encrypted traffic.</p>
+            <button class="ghost" id="upnp-toggle" aria-pressed="false" disabled>Auto Port Forward (UPnP, PCP, NAT-PMP)</button>
+            <span id="upnp-status" aria-live="polite">Off</span>
+            <div id="public-examples" hidden>
+              <pre id="public-say"></pre>
+              <button class="ghost" id="copy-public-say">Copy public CLI command</button>
+              <pre id="public-curl"></pre>
+              <button class="ghost" id="copy-public-curl">Copy public curl command</button>
+            </div>
+            <div id="remote-examples" hidden>
+              <pre id="remote-say"></pre>
+              <button class="ghost" id="copy-say">Copy CLI command</button>
+              <pre id="remote-curl"></pre>
+              <button class="ghost" id="copy-curl">Copy curl command</button>
+              <pre id="remote-env"></pre>
+              <button class="ghost" id="copy-env">Copy environment variables</button>
+            </div>
+          </details>
+        </div>
       </section>
       <section id="files" class="panel">
         <h1>Workspace files</h1>
@@ -493,6 +487,15 @@
       <section id="skills" class="panel">
         <h1>Skills</h1>
         <p class="lead">A skill is a saved recipe of steps, such as “take a screenshot, then write a note.” OSminiAI can save a restore point before it runs, and it can undo the work if a step fails. Skills stay inside the same safety rules as the rest of the workspace.</p>
+        <div class="card"><h2>Record as Skill</h2>
+          <p class="muted">Turn recording on, use OSminiAI as usual, then save the captured steps as a skill you can run later without spending AI tokens.</p>
+          <div class="row">
+            <label class="check"><input type="checkbox" id="record-toggle"> Record as Skill</label>
+            <input id="record-name" placeholder="skill-name">
+            <button class="primary" id="record-save">Save skill</button>
+            <span id="record-status" class="muted"></span>
+          </div>
+        </div>
         <div class="card" style="margin-bottom:14px">
           <h2>Import Workflow / Pipeline</h2>
           <p class="muted">Choose a JSON file or paste a skill, a bundle, or a list of skills. Imported recipes still follow the same safety rules as the rest of OSminiAI.</p>
@@ -1817,9 +1820,11 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
     };
 
     async function openAgents() {
-      document.querySelector('[data-panel="overview"]').click();
+      document.querySelector('[data-panel="team"]').click();
       $("agents").hidden = false;
       $("agents").scrollIntoView();
+    }
+    async function loadAgentArea() {
       loadRemote();
       try {
         await loadCoders();
@@ -1838,7 +1843,7 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
     $("narrate").onclick = () => agentPost(launchPath,{command:$("agent-command").value});
 
     async function loadCompanion() {
-      if (!$("agents").hidden && state.panel === "overview") loadAgents().catch(err => toast(err.message));
+      if (!$("agents").hidden && state.panel === "team") loadAgents().catch(err => toast(err.message));
       const data = await api("/api/companion");
       const endpoint = `http://${location.hostname === "[::1]" ? "[::1]" : "127.0.0.1"}:${data.port}/api/companion/status`;
       $("agent-examples").textContent = `${endpoint}
@@ -2245,7 +2250,10 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
         btn.classList.add("active");
         $(btn.dataset.panel).classList.add("active");
         state.panel = btn.dataset.panel;
-        if (state.panel === "team") loadTeam();
+        if (state.panel === "team") {
+          loadTeam();
+          loadAgentArea();
+        }
         else { revealTeam=false; $("team-example").textContent=""; }
         if (state.panel === "skills") loadSkills().catch((err) => toast(err.message));
         if (state.panel === "tools") loadTools().catch((err) => toast(err.message));

@@ -72,6 +72,12 @@ async fn ui_serves_html_dashboard() {
     );
     assert!(body.contains("OSminiAI"));
     assert!(body.contains("Run Quick Demo"));
+    assert_eq!(body.matches("class=\"routing\"").count(), 1);
+    let team = body.find("<section id=\"team\"").unwrap();
+    assert!(body.find("id=\"agents\"").unwrap() > team);
+    assert!(body.find("id=\"agent-help\"").unwrap() > team);
+    let skills = body.find("<section id=\"skills\"").unwrap();
+    assert!(body.find("id=\"record-toggle\"").unwrap() > skills);
     assert!(body.contains("Desktop Mini"));
     assert!(body.contains("Stop OSminiAI"));
     assert!(body.contains("Run Skill"));
