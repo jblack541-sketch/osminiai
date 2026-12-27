@@ -150,7 +150,7 @@ impl Engine {
     pub(super) fn load(model: &Path, library: &Path) -> Result<Self, &'static str> {
         let library = library.canonicalize().map_err(|_| "ONNX Runtime missing")?;
         let env = ort::init_from(library)
-            .map_err(|_| "cannot load ONNX Runtime (check the Visual C++ runtime)")?
+            .map_err(|_| "Mini voice needs the Microsoft Visual C++ Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe")?
             .build()
             .map_err(|_| "ONNX Runtime unavailable")?;
         let session = Session::builder(&env)
