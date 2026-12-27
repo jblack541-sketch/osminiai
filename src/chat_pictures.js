@@ -10,6 +10,10 @@ function picturePicker(form, input, notice, dropZone = form) {
   picker.type = "file";
   picker.accept = "image/png,image/jpeg,image/gif,image/webp";
   picker.multiple = true;
+  picker.hidden = true;
+  picker.tabIndex = -1;
+  picker.setAttribute("aria-hidden", "true");
+  form.append(picker);
   attach.onclick = () => picker.click();
   const preview = document.createElement("div");
   form.before(preview);
