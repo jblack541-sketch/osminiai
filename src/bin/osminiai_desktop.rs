@@ -148,8 +148,11 @@ mod windows_desktop {
         let health_port = addr.port();
         std::thread::spawn(move || {
             let client = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_millis(400))
+                .timeout(Duration::from_secs(5))
                 .build();
+            // A busy computer can make one check slow. Quitting on that closed the
+            // app, and any sign-in with it, so only give up after many in a row.
+            let mut failed = 0;
             loop {
                 std::thread::sleep(Duration::from_millis(250));
                 let Ok(client) = client.as_ref() else { break };
@@ -157,11 +160,13 @@ mod windows_desktop {
                     .get(format!("http://127.0.0.1:{health_port}/health"))
                     .send()
                 {
-                    Ok(resp) if resp.status().is_success() => {}
-                    _ => {
-                        let _ = quit_proxy.send_event(UserEvent::Quit);
-                        break;
-                    }
+                    Ok(resp) if resp.status().is_success() => failed = 0,
+                    _ => failed += 1,
+                }
+                if failed >= 20 {
+                    super::note("stopped: the local server no longer answers");
+                    let _ = quit_proxy.send_event(UserEvent::Quit);
+                    break;
                 }
             }
         });

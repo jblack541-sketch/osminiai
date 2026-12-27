@@ -7,6 +7,7 @@
 - Added the **Agents** panel: reporters and their history, live coding sessions with optional narration, background launch of detected coders with output and Stop, and copy commands for connecting another computer.
 - Added **Install** and **Sign in** buttons for supported coding tools.
 - Windows: fixed Gemini sign-in, git checkpoints and kept logins on long paths, Host settings loading, and Notepad input.
+- Windows: the desktop app no longer closes itself when the computer is busy.
 - Sign in opens exactly one browser tab for Codex, Claude and Gemini.
 - A sign-in now waits up to 15 minutes for you to finish in the browser, and says so if it stops.
 - OpenCode sign in no longer stalls on its menus; it goes straight to the OpenAI or GitHub page.
