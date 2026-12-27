@@ -360,6 +360,7 @@
                 <button type="button" id="invite-guide">Copy agent instructions</button>
               </div>
             </section>
+            <div id="wake-step">
             <label>2. Wake it when a message arrives (optional)
               <select id="wake-kind"><option value="">Nothing</option><option value="webhook">Wake by webhook</option><option value="command">Run command</option></select>
             </label>
@@ -379,8 +380,9 @@
               <label>Program and arguments, one per line <textarea rows="4" id="wake-argv" placeholder="Program path&#10;Script path"></textarea></label>
               <p class="muted">Runs as you. Use a trusted program that reads a JSON message from stdin. Keep secrets out of arguments.</p>
             </div>
-            <p id="wake-status" role="status"></p>
+
             <div class="row"><button class="primary">Save</button><button class="ghost" type="button" id="wake-test">Test saved action</button></div>
+            </div><p id="wake-status" role="status"></p>
           </form>
         </dialog>
         <h2 id="team-heading">Agents</h2>
@@ -824,6 +826,7 @@
       const saved = teamData?.bots[bot]?.action;
       $("wake-form").reset();
       $("invite").hidden=!!bot;
+      $("wake-step").hidden=!bot;
       $("invite-create").disabled=false;
       $("invitation").hidden=true;
       $("wake-name").value=bot;
@@ -853,6 +856,7 @@
         const {command}=await teamPost("/invite",{bot});
         $("wake-name").readOnly=true;
         $("invitation").hidden=false;
+        $("wake-step").hidden=false;
         let shown=false;
         const render=()=>{
           $("invite-show").textContent=shown?"Hide":"Show";
@@ -891,6 +895,7 @@ For instant wake, create an HTTPS POST receiver. Give me its URL and a random sh
     };
     $("wake-form").onsubmit=async e=>{
       e.preventDefault();
+      if($("wake-step").hidden)return $("invite-create").click();
       const kind=$("wake-kind").value, bot=$("wake-name").value.trim();
       const action={kind};
       if (kind==="command") action.argv=$("wake-argv").value.split("\n").filter(Boolean);

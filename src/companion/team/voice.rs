@@ -40,16 +40,17 @@ fn summary(bot: &str, text: &str) -> String {
         .step_by(2)
         .collect::<Vec<_>>()
         .join(" ")
-        .replace(
-            ['*', '_', '`', '#', '[', ']', '(', ')', '>', '<', '~', '|'],
-            " ",
-        )
+        .replace(['[', ']', '(', ')', '>', '<', '|'], " ")
         .replace(char::is_control, " ");
     let mut line = format!("{bot} says:");
     let mut sentences = 0;
     for word in clean.split_whitespace() {
         let lower = word.to_ascii_lowercase();
         if lower.contains("://") || lower.starts_with("www.") {
+            continue;
+        }
+        let word = word.trim_matches(['*', '_', '`', '#', '~']);
+        if word.is_empty() || matches!(word, "-" | "+" | "!") {
             continue;
         }
         line.push(' ');
@@ -83,7 +84,7 @@ impl Queue {
     fn push(&mut self, item: Item) {
         self.recent.retain(|_, t| t.elapsed().as_secs() < 90);
         self.updates.retain(|_, t| t.elapsed().as_secs() < 60);
-        let key = (item.bot.clone(), item.text.clone());
+        let key = (item.bot.clone(), crate::host::digest(item.text.as_bytes()));
         if self.recent.contains_key(&key) || (!item.reply && self.updates.contains_key(&item.bot)) {
             return;
         }
@@ -148,6 +149,7 @@ pub(crate) fn watch(hub: CompanionHub) -> std::thread::JoinHandle<()> {
 
         while !hub.shutdown_requested() {
             std::thread::sleep(Duration::from_millis(125));
+            let next = state.epoch.load(Ordering::SeqCst);
             let prefs = hub.prefs();
             let enabled = prefs.talking_summary
                 && (hub.desktop_available()
@@ -156,7 +158,6 @@ pub(crate) fn watch(hub: CompanionHub) -> std::thread::JoinHandle<()> {
                         .lock()
                         .is_some_and(|t| t.elapsed().as_secs() < 10)
                     || std::env::var("OSMINIAI_TTS").as_deref() == Ok("log"));
-            let next = state.epoch.load(Ordering::SeqCst);
             if !enabled || next != epoch {
                 epoch = next;
                 queue.pending.clear();
@@ -192,7 +193,8 @@ pub(crate) fn watch(hub: CompanionHub) -> std::thread::JoinHandle<()> {
                     .map(|f| (f.id.clone(), thumbnail(&team.dir(), &f.id)))
                     .collect();
                 let chip = item.files.iter().find(|f| !f.image).map(|f| f.name.clone());
-                if epoch != state.epoch.load(Ordering::SeqCst) {
+                let prefs = hub.prefs();
+                if epoch != state.epoch.load(Ordering::SeqCst) || !prefs.talking_summary {
                     continue;
                 }
                 until = Instant::now()
@@ -305,7 +307,7 @@ fn thumbnail(dir: &Path, id: &str) -> Option<RgbaImage> {
         return None;
     }
     match super::image(&bytes)? {
-        "image/png" => {
+        "image/png" if bytes.get(8..16) == Some(b"\x00\x00\x00\x0dIHDR") => {
             let (w, h) = fit(
                 u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?),
                 u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?),
@@ -317,8 +319,7 @@ fn thumbnail(dir: &Path, id: &str) -> Option<RgbaImage> {
             ))
         }
         #[cfg(windows)]
-        _ => windows_picture(&path),
-        #[cfg(not(windows))]
+        "image/jpeg" | "image/gif" | "image/webp" => windows_picture(&path),
         _ => None,
     }
 }
@@ -423,4 +424,36 @@ fn history_is_silent_and_shared_writes_are_seen() {
     }
     assert_eq!(q.pending.len(), 5);
     assert_eq!(q.pending[0].text, "1");
+}
+
+#[test]
+fn bubble_without_audio_and_turning_off_clears_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _rx) = CompanionHub::new(dir.path().into(), true);
+    hub.set_speak_team_replies(false);
+    let worker = watch(hub.clone());
+    hub.team()
+        .add(super::Post {
+            bot: "Bee".into(),
+            doing: "Ready!".into(),
+            files: vec![],
+            links: vec![],
+            usage: None,
+            using_osminiai: None,
+            reply_to: None,
+        })
+        .unwrap();
+    for _ in 0..50 {
+        if hub.snapshot_status().announcement.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let before = hub.snapshot_status();
+    hub.set_talking_summary(false);
+    hub.request_shutdown();
+    worker.join().unwrap();
+    assert_eq!(before.speech_text, "Bee says: Ready!");
+    assert!(hub.snapshot_status().announcement.is_none());
+    assert!(!dir.path().join("team/speech.log").exists());
 }

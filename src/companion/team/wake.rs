@@ -126,7 +126,7 @@ impl Action {
         secrets::Store::load(home)
             .is_ok_and(|s| trusted(home).get(bot) == Some(&self.fingerprint(&s, bot)))
     }
-    fn validate(&self, store: &secrets::Store, bot: &str, supplied_url: bool) -> Result<()> {
+    fn validate(&self, store: &secrets::Store, bot: &str) -> Result<()> {
         match self {
             Self::Command { argv } => {
                 if argv.is_empty()
@@ -155,12 +155,11 @@ impl Action {
                 header,
             } => {
                 if !matches!(method.as_str(), "POST" | "PUT" | "PATCH")
-                    || !supplied_url
-                        && store
-                            .wake(url_secret, bot, "url")
-                            .and_then(endpoint)
-                            .filter(|u| auth.as_deref() != Some("stripe") || secure(u))
-                            .is_none()
+                    || store
+                        .wake(url_secret, bot, "url")
+                        .and_then(endpoint)
+                        .filter(|u| auth.as_deref() != Some("stripe") || secure(u))
+                        .is_none()
                 {
                     return Err(BAD);
                 }
@@ -232,6 +231,9 @@ impl Action {
             } => {
                 let store = secrets::Store::load(&team.home).ok()?;
                 let url = endpoint(store.wake(url_secret, bot, "url")?)?;
+                if auth.as_deref() == Some("stripe") && !secure(&url) {
+                    return None;
+                }
                 let client = reqwest::Client::builder()
                     .no_proxy()
                     .timeout(Duration::from_secs(6))
@@ -443,7 +445,7 @@ pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<V
         .cloned()
         .unwrap_or_default();
     let mut config = old.clone();
-    // A URL secret created for this request, deleted again if it is not committed.
+    // Drop newly created credentials if validation or persistence fails.
     struct Fresh<'a> {
         home: &'a std::path::Path,
         names: Vec<String>,
@@ -524,11 +526,7 @@ pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<V
                 }
             }
             let action: Action = serde_json::from_value(a.take()).map_err(|_| BAD)?;
-            action.validate(
-                &secrets::Store::load(&team.home).map_err(|_| IO)?,
-                &bot,
-                false,
-            )?;
+            action.validate(&secrets::Store::load(&team.home).map_err(|_| IO)?, &bot)?;
             config = Settings {
                 action: Some(action),
                 ..Default::default()

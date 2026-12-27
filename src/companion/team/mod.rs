@@ -1,4 +1,4 @@
-//! Only post and inbox are mounted on the remote listener. The dashboard owns
+//! Only post, inbox and the credential check are mounted on the remote listener. The dashboard owns
 //! all mutations that can initiate work, including wake configuration.
 mod client;
 pub(crate) mod voice;
@@ -598,7 +598,9 @@ pub(crate) async fn mini(State(s): State<DashboardState>) -> Reply {
     ))
 }
 pub(crate) async fn focus(State(s): State<DashboardState>, Json(v): Json<Value>) -> Reply {
-    if v.to_string().len() > 512 {
+    if v.to_string().len() > 512
+        || !(v["picture"].is_string() || v["card"].is_string() || v["add"] == true)
+    {
         return Err(BAD);
     }
     s.companion.team().show(v);

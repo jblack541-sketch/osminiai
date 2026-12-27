@@ -13,6 +13,7 @@ use std::{
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
+    /// Check an invitation and save a private Team connection
     Join {
         #[arg(conflicts_with = "code_stdin")]
         code: Option<String>,
@@ -23,6 +24,7 @@ pub enum Action {
         #[arg(long)]
         proxy: Option<String>,
     },
+    /// Enable the feed and print a private join command from the local dashboard
     Invite {
         #[arg(long)]
         bot: String,
@@ -164,8 +166,9 @@ fn config(home: &Path) -> PathBuf {
 pub(crate) fn credentials_dir(home: &Path) -> PathBuf {
     config(home).parent().unwrap().to_owned()
 }
-fn bot_name(bot: Option<String>) -> Result<String> {
+fn bot_name(bot: Option<String>, saved: Option<String>) -> Result<String> {
     bot.or_else(|| env::var("OSMINIAI_BOT").ok())
+        .or(saved)
         .filter(|s| super::valid_bot(s))
         .ok_or_else(|| E::msg("Set --bot or OSMINIAI_BOT"))
 }
@@ -294,6 +297,9 @@ struct Invite {
 }
 async fn join(code: &str, bot: Option<String>, proxy: Option<String>) -> Result<Connection> {
     let bad = || E::msg("Invalid Team join code");
+    if code.len() > 65536 {
+        return Err(bad());
+    }
     let data = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(code.strip_prefix("osm1.").ok_or_else(bad)?)
         .map_err(|_| bad())?;
@@ -423,10 +429,7 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
             };
             match action {
                 Action::Inbox { bot, wait } => {
-                    let bot = bot_name(
-                        bot.or_else(|| env::var("OSMINIAI_BOT").ok())
-                            .or(c.bot.clone()),
-                    )?;
+                    let bot = bot_name(bot, c.bot.clone())?;
                     let rows = c
                         .request("inbox", &json!({"bot":bot,"wait":wait}), wait)
                         .await?;
@@ -453,10 +456,7 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
                     if !strict && c.validate().is_err() {
                         return Ok(());
                     }
-                    let bot = bot_name(
-                        bot.or_else(|| env::var("OSMINIAI_BOT").ok())
-                            .or(c.bot.clone()),
-                    )?;
+                    let bot = bot_name(bot, c.bot.clone())?;
                     let mut p = Post {
                         usage: usage_log::today(&home, &bot),
                         bot,

@@ -121,9 +121,18 @@ Open **Overview → Desktop Mini → Agents** or visit `/ui#agents`. Each tool h
 - **Start server** starts the local service for Ollama or LM Studio. If there is no model, download one first. Ollama also powers **Optional local AI** for snapshot names and summaries. Check that its configured model is installed.
 - Choose a launchable agent, enter a task and click **Start**. Follow its output under **Background runs**. The **Team** page has a separate card for each run. Sending another instruction can use model credits. It runs as the next turn in that conversation after the current step. Mini uses the run's own session ID. If it cannot resume safely, the card explains why. Restarting the dashboard archives these messages and detaches the run.
 
-### Connect a machine
+### Add an agent and chat from Mini
 
-1. On the receiving computer open **Team** or `/ui#team`. Enable **Remote Agent Feed** and create a Team token. The listener starts off. Enabling it listens on all IPv4 interfaces. The address picker chooses the connect and reply address only.
+1. Open **Team → Add agent**, enter a name and click **Add agent**. This starts the Remote Agent Feed if needed, without requesting port forwarding, and reuses the existing Team token. You can also run `osminiai team invite --bot "Helper"` beside the running dashboard.
+2. Copy the join command or the complete agent instructions to the trusted machine. **Anyone with the code can post as any bot and collect its messages.** The code contains the shared credential. Keep it out of logs and shell history with `osminiai team join --code-stdin`. Paste the code alone on the next line.
+3. Join checks the listed addresses without collecting messages. The order is Tailscale, LAN, then loopback. Plain HTTP on a LAN exposes credentials to network observers. For Tailscale addresses, join can also try HTTP proxies from HTTPS_PROXY, HTTP_PROXY and ALL_PROXY, then userspace tailscaled on port 1055. Use only trusted proxies. Override with `--proxy` or change the saved name with `--bot`.
+4. Click Mini on Windows or **Message an agent** in Overview. Use the arrow keys and Enter to choose a bot or local run. Enter sends, Shift+Enter adds a line, and Escape goes back or closes. **Open full card** shows the conversation in Team. Click a picture to enlarge it and click again or press Escape to close. Drag Mini to move it and right-click to open the dashboard or change settings.
+
+With **Talking Summary** on, Mini shows short summaries of new replies and updates, with up to two pictures. The full text stays on the card. **Speak Team replies** adds system speech for unmuted bots. Both settings default on. Ordinary updates are limited to one per bot per minute. Speech uses Windows System.Speech, macOS say, or an available Linux eSpeak or Speech Dispatcher command. Invocations append the summary to `team/speech.log` under the OSminiAI home. Use `OSMINIAI_TTS=log` to test silently or `OSMINIAI_TTS=off` to disable playback.
+
+### Connect a machine manually
+
+1. On the receiving computer open **Team** or `/ui#team`. Enable **Remote Agent Feed** and create a Team token. The listener starts off. Enabling it listens on all IPv4 interfaces by default. Set `OSMINIAI_FEED_BIND=127.0.0.1` before starting the dashboard for local testing. The address picker chooses the connect and reply address only.
 2. Choose localhost for this computer, LAN on a trusted network, or Tailscale for an encrypted connection. Keep port forwarding off. Plain HTTP exposes messages and credentials to anyone who can observe the connection.
 3. Copy the connect command to the other machine. Use the **Team token**. Anyone with it can post as any bot and collect any external inbox. It cannot access companion reports, MCP, the dashboard, local runs or wake settings. **Regenerate** replaces it for every sender. **Revoke** disconnects them. Keep the dashboard bound to loopback and the full feed token private.
 
@@ -156,7 +165,15 @@ Type a message on an external bot card. It stays pending until the bot checks it
 
 ### Wake a cloud bot through its webhook
 
-On the receiving computer choose **Team → Add agent → When a message arrives → Wake by webhook**. Use the same name as the sender. Enter an HTTPS URL or a named URL secret and choose POST, PUT or PATCH. Mini saves a pasted URL as a named secret and hides it. To use authorization, create a separate named secret on that computer. Supply each secret value on stdin to the corresponding command. Use the same OSminiAI home as the running dashboard.
+On the receiving computer choose **Team → Add agent → When a message arrives → Wake by webhook**. Use the same name as the sender. Enter an HTTPS URL or a named URL secret and choose POST, PUT or PATCH. Mini saves a pasted URL as a named secret and hides it. Paste the matching secret, generate one to share privately with the agent, or use a named secret. Click **Save**, then **Test saved action**.
+
+For a Grok Bot routine choose **Stripe signature**. The default header is `OSminiAI-Wake-Signature`. Each attempt sends `t=<unix>,v1=<hex>` using HMAC-SHA256 over the timestamp, a period and the exact JSON bytes. Verify the signature and timestamp before processing, deduplicate by `Idempotency-Key` and return a 2xx response within six seconds. Stripe mode requires HTTPS except on loopback.
+
+```sh
+osminiai team wake set --bot "Helper" --url "https://example.org/wake" --secret-file - --sign stripe
+```
+
+Use a file path instead of `-` to read the secret from disk. This also works with `--auth hmac` or `--auth bearer`. For a sensitive URL use the named-secret commands below to keep it out of shell history. Supply each secret value on stdin to the corresponding command. Use the same OSminiAI home as the running dashboard.
 
 ```sh
 osminiai host secret <url-name> wake "<name>" url
