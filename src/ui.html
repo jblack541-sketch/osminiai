@@ -391,6 +391,18 @@
           </form>
         </dialog>
         <h3>Route outputs to OSminiAI</h3><p>All agents resets individual choices. You can then override each agent.</p><div class="routing"></div><h2 id="team-heading">Agents</h2>
+        <button id="clear-team">Clear all</button>
+        <details id="recover">
+          <summary>Show archived / Recover · Auto-clear</summary>
+          <div class="row">
+            <label>Auto-clear <select id="retention"><option value="off">Off</option><option value="older_than_days">Older than (days)</option><option value="keep_last">Keep last (items)</option></select></label>
+            <input id="retention-n" type="number" min="1" required aria-label="Days or items" style="width:7em">
+            <button id="save-retention" disabled>Save</button>
+          </div>
+          <p id="archive-size"></p><button id="restore-team">Restore all</button>
+          <div id="archived-items" style="max-height:320px;overflow:auto;overflow-wrap:anywhere"></div>
+          <button id="delete-archive" class="ghost">Delete archive permanently</button>
+        </details>
         <div id="team-cards"></div>
       </section>
       <section id="files" class="panel">
@@ -1015,6 +1027,51 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
       }
     }
     const teamCards=new Map();
+    async function updateInbox(op, body) {
+      try {
+        const result=await teamPost("/inbox/"+op,body);
+        toast(op==="auto-clear"?"Auto-clear saved":result.count+" items updated");
+        await loadTeam();
+        if ($("recover").open) await showArchive();
+      } catch(err) { toast(err.message); }
+    }
+    async function showArchive() {
+      const list=$("archived-items");
+      list.replaceChildren();
+      try {
+        const data=await api(teamPath+"/inbox/archive");
+        $("archive-size").textContent="Archive size · "+data.size_bytes.toLocaleString()+" bytes";
+        for (const item of data.items) {
+          const row=part(list,"div","","row");
+          part(row,"strong",item.bot);
+          part(row,"span",new Date(item.at*1000).toLocaleString());
+          agentButton(row,"Restore",()=>updateInbox("restore",{id:item.id}));
+          part(row,"p",item.text??item.doing);
+        }
+      } catch(err) { toast(err.message); }
+    }
+    $("recover").ontoggle=async()=>{
+      if (!$("recover").open) return;
+      $("save-retention").disabled=true;
+      try {
+        const cfg=await api(teamPath+"/inbox/auto-clear");
+        $("retention").value=!cfg.enabled?"off":cfg.older_than_days!=null?"older_than_days":"keep_last";
+        $("retention-n").value=cfg.older_than_days??cfg.keep_last??30;
+        $("save-retention").disabled=false;
+      } catch(err) { toast(err.message); }
+      await showArchive();
+    };
+    $("save-retention").onclick=()=>{
+      const mode=$("retention").value;
+      if (mode!=="off"&&!$("retention-n").reportValidity()) return;
+      updateInbox("auto-clear",mode==="off"?{enabled:false}:{enabled:true,[mode]:Number($("retention-n").value)});
+    };
+    $("clear-team").onclick=()=>updateInbox("clear",{all:true});
+    $("restore-team").onclick=()=>updateInbox("restore",{all:true});
+    $("delete-archive").onclick=()=>{
+      if (confirm("Permanently delete all archived messages and attachments? This cannot be undone."))
+        updateInbox("purge",{all:true,confirm_permanent:true});
+    };
     function teamCard(bot, run, settings) {
       const key=run ? "run/"+run.id : "bot/"+bot;
       let card=teamCards.get(key);
@@ -1023,6 +1080,7 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
         const top=part(el,"div","","row");
         part(top,"strong",bot);
         part(top,"span",run?"Local run":"External bot","pill");
+        agentButton(top,"Clear",()=>updateInbox("clear",{bot,run:run?.id??""}));
         if (!run) agentButton(top,"When a message arrives",()=>editWake(bot));
         const body=part(el,"div");
         const form=part(el,"form","","row");

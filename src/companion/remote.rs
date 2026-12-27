@@ -260,6 +260,10 @@ async fn listen(state: DashboardState, port: u16) -> std::io::Result<Running> {
 fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
     let status = dashboard::apply_companion_status;
     Router::new()
+        .route(
+            "/api/team/inbox/{op}",
+            axum::routing::get(super::team::archive::list).post(super::team::archive::action),
+        )
         .route("/api/team/check", post(super::team::check))
         .route("/mcp", post(crate::remote_mcp::handle))
         .route("/api/companion/status", post(status).delete(status))
@@ -276,7 +280,9 @@ fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
         .route(
             "/api/team/inbox",
             // Room to acknowledge every message the bounded history can hold.
-            post(super::team::inbox).layer(DefaultBodyLimit::max(16384)),
+            axum::routing::get(super::team::archive::active)
+                .post(super::team::inbox)
+                .layer(DefaultBodyLimit::max(16384)),
         )
         .layer(middleware::from_fn_with_state(
             (state.companion.clone(), rx),
@@ -294,10 +300,11 @@ async fn authorize(
     let given = headers
         .next()
         .and_then(|s| s.as_bytes().strip_prefix(b"Bearer "));
-    let team = matches!(
-        request.uri().path(),
-        "/api/team/post" | "/api/team/inbox" | "/api/team/check"
-    );
+    let team = request.uri().path().starts_with("/api/team/inbox/")
+        || matches!(
+            request.uri().path(),
+            "/api/team/post" | "/api/team/inbox" | "/api/team/check"
+        );
     let token = if team {
         hub.team().token()
     } else {
@@ -558,6 +565,21 @@ async fn remote_routes_without_sockets() {
                 remote.clone().oneshot(req).await.unwrap().status(),
                 expected
             );
+        }
+    }
+    for (op, body, expected) in [
+        ("clear", json!({"all":true}), 200),
+        ("purge", json!({"all":true}), 400),
+        ("restore", json!({"all":true}), 200),
+    ] {
+        for (credential, status) in [(&auth, 401), (&limited, expected)] {
+            let req = request(
+                Method::POST,
+                &format!("/api/team/inbox/{op}"),
+                credential,
+                &body.to_string(),
+            );
+            assert_eq!(remote.clone().oneshot(req).await.unwrap().status(), status);
         }
     }
     let _ = super::team::settings(State(state.clone()), Json(json!({"action":"revoke"})))

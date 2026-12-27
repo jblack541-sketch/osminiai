@@ -15,6 +15,28 @@ Open a new terminal and run `osminiai --version`, `osminiai guide` and `osminiai
 
 Daily CLI update checks are off by default. Use `osminiai update --auto on` to stage verified releases for the next launch and `osminiai update --rollback` to restore the previous version. To remove the installation, run the installer with `--uninstall` or `-Uninstall`. Workspaces are preserved.
 
+## Team inbox in v1.9.1
+
+On the host PC, use the running dashboard or Team feed directly with the same OSminiAI home. No `team join` is needed. Try `osminiai team route --bot SomeBot --json` (exit 3 means routing is off). A shared connection can omit `bot` or leave it empty. Supply `--bot NAME` for commands that require an identity.
+
+`osminiai team inbox --bot NAME --wait 30 --json` delivers pending active messages. Use `--all` for active history across agents. Clear moves messages, posts and their files into the host's `team/archive/` directory. The CLI also writes a private JSONL copy on the agent machine. Export makes a snapshot without clearing.
+
+```sh
+osminiai team inbox clear --bot NAME --keep 20 --yes --json
+osminiai team inbox clear --all --before 2026-01-01 --yes
+osminiai team inbox export --include-archived --out team.jsonl
+osminiai team inbox restore --id MESSAGE_ID --yes
+osminiai team inbox purge --bot NAME --confirm-permanent --yes
+```
+
+Dates use midnight UTC or an RFC3339 timestamp. Omit `--out` for `team/archive/export-YYYY-MM-DD.jsonl` under the local home. Restore accepts `--bot NAME`, `--archive FILE` (a host archive filename), or `--all`. Purge permanently removes the selected host records and attachments. Independent exports and agent copies survive. Use `--all` instead of `--bot NAME` to purge the entire host archive. Both confirmation flags are required.
+
+In Team → Agents, open **Show archived / Recover** to see archive size, restore items or enable auto-clear. Auto-clear defaults off and archives older items on writes by age in days or by the number of recent items to keep. Disable it before restoring history you want to keep active indefinitely. Mini chat also has a Clear button.
+
+On Windows x64, `osminiai setup --shortcut --autostart --yes --json` adds the install directory to user PATH, creates Desktop and Start Menu shortcuts and sets up minimized startup. Open a new terminal after setup. Remove these integrations with `osminiai setup --uninstall --yes --json`. The PowerShell installer supports `-Uninstall` for full removal. Linux `install.sh --uninstall` restores a backed-up launcher.
+
+macOS is not supported yet. Run OSminiAI on Windows x64 or Linux x86_64. An agent on macOS can connect to a Team host on either platform over HTTP.
+
 ## What is OSminiAI?
 
 OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux. It starts in a split second, gives each assistant its own private folder, and lets you undo a mistake by restoring a saved snapshot. It can also use tools like Chrome or Blender in the background, without installing Docker or a virtual machine.
@@ -147,7 +169,7 @@ With **Talking Summary** on, Mini shows short summaries of new replies and updat
 
 1. On the receiving computer open **Team** or `/ui#team`. Enable **Remote Agent Feed** and create a Team token. The listener starts off. Enabling it listens on all IPv4 interfaces by default. Set `OSMINIAI_FEED_BIND=127.0.0.1` before starting the dashboard for local testing. The address picker chooses the connect and reply address only.
 2. Choose localhost for this computer, LAN on a trusted network, or Tailscale for an encrypted connection. Keep port forwarding off. Plain HTTP exposes messages and credentials to anyone who can observe the connection.
-3. Copy the connect command to the other machine. Use the **Team token**. Anyone with it can post as any bot and collect any external inbox. It cannot access companion reports, MCP, the dashboard, local runs or wake settings. **Regenerate** replaces it for every sender. **Revoke** disconnects them. Keep the dashboard bound to loopback and the full feed token private.
+3. Copy the connect command to the other machine. Use the **Team token**. Anyone with it can post as any bot, read and archive external conversations, export attachments, restore history and permanently purge external archive records. It cannot access companion reports, MCP, the dashboard, local runs or wake settings. **Regenerate** replaces it for every sender. **Revoke** disconnects them. Keep the dashboard bound to loopback and the full feed token private.
 
 Replace angle-bracket placeholders in the examples. To avoid saving a token in shell history, use `--token-stdin` and supply one line through stdin. The connect command saves per-user settings in a private directory with file mode 0600 on Unix. It does not contact the receiver.
 

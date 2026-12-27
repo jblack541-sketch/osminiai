@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v1.9.1
+
+- Team inbox reads active history only. Clear and optional auto-clear archive conversations and attachments. Added local export, archive size, restore and confirmed permanent purge.
+- Team CLI commands discover the local host without pairing and accept shared connections with no default bot.
+- Windows setup manages user PATH, Desktop, Start Menu and minimized Startup shortcuts. Doctor reports PATH and VC++ runtime fixes.
+- Uninstall restores backed-up Linux launchers and cleans Windows shortcuts. The Linux installer explains alternatives for macOS users.
+
 ## v1.9.0
 
 - Team posts print confirmation, fail visibly and deduplicate retries across restarts. Check delivery with `team status` and `team sent`.

@@ -39,7 +39,7 @@ pub enum Action {
         proxy: Option<String>,
     },
     Status {
-        message_id: String,
+        message_id: Option<String>,
     },
     Sent {
         #[arg(long, default_value_t = 20)]
@@ -71,6 +71,10 @@ pub enum Action {
         strict: bool,
     },
     Inbox {
+        #[command(subcommand)]
+        action: Option<InboxAction>,
+        #[arg(long, conflicts_with = "bot")]
+        all: bool,
         #[arg(long)]
         bot: Option<String>,
         #[arg(long,num_args=0..=1,default_missing_value="30",default_value="0",value_parser=clap::value_parser!(u64).range(0..=120))]
@@ -167,6 +171,10 @@ impl Wake {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Connection {
+    #[serde(skip)]
+    dashboard: bool,
+    #[serde(skip)]
+    host: bool,
     bot: Option<String>,
     url: String,
     token: String,
@@ -210,7 +218,7 @@ fn client(proxy: Option<&str>, seconds: u64) -> Result<reqwest::Client> {
 }
 impl Connection {
     fn validate(&self) -> Result<()> {
-        if self.token.trim().is_empty()
+        if (!self.dashboard && self.token.trim().is_empty())
             || web(&self.url)
                 .is_none_or(|u| u.path() != "/" || u.query().is_some() || u.fragment().is_some())
         {
@@ -220,12 +228,16 @@ impl Connection {
     }
     async fn request(&self, route: &str, body: &impl Serialize, wait: u64) -> Result<Value> {
         self.validate()?;
-        let res = client(self.proxy.as_deref(), wait + 4)?
-            .post(format!(
-                "{}/api/team/{route}",
-                self.url.trim_end_matches('/')
-            ))
-            .bearer_auth(&self.token)
+        let req = client(self.proxy.as_deref(), wait + 4)?.post(format!(
+            "{}/api/team/{route}",
+            self.url.trim_end_matches('/')
+        ));
+        let req = if self.dashboard {
+            req
+        } else {
+            req.bearer_auth(&self.token)
+        };
+        let res = req
             .json(body)
             .send()
             .await
@@ -338,6 +350,8 @@ async fn join(code: &str, bot: Option<String>, proxy: Option<String>) -> Result<
     let mut fallback = vec![];
     for url in invite.urls {
         let c = Connection {
+            dashboard: false,
+            host: false,
             url,
             token: invite.token.clone(),
             bot: Some(name.clone()),
@@ -380,13 +394,184 @@ async fn join(code: &str, bot: Option<String>, proxy: Option<String>) -> Result<
         "Team offline or code revoked. Check the feed and network.",
     ))
 }
+#[derive(Debug, Subcommand)]
+pub enum InboxAction {
+    Clear {
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        before: Option<String>,
+        #[arg(long)]
+        keep: Option<usize>,
+    },
+    Export {
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        include_archived: bool,
+    },
+    Restore {
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        archive: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    Purge {
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        confirm_permanent: bool,
+    },
+}
+async fn manage(home: &Path, c: &Connection, action: InboxAction, yes: bool) -> Result<()> {
+    use std::io::Write;
+    let mut output = None;
+    let (op, body) = match action {
+        InboxAction::Clear {
+            bot,
+            all,
+            before,
+            keep,
+        } => (
+            "clear",
+            json!({"bot":bot,"all":all,"before":before,"keep":keep,"copy":true}),
+        ),
+        InboxAction::Export {
+            bot,
+            out,
+            include_archived,
+        } => {
+            output = out;
+            (
+                "export",
+                json!({"bot":bot,"include_archived":include_archived}),
+            )
+        }
+        InboxAction::Restore {
+            bot,
+            id,
+            archive,
+            all,
+        } => (
+            "restore",
+            json!({"bot":bot,"all":all,"id":id,"archive":archive}),
+        ),
+        InboxAction::Purge {
+            bot,
+            all,
+            confirm_permanent,
+        } => {
+            if !yes || !confirm_permanent {
+                return Err(E::msg(
+                    "Permanent deletion requires --confirm-permanent --yes",
+                ));
+            }
+            (
+                "purge",
+                json!({"bot":bot,"all":all,"confirm_permanent":true}),
+            )
+        }
+    };
+    let destination = if matches!(op, "clear" | "export") {
+        let path = output.unwrap_or_else(|| {
+            let name = if op == "clear" {
+                format!("clear-{}", super::id())
+            } else {
+                format!("export-{}", chrono::Utc::now().date_naive())
+            };
+            home.join("team/archive").join(format!("{name}.jsonl"))
+        });
+        let dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(dir)?;
+        Some((tempfile::NamedTempFile::new_in(dir)?, path))
+    } else {
+        None
+    };
+    let mut response = c.request(&format!("inbox/{op}"), &body, 60).await?;
+    if let Some((mut tmp, path)) = destination {
+        let items = response["items"].take();
+        let rows = items
+            .as_array()
+            .ok_or_else(|| E::msg("Invalid archive response"))?;
+        for row in rows {
+            writeln!(tmp, "{row}")?
+        }
+        tmp.persist(&path).map_err(|e| e.error)?;
+        response = json!({"count":rows.len(),"path":path});
+    }
+    println!("{response}");
+    Ok(())
+}
+fn host_connection(home: &Path) -> Connection {
+    let read = |name: &str| -> Value {
+        fs::read(home.join(name))
+            .ok()
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_default()
+    };
+    let prefs = read("companion.json");
+    let desktop = read("desktop.json");
+    let history = read("team/history.json");
+    let dashboard = desktop["port"].is_u64()
+        && desktop["url"].is_string()
+        && (prefs["remote_enabled"] != true || !history["token"].is_string());
+    let port = if dashboard {
+        desktop["port"].as_u64()
+    } else {
+        prefs["remote_port"]
+            .as_u64()
+            .or_else(|| desktop["remote_port"].as_u64())
+            .or_else(|| {
+                history["address"]
+                    .as_str()
+                    .and_then(web)?
+                    .port()
+                    .map(u64::from)
+            })
+            .or_else(|| desktop["port"].as_u64())
+    }
+    .unwrap_or(7429);
+    let token = history["token"]
+        .as_str()
+        .or_else(|| prefs["team_token"].as_str())
+        .or_else(|| desktop["team_token"].as_str())
+        .or_else(|| desktop["token"].as_str())
+        .or_else(|| prefs["remote_token"].as_str())
+        .unwrap_or_default();
+    Connection {
+        dashboard,
+        host: true,
+        url: format!("http://127.0.0.1:{port}"),
+        token: token.into(),
+        ..Default::default()
+    }
+}
 fn connection(home: &Path) -> Connection {
-    let saved: Connection = fs::read(config(home))
+    let path = config(home);
+    if !path.exists() && var("URL").is_none() && var("TOKEN").is_none() {
+        return host_connection(home);
+    }
+    let saved: Connection = fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     Connection {
-        bot: saved.bot,
+        dashboard: false,
+        host: false,
+        bot: saved.bot.filter(|b| !b.trim().is_empty()),
         url: var("URL").unwrap_or(saved.url),
         token: var("TOKEN").unwrap_or(saved.token),
         proxy: var("PROXY").or(saved.proxy),
@@ -413,7 +598,7 @@ fn record(home: &Path, v: &Value) -> std::io::Result<()> {
         json!({"host":v["host"],"time":v["time"],"message_id":v["message_id"],"state":"posted"})
     )
 }
-pub async fn run(home: PathBuf, action: Action, machine: bool) -> Result<()> {
+pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Result<()> {
     let path = config(&home);
     match action {
         Action::Invite { bot } => {
@@ -476,6 +661,8 @@ pub async fn run(home: PathBuf, action: Action, machine: bool) -> Result<()> {
                 token = Some(clean(&line).into());
             }
             let c = Connection {
+                dashboard: false,
+                host: false,
                 bot: None,
                 url: url.or_else(|| var("URL")).unwrap_or_default(),
                 token: token.or_else(|| var("TOKEN")).unwrap_or_default(),
@@ -501,13 +688,19 @@ pub async fn run(home: PathBuf, action: Action, machine: bool) -> Result<()> {
                         Err(e) => return Err(e.into()),
                     };
                     let mut seen = std::collections::HashSet::new();
-                    let rows: Vec<Value> = data
+                    let mut rows: Vec<Value> = data
                         .lines()
                         .rev()
                         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
                         .filter(|v| seen.insert((v["host"].clone(), v["message_id"].clone())))
                         .take(limit)
                         .collect();
+                    if c.host && rows.is_empty() && limit > 0 {
+                        let v = c.request("check", &json!({"sent":limit}), 0).await?;
+                        if let Some(sent) = v["sent"].as_array() {
+                            rows=sent.iter().map(|r|json!({"host":c.url,"message_id":r["message_id"],"state":"posted","time":r["time"]})).collect();
+                        }
+                    }
                     if machine {
                         println!("{}", json!(rows))
                     } else {
@@ -520,7 +713,7 @@ pub async fn run(home: PathBuf, action: Action, machine: bool) -> Result<()> {
                     let v = c
                         .request("check", &json!({"message_id":message_id}), 0)
                         .await?;
-                    if !v["exists"].is_boolean() {
+                    if message_id.is_some() && !v["exists"].is_boolean() {
                         return Err(E::msg("Team status unsupported"));
                     }
                     println!("{v}")
@@ -563,7 +756,15 @@ pub async fn run(home: PathBuf, action: Action, machine: bool) -> Result<()> {
                         }
                     }
                 }
-                Action::Inbox { bot, wait } => {
+                Action::Inbox {
+                    action: Some(action),
+                    ..
+                } => return manage(&home, &c, action, yes).await,
+                Action::Inbox { all: true, .. } => {
+                    let rows = c.request("inbox/active", &json!({}), 60).await?;
+                    println!("{}", rows["items"]);
+                }
+                Action::Inbox { bot, wait, .. } => {
                     let bot = bot_name(bot, c.bot.clone())?;
                     let rows = c
                         .request("inbox", &json!({"bot":bot,"wait":wait}), wait)
@@ -626,7 +827,9 @@ pub async fn run(home: PathBuf, action: Action, machine: bool) -> Result<()> {
                     if v["ok"] == true && v.get("message_id").is_none() {
                         v["legacy"] = json!(true);
                         v["message_id"] = json!("unknown");
-                        v["time"] = json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                        v["time"] =
+                            json!(chrono::Utc::now()
+                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
                     }
                     if v["ok"] != true
                         || v["message_id"].as_str().is_none_or(str::is_empty)

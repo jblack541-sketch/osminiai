@@ -1,5 +1,6 @@
-//! Only post, inbox and the credential check are mounted on the remote listener. The dashboard owns
-//! all mutations that can initiate work, including wake configuration.
+//! Team feed credentials authorize messaging and inbox management.
+//! Wake actions and routing configuration remain dashboard-only.
+pub(crate) mod archive;
 mod client;
 pub(crate) mod voice;
 pub(crate) mod wake;
@@ -161,6 +162,16 @@ impl Message {
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Log {
     #[serde(default)]
+    archive: BTreeMap<String, (String, Option<String>)>,
+    #[serde(default)]
+    auto_clear: archive::AutoClear,
+    #[serde(skip)]
+    skip_auto: bool,
+    #[serde(skip)]
+    removed_archive: Vec<String>,
+    #[serde(skip)]
+    overflow: Vec<Value>,
+    #[serde(default)]
     all: bool,
     #[serde(default)]
     routes: BTreeMap<String, bool>,
@@ -217,7 +228,10 @@ impl Log {
                 .iter()
                 .position(|m| !m.waiting())
                 .ok_or(StatusCode::INSUFFICIENT_STORAGE)?;
-            self.messages.remove(i);
+            let old = self.messages.remove(i);
+            if self.auto_clear.enabled {
+                self.overflow.push(json!(old));
+            }
         }
         self.messages.push(m);
         Ok(())
@@ -352,11 +366,27 @@ impl Team {
         crate::adapters::login::private(&self.dir()).map_err(|_| IO)?;
         let _lock = self.lock_file()?;
         let mut log = self.latest(&guard)?;
+        for p in &mut log.posts {
+            if p.id.is_empty() {
+                p.id = id()
+            }
+        }
+        let files: Vec<_> = log.attachments().map(|a| a.id.clone()).collect();
         let value = f(&mut log)?;
+        self.maintain(&mut log)?;
         host::save(&self.history(), &log).map_err(|_| IO)?;
         *self.seen.lock() = stamp(&self.history());
+        let removed = std::mem::take(&mut log.removed_archive);
+        for fid in files {
+            if Uuid::parse_str(&fid).is_ok() && !log.attachments().any(|a| a.id == fid) {
+                let _ = fs::remove_file(self.dir().join(fid));
+            }
+        }
         *guard = Some(log);
         self.changed.send_replace(());
+        for mid in removed {
+            fs::remove_file(self.archived(&mid)?).map_err(|_| IO)?;
+        }
         Ok(value)
     }
     async fn write<T: Send + 'static>(
@@ -470,7 +500,10 @@ impl Team {
             while log.posts.len() > 128
                 || log.attachments().map(|a| a.size).sum::<usize>() > 8 * MAX
             {
-                log.posts.remove(0);
+                let old = log.posts.remove(0);
+                if log.auto_clear.enabled {
+                    log.overflow.push(json!(old));
+                }
             }
             Ok(receipt(&mid, at, false))
         });
@@ -503,6 +536,19 @@ pub(crate) async fn check(State(s): State<DashboardState>, Json(q): Json<Value>)
     let mut v = json!({"ok":true});
     if let Some(bot) = q["bot"].as_str() {
         v["route_outputs"] = json!(log.route(bot));
+    }
+    if let Some(limit) = q["sent"].as_u64() {
+        let sent: Vec<_> = log
+            .posts
+            .iter()
+            .rev()
+            .take(limit as usize)
+            .map(|post| {
+                let time = chrono::DateTime::from_timestamp(post.at as i64, 0).unwrap_or_default();
+                json!({"message_id":post.id,"time":time.to_rfc3339()})
+            })
+            .collect();
+        v["sent"] = json!(sent);
     }
     if let Some(mid) = q["message_id"].as_str() {
         let found = log.posts.iter().any(|p| p.id == mid);
@@ -553,6 +599,12 @@ pub(crate) async fn inbox(
     headers: axum::http::HeaderMap,
     Json(q): Json<Inbox>,
 ) -> Reply {
+    deliver(s, Some(headers), q).await
+}
+pub(crate) async fn local_inbox(State(s): State<DashboardState>, Json(q): Json<Inbox>) -> Reply {
+    deliver(s, None, q).await
+}
+async fn deliver(s: DashboardState, headers: Option<axum::http::HeaderMap>, q: Inbox) -> Reply {
     if !valid_bot(&q.bot) || q.ack.len() > HISTORY {
         return Err(BAD);
     }
@@ -560,7 +612,9 @@ pub(crate) async fn inbox(
     if !q.ack.is_empty() {
         let (bot, ack) = (q.bot, q.ack);
         team.write(move |log| {
-            authorized(log, &headers)?;
+            if let Some(headers) = &headers {
+                authorized(log, headers)?;
+            }
             for m in &mut log.messages {
                 if m.bot == bot && m.run.is_none() && m.lease.is_some() && ack.contains(&m.id) {
                     m.lease = None;
@@ -591,12 +645,18 @@ pub(crate) async fn inbox(
             .any(&unread)
         {
             let headers = headers.clone();
+            let owner = team.clone();
             let rows = team
                 .write(move |log| {
-                    authorized(log, &headers)?;
+                    if let Some(headers) = &headers {
+                        authorized(log, headers)?;
+                    }
+                    // An idle inbox may have crossed its age limit since the last write.
+                    owner.maintain(log)?;
+                    log.skip_auto = true;
                     let mut rows = vec![];
                     for m in &mut log.messages {
-                        if unread(m) {
+                        if unread(m) && rows.len() < HISTORY {
                             // Delivered only once the bot acknowledges these ids.
                             m.lease = Some(now() + LEASE);
                             m.cancel_retry();

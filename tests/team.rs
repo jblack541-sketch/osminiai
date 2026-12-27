@@ -126,6 +126,43 @@ async fn join_checks_without_reading_and_remembers_the_bot() {
         let file = dir.path().join("team-client/connection.json");
         assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
     }
+    std::fs::remove_file(dir.path().join("team-client/connection.json")).unwrap();
+    std::fs::create_dir_all(dir.path().join("team")).unwrap();
+    std::fs::write(
+        dir.path().join("team/history.json"),
+        json!({"token":token}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("companion.json"),
+        json!({"remote_port":url.rsplit_once(':').unwrap().1.parse::<u16>().unwrap()}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        parse(&["route", "--bot", "On", "--json"])["route_outputs"],
+        true
+    );
+    assert_eq!(parse(&["status", "abc"])["exists"], true);
+    for bot in [None, Some(""), Some("box")] {
+        let mut connection = json!({"url":url,"token":token});
+        if let Some(name) = bot {
+            connection["bot"] = json!(name);
+        }
+        std::fs::write(
+            dir.path().join("team-client/connection.json"),
+            connection.to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            parse(&["route", "--bot", "On", "--json"])["reachable"],
+            true
+        );
+        assert_eq!(parse(&["status", "abc"])["exists"], true);
+        assert_eq!(
+            run(&["route"]).status.code(),
+            Some(if bot == Some("box") { 3 } else { 1 })
+        );
+    }
     server.abort();
 }
 
@@ -155,4 +192,164 @@ fn setup_diagnostics() {
             assert!(r.status.success())
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_inbox_lifecycle() {
+    use serde_json::{json, Value};
+    use std::fs;
+    let home = tempfile::tempdir().unwrap();
+    let mut config = osminiai::KernelConfig::new(home.path().to_owned());
+    config.memory_only = true;
+    let app = osminiai::server::router(osminiai::Kernel::boot(config).await.unwrap());
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    fs::write(
+        home.path().join("desktop.json"),
+        json!({"url":url,"port":addr.port()}).to_string(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_osminiai"))
+            .env("OSMINIAI_HOME", home.path())
+            .env("OSMINIAI_USER_DIR", home.path())
+            .env_remove("OSMINIAI_TEAM_TOKEN")
+            .env_remove("OSMINIAI_TEAM_URL")
+            .env_remove("OSMINIAI_BOT")
+            .arg("team")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let cli = |args: &[&str]| {
+        let out = run(args);
+        assert!(out.status.success(), "{args:?} {out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let client = reqwest::Client::new();
+    let post = |path: &str, q: Value| {
+        client
+            .post(format!("{url}/api/team/{path}"))
+            .json(&q)
+            .send()
+    };
+    let get = |path: &str| client.get(format!("{url}/api/team/inbox/{path}")).send();
+    assert!(post("route", json!({"bot":"SomeBot","on":true}))
+        .await
+        .unwrap()
+        .status()
+        .is_success());
+    assert_eq!(cli(&["route", "--bot", "SomeBot"])["route_outputs"], true);
+    assert_eq!(cli(&["status", "absent"])["exists"], false);
+    assert_eq!(cli(&["sent"]), json!([]));
+    for bot in ["SomeBot", "Other", "SomeBot"] {
+        post("message", json!({"bot":bot,"text":"hello"}))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let copy = cli(&["inbox", "clear", "--bot", "SomeBot", "--keep", "1", "--yes"]);
+    assert_eq!(copy["count"], 1);
+    let row: Value =
+        serde_json::from_str(&fs::read_to_string(copy["path"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(
+        cli(&["inbox", "--bot", "SomeBot"])
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(cli(&["inbox", "--all"]).as_array().unwrap().len(), 2);
+    let export = cli(&["inbox", "export", "--include-archived"]);
+    assert_eq!(
+        fs::read_to_string(export["path"].as_str().unwrap())
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+    let archived = get("archive").await.unwrap().json::<Value>().await.unwrap();
+    assert!(archived["size_bytes"].as_u64().unwrap() > 0);
+    for expected in [1, 0] {
+        assert_eq!(
+            cli(&["inbox", "restore", "--id", row["id"].as_str().unwrap()])["count"],
+            expected
+        );
+    }
+    assert_eq!(
+        cli(&["inbox", "clear", "--before", "1970-01-01"])["count"],
+        0
+    );
+    assert_eq!(
+        cli(&["inbox", "clear", "--before", "2099-01-01T00:00:00Z"])["count"],
+        3
+    );
+    assert_eq!(cli(&["inbox", "restore", "--bot", "SomeBot"])["count"], 2);
+    assert_eq!(cli(&["inbox", "restore", "--all"])["count"], 1);
+    assert_eq!(
+        get("auto-clear")
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()["enabled"],
+        false
+    );
+    post("inbox/auto-clear", json!({"enabled":true,"keep_last":1}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(cli(&["inbox", "--all"]).as_array().unwrap().len(), 1);
+    assert_eq!(cli(&["inbox", "clear", "--all"])["count"], 1);
+    assert_eq!(
+        post("inbox/purge", json!({"all":true}))
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    for flag in ["--yes", "--confirm-permanent"] {
+        let out = run(&["inbox", "purge", "--all", flag]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--confirm-permanent --yes"));
+    }
+    assert_eq!(
+        cli(&["inbox", "purge", "--all", "--yes", "--confirm-permanent"])["count"],
+        3
+    );
+    assert_eq!(
+        get("archive").await.unwrap().json::<Value>().await.unwrap()["size_bytes"],
+        0
+    );
+    server.abort();
+}
+
+#[test]
+fn doctor_without_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .env("OSMINIAI_HOME", dir.path())
+        .env("OSMINIAI_USER_DIR", dir.path())
+        .env("OSMINIAI_DOCTOR_SIMULATE_NO_VCREDIST", "1")
+        .env("PATH", "")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let checks = report["checks"].as_array().unwrap();
+    assert!(checks
+        .iter()
+        .any(|c| c["name"] == "path" && c["ok"] == true));
+    assert!(checks.iter().any(|c| c["name"] == "vc_runtime"
+        && c["ok"] == false
+        && c["fix"]
+            .as_str()
+            .unwrap()
+            .contains("https://aka.ms/vs/17/release/vc_redist.x64.exe")));
 }

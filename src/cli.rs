@@ -52,6 +52,8 @@ pub(crate) struct Cli {
 enum Commands {
     /// Prepare the home and requested desktop integrations
     Setup {
+        #[arg(long,requires="yes",conflicts_with_all=["voice","autostart","shortcut"])]
+        uninstall: bool,
         #[arg(long)]
         yes: bool,
         #[arg(long)]
@@ -813,9 +815,12 @@ async fn companion_command(
 
 pub async fn run() -> osminiai::Result<()> {
     crate::auto_update::startup().await;
-    let mut matches = Cli::command().try_get_matches().unwrap_or_else(|e|{
-        if e.use_stderr() && std::env::args_os().any(|s|s=="--json"){
-            println!("{}",serde_json::json!({"ok":false,"error":e.kind().to_string()}));
+    let mut matches = Cli::command().try_get_matches().unwrap_or_else(|e| {
+        if e.use_stderr() && std::env::args_os().any(|s| s == "--json") {
+            println!(
+                "{}",
+                serde_json::json!({"ok":false,"error":e.kind().to_string()})
+            );
         }
         e.exit()
     });
@@ -846,8 +851,8 @@ pub async fn run() -> osminiai::Result<()> {
         _ => {}
     }
     let log_home = cli.home.clone().unwrap_or_else(default_home);
-    if let Some(Commands::Team { action, json, .. }) = cli.command {
-        return osminiai::companion::team::run(log_home, action, json).await;
+    if let Some(Commands::Team { action, json, yes }) = cli.command {
+        return osminiai::companion::team::run(log_home, action, json, yes).await;
     }
     if let Some(Commands::Usage { action, .. }) = cli.command {
         return usage_log::run(log_home, action);
@@ -1087,12 +1092,13 @@ async fn dispatch(cli: Cli, home: PathBuf, code: &mut i32) -> osminiai::Result<(
             handle_tools(&kernel, action).await
         }
         Commands::Setup {
+            uninstall,
             shortcut,
             autostart,
             voice,
             json,
             ..
-        } => setup::run(&home, shortcut, autostart, voice, json).await,
+        } => setup::run(&home, shortcut, autostart, voice, json, uninstall).await,
         Commands::Update { check, json, .. } => {
             if json {
                 let hub = osminiai::updater::UpdateHub::new(home.clone(), false);
@@ -1109,14 +1115,23 @@ async fn dispatch(cli: Cli, home: PathBuf, code: &mut i32) -> osminiai::Result<(
         }
         Commands::Doctor { json } => {
             let mut report = osminiai::doctor::report()?;
+            setup::checks(&home, &mut report).await;
+            if report["ok"] != true {
+                *code = 1;
+            }
             if json {
-                setup::checks(&home, &mut report).await;
-                if report["ok"] != true {
-                    *code = 1;
-                }
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print!("{}", osminiai::doctor::human_report(&report));
+                for check in report["checks"].as_array().into_iter().flatten() {
+                    if check["ok"] == false {
+                        println!(
+                            "{} — {}",
+                            check["name"].as_str().unwrap_or_default(),
+                            check["fix"].as_str().unwrap_or_default()
+                        );
+                    }
+                }
             }
             Ok(())
         }

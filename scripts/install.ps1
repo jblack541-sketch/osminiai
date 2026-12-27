@@ -76,14 +76,12 @@ param(
         if ((Test-Path -LiteralPath $root) -and (@(Get-ChildItem -LiteralPath $root -Force).Count -eq 0)) {
             Remove-Item -LiteralPath $root -Force
         }
-        if (Test-Path -LiteralPath $shortcut) {
-            $target = $shell.CreateShortcut($shortcut).TargetPath
-            if ($target) {
-                $normTarget = [IO.Path]::GetFullPath($target)
-                $normDesktop = [IO.Path]::GetFullPath($desktop)
+        foreach ($folder in 'DesktopDirectory','Programs','Startup') {
+            $shortcut = Join-Path ([Environment]::GetFolderPath($folder)) 'OSminiAI.lnk'
+            if (Test-Path -LiteralPath $shortcut) {
+                $target = $shell.CreateShortcut($shortcut).TargetPath
                 $normRoot = [IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
-                if ($normTarget.Equals($normDesktop, [StringComparison]::OrdinalIgnoreCase) -or
-                    $normTarget.StartsWith($normRoot, [StringComparison]::OrdinalIgnoreCase)) {
+                if ($target -and [IO.Path]::GetFullPath($target).StartsWith($normRoot, [StringComparison]::OrdinalIgnoreCase)) {
                     Remove-Item -LiteralPath $shortcut -Force
                 }
             }

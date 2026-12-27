@@ -18,7 +18,7 @@ test -d "$HOME/.local/share/osminiai/current/osminibrowser"
 sh < "$installer"
 test "$(grep -c '>>> OSminiAI' "$HOME/.profile")" = 1
 sh "$installer" --uninstall
-test ! -e "$launcher"
+grep -qx existing "$launcher"
 test ! -e "$HOME/.local/share/osminiai/current"
 test -e "$HOME/.osminiai/keep"
 ! grep OSminiAI "$HOME/.bashrc"

@@ -19,6 +19,7 @@ main button.photo{display:inline-block;width:auto;margin-right:4px;padding:3px}i
 <header><button id="back" hidden aria-label="Back to agents">←</button><strong id="title">Message an agent</strong><button id="voice" aria-pressed="false" disabled>Voice off</button><button id="close" aria-label="Close Mini chat">✕</button></header>
 <main aria-label="Agents and messages" id="list"></main>
 <div role="status" id="notice"></div>
+<button id="clear" hidden>Clear</button>
 <button id="card" hidden>Open full card</button>
 <form hidden><textarea rows="2" required maxlength="8192" placeholder="Message · Shift+Enter for a new line" aria-label="Message"></textarea><button>Send</button></form>
 <script>
@@ -86,7 +87,7 @@ function render(focus=false){
   snapshot=next;
   list.replaceChildren();
   $("title").textContent=selected?.bot||"Message an agent";
-  $("back").hidden=$("card").hidden=form.hidden=!selected;
+  $("back").hidden=$("clear").hidden=$("card").hidden=form.hidden=!selected;
   if(!selected){
     if(!rows.length){
       add(list,"p","No agents yet. Add an agent in Team to start chatting.");
@@ -135,6 +136,12 @@ async function refresh(){
 function openPicker(){active=true;key=null;snapshot="";$("notice").textContent="";refresh()}
 $("back").onclick=()=>{const old=key;key=null;render(true);Array.from(list.children).find(b=>b.dataset.key===old)?.focus()};
 $("close").onclick=closeChat;
+$("clear").onclick=async()=>{
+  const r=rows.find(row=>row.id===key);
+  if(!r)return;
+  try{await api("/api/team/inbox/clear",{bot:r.bot,run:r.run?.id??""});await refresh()}
+  catch(e){$("notice").textContent=e.message}
+};
 $("card").onclick=()=>show({card:key});
 document.onkeydown=e=>{
   if(e.key==="Escape"){e.preventDefault();key?$("back").click():closeChat()}

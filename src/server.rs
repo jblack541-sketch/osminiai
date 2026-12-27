@@ -74,6 +74,9 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
     use crate::companion::team;
     let controls = Router::new()
         .route("/api/team",get(team::view).post(team::settings))
+        .route("/api/team/check",post(team::check))
+        .route("/api/team/inbox",get(team::archive::active).post(team::local_inbox))
+        .route("/api/team/inbox/{op}",get(team::archive::list).post(team::archive::action))
         .route("/api/team/message",post(team::send))
         .route("/api/team/file/{id}",get(team::file))
         .route("/api/team/route",post(team::route))

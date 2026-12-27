@@ -79,6 +79,7 @@ main() {
     shift
   done
 
+  [ "$(uname -s)" != Darwin ] || die "OSminiAI does not support macOS yet. Use Windows x64 or Linux x86_64, or connect a macOS agent to a Windows/Linux OSminiAI host."
   [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || die 'Requires Linux x86_64. macOS and ARM are not supported yet.'
   case "$prefix" in /*) ;; *) die 'Use an absolute prefix' ;; esac
 
@@ -98,6 +99,11 @@ main() {
   if [ "$remove" = 1 ]; then
     if owned; then
       rm -f "$launcher"
+      latest=
+      for backup in "$launcher".backup-[0-9]*; do
+        if [ -f "$backup" ] || [ -L "$backup" ]; then latest=$backup; fi
+      done
+      if [ -n "$latest" ]; then mv "$latest" "$launcher"; fi
     fi
     rm -rf "$root/current" "$root/versions" "$root/staged" "$root/update-state.json" "$root/update.lock"
     rmdir "$root" 2>/dev/null || :
