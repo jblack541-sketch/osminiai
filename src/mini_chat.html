@@ -6,7 +6,7 @@
 <style>
 *{box-sizing:border-box}body{margin:0;background:#0b1220;color:#ecfdfa;font:14px/1.45 system-ui;height:100dvh;border:1px solid #287477;display:flex;flex-direction:column;padding:12px;gap:9px}
 header,form{display:flex;align-items:center;gap:7px}strong{flex:1;overflow-wrap:anywhere}
-button,textarea{background:#182b40;color:inherit;border:1px solid #38526b;border-radius:9px;padding:9px;font:inherit}
+button,textarea,input{background:#182b40;color:inherit;border:1px solid #38526b;border-radius:9px;padding:9px;font:inherit}
 button{cursor:pointer}button:hover{border-color:#5eead4}button:disabled{opacity:.5}
 :focus-visible{outline:2px solid #5eead4;outline-offset:1px}
 [hidden]{display:none!important}main{overflow:auto;flex:1;padding:4px;overflow-wrap:anywhere}
@@ -21,6 +21,7 @@ main button.photo{display:inline-block;width:auto;margin-right:4px;padding:3px}i
 main .needs button{display:inline-block;width:auto;margin:3px 5px 3px 0;border-color:#f59e0b}.answered{color:#99f6e4}
 </style>
 <header><button id="back" hidden aria-label="Back to agents">←</button><strong id="title">Message an agent</strong><button id="voice" aria-pressed="false" disabled>Voice off</button><button id="close" aria-label="Close Mini chat">✕</button></header>
+<input id="search" type="search" placeholder="Search agents" aria-label="Search agents">
 <main aria-label="Agents and messages" id="list"></main>
 <div role="status" id="notice"></div>
 <button id="clear" hidden>Clear</button>
@@ -116,23 +117,29 @@ function needsYou(bot,m){
   for(const url of (p.links||[]).filter(u=>/^https?:\/\//i.test(u)))
     add(box,"button","Open "+url.replace(/^https?:\/\//i,"").slice(0,48)).onclick=()=>api("/api/team/open",{url}).catch(e=>{$("notice").textContent=e.message});
 }
+const search=$("search");
+search.oninput=()=>render();
 function render(focus=false){
+  const query=search.value.trim().toLowerCase();
   const selected=rows.find(r=>r.id===key);
   pictures.enable(!!selected&&!selected.run);
   if(!selected)key=null;
   const prev=document.activeElement?.dataset.key;
-  const next=JSON.stringify([rows,key]);
+  const next=JSON.stringify([rows,key,query]);
   if(snapshot===next&&!focus)return;
   snapshot=next;
   list.replaceChildren();
   $("title").textContent=selected?.bot||"Message an agent";
   $("back").hidden=$("clear").hidden=$("card").hidden=form.hidden=!selected;
+  search.hidden=!!selected;
   if(!selected){
-    if(!rows.length){
+    const matches=rows.filter(r=>r.bot.toLowerCase().includes(query));
+    if(query&&!matches.length)add(list,"p","No agents match “"+search.value+"”");
+    else if(!rows.length){
       add(list,"p","No agents yet. Add an agent in Team to start chatting.");
       add(list,"button","Add agent").onclick=()=>show({add:true});
     }
-    for(const r of rows){
+    for(const r of matches){
       const unread=r.stamp&&localStorage.getItem("mini/"+r.id)!==r.stamp;
       const button=add(list,"button",(unread?"● Unread · ":"")+r.bot+(r.run?" · Local run":""));
       button.dataset.key=r.id;
@@ -185,7 +192,8 @@ $("clear").onclick=async()=>{
 };
 $("card").onclick=()=>show({card:key});
 document.onkeydown=e=>{
-  if(e.key==="Escape"){e.preventDefault();key?$("back").click():closeChat()}
+  if(e.key==="Escape"&&!key&&search.value){e.preventDefault();search.value="";render();search.focus()}
+  else if(e.key==="Escape"){e.preventDefault();key?$("back").click():closeChat()}
   else if(!key&&["ArrowDown","ArrowUp"].includes(e.key)){
     e.preventDefault();
     const buttons=Array.from(list.querySelectorAll("button"));

@@ -881,12 +881,40 @@ pub(crate) async fn view(State(s): State<DashboardState>) -> Reply {
     let hub = &s.companion;
     hub.team().refresh();
     let log = hub.team().log.lock().clone().ok_or(IO)?;
+    let mut bots = json!(log.bots);
+    for name in log
+        .routes
+        .keys()
+        .chain(log.posts.iter().map(|p| &p.bot))
+        .chain(
+            log.messages
+                .iter()
+                .filter(|m| m.run.is_none())
+                .map(|m| &m.bot),
+        )
+    {
+        if bots.get(name).is_none() {
+            bots[name] = json!({});
+        }
+    }
+    // History is newest first. Keep the latest report for each displayed name.
+    let mut seen = HashSet::new();
+    let history = hub.history();
+    let reporters: Vec<_> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| seen.insert(row["agent"].as_str().unwrap()))
+        .map(
+            |row| json!({"agent":row["agent"],"state":row["state"],"updated_at":row["updated_at"]}),
+        )
+        .collect();
     let mut runs = json!(*hub.runs().lock());
     secrets::Store::load(&hub.team().home)
         .map_err(|_| IO)?
         .clean(&mut runs);
     Ok(Json(json!({
-        "all":log.all,"routes":log.routes,"token":log.token,"address":log.address,"bots":log.bots,"posts":log.posts,
+        "all":log.all,"routes":log.routes,"token":log.token,"address":log.address,"bots":bots,"reporters":reporters,"posts":log.posts,
         "messages":log.messages,"runs":runs,"port":hub.remote().port()
     })))
 }
@@ -1841,6 +1869,26 @@ pub(crate) mod tests {
             assert!(sent.get(key).is_none(), "{key}");
         }
     }
+    #[tokio::test]
+    async fn view_includes_historical_bots_without_registering_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path()).await;
+        let mut run = message("Local", "sent");
+        run.run = Some("run1".into());
+        let log = json!({"all":false,"routes":{"Route":true},"bots":{"Known":{}},
+            "messages":[message("Inbox","sent"),run],
+            "posts":[{"id":"p1","bot":"Post","doing":"Old","at":1,"links":[],"files":[]}]});
+        let team = s.companion.team();
+        *team.log.lock() = Some(serde_json::from_value(log).unwrap());
+        let Json(data) = view(State(s.clone())).await.unwrap();
+        for name in ["Route", "Inbox", "Post"] {
+            assert_eq!(data["bots"][name], json!({}));
+        }
+        let Json(data) = chat(State(s.clone())).await.unwrap();
+        assert_eq!(data["bots"], json!(["Inbox", "Known", "Post", "Route"]));
+        assert_eq!(team.log.lock().as_ref().unwrap().bots.len(), 1);
+    }
+
     #[test]
     fn legacy_history_without_needs_you_loads() {
         let dir = tempfile::tempdir().unwrap();

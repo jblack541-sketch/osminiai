@@ -564,13 +564,16 @@ fn insert_jsonc_member(
 
     // Expand compact "{}" only when the file is multi-line or the entire file is just "{}".
     let single_line_insert = !file_multiline && !obj_multiline && raw.trim() != "{}";
-    let formatted_val =
+    let mut formatted_val =
         format_json_indented(val, &entry_indent, &step, eol, single_line_insert)?;
 
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     if let Some(last) = obj.members.last() {
         if last.comma_after.is_none() {
             edits.push((last.val_end, last.val_end, ",".into()));
+        } else {
+            // Preserve the trailing comma convention through a later disconnect.
+            formatted_val.push(',');
         }
     }
 
@@ -1308,6 +1311,15 @@ mod tests {
                     && final_text.contains("other")
                     && !final_text.contains("osminiai")
             );
+        }
+    }
+
+    #[test]
+    fn disconnect_preserves_trailing_comma_style() {
+        for raw in [r#"{"servers":{"keep":{},}}"#, r#"{"servers":{"keep":{}}}"#] {
+            let added = merge("vscode", raw, "/bin/osminiai", false).unwrap();
+            let removed = merge("vscode", &added.text, "", true).unwrap();
+            assert_eq!(removed.text, raw);
         }
     }
 

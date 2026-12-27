@@ -44,7 +44,8 @@
     h1 { font-size: 26px; }
     h2 { font-size: 18px; }
     .lead { color: var(--muted); margin: 0 0 18px; max-width: 70ch; }
-    #team-heading, #team-cards { margin-top: 18px; }
+    #agent-list [hidden], #team-cards [hidden] { display:none!important; }
+    #team-cards { margin-top: 18px; }
     #team-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr)); gap:14px; align-items:start; }
     #team-cards article, #team-cards button { overflow-wrap:anywhere; max-width:100%; }
     #team-cards input { flex:1; min-width:0; }
@@ -276,6 +277,7 @@
               <p>This enables the Remote Agent Feed and listens on the network. Anyone with this code can post as any bot and read its inbox. Share only with trusted agents.</p>
               <button type="button" class="primary" id="invite-create">Add agent</button>
               <div id="invitation" hidden>
+                <p>Copy the join command and give it to the bot, or run it on the bot’s computer. Once added, the bot appears here and you can message it right away.</p>
                 <pre id="invite-line" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
                 <button type="button" class="ghost" id="invite-copy">Copy join command</button>
                 <button type="button" class="ghost" id="invite-show">Show</button>
@@ -309,7 +311,13 @@
             </div><p id="wake-status" role="status"></p>
           </form>
         </dialog>
-        <h3>Route outputs to OSminiAI</h3><p>All agents resets individual choices. You can then override each agent.</p><div class="routing"></div><h2 id="team-heading">Agents</h2>
+        <h3>Route outputs to OSminiAI</h3><p>All agents resets individual choices. You can then override each agent.</p><div class="routing"></div>
+        <div class="row">
+          <h2 id="team-heading">Agents</h2>
+          <button class="primary" id="agents-add">Add agent</button>
+          <input type="search" id="agent-search" placeholder="Search agents" aria-label="Search agents">
+        </div>
+        <div id="agent-empty" hidden><span role="status"></span> <button class="ghost"></button></div>
         <button id="clear-team">Clear all</button>
         <details id="recover">
           <summary>Show archived / Recover · Auto-clear</summary>
@@ -1069,7 +1077,7 @@
     };
     const teamPost = (route, body) => api(teamPath + route, {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const openWeb = url => teamPost("/open",{url}).catch(err => toast(err.message));
-    let teamData, revealTeam = false, loadingTeam = false;
+    let teamData, revealTeam = false, loadingTeam = false, reloadTeam = false;
     const teamTime = seconds => new Date(seconds * 1000).toLocaleString();
     function part(parent, tag, text = "", cls = "") {
       const el = document.createElement(tag);
@@ -1129,7 +1137,7 @@
       $("wake-command").hidden=kind!=="command";
       $("wake-webhook").hidden=kind!=="webhook";
     }
-    function editWake(bot = "") {
+    function editWake(bot = "", prefill = "") {
       const saved = teamData?.bots[bot]?.action;
       $("wake-form").reset();
       $("invite").hidden=!!bot;
@@ -1137,7 +1145,7 @@
       $("invite-create").disabled=false;
       $("invite-create").hidden=false;
       $("invitation").hidden=true;
-      $("wake-name").value=bot;
+      $("wake-name").value=bot || prefill;
       $("wake-name").readOnly=!!bot;
       $("wake-kind").value=saved?.kind || "";
       $("wake-argv").value=saved?.argv?.join("\n") || "";
@@ -1187,7 +1195,7 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
       }catch(err){$("wake-status").textContent=err.message;$("invite-create").disabled=false;}
     };
     $("wake-kind").onchange=wakeFields;
-    $("team-add").onclick=()=>editWake();
+    $("agents-add").onclick=$("team-add").onclick=()=>editWake();
     $("wake-close").onclick=()=>$("wake-dialog").close();
     $("wake-dialog").onclose=()=>{
       $("wake-url").value=$("wake-value").value=$("invite-line").textContent="";
@@ -1257,6 +1265,10 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
       const card=teamCards.get(pendingCard);
       if(card){
         pendingCard=null;
+        if (card.el.hidden) {
+          agentSearch.value="";
+          filterAgents();
+        }
         card.body.parentElement.scrollIntoView({block:"center"});
         card.input.focus();
       }
@@ -1388,6 +1400,49 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
       if (confirm("Permanently delete all archived messages and attachments? This cannot be undone."))
         updateInbox("purge",{all:true,confirm_permanent:true});
     };
+    const agentSearch=$("agent-search");
+    function filterAgents() {
+      const name=agentSearch.value.trim(), query=name.toLowerCase();
+      let matched=false;
+      function filter(el,bot) {
+        el.hidden=!bot.toLowerCase().includes(query);
+        if (!el.hidden) matched=true;
+      }
+      for (const {el,bot} of teamCards.values()) filter(el,bot);
+      for (const row of $("agent-list").children) filter(row,row.dataset.agent);
+      const empty=$("agent-empty");
+      empty.hidden=!query || matched;
+      if (!empty.hidden) {
+        empty.firstElementChild.textContent="No agents match “"+name+"”";
+        empty.lastElementChild.textContent="Add “"+name+"” as agent";
+        empty.lastElementChild.onclick=()=>editWake("",name);
+      }
+    }
+    agentSearch.oninput=filterAgents;
+    agentSearch.onkeydown=e=>{
+      if(e.key==="Escape") {
+        e.preventDefault();
+        agentSearch.value="";
+        filterAgents();
+      }
+    };
+    function dropCard(key) {
+      teamCards.get(key)?.el.remove();
+      teamCards.delete(key);
+    }
+    function reporterCard({agent:bot,state,updated_at}) {
+      const key="reporter/"+bot;
+      let card=teamCards.get(key);
+      if (!card) {
+        const el=part($("team-cards"),"article","","card");
+        part(el,"strong",bot);
+        part(el,"p","Status reporter · not on Team","muted");
+        card={el,bot,body:part(el,"p")};
+        agentButton(el,"Add to Team",()=>editWake("",bot));
+        teamCards.set(key,card);
+      }
+      card.body.textContent=state+" · "+teamTime(updated_at);
+    }
     function teamCard(bot, run, settings) {
       const key=run ? "run/"+run.id : "bot/"+bot;
       let card=teamCards.get(key);
@@ -1398,6 +1453,14 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
         part(top,"span",run?"Local run":"External bot","pill");
         agentButton(top,"Clear",()=>updateInbox("clear",{bot,run:run?.id??""}));
         if (!run) agentButton(top,"When a message arrives",()=>editWake(bot));
+        if (!run) agentButton(top,"Remove",async()=>{
+          if (!confirm("Remove "+bot+" from Team? This deletes its posts and inbox messages in OSminiAI. The bot itself is not uninstalled.")) return;
+          try {
+            await teamPost("/wake",{op:"remove",bot});
+            dropCard(key);
+            await loadTeam();
+          } catch(err) {toast(err.message);}
+        });
         const body=part(el,"div");
         const form=part(el,"form","","row");
         const input=part(form,"input");
@@ -1421,7 +1484,7 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
           } catch(err) { toast("Message was not sent. "+err.message); }
           finally { pictures?.lock(false); send.disabled=input.disabled; }
         };
-        card={el,body,input,send};
+        card={el,bot,body,input,send};
         teamCards.set(key,card);
       }
       const posts=run?[]:teamData.posts.filter(p=>p.bot===bot).reverse();
@@ -1471,22 +1534,44 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
     }
     api(teamPath).then(routing).catch(e=>toast(e.message));
     async function loadTeam() {
-      if (loadingTeam || state.panel!=="team") return;
+      if (state.panel!=="team") return;
+      if (loadingTeam) {
+        reloadTeam=true;
+        return;
+      }
+      reloadTeam=false;
       loadingTeam=true;
       try {
         const data=await api(teamPath);
         if (!remoteFeed || remoteFeed.port!== (data.port || null)) await loadRemote();
+        if (reloadTeam) return;
         routing(data); teamData=data;
         pairing();
-        for (const [bot,settings] of Object.entries(data.bots)) teamCard(bot,null,settings);
+        const current=new Set();
+        for (const [bot,settings] of Object.entries(data.bots)) {
+          current.add("bot/"+bot);
+          teamCard(bot,null,settings);
+        }
+        for (const reporter of data.reporters) {
+          if (current.has("bot/"+reporter.agent)) continue;
+          current.add("reporter/"+reporter.agent);
+          reporterCard(reporter);
+        }
+        for (const run of data.runs) current.add("run/"+run.id);
         for (const run of data.runs) teamCard(run.agent,run);
         const past=new Map();
-        for (const m of data.messages) if (m.run && !teamCards.has("run/"+m.run)) past.set(m.run,m);
+        for (const m of data.messages) if (m.run && !current.has("run/"+m.run)) past.set(m.run,m);
         for (const [id,m] of past) teamCard(m.bot,{id,task:"Previous run",started:m.at,status:"Archived",unavailable:"The dashboard restarted. This run is no longer attached."});
+        for (const id of past.keys()) current.add("run/"+id);
+        for (const key of teamCards.keys()) if (!current.has(key)) dropCard(key);
+        filterAgents();
         focusCard();
         $("team-heading").textContent=teamCards.size?"Agents · "+teamCards.size:"Add an agent or post an update to get started.";
       } catch(err) {toast(err.message);}
-      finally {loadingTeam=false;}
+      finally {
+        loadingTeam=false;
+        if (reloadTeam) loadTeam();
+      }
     }
     const agentPath = "/api/companion/agents";
     const launchPath = "/api/companion/launch";
@@ -1583,6 +1668,7 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
         const info = document.createElement("div");
         info.style.cssText = "flex:1 1 220px;overflow-wrap:anywhere";
         const title = document.createElement("strong");
+        row.dataset.agent=item.agent;
         title.textContent = item.agent + (item.muted ? " · Muted" : "");
         const meta = document.createElement("div");
         meta.className = "muted";
@@ -1593,6 +1679,7 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
         agentButton(row, "Clear", () => agentPost(agentPath,{agent:item.key,clear:true}));
         list.append(row);
       }
+      filterAgents();
     }
 
     function renderConnections(data, masked) {
@@ -2550,7 +2637,7 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
 
     if (location.hash === "#agents") openAgents();
     if (location.hash === "#team") document.querySelector('[data-panel="team"]').click();
-    setInterval(loadTeam,2500);
+    setInterval(()=>{if (!loadingTeam) loadTeam()},2500);
     refreshAll();
     setInterval(() => {
       loadCompanion().catch(() => {});
