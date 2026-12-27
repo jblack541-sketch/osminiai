@@ -175,6 +175,7 @@ pub struct BrowserLaunchOpts {
     pub cpu_renderer: CpuRendererChoice,
     pub fresh_profile: bool,
     pub block_media: bool,
+    pub chrome_args: Vec<String>,
     pub block_urls: Vec<String>,
     pub wait_stable: bool,
     pub wait_stable_timeout_ms: u64,
@@ -191,6 +192,7 @@ impl Default for BrowserLaunchOpts {
             cpu_renderer: CpuRendererChoice::Default,
             fresh_profile: false,
             block_media: false,
+            chrome_args: Vec::new(),
             block_urls: Vec::new(),
             wait_stable: false,
             wait_stable_timeout_ms: DEFAULT_WAIT_STABLE_TIMEOUT_MS,
@@ -222,6 +224,49 @@ impl BrowserLaunchOpts {
         if let Some(timeout) = args.get("wait_stable_timeout_ms").and_then(|v| v.as_u64()) {
             opts.wait_stable_timeout_ms = timeout.max(1);
         }
+        if let Some(raw) = args.get("chrome_args") {
+            opts.chrome_args = if let Some(flag) = raw.as_str() {
+                vec![flag.to_owned()]
+            } else {
+                serde_json::from_value(raw.clone()).map_err(|_| {
+                    crate::error::OsMiniError::Invalid(
+                        "chrome_args requires a string or array of strings".into(),
+                    )
+                })?
+            };
+            for flag in &opts.chrome_args {
+                let name = flag.split('=').next().unwrap_or_default();
+                if flag.contains(['\r', '\n', '\0'])
+                    || !matches!(
+                        name,
+                        "--autoplay-policy"
+                            | "--mute-audio"
+                            | "--lang"
+                            | "--accept-lang"
+                            | "--window-size"
+                            | "--force-device-scale-factor"
+                            | "--disable-features"
+                            | "--enable-features"
+                            | "--disable-background-timer-throttling"
+                            | "--disable-renderer-backgrounding"
+                            | "--disable-backgrounding-occluded-windows"
+                            | "--use-fake-ui-for-media-stream"
+                            | "--use-fake-device-for-media-stream"
+                            | "--disable-notifications"
+                            | "--hide-scrollbars"
+                            | "--force-prefers-reduced-motion"
+                    )
+                {
+                    return Err(crate::error::OsMiniError::Invalid(format!(
+                        "disallowed chrome_args flag {flag:?}"
+                    )));
+                }
+            }
+        }
+        if bool_arg(args, "autoplay") {
+            opts.chrome_args
+                .push("--autoplay-policy=no-user-gesture-required".into());
+        }
         opts.block_urls = blocked_urls_from_args(args, &opts);
         Ok(opts)
     }
@@ -234,7 +279,7 @@ impl BrowserLaunchOpts {
         self.ai_fast
     }
 
-    pub fn process_key(&self) -> (bool, bool, bool, &'static str) {
+    pub fn process_key(&self) -> (bool, bool, bool, &'static str, Vec<String>) {
         // ai_fast only toggles per-page CDP settings (URL blocking, reduced motion)
         // and binary selection (checked separately by BrowserPool), not Chrome flags.
         // The CPU renderer choice is part of the key so switching renderers
@@ -244,6 +289,7 @@ impl BrowserLaunchOpts {
             self.swiftshader,
             self.fresh_profile,
             self.cpu_renderer.pool_key(),
+            self.chrome_args.clone(),
         )
     }
 }
@@ -414,6 +460,7 @@ pub fn browser_base_args_for(
         args.push(format!("--virtual-time-budget={}", opts.wait_ms));
     }
     push_gpu_args(&mut args, opts);
+    args.extend_from_slice(&opts.chrome_args);
     if cfg!(unix) {
         args.push("--no-sandbox".into());
     }
@@ -536,6 +583,7 @@ pub fn interactive_args_for(
     ];
     push_clean_headless_args(&mut args);
     push_gpu_args(&mut args, opts);
+    args.extend_from_slice(&opts.chrome_args);
     if cfg!(unix) {
         args.push("--no-sandbox".into());
     }
@@ -1097,5 +1145,26 @@ mod tests {
         assert_eq!(default.0, false);
         assert_eq!(default.1, false);
         assert_eq!(default.2, false);
+    }
+}
+
+#[test]
+fn qa_launch_flags() {
+    use serde_json::json;
+    let flag = "--autoplay-policy=no-user-gesture-required";
+    let opts = BrowserLaunchOpts::from_args(&json!({"autoplay":true})).unwrap();
+    assert_eq!(opts.chrome_args, [flag]);
+    assert_eq!(
+        opts,
+        BrowserLaunchOpts::from_args(&json!({"chrome_args":flag})).unwrap()
+    );
+    for bad in [
+        "--remote-debugging-port=1",
+        "--remote-debugging-address=x",
+        "--user-data-dir=x",
+        "lang",
+        "--lang=x\ny",
+    ] {
+        assert!(BrowserLaunchOpts::from_args(&json!({"chrome_args":[bad]})).is_err());
     }
 }

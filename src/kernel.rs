@@ -390,9 +390,37 @@ impl Kernel {
         let mut registry = self.inner.adapters.read().clone();
         if tool.starts_with("headless_browser_") {
             registry.select_session(session_id)?;
-            if tool == "headless_browser_interact" && !session.caps.vfs_read &&
-                crate::adapters::cdp::parse_steps(&args)?.iter().any(|s| s.action == "upload") {
+            let steps = if tool == "headless_browser_interact" {
+                crate::adapters::cdp::parse_steps(&args)?
+            } else {
+                Vec::new()
+            };
+            let reads_files = steps
+                .iter()
+                .any(|s| matches!(s.action.as_str(), "upload" | "restore_storage"))
+                || !crate::adapters::cdp::parse_overrides(&args)?.is_empty();
+            if reads_files && !session.caps.vfs_read {
                 Self::require(&session, false, "vfs_read")?;
+            }
+            // output_host writes a real host file (sandboxed to the workspace,
+            // current directory and mounts): needs vfs_write and, when the
+            // approval gate is on, an explicit approval.
+            let host_paths: Vec<String> = steps
+                .iter()
+                .filter_map(|s| s.output_host.clone())
+                .chain(args.get("output_host").and_then(|v| v.as_str()).map(String::from))
+                .filter(|p| !p.trim().is_empty())
+                .collect();
+            if !host_paths.is_empty() {
+                Self::require(&session, session.caps.vfs_write, "vfs_write")?;
+                for path in &host_paths {
+                    self.inner.approvals.require(
+                        "write",
+                        &format!("Write host file: {path}"),
+                        Some(session_id),
+                        json!({"path": path, "tool": tool}),
+                    )?;
+                }
             }
         }
         let mounts = self.safe_mounts()?;

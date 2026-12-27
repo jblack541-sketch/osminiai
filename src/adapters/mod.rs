@@ -4,6 +4,7 @@ pub mod cdp;
 pub mod custom;
 pub mod daemon;
 pub mod discover;
+pub mod host_output;
 pub mod live_tabs;
 pub mod page_map;
 pub(crate) mod login;
@@ -57,6 +58,9 @@ pub struct AdapterRunResult {
     pub stdout: String,
     pub stderr: String,
     pub outputs: Vec<String>,
+    /// Host filesystem paths written via `output_host` (outside the VFS view).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_outputs: Vec<String>,
     pub snapshot_id: Option<String>,
     pub duration_ms: u64,
 }
@@ -289,6 +293,7 @@ impl AdapterRegistry {
                     stdout: "warm browser closed".into(),
                     stderr: String::new(),
                     outputs: Vec::new(),
+                    host_outputs: Vec::new(),
                     snapshot_id: None,
                     duration_ms: 0,
                 })
@@ -304,6 +309,7 @@ impl AdapterRegistry {
                     stdout: serde_json::to_string_pretty(&json!({ "tabs": tabs }))?,
                     stderr: String::new(),
                     outputs: Vec::new(),
+                    host_outputs: Vec::new(),
                     snapshot_id: None,
                     duration_ms: 0,
                 })
@@ -325,6 +331,7 @@ impl AdapterRegistry {
                     }))?,
                     stderr: String::new(),
                     outputs: Vec::new(),
+                    host_outputs: Vec::new(),
                     snapshot_id: None,
                     duration_ms: 0,
                 })
@@ -352,6 +359,7 @@ impl AdapterRegistry {
                 stdout: serde_json::to_string_pretty(&report)?,
                 stderr: String::new(),
                 outputs: Vec::new(),
+                host_outputs: Vec::new(),
                 snapshot_id: None,
                 duration_ms: started.elapsed().as_millis() as u64,
             });
@@ -385,6 +393,7 @@ impl AdapterRegistry {
             stdout: serde_json::to_string_pretty(&report)?,
             stderr: String::new(),
             outputs,
+            host_outputs: Vec::new(),
             snapshot_id: None,
             duration_ms: started.elapsed().as_millis() as u64,
         })
@@ -497,36 +506,60 @@ impl AdapterRegistry {
                 OsMiniError::NotFound("no Chromium/Chrome/Edge binary discovered".into())
             })?
         };
-        let timeout_ms = self.adapter_timeout(args, "browser");
-        let options = cdp::InteractOptions::from_args(args, timeout_ms)?;
+        let options =
+            cdp::InteractOptions::from_args(args, self.adapter_timeout(args, "browser"))?;
+        // Caller's timeout_ms (or a default raised to cover max_ms) for the whole call.
+        let timeout_ms = options.timeout_ms;
+        if args.get("output_host").is_some() {
+            return Err(OsMiniError::Invalid(
+                "headless_browser_interact takes output_host on screenshot, dump_dom and save_storage steps".into(),
+            ));
+        }
+        let url_overrides = load_url_overrides(vfs, mounts, &options.url_overrides)?;
+        let host_roots = host_output::HostRoots::for_session(vfs, mounts);
+        let write_host = |raw: &str, bytes: &[u8]| -> Result<String> {
+            Ok(host_roots.write(raw, bytes, Some(vfs))?.display().to_string())
+        };
         let stage = StageDir::create_short()?;
         link_mounts_into_stage(&stage, mounts)?;
         let started = std::time::Instant::now();
-        let mut session = self
-            .open_cdp_session(
-                &binary,
-                launch.clone(),
-                options.viewport,
-                timeout_ms,
-                &stage,
-                args,
-            )
-            .await?;
-        let cmd_args = session.cmd_args.clone();
-        let profile_mode = session.profile_mode.clone();
-        let launch_ms = session.browser_launch_ms;
-        let outcome = async {
+        let deadline = options.max_ms.and_then(|ms| {
+            tokio::time::Instant::from_std(started).checked_add(Duration::from_millis(ms))
+        });
+        let mut progress = cdp::Progress::default();
+        let mut opened = None;
+        let mut connect_ms = 0;
+        let run_call = async {
+            if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                return Ok(());
+            }
+            opened = Some(
+                self.open_cdp_session(
+                    &binary,
+                    launch.clone(),
+                    options.viewport,
+                    timeout_ms,
+                    &stage,
+                    args,
+                )
+                .await?,
+            );
+            let session = opened.as_mut().unwrap();
             let connect_started = std::time::Instant::now();
-            let mut client = session.connect_page().await?;
-            let connect_ms = connect_started.elapsed().as_millis() as u64;
+            let page = session.connect_page().await?;
+            let can_defer = session.can_defer_telemetry();
+            let client = session.page.insert(page);
+            connect_ms = connect_started.elapsed().as_millis() as u64;
             let resolve_html = |path: &str| resolve_input_file(vfs, mounts, &stage, path);
             let ctx = cdp::InteractContext {
                 home: &self.home,
                 max_output_bytes: self.policy.max_output_bytes,
                 vfs,
                 resolve_html: &resolve_html,
+                write_host: Some(&write_host),
+                url_overrides: &url_overrides,
             };
-            let run = cdp::run_steps(&mut client, &ctx, &steps, &options);
+            let run = cdp::run_steps(client, &ctx, &steps, &options, &mut progress, deadline);
             let result = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), run)
                 .await
                 .map_err(|_| OsMiniError::Timeout(timeout_ms))?;
@@ -534,7 +567,7 @@ impl AdapterRegistry {
                 if let Some(url) = url_hint.as_deref() {
                     if site_profiles::should_collect_telemetry(&self.home, url, session.reused_live)
                     {
-                        if session.can_defer_telemetry() {
+                        if can_defer {
                             session.deferred_telemetry = Some(pool::BackgroundTelemetry {
                                 home: self.home.clone(),
                                 url: url.to_string(),
@@ -572,13 +605,55 @@ impl AdapterRegistry {
             } else {
                 known_url
             };
-            session.page = Some(client);
-            Ok::<_, OsMiniError>((result?, connect_ms))
+            result
+        };
+        let outcome = match deadline {
+            Some(end) => tokio::time::timeout_at(end, run_call).await.ok(),
+            None => Some(run_call.await),
+        };
+        let timed_out =
+            outcome.is_none() || deadline.is_some_and(|end| tokio::time::Instant::now() >= end);
+        let mut logs = cdp::empty_logs(&options);
+        let mut cmd_args = Vec::new();
+        let mut profile_mode = String::new();
+        let mut launch_ms = started.elapsed().as_millis() as u64;
+        let mut override_hits = 0;
+        if let Some(mut session) = opened {
+            cmd_args = session.cmd_args.clone();
+            profile_mode = session.profile_mode.clone();
+            launch_ms = session.browser_launch_ms;
+            if let Some(client) = session.page.as_mut() {
+                override_hits = client.take_override_hits();
+                if timed_out || matches!(outcome, Some(Ok(()))) {
+                    logs = client.take_logs(&options);
+                }
+            }
+            match &outcome {
+                // Timeout or max_ms cancellation: the CDP client may be mid-command,
+                // so discard the tab instead of handing a desynced client back.
+                _ if timed_out => session.discard().await,
+                Some(Err(OsMiniError::Timeout(_))) => session.discard().await,
+                Some(Err(_)) => {
+                    // Other errors: release the tab (busy cleared) but reconnect
+                    // next time rather than reuse this client.
+                    session.page.take();
+                    session.close().await;
+                }
+                _ => session.close().await,
+            }
         }
-        .await;
-        session.close().await;
-        let ((mut step_results, outputs, last_dom), connect_ms) = outcome?;
-        for step in &steps {
+        if !timed_out {
+            outcome.unwrap()?;
+        }
+        if options.max_ms.is_some() {
+            logs["timed_out"] = json!(timed_out);
+        }
+        let cdp::Progress {
+            results: mut step_results,
+            outputs,
+            dom: last_dom,
+        } = progress;
+        for step in steps.iter().take(step_results.len()) {
             if step.action == "list_tabs" {
                 let tabs = self.pool.list_live_tabs().await;
                 if let Some(result) = step_results.iter_mut().find(|r| r.action == "list_tabs") {
@@ -614,21 +689,36 @@ impl AdapterRegistry {
             .filter(|step| step.action == "screenshot")
             .filter_map(|step| step.output.clone())
             .collect();
+        let host_outputs: Vec<String> = step_results
+            .iter()
+            .filter_map(|step| step.output_host.clone())
+            .collect();
+        let mut body = json!({"steps":step_results,"dom":last_dom,"screenshots":screenshots,"outputs":outputs,"timings":timings});
+        if !host_outputs.is_empty() {
+            body["host_outputs"] = json!(host_outputs);
+        }
+        if !url_overrides.is_empty() {
+            body["url_overrides"] = json!({
+                "rules": url_overrides
+                    .iter()
+                    .map(|o| json!({"pattern": o.pattern, "path": o.path, "content_type": o.content_type}))
+                    .collect::<Vec<_>>(),
+                "hits": override_hits,
+            });
+        }
+        if let Value::Object(fields) = logs {
+            body.as_object_mut().unwrap().extend(fields);
+        }
         Ok(AdapterRunResult {
             adapter: "browser".into(),
             tool: "headless_browser_interact".into(),
             binary: binary.display().to_string(),
             args: cmd_args,
             status: 0,
-            stdout: serde_json::to_string_pretty(&json!({
-                "steps": step_results,
-                "dom": last_dom,
-                "screenshots": screenshots,
-                "outputs": outputs,
-                "timings": timings,
-            }))?,
+            stdout: serde_json::to_string_pretty(&body)?,
             stderr: String::new(),
             outputs,
+            host_outputs,
             snapshot_id,
             duration_ms: started.elapsed().as_millis() as u64,
         })
@@ -649,6 +739,36 @@ impl AdapterRegistry {
         link_mounts_into_stage(&stage, mounts)?;
         let target = resolve_browser_target(vfs, mounts, &stage, args)?;
         let options = cdp::InteractOptions::from_args(args, timeout_ms)?;
+        let timeout_ms = options.timeout_ms;
+        let url_overrides = load_url_overrides(vfs, mounts, &options.url_overrides)?;
+        let output_host = arg_str(args, "output_host").filter(|p| !p.trim().is_empty());
+        if output_host.is_some()
+            && !matches!(
+                tool,
+                "headless_browser_screenshot" | "headless_browser_dump_dom" | "headless_browser_pdf"
+            )
+        {
+            return Err(OsMiniError::Invalid(format!(
+                "output_host is supported by screenshot, dump_dom and pdf, not {tool}"
+            )));
+        }
+        let host_roots = host_output::HostRoots::for_session(vfs, mounts);
+        // output_host is a host path (sandboxed); output stays a session VFS path.
+        let write_outputs = |default_vfs: Option<&str>,
+                             bytes: &[u8]|
+         -> Result<(Vec<String>, Option<String>)> {
+            let host = match output_host.as_deref() {
+                Some(raw) => Some(host_roots.write(raw, bytes, Some(vfs))?.display().to_string()),
+                None => None,
+            };
+            let vfs_path = arg_str(args, "output")
+                .or_else(|| host.is_none().then(|| default_vfs.map(str::to_owned)).flatten());
+            if let Some(path) = &vfs_path {
+                vfs.write(path, bytes)?;
+            }
+            Ok((vfs_path.into_iter().collect(), host))
+        };
+        let mut host_written = None;
         let started = std::time::Instant::now();
         let mut session = self
             .open_cdp_session(
@@ -678,6 +798,7 @@ impl AdapterRegistry {
                     need_network,
                 )
                 .await?;
+            client.set_url_overrides(url_overrides.clone()).await?;
             let nav_started = std::time::Instant::now();
             let skipped = if session.live && !live_tabs::force_reload(args) {
                 let current = if !cdp::is_blank_url(client.last_known_url()) {
@@ -693,17 +814,20 @@ impl AdapterRegistry {
             };
             if !skipped {
                 client
-                    .navigate_and_wait(
-                        &target,
-                        options.wait_until,
-                        timeout_ms.min(browser::DEFAULT_NAV_TIMEOUT_MS).max(1),
-                    )
+                    .navigate_and_wait(&target, options.wait_until, options.nav_timeout_ms())
                     .await?;
             }
             let navigate_ms = nav_started.elapsed().as_millis() as u64;
             let wait_started = std::time::Instant::now();
             if options.wait_ms > 0 {
-                cdp::host_sleep_ms(options.wait_ms).await;
+                if client.url_overrides_active() {
+                    // Keep answering intercepted requests during the fixed wait.
+                    client
+                        .collect_until(Instant::now() + Duration::from_millis(options.wait_ms))
+                        .await;
+                } else {
+                    cdp::host_sleep_ms(options.wait_ms).await;
+                }
             }
             if options.launch.wait_stable {
                 cdp::wait_for_stable_frame(&mut client, options.launch.wait_stable_timeout_ms)
@@ -721,11 +845,11 @@ impl AdapterRegistry {
                     (html.as_str().unwrap_or("").to_string(), Vec::new())
                 }
                 "headless_browser_screenshot" => {
-                    let output = arg_str(args, "output").unwrap_or_else(|| "screenshot.png".into());
                     let bytes = client.capture_png().await?;
-                    vfs.write(&output, &bytes)?;
+                    let (saved, host) = write_outputs(Some("screenshot.png"), &bytes)?;
+                    host_written = host;
                     let stdout = screenshot_extras(vfs, args, &bytes)?;
-                    (stdout, vec![output])
+                    (stdout, saved)
                 }
                 "headless_browser_page_map" | "headless_browser_observe" => {
                     let elements = cdp::extract_page_map(&mut client).await?;
@@ -755,10 +879,10 @@ impl AdapterRegistry {
                     (serde_json::to_string_pretty(&payload)?, saved)
                 }
                 "headless_browser_pdf" => {
-                    let output = arg_str(args, "output").unwrap_or_else(|| "page.pdf".into());
                     let bytes = client.print_pdf().await?;
-                    vfs.write(&output, &bytes)?;
-                    (String::new(), vec![output])
+                    let (saved, host) = write_outputs(Some("page.pdf"), &bytes)?;
+                    host_written = host;
+                    (String::new(), saved)
                 }
                 _ => unreachable!(),
             };
@@ -811,16 +935,23 @@ impl AdapterRegistry {
                 skipped,
             ))
         };
-        let outcome = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), work)
-            .await
-            .map_err(|_| OsMiniError::Timeout(timeout_ms))?;
+        let outcome = match tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), work).await
+        {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // The client may be mid-command: free the tab now, never reuse it.
+                session.discard().await;
+                return Err(OsMiniError::Timeout(timeout_ms));
+            }
+        };
         session.close().await;
         let ((stdout, mut saved), connect_ms, navigate_ms, wait_ms, screenshot_ms, skipped) =
             outcome?;
         if tool == "headless_browser_dump_dom" {
-            if let Some(path) = arg_str(args, "output") {
-                vfs.write(&path, stdout.as_bytes())?;
-                saved.push(path);
+            if output_host.is_some() || arg_str(args, "output").is_some() {
+                let (paths, host) = write_outputs(None, stdout.as_bytes())?;
+                saved.extend(paths);
+                host_written = host;
             }
         }
         let snapshot_id = maybe_snapshot(vfs, snapshot)?;
@@ -846,6 +977,7 @@ impl AdapterRegistry {
             stdout,
             stderr: String::new(),
             outputs: saved,
+            host_outputs: host_written.into_iter().collect(),
             snapshot_id,
             duration_ms: total_ms,
         })
@@ -1059,6 +1191,7 @@ impl AdapterRegistry {
             stdout: exec.stdout,
             stderr: exec.stderr,
             outputs,
+            host_outputs: Vec::new(),
             snapshot_id,
             duration_ms: started.elapsed().as_millis() as u64,
         })
@@ -1154,6 +1287,7 @@ impl AdapterRegistry {
             stdout: exec.stdout,
             stderr: exec.stderr,
             outputs,
+            host_outputs: Vec::new(),
             snapshot_id,
             duration_ms: started.elapsed().as_millis() as u64,
         })
@@ -1224,6 +1358,22 @@ impl CdpSession {
         }
     }
 
+    /// Give the checked-out tab back without reusing its CDP client or page:
+    /// used after a timeout, max_ms cancellation, or a CDP error that may have
+    /// left the client desynchronized. The tab name is free immediately.
+    async fn discard(mut self) {
+        self.page.take();
+        self.deferred_telemetry.take();
+        if self.tab_checked_out {
+            if let Some(pool) = &self.pool {
+                pool.discard_tab(self.live_name.as_deref(), self.target_id.as_deref())
+                    .await;
+            }
+            self.tab_checked_out = false;
+        }
+        self.close().await;
+    }
+
     async fn close(mut self) {
         if self.tab_checked_out {
             if let Some(pool) = &self.pool {
@@ -1237,15 +1387,35 @@ impl CdpSession {
                 )
                 .await;
             }
+            self.tab_checked_out = false;
         }
-        if let Some(child) = self.child.as_mut() {
+        if let Some(mut child) = self.child.take() {
             if self.profile_mode == "persistent-login" {
-                if let Some(port) = self.port { login::close(child, port).await; }
+                if let Some(port) = self.port { login::close(&mut child, port).await; }
             }
-            if child.try_wait().ok().flatten().is_none() { kill_process_tree(child).await; }
+            if child.try_wait().ok().flatten().is_none() { kill_process_tree(&mut child).await; }
             let _ = child.wait().await;
         }
         self.profile_lease.take();
+    }
+}
+
+/// Drop guard: a cancelled interact/screenshot future (caller timeout, client
+/// disconnect, max_ms) skips `close()`. Never leave the named tab busy: reap it
+/// so the next call with the same `--tab` succeeds instead of waiting for idle
+/// expiry, and stop a one-shot browser that would otherwise be orphaned.
+impl Drop for CdpSession {
+    fn drop(&mut self) {
+        if self.tab_checked_out {
+            self.tab_checked_out = false;
+            self.page.take();
+            if let Some(pool) = &self.pool {
+                pool.abandon_checkout(self.live_name.clone(), self.target_id.clone());
+            }
+        }
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
     }
 }
 
@@ -1519,6 +1689,35 @@ fn resolve_input_file(
         return Ok(host);
     }
     stage.stage_file(vfs, path)
+}
+
+/// Read each override file: a session VFS path, or `mounts/<alias>/...` for a
+/// mounted host file. Files are re-read every call so edits show up in live tabs.
+fn load_url_overrides(
+    vfs: &Vfs,
+    mounts: &MountTable,
+    rules: &[cdp::UrlOverride],
+) -> Result<Vec<cdp::LoadedOverride>> {
+    rules
+        .iter()
+        .map(|rule| {
+            let bytes = if MountTable::is_mount_path(&rule.path) {
+                let host = mounts.resolve_existing(&rule.path)?;
+                let len = std::fs::metadata(&host)?.len();
+                if len > cdp::route::MAX_OVERRIDE_BYTES as u64 {
+                    return Err(OsMiniError::Limit(format!(
+                        "override file {} exceeds {} bytes",
+                        rule.path,
+                        cdp::route::MAX_OVERRIDE_BYTES
+                    )));
+                }
+                std::fs::read(host)?
+            } else {
+                vfs.read(&rule.path)?
+            };
+            cdp::LoadedOverride::new(rule, &bytes)
+        })
+        .collect()
 }
 
 fn link_mounts_into_stage(stage: &StageDir, mounts: &MountTable) -> Result<()> {
@@ -1995,7 +2194,7 @@ fn string_array(args: &Value, key: &str) -> Vec<String> {
 
 pub fn adapter_tool_schemas() -> Vec<Value> {
     let session = json!({"type":"string"});
-    vec![
+    let mut schemas = vec![
         json!({
             "name": "adapters_list",
             "description": "Discover installed headless host tools (browser, Blender, custom CLIs)",
@@ -2086,7 +2285,10 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
             "name": "headless_browser_interact",
             "description": "Drive headless Chrome over the DevTools Protocol with JSON steps including click, type, press (key, modifiers), hover, scroll (delta_y), upload (selector, path) and download (url, output)",
             "inputSchema": {"type":"object","properties":{
-                "session": session, "steps":{"type":"array"}, "gpu":{"type":"boolean"},
+                "session": session, "steps":{"type":"array","description":"Includes sample (expression, interval_ms, count or duration_ms), save_storage (output, optional origin), restore_storage (path or output)"}, "gpu":{"type":"boolean"},
+                "console_log":{"type":"boolean"}, "network_log":{"enum":[true,false,"all"]},
+                "max_ms":{"type":"integer","minimum":0}, "autoplay":{"type":"boolean"},
+                "chrome_args":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},
                 "wait_ms":{"type":"integer"}, "wait_until":{"type":"string"},
                 "width":{"type":"integer"}, "height":{"type":"integer"},
                 "device_scale_factor":{"type":"number"}, "init_script":{"type":"string"},
@@ -2160,7 +2362,51 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "stage_workspace":{"type":"boolean"}, "snapshot":{"type":"boolean"}
             },             "required":["name"]}
         }),
-    ]
+    ];
+    add_browser_qa_schema_fields(&mut schemas);
+    schemas
+}
+
+/// Shared schema text for timeout_ms, output_host and override_urls/route.
+fn add_browser_qa_schema_fields(schemas: &mut [Value]) {
+    let override_schema = json!({
+        "description": "Serve requests matching a URL pattern (* and ? wildcards) from a local file via CDP Fetch interception, applied before navigation. path is a session VFS path or mounts/<alias>/...",
+        "oneOf": [
+            {"type":"array","items":{"type":"object","properties":{
+                "pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern","path"]}},
+            {"type":"object","additionalProperties":{"type":"string"}}
+        ]
+    });
+    let timeout = json!({"type":"integer","minimum":1,
+        "description":"Whole-call timeout in ms, honored end to end (launch, navigation, waits, screenshots, CDP commands). Default 30000; raised to cover max_ms when omitted."});
+    let output_host = json!({"type":"string",
+        "description":"Also write the output file to this host path. Must be inside the session workspace, the current directory or a registered mount; .. and symlink escapes are rejected. output stays a session VFS path."});
+    for schema in schemas.iter_mut() {
+        let name = schema["name"].as_str().unwrap_or_default().to_string();
+        if !name.starts_with("headless_browser_")
+            || matches!(
+                name.as_str(),
+                "headless_browser_close" | "headless_browser_list_tabs" | "headless_browser_close_tab"
+            )
+        {
+            continue;
+        }
+        let Some(props) = schema["inputSchema"]["properties"].as_object_mut() else {
+            continue;
+        };
+        props.insert("timeout_ms".into(), timeout.clone());
+        props.insert("override_urls".into(), override_schema.clone());
+        props.insert("route".into(), json!({"description": "Alias of override_urls", "oneOf": override_schema["oneOf"].clone()}));
+        if matches!(
+            name.as_str(),
+            "headless_browser_screenshot" | "headless_browser_dump_dom" | "headless_browser_pdf"
+        ) {
+            props.insert("output_host".into(), output_host.clone());
+        }
+        if name == "headless_browser_interact" {
+            props.insert("steps".into(), json!({"type":"array","description":"Includes sample (expression, interval_ms, count or duration_ms), save_storage (output and/or output_host, optional origin), restore_storage (path or output). screenshot, dump_dom and save_storage accept output (session VFS path) and output_host (host path inside the session workspace, current directory or a registered mount); the step result reports output_host."}));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2169,6 +2415,99 @@ mod tests {
     use crate::adapters::browser::{interactive_args, BrowserLaunchOpts};
     use std::fs;
     use tempfile::tempdir;
+
+    fn checked_out_session(pool: &Arc<BrowserPool>, name: &str, target: &str) -> CdpSession {
+        CdpSession {
+            page_ws: String::new(),
+            cmd_args: Vec::new(),
+            child: None,
+            pool: Some(pool.clone()),
+            port: None,
+            target_id: Some(target.into()),
+            extra_tab: true,
+            page: None,
+            tab_checked_out: true,
+            profile_lease: None,
+            profile_mode: "warm-test".into(),
+            browser_launch_ms: 0,
+            live: true,
+            live_name: Some(name.into()),
+            reused_live: false,
+            current_url: String::new(),
+            deferred_telemetry: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_failed_session_never_leaves_named_tab_busy() {
+        // Cancellation: the interact future is dropped before close() runs.
+        let pool = Arc::new(BrowserPool::new());
+        pool.test_checkout_busy_live_tab("scene", "t1").await;
+        assert_eq!(pool.test_live_tab_busy("scene").await, (Some(true), 1));
+        drop(checked_out_session(&pool, "scene", "t1"));
+        assert_eq!(pool.test_live_tab_busy("scene").await, (None, 0));
+
+        // Same through a real cancelled future (as tokio::time::timeout does).
+        pool.test_checkout_busy_live_tab("scene", "t2").await;
+        let session = checked_out_session(&pool, "scene", "t2");
+        let pending = async move {
+            let _session = session;
+            std::future::pending::<()>().await;
+        };
+        assert!(tokio::time::timeout(Duration::from_millis(5), pending)
+            .await
+            .is_err());
+        assert_eq!(pool.test_live_tab_busy("scene").await, (None, 0));
+
+        // Timeout / desynced client: discard frees the name immediately.
+        pool.test_checkout_busy_live_tab("scene", "t3").await;
+        checked_out_session(&pool, "scene", "t3").discard().await;
+        assert_eq!(pool.test_live_tab_busy("scene").await, (None, 0));
+
+        // Other errors: close() releases the tab as idle (not busy).
+        pool.test_checkout_busy_live_tab("scene", "t4").await;
+        checked_out_session(&pool, "scene", "t4").close().await;
+        assert_eq!(pool.test_live_tab_busy("scene").await, (Some(false), 0));
+    }
+
+    #[test]
+    fn browser_qa_schemas_expose_timeout_output_host_and_overrides() {
+        let schemas = adapter_tool_schemas();
+        let props = |name: &str| {
+            schemas
+                .iter()
+                .find(|s| s["name"] == name)
+                .unwrap()["inputSchema"]["properties"]
+                .clone()
+        };
+        for tool in ["headless_browser_interact", "headless_browser_screenshot", "headless_browser_dump_dom"] {
+            let p = props(tool);
+            assert!(p["timeout_ms"].is_object(), "{tool}");
+            assert!(p["override_urls"].is_object() && p["route"].is_object(), "{tool}");
+        }
+        assert!(props("headless_browser_screenshot")["output_host"].is_object());
+        assert!(props("headless_browser_dump_dom")["output_host"].is_object());
+        assert!(props("headless_browser_interact")["output_host"].is_null());
+        assert!(props("headless_browser_interact")["steps"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("output_host"));
+    }
+
+    #[test]
+    fn url_override_files_load_from_vfs_with_content_type() {
+        let dir = tempdir().unwrap();
+        let vfs = Vfs::open(dir.path()).unwrap();
+        vfs.write("local/app.js", b"console.log(1)").unwrap();
+        let rules = cdp::parse_overrides(&json!({"route": {"*://example.com/app.js": "local/app.js"}}))
+            .unwrap();
+        let loaded = load_url_overrides(&vfs, &MountTable::new(), &rules).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].content_type.starts_with("text/javascript"));
+        let missing = cdp::parse_overrides(&json!({"override_urls": [{"pattern":"*","path":"nope.js"}]}))
+            .unwrap();
+        assert!(load_url_overrides(&vfs, &MountTable::new(), &missing).is_err());
+    }
 
     #[test]
     fn browser_tool_schemas_expose_cpu_renderer() {

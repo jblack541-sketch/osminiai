@@ -297,6 +297,12 @@ impl BrowserPool {
         let mut inner = self.inner.lock().await;
         inner.viewport = viewport;
         inner.timeout_ms = timeout_ms;
+        if inner.launch_key.chrome_args != launch.chrome_args
+            && !inner.live_tabs.is_empty()
+            && self.process_alive(&mut inner).await
+        {
+            return Err(OsMiniError::Invalid("Chrome flags differ from the running browser. Close live tabs or the browser first.".into()));
+        }
         // Keep an already-open live tab on its existing browser pool when --auto
         // changes launch options (e.g. WARP -> GPU) mid-session.
         if !checkout.explicit_launch_override
@@ -557,6 +563,12 @@ impl BrowserPool {
         viewport: Viewport,
         timeout_ms: u64,
     ) -> Result<bool> {
+        if inner.launch_key.chrome_args != launch.chrome_args
+            && !inner.live_tabs.is_empty()
+            && self.process_alive(inner).await
+        {
+            return Err(OsMiniError::Invalid("Chrome flags differ from the running browser. Close live tabs or the browser first.".into()));
+        }
         if self.process_alive(inner).await
             && inner.binary.as_deref() == Some(binary)
             && inner.gpu == launch.gpu
@@ -808,6 +820,100 @@ impl BrowserPool {
         self.inner.lock().await.live_tabs.list()
     }
 
+    /// Forget a checked-out tab whose CDP client may be desynchronized: clear
+    /// the busy count and the live-tab record so the name is free right away.
+    /// Returns the target to close.
+    fn reap_checkout_locked(
+        inner: &mut PoolInner,
+        live_name: Option<&str>,
+        target: Option<&str>,
+    ) -> Option<String> {
+        inner.busy_tabs = inner.busy_tabs.saturating_sub(1);
+        inner.last_used = Instant::now();
+        let target = target.filter(|t| !t.is_empty())?;
+        if let Some(name) = live_name.filter(|n| !n.is_empty()) {
+            if inner
+                .live_tabs
+                .get(name)
+                .is_some_and(|tab| tab.target_id == target)
+            {
+                inner.live_tabs.remove(name);
+                inner.live_tab_clients.remove(name);
+            }
+        }
+        if inner
+            .idle_tab
+            .as_ref()
+            .is_some_and(|tab| tab.target_id == target)
+        {
+            if let Some(tab) = inner.idle_tab.take() {
+                tab.abort();
+            }
+        }
+        Some(target.to_string())
+    }
+
+    // Remove a cancelled or failed checkout without making the dirty target available for reuse.
+    pub(super) async fn discard_tab(&self, live_name: Option<&str>, target: Option<&str>) {
+        let mut inner = self.inner.lock().await;
+        if let Some(target) = Self::reap_checkout_locked(&mut inner, live_name, target) {
+            if let Some(browser) = inner.browser.as_mut() {
+                let _ = browser.close_page_target(&target).await;
+            }
+        }
+    }
+
+    /// Test hook: record a checked-out (busy) live tab without a real browser.
+    #[cfg(test)]
+    pub(crate) async fn test_checkout_busy_live_tab(&self, name: &str, target: &str) {
+        let mut inner = self.inner.lock().await;
+        inner.live_tabs.insert(LiveTabRecord {
+            name: name.into(),
+            target_id: target.into(),
+            page_ws: String::new(),
+            url: String::new(),
+            last_used: std::time::Instant::now(),
+            busy: true,
+        });
+        inner.busy_tabs += 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_live_tab_busy(&self, name: &str) -> (Option<bool>, u32) {
+        let inner = self.inner.lock().await;
+        (inner.live_tabs.get(name).map(|t| t.busy), inner.busy_tabs)
+    }
+
+    /// Drop-guard path for a checkout whose future was cancelled before it could
+    /// release the tab. Clears busy state synchronously when the pool lock is
+    /// free (so the very next call with the same tab name succeeds), otherwise
+    /// in a spawned task. Closing the Chrome target always happens in the background.
+    pub(super) fn abandon_checkout(
+        self: &Arc<Self>,
+        live_name: Option<String>,
+        target: Option<String>,
+    ) {
+        let handle = tokio::runtime::Handle::try_current().ok();
+        if let Ok(mut inner) = self.inner.try_lock() {
+            let close = Self::reap_checkout_locked(&mut inner, live_name.as_deref(), target.as_deref());
+            drop(inner);
+            if let (Some(target), Some(handle)) = (close, handle) {
+                let pool = self.clone();
+                handle.spawn(async move {
+                    let mut inner = pool.inner.lock().await;
+                    if let Some(browser) = inner.browser.as_mut() {
+                        let _ = browser.close_page_target(&target).await;
+                    }
+                });
+            }
+        } else if let Some(handle) = handle {
+            let pool = self.clone();
+            handle.spawn(async move {
+                pool.discard_tab(live_name.as_deref(), target.as_deref()).await;
+            });
+        }
+    }
+
     pub async fn close_live_tab(&self, name: &str) -> Result<bool> {
         let mut inner = self.inner.lock().await;
         let Some(tab) = inner.live_tabs.remove(name) else {
@@ -965,6 +1071,83 @@ impl Drop for BrowserPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn assert_busy_tab_reaped(pool: &Arc<BrowserPool>, name: &str) {
+        let mut inner = pool.inner.lock().await;
+        assert_eq!(inner.busy_tabs, 0, "busy count cleared");
+        assert!(
+            inner.live_tabs.get(name).is_none_or(|tab| !tab.busy),
+            "tab '{name}' must not stay busy"
+        );
+        // Re-inserting an idle record must check out without "already in use".
+        inner.live_tabs.insert(LiveTabRecord {
+            name: name.into(),
+            target_id: "fresh".into(),
+            page_ws: String::new(),
+            url: String::new(),
+            last_used: std::time::Instant::now(),
+            busy: false,
+        });
+        let checkout = TabCheckout {
+            name: Some(name.into()),
+            ..Default::default()
+        };
+        let live = pool
+            .checkout_live_tab_locked(&mut inner, &checkout)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(live.target_id, "fresh");
+    }
+
+    #[tokio::test]
+    async fn busy_live_tab_is_released_after_timeout_error_or_cancel() {
+        // Error/timeout path: discard_tab frees the name at once.
+        let pool = Arc::new(BrowserPool::new());
+        pool.test_checkout_busy_live_tab("qa", "t1").await;
+        {
+            let mut inner = pool.inner.lock().await;
+            let checkout = TabCheckout {
+                name: Some("qa".into()),
+                ..Default::default()
+            };
+            let err = pool
+                .checkout_live_tab_locked(&mut inner, &checkout)
+                .await
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("already in use"));
+        }
+        pool.discard_tab(Some("qa"), Some("t1")).await;
+        assert_busy_tab_reaped(&pool, "qa").await;
+
+        // Cancellation path (drop guard): synchronous reap when the lock is free.
+        let pool = Arc::new(BrowserPool::new());
+        pool.test_checkout_busy_live_tab("qa", "t2").await;
+        pool.abandon_checkout(Some("qa".into()), Some("t2".into()));
+        assert_busy_tab_reaped(&pool, "qa").await;
+
+        // Cancellation while the pool lock is held: reaped by a spawned task.
+        let pool = Arc::new(BrowserPool::new());
+        pool.test_checkout_busy_live_tab("qa", "t3").await;
+        {
+            let _held = pool.inner.lock().await;
+            pool.abandon_checkout(Some("qa".into()), Some("t3".into()));
+        }
+        for _ in 0..50 {
+            if pool.inner.lock().await.busy_tabs == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_busy_tab_reaped(&pool, "qa").await;
+
+        // A reaped name whose record was replaced by a newer tab is left alone.
+        let pool = Arc::new(BrowserPool::new());
+        pool.test_checkout_busy_live_tab("qa", "new").await;
+        pool.discard_tab(Some("qa"), Some("old")).await;
+        assert!(pool.inner.lock().await.live_tabs.get("qa").is_some());
+    }
 
     #[test]
     fn pool_starts_disabled_with_default_idle() {

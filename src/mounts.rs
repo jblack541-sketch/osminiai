@@ -52,6 +52,11 @@ impl MountTable {
         self.mounts.is_empty()
     }
 
+    /// Canonical host folders of the registered mounts.
+    pub fn host_roots(&self) -> Vec<PathBuf> {
+        self.mounts.iter().map(|m| m.canonical.clone()).collect()
+    }
+
     pub fn add(&mut self, host_path: impl AsRef<Path>, alias: &str) -> Result<RoMount> {
         let mount = validate_mount(host_path.as_ref(), alias)?;
         if self.mounts.iter().any(|m| m.alias == mount.alias) {
