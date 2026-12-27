@@ -120,6 +120,7 @@ pub struct CompanionHub {
 }
 
 struct CompanionInner {
+    team: super::team::Team,
     auth: super::auth::Auth,
     install: Mutex<super::install::Status>,
     runs: Mutex<Vec<super::launch::Run>>,
@@ -149,6 +150,7 @@ impl CompanionHub {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let hub = Self {
             inner: Arc::new(CompanionInner {
+                team: super::team::Team::new(home.clone()),
                 auth: Default::default(),
                 install: Default::default(),
                 runs: Default::default(),
@@ -175,6 +177,10 @@ impl CompanionHub {
         (hub, shutdown_rx)
     }
 
+    pub(crate) fn team(&self) -> &super::team::Team {
+        &self.inner.team
+    }
+
     pub(crate) fn remote(&self) -> &super::remote::RemoteListener {
         &self.inner.remote
     }
@@ -189,6 +195,9 @@ impl CompanionHub {
     }
 
     pub(super) fn logs(&self) -> PathBuf {
+        if cfg!(test) {
+            return self.inner.home.join("runs");
+        }
         super::discovery::user_dir().as_deref().unwrap_or(&self.inner.home).join("runs")
     }
 

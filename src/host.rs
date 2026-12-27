@@ -33,7 +33,7 @@ pub enum Action {
         #[arg(action = clap::ArgAction::Set)]
         enabled: bool,
     },
-    /// Read a secret from stdin. Use env COMMAND VARIABLE or header ORIGIN HEADER.
+    /// Read a secret from stdin. Use env COMMAND VARIABLE, header ORIGIN HEADER or wake BOT url|auth.
     Secret {
         name: String,
         kind: String,

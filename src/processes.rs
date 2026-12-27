@@ -13,10 +13,10 @@ use tokio::{
 };
 
 #[cfg(unix)]
-struct Tree(i32);
+pub(crate) struct Tree(i32);
 #[cfg(unix)]
 impl Tree {
-    fn spawn(cmd: &mut Command) -> Result<(Child, Self)> {
+    pub(crate) fn spawn(cmd: &mut Command) -> Result<(Child, Self)> {
         let child = cmd.process_group(0).spawn()?;
         let tree = Self(child.id().unwrap() as i32);
         Ok((child, tree))
@@ -32,10 +32,10 @@ impl Drop for Tree {
 }
 
 #[cfg(windows)]
-struct Tree(std::os::windows::io::OwnedHandle);
+pub(crate) struct Tree(std::os::windows::io::OwnedHandle);
 #[cfg(windows)]
 impl Tree {
-    fn spawn(cmd: &mut Command) -> Result<(Child, Self)> {
+    pub(crate) fn spawn(cmd: &mut Command) -> Result<(Child, Self)> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::{JobObjects::*, Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED}};
         #[link(name = "ntdll")]

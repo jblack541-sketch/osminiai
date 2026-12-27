@@ -1649,15 +1649,9 @@ async fn spawn_adapter(
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
     let mut wait = Box::pin(child.wait());
-    let outcome = loop {
-        tokio::select! {
-            status = &mut wait => {
-                break WaitOutcome::Exited(status);
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                break WaitOutcome::TimedOut;
-            }
-        }
+    let outcome = tokio::select! {
+        status = &mut wait => WaitOutcome::Exited(status),
+        _ = tokio::time::sleep_until(deadline) => WaitOutcome::TimedOut,
     };
 
     match outcome {

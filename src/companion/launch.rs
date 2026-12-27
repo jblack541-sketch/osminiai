@@ -126,7 +126,9 @@ fn append_task_args(args: &mut Vec<String>, cli: &str, task: &str) {
     let flags: &[&str] = match cli {
         "codex" => &["exec", "--json", "--skip-git-repo-check", "--"],
         "claude" => &["--output-format", "stream-json", "--verbose", "-p"],
-        "opencode" | "crush" => &["run"],
+        "opencode" => &["run", "--format", "json", "--"],
+        "agy" => &["--output-format", "stream-json", "-p"],
+        "crush" => &["run"],
         "aider" => &["--message"],
         "kimi" => &["--print", "-p"],
         "goose" => &["run", "-t"],
@@ -212,23 +214,43 @@ pub(crate) async fn save_custom(
 }
 
 pub(crate) async fn coders(State(state): State<DashboardState>) -> Reply {
-    let search = Search::system();
-    let mut agents = vec![];
-    for &(name, cli, config) in TOOLS {
-        if let Some(a) = search.inspect(name, cli, config) {
-            agents.push(json!({"name":name,"launchable":a.program.is_some(),"note":a.note}));
+    let scan = tokio::task::spawn_blocking(move || {
+        let search = Search::system();
+        let mut agents = vec![];
+        for &(name, cli, config) in TOOLS {
+            if let Some(a) = search.inspect(name, cli, config) {
+                agents.push(json!({
+                    "name":name, "cli":cli, "launchable":a.program.is_some(), "note":a.note
+                }));
+            }
         }
-    }
-    for (name, line) in state.companion.prefs().custom_agents {
-        let available = template(&line)
-            .and_then(|p| resolve(&search, &p[0]))
-            .is_some_and(|p| coder_program(&p).is_ok());
-        agents.push(json!({"name":name,"custom":true,"launchable":available,"note":if available{""}else{"detected (no headless mode)"}}))
-    }
+        for (name, line) in state.companion.prefs().custom_agents {
+            let available = template(&line)
+                .and_then(|p| resolve(&search, &p[0]))
+                .is_some_and(|p| coder_program(&p).is_ok());
+            let note = if available {
+                ""
+            } else {
+                "Cannot start · Check the executable in the saved command"
+            };
+            agents.push(json!({"name":name,"custom":true,"launchable":available,"note":note}));
+        }
+        agents
+    });
+    let agents = tokio::time::timeout(std::time::Duration::from_secs(6), scan)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                "Couldn’t check agents · Scanning program folders timed out",
+            )
+        })?
+        .map_err(|_| BAD)?;
     Ok(Json(json!({"agents":agents})))
 }
 
 pub(crate) async fn launch(State(state): State<DashboardState>, Json(input): Json<Value>) -> Reply {
+    let mut plan = None;
     let (description, args, opencode) = if let Some(line) = input["command"].as_str() {
         let mut parts = custom(line).ok_or(BAD)?;
         let opencode = is_opencode(&parts[0]);
@@ -259,20 +281,168 @@ pub(crate) async fn launch(State(state): State<DashboardState>, Json(input): Jso
                 .inspect(name, cli, config)
                 .and_then(|a| a.program)
                 .ok_or(BAD)?;
+            if matches!(
+                cli,
+                "codex" | "claude" | "opencode" | "agy" | "grok" | "copilot" | "gemini"
+            ) {
+                let mut p = Plan {
+                    cli,
+                    program: args.clone(),
+                    session: None,
+                };
+                if matches!(cli, "grok" | "copilot" | "gemini") {
+                    let session = uuid::Uuid::new_v4().to_string();
+                    args.extend(["--session-id".into(), session.clone()]);
+                    p.session = Some(session);
+                }
+                plan = Some(p);
+            }
             append_task_args(&mut args, cli, task);
             (name.into(), args, cli == "opencode")
         }
     };
     let hub = &state.companion;
     let id = uuid::Uuid::new_v4().to_string();
+    let mut runs = hub.runs().lock();
+    let mut run = Run {
+        id: id.clone(),
+        agent: description.clone(),
+        pid: 0,
+        task: input
+            .get("command")
+            .unwrap_or(&input["task"])
+            .as_str()
+            .unwrap_or_default()
+            .into(),
+        started: super::discovery::now(),
+        status: "running",
+        unavailable: plan
+            .is_none()
+            .then_some("This command has no verified way to resume a conversation."),
+        plan,
+        queue: Default::default(),
+    };
+    start_turn(state.clone(), &mut run, args, opencode, None)?;
+    runs.push(run);
+    Ok(Json(
+        json!({"ok":true,"id":id,"command":format!("{description} with Mini")}),
+    ))
+}
+
+struct Plan {
+    cli: &'static str,
+    program: Vec<String>,
+    session: Option<String>,
+}
+impl Plan {
+    fn resume(&self, text: &str) -> Option<Vec<String>> {
+        let session = self.session.as_deref()?;
+        let mut args = self.program.clone();
+        // Some CLIs parse an option-looking prompt as another flag.
+        let literal;
+        let text =
+            if text.starts_with('-') && matches!(self.cli, "agy" | "copilot" | "gemini" | "grok") {
+                literal = format!(" {text}");
+                literal.as_str()
+            } else {
+                text
+            };
+        let flags: &[&str] = match self.cli {
+            "codex" => &[
+                "exec",
+                "resume",
+                "--json",
+                "--skip-git-repo-check",
+                session,
+                "--",
+                text,
+            ],
+            "opencode" => &["run", "--format", "json", "--session", session, "--", text],
+            "claude" => &[
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--resume",
+                session,
+                "-p",
+                "--",
+                text,
+            ],
+            "agy" => &[
+                "--output-format",
+                "stream-json",
+                "--conversation",
+                session,
+                "-p",
+                text,
+            ],
+            "copilot" | "gemini" | "grok" => &["--resume", session, "-p", text],
+            _ => return None,
+        };
+        args.extend(flags.iter().map(|s| s.to_string()));
+        Some(args)
+    }
+}
+pub(super) fn queue(
+    state: &DashboardState,
+    id: &str,
+    mid: &str,
+    text: String,
+) -> Result<(), StatusCode> {
+    let mut runs = state.companion.runs().lock();
+    let run = runs
+        .iter_mut()
+        .find(|r| r.id == id && r.unavailable.is_none())
+        .ok_or(StatusCode::CONFLICT)?;
+    if run.queue.len() >= 16 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    state.companion.team().queue(id, &run.agent, mid, &text)?;
+    run.queue.push_back((mid.into(), text));
+    if run.status != "running" {
+        next_turn(state, run)
+    }
+    Ok(())
+}
+fn next_turn(state: &DashboardState, r: &mut Run) {
+    while let Some((mid, text)) = r.queue.pop_front() {
+        if r.unavailable.is_none() {
+            if let Some(p) = &r.plan {
+                if let Some(args) = p.resume(&text) {
+                    let opencode = p.cli == "opencode";
+                    if start_turn(state.clone(), r, args, opencode, Some(mid.clone())).is_ok() {
+                        state.companion.team().progress(&mid, "running", "");
+                        return;
+                    }
+                }
+            }
+        }
+        state.companion.team().progress(
+            &mid,
+            "not sent",
+            r.unavailable.unwrap_or("Could not resume this run"),
+        );
+    }
+}
+fn start_turn(
+    state: DashboardState,
+    run: &mut Run,
+    args: Vec<String>,
+    opencode: bool,
+    mid: Option<String>,
+) -> Result<(), (StatusCode, &'static str)> {
+    let hub = &state.companion;
+    let id = run.id.clone();
+    let description = run.agent.clone();
+    let cli = run.plan.as_ref().map(|p| p.cli);
     let dir = hub.logs();
     std::fs::create_dir_all(&dir).map_err(failure)?;
     let mut options = std::fs::OpenOptions::new();
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = options
-        .create_new(true)
-        .write(true)
+        .create_new(mid.is_none())
+        .append(true)
         .open(dir.join(format!("{id}.log")))
         .map_err(failure)?;
     let mut cmd = tokio::process::Command::new(&args[0]);
@@ -298,10 +468,15 @@ pub(crate) async fn launch(State(state): State<DashboardState>, Json(input): Jso
     cmd.creation_flags(0x08000000);
     #[cfg(unix)]
     cmd.process_group(0);
-    let mut runs = hub.runs().lock();
     if hub.shutdown_requested() {
         return Err(BAD);
     }
+    let secrets = crate::secrets::Store::load(&state.kernel.config().home).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cannot load private settings",
+        )
+    })?;
     let mut child = cmd
         .env(crate::native::AGENT_MARKER, "1")
         .args(&args[1..])
@@ -314,21 +489,8 @@ pub(crate) async fn launch(State(state): State<DashboardState>, Json(input): Jso
         .spawn()
         .map_err(failure)?;
     let pid = child.id().unwrap();
-    runs.push(Run {
-        id: id.clone(),
-        pid,
-        agent: description.clone(),
-        task: input
-            .get("command")
-            .unwrap_or(&input["task"])
-            .as_str()
-            .unwrap_or_default()
-            .into(),
-        started: super::discovery::now(),
-        status: "running",
-    });
-    drop(runs);
-    let command = format!("{description} with Mini");
+    run.pid = pid;
+    run.status = "running";
     tokio::spawn(async move {
         let hub = &state.companion;
         hub.begin_request();
@@ -372,37 +534,113 @@ pub(crate) async fn launch(State(state): State<DashboardState>, Json(input): Jso
                 }
             }
         };
-        let (_, _, _) = tokio::join!(drain(out, &file, tx.clone()), drain(err, &file, tx), speak);
+        let (output, _, _) = tokio::join!(
+            drain(out, &file, tx.clone(), cli, &secrets),
+            drain(err, &file, tx, None, &secrets),
+            speak
+        );
         let ok = child.wait().await.is_ok_and(|s| s.success());
         let mut runs = hub.runs().lock();
-        if let Some(r) = runs
-            .iter_mut()
-            .find(|r| r.pid == pid && r.status == "running")
-        {
-            r.status = if ok { "done" } else { "error" };
-            report(r.status, "message", if ok { "Done" } else { "Failed" });
+        if let Some(r) = runs.iter_mut().find(|r| r.id == id) {
+            if r.status == "running" {
+                r.status = if ok { "done" } else { "error" };
+                if let Some(p) = &mut r.plan {
+                    if p.session.is_none() {
+                        p.session = output.session;
+                    }
+                    if p.session.is_none() || (!ok && mid.is_none()) {
+                        r.unavailable =
+                            Some("The first turn failed or returned no usable session ID.");
+                    }
+                }
+                report(r.status, "message", if ok { "Done" } else { "Failed" });
+            } else {
+                r.unavailable = Some("This run was stopped.");
+            }
+            if let Some(mid) = mid {
+                hub.team().progress(&mid, r.status, &output.reply);
+            }
+            next_turn(&state, r);
         }
         hub.end_request();
     });
-    Ok(Json(json!({"ok":true,"id":id,"command":command})))
+    Ok(())
+}
+#[derive(Default)]
+struct Output {
+    session: Option<String>,
+    reply: String,
+}
+impl Output {
+    fn read(&mut self, cli: &str, line: &str) {
+        if matches!(cli, "copilot" | "gemini" | "grok") {
+            if self.reply.len() < 32768 {
+                self.reply.push_str(line);
+            }
+            return;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let event = v["type"].as_str().unwrap_or("");
+        let session = match (cli, event) {
+            ("codex", "thread.started") => v["thread_id"].as_str(),
+            ("claude", "system" | "result") => v["session_id"].as_str(),
+            ("opencode", "step_start" | "text" | "step_finish") => v["sessionID"].as_str(),
+            ("agy", "system" | "init" | "result") => {
+                v["conversation_id"].as_str().or(v["session_id"].as_str())
+            }
+            _ => None,
+        };
+        if let Some(s) = session.filter(|s| {
+            s.len() <= 128
+                && if cli == "opencode" {
+                    s.starts_with("ses_")
+                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                } else {
+                    uuid::Uuid::parse_str(s).is_ok()
+                }
+        }) {
+            self.session.get_or_insert_with(|| s.into());
+        }
+        let answer = match event {
+            "item.completed" if v["item"]["type"] == "agent_message" => v["item"]["text"].as_str(),
+            "result" => v["result"].as_str(),
+            "text" => v["part"]["text"].as_str(),
+            "assistant" => v.pointer("/message/content/0/text").and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(s) = answer {
+            self.reply = s.into();
+        }
+    }
 }
 async fn drain(
     mut pipe: impl tokio::io::AsyncRead + Unpin,
     file: &parking_lot::Mutex<std::fs::File>,
     tx: tokio::sync::watch::Sender<Option<parse::Update>>,
-) {
+    cli: Option<&str>,
+    secrets: &crate::secrets::Store,
+) -> Output {
+    let mut pending = Vec::new();
+    let mut output = Output::default();
     use io::Write;
     use tokio::io::AsyncReadExt;
     let mut buf = [0; 8192];
     let mut line = Vec::new();
     loop {
         let n = pipe.read(&mut buf).await.unwrap_or(0);
-        let _ = file.lock().write_all(&buf[..n]);
-        for part in buf[..n].split_inclusive(|b| *b == 10) {
+        pending.extend_from_slice(&buf[..n]);
+        let clean = secrets.filter(&mut pending, n == 0);
+        let _ = file.lock().write_all(&clean);
+        for part in clean.split_inclusive(|b| *b == 10) {
             if line.len() < 1048576 {
                 line.extend_from_slice(part)
             }
             if part.ends_with(b"\n") {
+                if let Some(cli) = cli {
+                    output.read(cli, &String::from_utf8_lossy(&line));
+                }
                 if let Some(u) = parse::line(&String::from_utf8_lossy(&line)) {
                     tx.send_replace(Some(u));
                 }
@@ -410,12 +648,16 @@ async fn drain(
             }
         }
         if n == 0 {
+            if let Some(cli) = cli {
+                output.read(cli, &String::from_utf8_lossy(&line));
+            }
             if let Some(u) = parse::line(&String::from_utf8_lossy(&line)) {
                 tx.send_replace(Some(u));
             }
             break;
         }
     }
+    output
 }
 fn failure(_: io::Error) -> (StatusCode, &'static str) {
     (
@@ -425,6 +667,11 @@ fn failure(_: io::Error) -> (StatusCode, &'static str) {
 }
 #[derive(serde::Serialize)]
 pub(super) struct Run {
+    unavailable: Option<&'static str>,
+    #[serde(skip)]
+    plan: Option<Plan>,
+    #[serde(skip)]
+    queue: std::collections::VecDeque<(String, String)>,
     id: String,
     #[serde(skip)]
     pid: u32,
@@ -454,6 +701,7 @@ impl Run {
                 }
             }
             self.status = "stopped";
+            self.unavailable = Some("This run was stopped.");
         }
         Ok(())
     }
@@ -467,7 +715,7 @@ use axum::extract::{Path, Query};
 pub(crate) async fn list(State(s): State<DashboardState>) -> Reply {
     Ok(Json(json!({"runs":*s.companion.runs().lock()})))
 }
-const MISSING: (StatusCode, &str) = (StatusCode::NOT_FOUND, "Unknown run");
+const MISSING: (StatusCode, &str) = (StatusCode::NOT_FOUND, "Run not found");
 pub(crate) async fn stop(State(s): State<DashboardState>, Path(id): Path<String>) -> Reply {
     s.companion
         .runs()
@@ -697,7 +945,7 @@ mod tests {
         std::fs::create_dir(dir.path().join(".grok")).unwrap();
         let grok = search.inspect("Grok", "grok", ".grok").unwrap();
         assert!(grok.program.is_none());
-        assert_eq!(grok.note, "detected (no headless mode)");
+        assert!(grok.note.starts_with("Not installed"));
     }
 }
 
@@ -733,4 +981,47 @@ fn opencode_database_is_private_unless_overridden() {
     let (key, value) = cmd.as_std().get_envs().next().unwrap();
     assert_eq!(key, "OPENCODE_DB");
     assert_eq!(value.unwrap(), dir.join("opencode.db"));
+}
+#[test]
+fn resume_exact_session() {
+    let id = uuid::Uuid::new_v4().to_string();
+    let text = "two words & more";
+    for (cli, event, flag) in [
+        (
+            "codex",
+            json!({"type":"thread.started","thread_id":id}),
+            "resume",
+        ),
+        (
+            "claude",
+            json!({"type":"system","session_id":id}),
+            "--resume",
+        ),
+        (
+            "opencode",
+            json!({"type":"step_start","sessionID":format!("ses_{}",id.replace('-',""))}),
+            "--session",
+        ),
+        (
+            "agy",
+            json!({"type":"init","conversation_id":id}),
+            "--conversation",
+        ),
+    ] {
+        let mut out = Output::default();
+        let mut plan = Plan {
+            cli,
+            program: vec![cli.into()],
+            session: None,
+        };
+        assert!(plan.resume(text).is_none());
+        out.read(cli, &event.to_string());
+        plan.session = out.session;
+        let args = plan.resume(text).unwrap();
+        assert!(args.contains(&plan.session.unwrap()) && args.iter().any(|a| a == flag));
+        assert_eq!(args.last().unwrap(), text);
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("dangerous") || a == "--last" || a == "--yes"));
+    }
 }

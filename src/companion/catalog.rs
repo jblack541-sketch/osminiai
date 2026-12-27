@@ -9,9 +9,7 @@ pub(super) const TOOLS: &[(&str, &str, &str)] = &[
     ("Codex", "codex", ".codex"),
     ("OpenCode", "opencode", ".local/share/opencode"),
     ("Claude", "claude", ".claude"),
-    ("Agy", "agy", ".agy"),
-    // agentapi new-conversation starts a GUI conversation without a verified stdout reply.
-    ("Antigravity", "antigravity", ".gemini/antigravity"),
+    ("Antigravity", "agy", ".gemini/antigravity"),
     ("Gemini", "gemini", ".gemini"),
     ("Cursor Agent", "cursor-agent", ".cursor"),
     ("Aider", "aider", ".aider.conf.yml"),
@@ -188,7 +186,7 @@ impl Search {
                 && gui_subsystem(&path).unwrap_or_else(|_| {
                     matches!(
                         cli,
-                        "antigravity" | "claude" | "opencode" | "grok" | "codex" | "kimi"
+                        "agy" | "claude" | "opencode" | "grok" | "codex" | "kimi"
                     ) && self.program_roots.iter().any(|root| path.starts_with(root))
                 })
             {
@@ -202,6 +200,7 @@ impl Search {
             _ => name,
         };
         if !seen
+            && !(cli == "agy" && self.candidates("antigravity").next().is_some())
             && !(cli == "aider"
                 && [".aider.chat.history.md", ".aider.input.history"]
                     .iter()
@@ -219,10 +218,15 @@ impl Search {
         {
             return None;
         }
+        let executable = program.clone();
         let mut note = if program.is_some() {
             ""
+        } else if seen {
+            "Installed, but OSminiAI needs a command-line executable instead of this desktop app or unsupported launcher"
+        } else if cli == "agy" {
+            "Not installed · The Antigravity desktop app can be installed without the agy CLI"
         } else {
-            "detected (no headless mode)"
+            "Not installed · CLI missing"
         };
         if cli == "ollama" && program.is_some() {
             if let Some(m) = env::var("OSMINIAI_OLLAMA_MODEL")
@@ -233,13 +237,18 @@ impl Search {
                 program.as_mut()?.extend(["run".into(), m]);
             } else {
                 program = None;
-                note = "detected (no headless mode) — no model found";
+                note = "No model downloaded";
             }
         }
-        Some(Agent { program, note })
+        Some(Agent {
+            program,
+            note,
+            executable,
+        })
     }
 }
 pub(super) struct Agent {
+    pub executable: Option<Vec<String>>,
     pub program: Option<Vec<String>>,
     pub note: &'static str,
 }

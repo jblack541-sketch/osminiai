@@ -44,6 +44,20 @@
     h1 { font-size: 26px; }
     h2 { font-size: 18px; }
     .lead { color: var(--muted); margin: 0 0 18px; max-width: 70ch; }
+    #team-heading, #team-cards { margin-top: 18px; }
+    #team-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,390px),1fr)); gap:14px; align-items:start; }
+    #team-cards article, #team-cards button { overflow-wrap:anywhere; max-width:100%; }
+    #team-cards input { flex:1; min-width:0; }
+    #team-cards img { max-width:100%; max-height:240px; object-fit:contain; }
+    #team-cards p { white-space:pre-wrap; margin:8px 0; }
+    #team-cards .row { margin:8px 0; }
+    #team-cards .thread { overflow:auto; max-height:260px; margin-top:10px; }
+    #team-cards a, #team-cards summary { color:var(--emerald); cursor:pointer; }
+    #wake-dialog { width:min(480px,96vw); }
+    #wake-dialog::backdrop { background:#0009; }
+    #wake-dialog label { display:grid; gap:4px; margin:12px 0; }
+    #wake-dialog textarea { min-height:100px; }
+    #auth-list > div { padding:12px 0; border-bottom:1px solid var(--line); }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 18px; }
     .card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px; box-shadow: var(--shadow); min-width: 0; }
     .stat { font-size: 26px; font-weight: 700; color: var(--emerald); }
@@ -122,6 +136,7 @@
   <div class="layout">
     <nav>
       <button data-panel="overview" class="active">Overview</button>
+      <button data-panel="team">Team</button>
       <button data-panel="files">Workspace files</button>
       <button data-panel="snapshots">Undo &amp; snapshots</button>
       <button data-panel="activity">Live activity</button>
@@ -293,6 +308,50 @@
         </div>
       </section>
 
+      <section id="team" class="panel">
+        <div class="row"><h1>Team</h1><button class="primary" id="team-add">Add agent</button></div>
+        <p class="lead">See what each bot is doing and send the next instruction. External bots check their inbox. Local runs continue on this computer.</p>
+        <div class="card">
+          <div class="row"><h2>Connect a machine</h2><span class="pill" id="team-state"></span><button class="ghost" id="team-feed">Enable Remote Agent Feed</button></div>
+          <p class="muted">Use a trusted network. Anyone with this Team token can post and collect messages for any bot. Keep the full feed token private.</p>
+          <div id="team-pair" hidden>
+            <div class="row">
+              <label>Connect and reply via <select id="team-address"></select></label>
+              <button class="ghost" id="team-rotate"></button><button class="danger" id="team-revoke">Revoke</button>
+            </div>
+            <div id="team-command" hidden>
+              <pre id="team-example"></pre>
+              <div class="row"><button class="primary" id="team-copy">Copy connect command</button><button class="ghost" id="team-show">Show token</button></div>
+            </div>
+          </div>
+        </div>
+        <dialog id="wake-dialog" class="card">
+          <form id="wake-form">
+            <div class="row"><h2>Agent inbox</h2><button type="button" id="wake-close" class="ghost">Close</button></div>
+            <label>Bot name <input required maxlength="80" id="wake-name"></label>
+            <label>When a message arrives
+              <select id="wake-kind"><option value="">Nothing</option><option value="webhook">Wake by webhook</option><option value="command">Run command</option></select>
+            </label>
+            <div id="wake-webhook" hidden>
+              <label>Webhook URL <input type="password" id="wake-url" autocomplete="off" placeholder="Stored as a named secret"></label>
+              <label>Or URL secret name <input id="wake-reference"></label>
+              <label>Method <select id="wake-method"><option>POST</option><option>PUT</option><option>PATCH</option></select></label>
+              <label>Authentication <select id="wake-auth"><option value="">None</option><option value="bearer">Bearer</option><option value="header">Secret header</option><option value="hmac">HMAC-SHA256</option></select></label>
+              <label>Auth secret name <input id="wake-secret" placeholder="Name only"></label>
+              <label>Header name <input id="wake-header" placeholder="X-OSminiAI-Signature"></label>
+              <p class="muted">Use HTTPS. Create named secrets with <code>osminiai host secret NAME wake BOT url|auth</code> and supply the value on stdin.</p>
+            </div>
+            <div id="wake-command" hidden>
+              <label>Program and arguments, one per line <textarea rows="4" id="wake-argv" placeholder="Program path&#10;Script path"></textarea></label>
+              <p class="muted">Runs as you. Use a trusted program that reads a JSON message from stdin. Keep secrets out of arguments.</p>
+            </div>
+            <p id="wake-status" role="status"></p>
+            <div class="row"><button class="primary">Save</button><button class="ghost" type="button" id="wake-test">Test saved action</button></div>
+          </form>
+        </dialog>
+        <h2 id="team-heading">Agents</h2>
+        <div id="team-cards"></div>
+      </section>
       <section id="files" class="panel">
         <h1>Workspace files</h1>
         <p class="lead">Each assistant session has a private folder. Click a file to read it, or create a new one.</p>
@@ -664,6 +723,225 @@
       if (confirm("Rotate the token? All agents using the old token will lose access immediately.")) loadRemote({ rotate_token: true });
     };
 
+    const teamPath = "/api/team";
+    const teamPost = (route, body) => api(teamPath + route, {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const openWeb = url => teamPost("/open",{url}).catch(err => toast(err.message));
+    let teamData, revealTeam = false, loadingTeam = false;
+    const teamTime = seconds => new Date(seconds * 1000).toLocaleString();
+    function part(parent, tag, text = "", cls = "") {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      el.className = cls;
+      parent.append(el);
+      return el;
+    }
+    function pairing() {
+      const {port,token,address} = teamData;
+      $("team-state").textContent = port ? "Listening · " + port : "Feed off";
+      $("team-feed").textContent = port ? "Disable Remote Agent Feed" : "Enable Remote Agent Feed";
+      $("team-pair").hidden = !port;
+      if (!port) return;
+      const picker = $("team-address");
+      const addresses=[["Localhost","http://127.0.0.1:"+port],["LAN",remoteFeed?.urls.lan],["Tailscale",remoteFeed?.urls.tailscale]];
+      if (address && !addresses.some(([,url])=>url===address)) addresses.push(["Saved address · check connection",address]);
+      const choices=JSON.stringify(addresses);
+      if (picker.dataset.options!==choices) {
+        picker.dataset.options=choices;
+        picker.replaceChildren();
+        for (const [name,url] of addresses) {
+          if (url) picker.add(new Option(name+" · "+url,url,false,address===url));
+        }
+      }
+      if (address && document.activeElement!==picker) picker.value=address;
+      $("team-rotate").textContent = token ? "Regenerate token" : "Create Team token";
+      $("team-revoke").hidden = $("team-command").hidden = !token;
+      $("team-show").textContent = revealTeam ? "Hide token" : "Show token";
+      const cmd = "osminiai team connect "+picker.value+" --token ";
+      $("team-example").textContent = cmd+(token && revealTeam ? token : "••••••••");
+      $("team-copy").onclick = () => copyRemote(cmd+token);
+    }
+    async function teamSettings(action) {
+      try {
+        revealTeam = false;
+        teamData = await teamPost("", {action,address:$("team-address").value});
+        pairing();
+      } catch(err) {toast(err.message);}
+    }
+    $("team-feed").onclick = async () => {
+      await loadRemote({enabled:!teamData.port});
+      await loadTeam();
+    };
+    $("team-rotate").onclick = () => {
+      if (!teamData.token || confirm("Disconnect all paired bots and issue a new Team token?")) teamSettings("rotate");
+    };
+    $("team-revoke").onclick = () => { if (confirm("Revoke Team access for every bot?")) teamSettings("revoke"); };
+    $("team-address").onchange = () => teamSettings("address");
+    $("team-show").onclick = () => {revealTeam=!revealTeam; pairing();};
+
+    function wakeFields() {
+      const kind=$("wake-kind").value;
+      $("wake-command").hidden=kind!=="command";
+      $("wake-webhook").hidden=kind!=="webhook";
+    }
+    function editWake(bot = "") {
+      const saved = teamData?.bots[bot]?.action;
+      $("wake-form").reset();
+      $("wake-name").value=bot;
+      $("wake-name").readOnly=!!bot;
+      $("wake-kind").value=saved?.kind || "";
+      $("wake-argv").value=saved?.argv?.join("\n") || "";
+      $("wake-reference").value=saved?.url_secret || "";
+      $("wake-secret").value=saved?.secret || "";
+      $("wake-method").value=saved?.method || "POST";
+      $("wake-header").value=saved?.header || "";
+      $("wake-auth").value=saved?.auth || "";
+      $("wake-test").disabled=!saved;
+      $("wake-status").textContent="";
+      wakeFields();
+      $("wake-dialog").showModal();
+    }
+    $("wake-kind").onchange=wakeFields;
+    $("team-add").onclick=()=>editWake();
+    $("wake-close").onclick=()=>$("wake-dialog").close();
+    $("wake-dialog").onclose=()=>{$("wake-url").value="";};
+    $("wake-test").onclick=async()=>{
+      $("wake-test").disabled=true;
+      $("wake-status").textContent="Testing…";
+      try {
+        const res=await teamPost("/wake",{op:"test",bot:$("wake-name").value});
+        $("wake-status").textContent=res.last;
+      } catch { $("wake-status").textContent="Could not test the saved action."; }
+      finally { $("wake-test").disabled=false; }
+      await loadTeam();
+    };
+    $("wake-form").onsubmit=async e=>{
+      e.preventDefault();
+      const kind=$("wake-kind").value, bot=$("wake-name").value.trim();
+      const action={kind};
+      if (kind==="command") action.argv=$("wake-argv").value.split("\n").filter(Boolean);
+      if (kind==="webhook") {
+        if ($("wake-url").value) action.url=$("wake-url").value;
+        else action.url_secret=$("wake-reference").value;
+        action.method=$("wake-method").value;
+        action.auth=$("wake-auth").value || null;
+        action.secret=action.auth ? $("wake-secret").value : null;
+        action.header=["header","hmac"].includes(action.auth) ? $("wake-header").value || null : null;
+      }
+      try {
+        await teamPost("/wake",{bot,op:kind?"set":"clear",action});
+        $("wake-dialog").close();
+        await loadTeam();
+      } catch { $("wake-status").textContent="Check the bot name, action and named secrets."; }
+    };
+
+    function results(parent, post) {
+      const box=part(parent,"div","","row");
+      for (const url of post.links) {
+        if (/^https?:\/\//i.test(url)) agentButton(box,url,()=>openWeb(url));
+      }
+      for (const file of post.files) {
+        const path=teamPath+"/file/"+encodeURIComponent(file.id);
+        const link=part(box,"a","Save "+file.name);
+        link.href=path;
+        link.download=file.name;
+        if (file.image) {
+          const img=part(box,"img");
+          img.alt=file.name;
+          img.loading="lazy";
+          img.src=path;
+        }
+      }
+    }
+    const teamCards=new Map();
+    function teamCard(bot, run, settings) {
+      const key=run ? "run/"+run.id : "bot/"+bot;
+      let card=teamCards.get(key);
+      if (!card) {
+        const el=part($("team-cards"),"article","","card");
+        const top=part(el,"div","","row");
+        part(top,"strong",bot);
+        part(top,"span",run?"Local run":"External bot","pill");
+        if (!run) agentButton(top,"When a message arrives",()=>editWake(bot));
+        const body=part(el,"div");
+        const form=part(el,"form","","row");
+        const input=part(form,"input");
+        input.placeholder="Message "+bot;
+        input.setAttribute("aria-label",input.placeholder);
+        input.required=true;
+        input.maxLength=8192;
+        const send=part(form,"button","Send","primary");
+        form.onsubmit=async e=>{
+          e.preventDefault();
+          send.disabled=true;
+          try {
+            await teamPost("/message",{bot,run:run?.id,text:input.value});
+            input.value="";
+            await loadTeam();
+          } catch(err) { toast("Message was not sent. "+err.message); }
+          finally { send.disabled=input.disabled; }
+        };
+        card={body,input,send};
+        teamCards.set(key,card);
+      }
+      const posts=run?[]:teamData.posts.filter(p=>p.bot===bot).reverse();
+      const messages=teamData.messages.filter(m=>run?m.run===run.id:!m.run&&m.bot===bot);
+      const snapshot=JSON.stringify([posts,messages,settings,run]);
+      if (card.snapshot===snapshot) return;
+      card.snapshot=snapshot;
+      const {body,input,send}=card;
+      body.replaceChildren();
+      if (run) {
+        part(body,"p",run.task);
+        part(body,"p",run.status+" · "+teamTime(run.started),"muted");
+        part(body,"p",run.unavailable || "Your message is sent as the next turn after the current step. This may use model credits.","muted");
+        input.disabled=send.disabled=!!run.unavailable;
+      } else {
+        const post=posts[0];
+        if (post) {
+          part(body,"p",post.doing);
+          part(body,"div",teamTime(post.at)+" · OSminiAI "+(post.using_osminiai==null?"use not reported":post.using_osminiai?"used":"not used"),"muted");
+          const u=post.usage;
+          if (u) part(body,"div","Daily usage · "+u.date+" · "+u.commands+" commands · "+u.failures+" failures · "+(u.duration_ms/1000).toFixed(1)+" s","muted");
+          results(body,post);
+          if (posts.length>1) {
+            const more=part(body,"details");
+            part(more,"summary","Earlier updates ("+(posts.length-1)+")");
+            for (const p of posts.slice(1)) {
+              part(more,"p",teamTime(p.at)+" · "+p.doing);
+              if (p.usage) part(more,"div",p.usage.date+" · "+p.usage.commands+" commands · "+p.usage.failures+" failures · "+(p.usage.duration_ms/1000).toFixed(1)+" s","muted");
+              results(more,p);
+            }
+          }
+        } else part(body,"p","Waiting for the first post.","muted");
+        if (settings.action) part(body,"p",(settings.action.kind==="webhook"?"Webhook · URL hidden":"Local command")+(settings.last?" · "+settings.last+" · "+teamTime(settings.at):""),"muted");
+      }
+      const thread=part(body,"div","","thread");
+      for (const m of messages) {
+        part(thread,"div","You · "+teamTime(m.at)+" · "+m.status,"muted");
+        part(thread,"p",m.text);
+        if (m.status==="pending") part(thread,"p",bot+" will see this the next time it checks its inbox.","muted");
+        for (const reply of m.replies) part(thread,"p",bot+" · "+reply,"ok");
+        for (const p of posts.filter(p=>p.reply_to===m.id)) results(thread,p);
+      }
+      thread.scrollTop=thread.scrollHeight;
+    }
+    async function loadTeam() {
+      if (loadingTeam || state.panel!=="team") return;
+      loadingTeam=true;
+      try {
+        const data=await api(teamPath);
+        if (!remoteFeed || remoteFeed.port!== (data.port || null)) await loadRemote();
+        teamData=data;
+        pairing();
+        for (const [bot,settings] of Object.entries(data.bots)) teamCard(bot,null,settings);
+        for (const run of data.runs) teamCard(run.agent,run);
+        const past=new Map();
+        for (const m of data.messages) if (m.run && !teamCards.has("run/"+m.run)) past.set(m.run,m);
+        for (const [id,m] of past) teamCard(m.bot,{id,task:"Previous run",started:m.at,status:"Archived",unavailable:"The dashboard restarted. This run is no longer attached."});
+        $("team-heading").textContent=teamCards.size?"Agents · "+teamCards.size:"Add an agent or post an update to get started.";
+      } catch(err) {toast(err.message);}
+      finally {loadingTeam=false;}
+    }
     const agentPath = "/api/companion/agents";
     const launchPath = "/api/companion/launch";
     async function agentPost(path, body) {
@@ -796,6 +1074,67 @@
       }
     }
 
+    const agentDocs={
+      agy:"https://antigravity.google/docs/cli/install",
+      grok:"https://docs.x.ai/build/overview",
+      copilot:"https://docs.github.com/en/copilot/how-tos/set-up/install-copilot-cli",
+      ollama:"https://ollama.com/download",lms:"https://lmstudio.ai/docs/cli",
+      "cursor-agent":"https://cursor.com/docs/cli/overview",
+      aider:"https://aider.chat/docs/install.html",kimi:"https://moonshotai.github.io/kimi-cli/",
+      goose:"https://block.github.io/goose/",crush:"https://github.com/charmbracelet/crush",
+      amp:"https://ampcode.com/manual",qwen:"https://github.com/QwenLM/qwen-code",
+      cline:"https://docs.cline.bot/",cn:"https://docs.continue.dev/"
+    };
+    function guide(agent, states, list, agents) {
+      const {name,cli,custom,launchable,note}=agent;
+      const local=cli==="ollama"||cli==="lms";
+      const signIn=["codex","claude","gemini","opencode","agy","grok","copilot"].includes(cli);
+      const available=launchable || note==="No model downloaded";
+      const checked=!custom && Object.hasOwn(states,name) ? states[name] : null;
+      const status=!available ? note : checked || (signIn||local ? states.checking?"Checking…":"Couldn’t check · No response from the CLI" : custom?"Ready to start":"Installed · Sign-in must be checked in the CLI");
+      const item=part(list,"div");
+      const row=part(item,"div","","row");
+      part(row,"strong",name);
+      part(row,"span",status,status==="Ready"?"ok":"muted");
+      let line=launchable ? "Choose it above and press Start for one task. Follow output under Background runs." :
+        custom ? "Remove and add the command again with a working executable." :
+        "Mini can only detect it here. Set up "+cli+" to run tasks from Start.";
+      if (launchable && !signIn && !local && !custom) line="Configure "+cli+" in your terminal, then choose it above and press Start for a task.";
+      if (launchable && ["codex","claude","gemini","opencode","grok","qwen"].includes(cli)) line="Start a task above or turn on narration for a detected live session.";
+      if (cli==="copilot") line+=" Requires a Copilot subscription.";
+      if (cli==="ollama" && available) line="Use a downloaded model for Optional local AI summaries"+(launchable?" or Start a task here.":". Download a model to run tasks here.");
+      if (cli==="lms" && available) line="Download a chat model in LM Studio, then choose it above and press Start for a local prompt.";
+      if (cli==="agy" && available) line="Choose Antigravity and press Start to run a task with the agy CLI.";
+      part(item,"div",line,"muted");
+      if (signIn && launchable && checked && !checked.startsWith("Token found") && checked!=="Ready") {
+        let providers;
+        if (name==="OpenCode") {
+          providers=part(row,"select");
+          providers.setAttribute("aria-label","OpenCode provider");
+          for (const label of ["OpenAI","GitHub Copilot"]) providers.add(new Option(label,label));
+        }
+        agentButton(row,"Sign in",()=>refreshAuth(agents,name,providers?.value));
+      }
+      if (local && available && status.includes("server not running")) {
+        agentButton(row,"Start server",async e=>{
+          e.target.disabled=true;
+          try {
+            const flow=await api(authPath,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({agent:name,server:true})});
+            $("auth-status").textContent=flow.message;
+            setTimeout(()=>loadCoders(),2200);
+          } catch(err) {toast(err.message); e.target.disabled=false;}
+        });
+      }
+      if (!available && !custom && installerInfo?.agents.some(i=>i.name===name&&i.available)) {
+        agentButton(row,"Install",()=>installAgent(name));
+      } else if (agentDocs[cli]) {
+        const page=cli==="ollama"&&available?"https://ollama.com/library":agentDocs[cli];
+        agentButton(row,available?"Help":"Set up",()=>openWeb(page));
+      } else if (!available && !custom) {
+        agentButton(row,"Set up",()=>{$("install-options").open=true; $("install-options").scrollIntoView();});
+      }
+    }
+    let installerInfo;
     const authPath = "/api/companion/auth";
     let authTimer, authGeneration = 0;
 
@@ -815,25 +1154,8 @@
         const states = await api(authPath);
         if (generation !== authGeneration) return;
         list.replaceChildren();
-        for (const {name, custom} of agents) {
-          const row = document.createElement("div");
-          row.className = "row";
-          const supported = !custom && Object.hasOwn(states, name);
-          const state = supported ? states[name] : "Unknown";
-          row.textContent = name + " · " + state;
-          if (supported && state !== "Signed in") {
-            let providers;
-            if (name === "OpenCode") {
-              providers = document.createElement("select");
-              providers.setAttribute("aria-label", "OpenCode provider");
-              for (const label of ["OpenAI", "GitHub Copilot"]) providers.add(new Option(label, label));
-              row.append(providers);
-            }
-            agentButton(row, "Sign in", () => refreshAuth(agents, name, providers?.value));
-            row.lastChild.setAttribute("aria-label", "Sign in to " + name);
-          }
-          list.append(row);
-        }
+        for (const agent of agents) guide(agent,states,list,agents);
+        if (states.checking) running=true;
       } catch (err) {
         if (generation !== authGeneration) return;
         $("auth-status").textContent = err.message === "Request failed: 409"
@@ -878,7 +1200,7 @@
       $("install-help").textContent = notes.join(" ");
       for (const {name,available,npm} of data.agents) {
         const known = agents.find(a => !a.custom && a.name === name);
-        if (known?.launchable || (name === "Node LTS" && !needsNode)) continue;
+        if (known?.launchable || known?.note==="No model downloaded" || (name === "Node LTS" && !needsNode)) continue;
         const row = document.createElement("div");
         row.className = "row";
         row.textContent = name + (known ? " · " + known.note : "");
@@ -887,6 +1209,8 @@
         if (!available) row.append(npm ? "Requires Node.js and npm" : "Requires winget");
         list.append(row);
       }
+      if (!agents.some(a=>a.cli==="agy")) agentButton(list,"Set up Antigravity (agy)",()=>openWeb(agentDocs.agy));
+      if (!agents.some(a=>a.cli==="lms")) agentButton(list,"Set up LM Studio",()=>openWeb(agentDocs.lms));
       $("install-options").hidden = !list.childElementCount;
     }
 
@@ -906,8 +1230,9 @@
       if (enabled.length) select.value = enabled.find(a => a.name === preferred)?.name ?? enabled[0].name;
       else select.selectedIndex = 0;
       $("start-agent").disabled = !enabled.length;
+      installerInfo=await api(installPath);
       refreshAuth(agents);
-      renderInstallers(await api(installPath), agents);
+      renderInstallers(installerInfo, agents);
       showInstall(await api(installPath + "/status"));
     }
 
@@ -1335,6 +1660,8 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
         btn.classList.add("active");
         $(btn.dataset.panel).classList.add("active");
         state.panel = btn.dataset.panel;
+        if (state.panel === "team") loadTeam();
+        else { revealTeam=false; $("team-example").textContent=""; }
         if (state.panel === "skills") loadSkills().catch((err) => toast(err.message));
         if (state.panel === "tools") loadTools().catch((err) => toast(err.message));
       });
@@ -1605,6 +1932,8 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
     });
 
     if (location.hash === "#agents") openAgents();
+    if (location.hash === "#team") document.querySelector('[data-panel="team"]').click();
+    setInterval(loadTeam,2500);
     refreshAll();
     setInterval(() => {
       loadCompanion().catch(() => {});

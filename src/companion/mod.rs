@@ -1,3 +1,4 @@
+pub mod team;
 pub(crate) mod auth;
 pub(crate) mod install;
 pub mod launch;

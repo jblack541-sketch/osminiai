@@ -2242,6 +2242,7 @@ dependencies = [
  "redb",
  "regex-automata",
  "reqwest",
+ "ring",
  "rusqlite",
  "same-file",
  "serde",

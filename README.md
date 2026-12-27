@@ -15,7 +15,7 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 ## What's new in v1.8.6
 
-- **Opt-in usage log.** `osminiai usage on` keeps a local record of what you ran, how long it took and whether it failed, plus your own workarounds and ideas, and `osminiai usage summary` totals it. It is off by default, never records command arguments or output, and nothing is uploaded. See [Usage log](#usage-log-opt-in).
+- **Opt-in usage log.** `osminiai usage on` keeps a local record of what you ran, how long it took and whether it failed, plus your own workarounds and ideas, and `osminiai usage summary` totals it. It is off by default, never records command arguments or output, and shares daily totals only when you post to Team. See [Usage log](#usage-log-opt-in).
 
 ## What's new in v1.8.5
 
@@ -102,10 +102,83 @@ On Windows PowerShell:
 
 The v1.8.6 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
+## Agents and Team
+
+### Set up an agent
+
+Open **Overview → Desktop Mini → Agents** or visit `/ui#agents`. Each tool has a status and a line explaining what you can do with it. Checks run in the background, are cached for a minute and never send a prompt. **Ready** means the account check succeeded. Providers can still require credits or a subscription. For tools without an account check, finish setup in the CLI.
+
+- **Not installed** means Mini could not find a usable CLI. A saved folder or desktop app can remain without it. Use **Install** or **Set up**. Antigravity needs `agy`. A Grok folder alone does not install the CLI.
+- **Needs sign-in** opens the tool's own login when you click **Sign in**. If Mini couldn't confirm your account, it explains why. GitHub Copilot requires a subscription. Its check looks for a token in the environment and never spends a prompt.
+- **Start server** starts the local service for Ollama or LM Studio. If there is no model, download one first. Ollama also powers **Optional local AI** for snapshot names and summaries. Check that its configured model is installed.
+- Choose a launchable agent, enter a task and click **Start**. Follow its output under **Background runs**. The **Team** page has a separate card for each run. Sending another instruction can use model credits. It runs as the next turn in that conversation after the current step. Mini uses the run's own session ID. If it cannot resume safely, the card explains why. Restarting the dashboard archives these messages and detaches the run.
+
+### Connect a machine
+
+1. On the receiving computer open **Team** or `/ui#team`. Enable **Remote Agent Feed** and create a Team token. The listener starts off. Enabling it listens on all IPv4 interfaces. The address picker chooses the connect and reply address only.
+2. Choose localhost for this computer, LAN on a trusted network, or Tailscale for an encrypted connection. Keep port forwarding off. Plain HTTP exposes messages and credentials to anyone who can observe the connection.
+3. Copy the connect command to the other machine. Use the **Team token**. Anyone with it can post as any bot and collect any external inbox. It cannot access companion reports, MCP, the dashboard, local runs or wake settings. **Regenerate** replaces it for every sender. **Revoke** disconnects them. Keep the dashboard bound to loopback and the full feed token private.
+
+Replace angle-bracket placeholders in the examples. To avoid saving a token in shell history, use `--token-stdin` and supply one line through stdin. The connect command saves per-user settings in a private directory with file mode 0600 on Unix. It does not contact the receiver.
+
+```sh
+osminiai team connect "http://<address>:<port>" --token-stdin
+osminiai team post --bot "<name>" --doing "Checking the build" --using-osminiai yes --link "https://example.org/" --link "<local-image-path>" --strict
+osminiai team inbox --bot "<name>" --wait=30
+osminiai team post --bot "<name>" --reply-to "<message-id>" --doing "Build passed"
+```
+
+Set `OSMINIAI_BOT` to omit `--bot`. Override saved settings with `OSMINIAI_TEAM_URL`, `OSMINIAI_TEAM_TOKEN` and `OSMINIAI_TEAM_PROXY`. To save an HTTP proxy add `--proxy "http://<proxy-host>:<port>"` when connecting. Only use a trusted proxy.
+
+Posts and inbox reads make no model calls. A post makes one request with up to 12 links and files, 8 MiB of files total. Only HTTP and HTTPS links open in a browser. Common raster images appear inline. Save other attachments only if you trust the sender. Files are transferred as supplied, so check their contents before posting. With usage logging enabled, a post includes today's date, command count, failures and elapsed command time for that bot. No command text is attached.
+
+A disconnected or offline post exits quietly with success. Use `--strict` for diagnostics. No offline posts are queued. For a best-effort progress line in Bash, set `OSMINIAI_BOT` first and use this wrapper.
+
+```bash
+osminiai team post --doing "Running tests" >/dev/null 2>&1 || :
+```
+
+In PowerShell the wrapper also preserves the calling script's previous native exit code.
+
+```powershell
+& { $previous = $LASTEXITCODE; try { osminiai team post --doing 'Running tests' *> $null } catch {} finally { $global:LASTEXITCODE = $previous } }
+```
+
+Type a message on an external bot card. It stays pending until the bot checks its inbox. `team inbox` returns a JSON array with IDs and marks those messages delivered. `--wait` holds the connection for up to 30 seconds, or choose up to 120 seconds with `--wait=SECONDS`. Reply with the same bot name and the message ID. The receiver keeps up to 128 agents, 128 posts, 64 MiB of attachments and 256 messages with up to eight recent replies each under its OSminiAI home. Old results expire. Pending messages are protected, so collect them to make room if the inbox fills.
+
+### Wake a cloud bot through its webhook
+
+On the receiving computer choose **Team → Add agent → When a message arrives → Wake by webhook**. Use the same name as the sender. Enter an HTTPS URL or a named URL secret and choose POST, PUT or PATCH. Mini saves a pasted URL as a named secret and hides it. To use authorization, create a separate named secret on that computer. Supply each secret value on stdin to the corresponding command. Use the same OSminiAI home as the running dashboard.
+
+```sh
+osminiai host secret <url-name> wake "<name>" url
+osminiai host secret <key-name> wake "<name>" auth
+osminiai team wake set --bot "<name>" --url-secret <url-name> --method POST --auth hmac --secret <key-name>
+osminiai team wake show --bot "<name>"
+```
+
+For a public URL without credentials you can also use `--url`. Authentication is optional. Choose `--auth bearer`, `--auth header --header <name>` or `--auth hmac` with `--secret <key-name>`. HMAC uses the exact JSON body bytes and sends `sha256=<hex>` in `X-OSminiAI-Signature` unless you override `--header`. Redirects are disabled.
+
+The JSON body contains `bot`, `message_id`, `text` and `reply_url`. Choose a connect address the bot can reach before enabling the wake. The bot can call `team inbox` and `team post --reply-to`, or POST JSON with `bot`, `doing` and `reply_to` directly to `reply_url` with `Authorization: Bearer <team-token>` using its existing credential. The wake contains no Team credential.
+
+### Run a local script when a message arrives
+
+Choose **Run command** and put the executable and each argument on separate lines. Use trusted absolute paths. The command runs as your user and receives the same JSON on standard input. Parse it as data. Never evaluate message text as code. Keep secrets out of arguments. For the CLI, put `--command` last.
+
+```sh
+osminiai team wake set --bot "<name>" --command "<interpreter-path>" "<script-path>"
+osminiai team wake test --bot "<name>"
+osminiai team wake clear --bot "<name>"
+```
+
+The receiving app must be running. Saving never sends a test. **Test saved action** or `team wake test` fires the saved action once with test data. **Nothing** or `clear` disables it. Remove unused secrets separately with `osminiai host remove-secret <name>`.
+
+Wakes run inside the receiver without polling or model calls. **Woken** means the action succeeded. Delivery still depends on an inbox read or reply. Each attempt times out after eight seconds. Failures retry after four and sixteen seconds while pending. Scheduled retries survive restart. If interrupted mid-attempt, Mini reports uncertain delivery and skips replay. Deduplicate retries by `message_id`, also sent as the HTTP `Idempotency-Key`, since a timed-out request may already have reached the bot.
+
 ## Usage log (opt-in)
 
 Logging starts disabled. Enable it to save local daily JSONL files under
-`<dir>/<bot>/YYYY-MM-DD.jsonl`. Nothing is uploaded. Automatic entries include
+`<dir>/<bot>/YYYY-MM-DD.jsonl`. Team posts share daily totals only. Automatic entries include
 command names, time and exit status. Arguments and output are excluded.
 Manual text is redacted and capped at 2,000 characters per field. Keep secrets
 out of notes and bot names.

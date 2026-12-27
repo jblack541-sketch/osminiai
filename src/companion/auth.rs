@@ -26,7 +26,7 @@ struct Method {
     login: &'static [&'static str],
     check: &'static [&'static str],
 }
-const METHODS: [Method; 4] = [
+const METHODS: [Method; 7] = [
     Method {
         name: "Codex",
         login: &["login"],
@@ -46,6 +46,21 @@ const METHODS: [Method; 4] = [
         name: "OpenCode",
         login: &["auth", "login"],
         check: &["auth", "list"],
+    },
+    Method {
+        name: "Antigravity",
+        login: &["login"],
+        check: &["models"],
+    },
+    Method {
+        name: "Grok",
+        login: &["login", "--oauth"],
+        check: &["models"],
+    },
+    Method {
+        name: "Copilot",
+        login: &["login"],
+        check: &[],
     },
 ];
 
@@ -82,11 +97,10 @@ impl super::hub::CompanionHub {
         status
     }
 }
-fn program(m: Method) -> Option<Vec<String>> {
-    let search = Search::system();
-    let &(name, cli, config) = TOOLS.iter().find(|t| t.0 == m.name)?;
+fn program(search: &Search, agent: &str) -> Option<Vec<String>> {
+    let &(name, cli, config) = TOOLS.iter().find(|t| t.0 == agent)?;
     #[allow(unused_mut)]
-    let mut args = search.inspect(name, cli, config)?.program?;
+    let mut args = search.inspect(name, cli, config)?.executable?;
     #[cfg(windows)]
     if args[0] == "node.exe" {
         args[0] = search
@@ -141,6 +155,16 @@ fn parse(name: &str, ok: bool, stdout: &[u8], stderr: &[u8]) -> Option<bool> {
         logged_in: bool,
     }
     match name {
+        "Antigravity" | "Grok" => {
+            let text = format!("{} {}", plain(stdout), plain(stderr)).to_ascii_lowercase();
+            if text.contains("please sign in") || text.contains("not authenticated") {
+                Some(false)
+            } else if ok && !plain(stdout).trim().is_empty() && !text.contains("error:") {
+                Some(true)
+            } else {
+                None
+            }
+        }
         "Claude" => Some(serde_json::from_slice::<Claude>(stdout).ok()?.logged_in),
         "Codex" => {
             for bytes in [stdout, stderr] {
@@ -169,7 +193,20 @@ fn parse(name: &str, ok: bool, stdout: &[u8], stderr: &[u8]) -> Option<bool> {
 }
 async fn check(m: Method, args: &[String], home: &Path) -> Option<bool> {
     let user = std::env::home_dir()?;
+    let env_set = |key| std::env::var(key).is_ok_and(|s| !s.trim().is_empty());
+    if m.name == "Copilot" {
+        if ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
+            .into_iter()
+            .any(env_set)
+        {
+            return Some(true);
+        }
+        return None;
+    }
     if m.name == "Gemini" {
+        if env_set("GEMINI_API_KEY") || env_set("GOOGLE_API_KEY") {
+            return Some(true);
+        }
         return user.join(".gemini/oauth_creds.json").try_exists().ok();
     }
     let mut cmd = tokio::process::Command::from(command(args, m, home).ok()?);
@@ -195,24 +232,174 @@ async fn check(m: Method, args: &[String], home: &Path) -> Option<bool> {
     }
     None
 }
+fn label(name: &str, state: Option<bool>) -> &'static str {
+    match state {
+        Some(true) if name == "Copilot" => "Token found · Subscription not checked",
+        Some(true) => "Ready",
+        Some(false) => "Needs sign-in",
+        None if name == "Copilot" => "Couldn’t check · No GitHub token found in the environment",
+        None => "Couldn’t check · The CLI timed out or returned no recognized sign-in status",
+    }
+}
+
+async fn start_server(s: &DashboardState, name: &str) -> Result<Json<Flow>, StatusCode> {
+    if !matches!(name, "Ollama" | "LM Studio") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let args = program(&Search::system(), name).ok_or(StatusCode::NOT_FOUND)?;
+    let mut cmd = tokio::process::Command::new(&args[0]);
+    cmd.args(&args[1..])
+        .env(crate::native::AGENT_MARKER, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    if name == "Ollama" {
+        cmd.arg("serve");
+    } else {
+        cmd.args(["server", "start"]);
+    }
+    let mut child = cmd.spawn().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    s.companion.auth().invalidate();
+    Ok(Json(Flow {
+        message: format!("Starting {name}…"),
+        ..Default::default()
+    }))
+}
+async fn lms_json(args: &[String], flags: &[&str]) -> Option<Value> {
+    let mut cmd = tokio::process::Command::new(&args[0]);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let out = timeout(
+        Duration::from_secs(4),
+        cmd.args(&args[1..])
+            .args(flags)
+            .arg("--json")
+            .env(crate::native::AGENT_MARKER, "1")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+fn local_label(running: Option<bool>, models: Option<usize>) -> &'static str {
+    match (running, models) {
+        (Some(false), Some(0)) => "Installed, server not running · No model downloaded",
+        (Some(false), _) => "Installed, server not running",
+        (_, Some(0)) => "No model downloaded",
+        (Some(true), Some(_)) => "Works on this computer, no sign-in needed",
+        _ => "Couldn’t check · Server or model list did not respond",
+    }
+}
+async fn local_status(name: &str, args: Vec<String>) -> &'static str {
+    if name == "LM Studio" {
+        let (status, models) = tokio::join!(
+            lms_json(&args, &["server", "status"]),
+            lms_json(&args, &["ls", "--llm"])
+        );
+        return local_label(
+            status.and_then(|v| v["running"].as_bool()),
+            models.and_then(|v| v.as_array().map(Vec::len)),
+        );
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
+        .build()
+    else {
+        return local_label(None, None);
+    };
+    match client.get("http://127.0.0.1:11434/api/tags").send().await {
+        Ok(response) => local_label(
+            Some(true),
+            response
+                .json::<Value>()
+                .await
+                .ok()
+                .and_then(|v| v["models"].as_array().map(Vec::len)),
+        ),
+        Err(e) if e.is_connect() => local_label(Some(false), None),
+        _ => local_label(None, None),
+    }
+}
 pub(crate) async fn list(State(s): State<DashboardState>) -> Json<Value> {
-    let mut result = serde_json::json!({});
-    let mut tasks = tokio::task::JoinSet::new();
-    for m in METHODS {
-        let home = s.kernel.config().home.clone();
-        if let Some(args) = program(m) {
-            tasks.spawn(async move { (m.name, check(m, &args, &home).await) });
+    let mut cache = s.companion.auth().cache.lock();
+    if let Some((time, result)) = &*cache {
+        if time.elapsed().as_secs() < 60 {
+            return Json(result.clone());
         }
     }
-    while let Some(Ok((name, value))) = tasks.join_next().await {
-        result[name] = match value {
-            Some(true) => "Signed in",
-            Some(false) => "Not signed in",
-            None => "Unknown",
+    let stamp = Instant::now();
+    let initial = serde_json::json!({"checking":true});
+    *cache = Some((stamp, initial.clone()));
+    drop(cache);
+    tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        // Scan the Windows program roots once for all concurrent checks.
+        let scan = tokio::task::spawn_blocking(|| {
+            let search = Search::system();
+            let mut programs = std::collections::HashMap::new();
+            for name in METHODS
+                .iter()
+                .map(|m| m.name)
+                .chain(["Ollama", "LM Studio"])
+            {
+                if let Some(args) = program(&search, name) {
+                    programs.insert(name, args);
+                }
+            }
+            programs
+        });
+        if let Ok(Ok(mut programs)) = timeout(Duration::from_secs(6), scan).await {
+            for m in METHODS {
+                if let Some(args) = programs.remove(m.name) {
+                    let home = s.kernel.config().home.clone();
+                    tasks.spawn(
+                        async move { (m.name, label(m.name, check(m, &args, &home).await)) },
+                    );
+                }
+            }
+            for (name, args) in programs {
+                tasks.spawn(async move { (name, local_status(name, args).await) });
+            }
         }
-        .into();
-    }
-    Json(result)
+        while let Some(result) = tasks.join_next().await {
+            if let Ok((name, label)) = result {
+                if let Some((_, value)) = s
+                    .companion
+                    .auth()
+                    .cache
+                    .lock()
+                    .as_mut()
+                    .filter(|(t, _)| *t == stamp)
+                {
+                    value[name] = label.into();
+                }
+            }
+        }
+        if let Some((_, v)) = s
+            .companion
+            .auth()
+            .cache
+            .lock()
+            .as_mut()
+            .filter(|(t, _)| *t == stamp)
+        {
+            v["checking"] = false.into();
+        }
+    });
+    Json(initial)
 }
 pub(crate) async fn status(State(s): State<DashboardState>) -> Json<Flow> {
     let mut flow = s.companion.auth().flow.lock().clone();
@@ -225,11 +412,20 @@ pub(crate) async fn start(
     State(s): State<DashboardState>,
     Json(input): Json<Value>,
 ) -> Result<Json<Flow>, StatusCode> {
+    if input["server"] == true {
+        return start_server(&s, input["agent"].as_str().unwrap_or("")).await;
+    }
     let m = METHODS
         .into_iter()
-        .find(|m| input["agent"] == m.name)
+        .find(|m| {
+            input["agent"] == m.name
+                || (m.name == "Antigravity"
+                    && input["agent"]
+                        .as_str()
+                        .is_some_and(|a| a.eq_ignore_ascii_case("agy")))
+        })
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let args = program(m).ok_or(StatusCode::NOT_FOUND)?;
+    let args = program(&Search::system(), m.name).ok_or(StatusCode::NOT_FOUND)?;
     let provider = match input.get("provider").and_then(Value::as_str) {
         None | Some("OpenAI") => "OpenAI",
         Some("GitHub Copilot") => "GitHub Copilot",
@@ -238,13 +434,18 @@ pub(crate) async fn start(
     let hub = s.companion.clone();
     Ok(Json(
         hub.auth()
-            .replace(m.name, async move { login(&s, m, args, provider).await })
+            .replace(m.name, async move {
+                let result = login(&s, m, args, provider).await;
+                s.companion.auth().invalidate();
+                result
+            })
             .await,
     ))
 }
 
 #[derive(Default)]
 pub(super) struct Auth {
+    cache: parking_lot::Mutex<Option<(Instant, Value)>>,
     flow: std::sync::Arc<parking_lot::Mutex<Flow>>,
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -266,6 +467,9 @@ impl Drop for Completion {
 }
 
 impl Auth {
+    pub(super) fn invalidate(&self) {
+        self.cache.lock().take();
+    }
     async fn replace(
         &self,
         agent: &'static str,
@@ -388,7 +592,7 @@ fn device_code(text: &str) -> Option<&str> {
     }
     None
 }
-fn browse(u: reqwest::Url) {
+pub(super) fn browse(u: reqwest::Url) {
     #[cfg(windows)]
     {
         use std::ptr::null;
@@ -497,7 +701,7 @@ fn spawn(
 
         let (mut master, mut slave) = (-1, -1);
         // A zero-sized terminal can hide Gemini's auth menu.
-        let mut size = libc::winsize {
+        let size = libc::winsize {
             ws_row: 40,
             ws_col: 2000, // keep long sign-in links on one line
             ws_xpixel: 0,
@@ -510,7 +714,7 @@ fn spawn(
                 &mut slave,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut size,
+                &size,
             ) != 0
             {
                 return Err(io::Error::last_os_error());
@@ -552,7 +756,11 @@ async fn login(s: &DashboardState, m: Method, args: Vec<String>, provider: &str)
     }
     let (tx, mut rx) = mpsc::channel(32);
     // Only an account that appears during this run counts as this run's success.
-    let before = check(m, &args, &home).await;
+    let before = if m.check == ["models"] {
+        None
+    } else {
+        check(m, &args, &home).await
+    };
     let (mut child, mut writer) = spawn(cmd, matches!(m.name, "Gemini" | "OpenCode"), tx)?;
     let mut output = Vec::new();
     let mut processed = 0usize;
@@ -858,4 +1066,29 @@ mod tests {
         assert!(url("https://openai.com.example.org/login").is_none());
         assert!(url("https://github.com/login?access_token=example").is_none());
     }
+}
+#[test]
+fn agent_checks() {
+    for (name, message) in [
+        (
+            "Antigravity",
+            "Error: Please sign in to view available models",
+        ),
+        ("Grok", "You are not authenticated."),
+    ] {
+        assert_eq!(parse(name, false, b"", message.as_bytes()), Some(false));
+        assert_eq!(parse(name, true, b"models", b""), Some(true));
+        assert_eq!(parse(name, false, b"", b"timeout"), None);
+    }
+    assert!(label("Copilot", None).contains("Couldn’t check"));
+    assert!(local_label(Some(false), None).contains("not running"));
+    assert!(local_label(Some(true), Some(0)).contains("No model"));
+    assert!(local_label(Some(true), Some(1)).contains("no sign-in"));
+    assert_eq!(
+        TOOLS
+            .iter()
+            .filter(|(name, _, _)| matches!(*name, "Antigravity" | "Agy"))
+            .count(),
+        1
+    );
 }

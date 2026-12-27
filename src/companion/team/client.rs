@@ -1,0 +1,306 @@
+use super::{web, Post, Upload, MAX};
+use crate::{companion::discovery, host, transfer, usage_log, OsMiniError as E, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use clap::Subcommand;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    env, fs,
+    io::Read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[derive(Debug, Subcommand)]
+pub enum Action {
+    Connect {
+        url: Option<String>,
+        #[arg(long, conflicts_with = "token_stdin")]
+        token: Option<String>,
+        #[arg(long)]
+        token_stdin: bool,
+        #[arg(long)]
+        proxy: Option<String>,
+    },
+    Post {
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        doing: String,
+        #[arg(long,value_parser=["yes","no"])]
+        using_osminiai: Option<String>,
+        #[arg(long)]
+        link: Vec<String>,
+        #[arg(long)]
+        reply_to: Option<String>,
+        #[arg(long)]
+        strict: bool,
+    },
+    Inbox {
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long,num_args=0..=1,default_missing_value="30",default_value="0",value_parser=clap::value_parser!(u64).range(0..=120))]
+        wait: u64,
+    },
+    /// Manage a wake on the local dashboard only
+    Wake {
+        #[command(subcommand)]
+        action: Wake,
+    },
+}
+#[derive(Debug, Subcommand)]
+pub enum Wake {
+    Set {
+        #[arg(long)]
+        bot: String,
+        #[arg(long,conflicts_with_all=["url_secret","command"])]
+        url: Option<String>,
+        #[arg(long, conflicts_with = "command")]
+        url_secret: Option<String>,
+        #[arg(long, default_value = "POST")]
+        method: String,
+        #[arg(long,value_parser=["bearer","header","hmac"])]
+        auth: Option<String>,
+        #[arg(long)]
+        secret: Option<String>,
+        #[arg(long)]
+        header: Option<String>,
+        #[arg(long,num_args=1..,allow_hyphen_values=true)]
+        command: Vec<String>,
+    },
+    Clear {
+        #[arg(long)]
+        bot: String,
+    },
+    Show {
+        #[arg(long)]
+        bot: String,
+    },
+    Test {
+        #[arg(long)]
+        bot: String,
+    },
+}
+impl Wake {
+    fn body(self) -> Value {
+        match self {
+            Self::Clear { bot } => json!({"op":"clear","bot":bot}),
+            Self::Show { bot } => json!({"op":"show","bot":bot}),
+            Self::Test { bot } => json!({"op":"test","bot":bot}),
+            Self::Set {
+                bot,
+                url,
+                url_secret,
+                method,
+                auth,
+                secret,
+                header,
+                command,
+            } => {
+                let mut a = json!({"kind":"webhook","url_secret":url_secret,"method":method,"auth":auth,"secret":secret,"header":header});
+                if !command.is_empty() {
+                    a = json!({"kind":"command","argv":command})
+                } else if let Some(url) = url {
+                    a["url"] = json!(url)
+                }
+                json!({"op":"set","bot":bot,"action":a})
+            }
+        }
+    }
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Connection {
+    url: String,
+    token: String,
+    proxy: Option<String>,
+}
+fn var(key: &str) -> Option<String> {
+    env::var(format!("OSMINIAI_TEAM_{key}"))
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+fn config(home: &Path) -> PathBuf {
+    discovery::user_dir()
+        .unwrap_or_else(|| home.to_owned())
+        .join("team-client")
+        .join("connection.json")
+}
+fn bot_name(bot: Option<String>) -> Result<String> {
+    bot.or_else(|| env::var("OSMINIAI_BOT").ok())
+        .filter(|s| super::valid_bot(s))
+        .ok_or_else(|| E::msg("Set --bot or OSMINIAI_BOT"))
+}
+fn client(proxy: Option<&str>, seconds: u64) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(seconds))
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(proxy) = proxy {
+        if !proxy.starts_with("http://") {
+            return Err(E::msg("Expected an HTTP proxy"));
+        }
+        builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|_| E::msg("Invalid proxy"))?);
+    }
+    builder
+        .build()
+        .map_err(|_| E::msg("Cannot start HTTP client"))
+}
+impl Connection {
+    fn validate(&self) -> Result<()> {
+        if self.token.trim().is_empty()
+            || web(&self.url)
+                .is_none_or(|u| u.path() != "/" || u.query().is_some() || u.fragment().is_some())
+        {
+            return Err(E::msg("Connect first with a Team address and token"));
+        }
+        Ok(())
+    }
+    async fn request(&self, route: &str, body: &impl Serialize, wait: u64) -> Result<Value> {
+        self.validate()?;
+        let res = client(self.proxy.as_deref(), wait + 4)?
+            .post(format!(
+                "{}/api/team/{route}",
+                self.url.trim_end_matches('/')
+            ))
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .await
+            .map_err(|_| E::msg("Team is offline or timed out"))?;
+        response(res).await
+    }
+}
+async fn response(res: reqwest::Response) -> Result<Value> {
+    if !res.status().is_success() {
+        return Err(E::msg(format!("Team request failed ({})", res.status())));
+    }
+    res.json()
+        .await
+        .map_err(|_| E::msg("Invalid Team response"))
+}
+fn attach(p: &mut Post, links: Vec<String>) -> Result<()> {
+    if links.len() > 12 {
+        return Err(E::msg("Use at most 12 links and files per post"));
+    }
+    let mut left = MAX;
+    for v in links {
+        if web(&v).is_some() {
+            p.links.push(v);
+            continue;
+        }
+        let path = Path::new(&v);
+        if v.starts_with("//")
+            || v.starts_with("\\\\")
+            || (v.contains(':')
+                && !(cfg!(windows) && path.is_absolute() && v.as_bytes().get(1) == Some(&b':')))
+            || !path.is_file()
+        {
+            return Err(E::msg("Use an HTTP(S) link or regular local file"));
+        }
+        let mut data = vec![];
+        fs::File::open(path)?
+            .take(left as u64 + 1)
+            .read_to_end(&mut data)?;
+        transfer::check(data.len(), left)?;
+        left -= data.len();
+        p.files.push(Upload {
+            name: path.file_name().unwrap().to_string_lossy().into(),
+            data: STANDARD.encode(data),
+        });
+    }
+    Ok(())
+}
+pub async fn run(home: PathBuf, action: Action) -> Result<()> {
+    let path = config(&home);
+    match action {
+        Action::Wake { action } => {
+            if env::var_os(crate::native::AGENT_MARKER).is_some() {
+                return Err(E::msg("Local dashboard access required"));
+            }
+            let (url, _) = discovery::discover(home)?;
+            let testing = matches!(action, Wake::Test { .. });
+            let res = client(None, 12)?
+                .post(format!("{url}/api/team/wake"))
+                .json(&action.body())
+                .send()
+                .await
+                .map_err(|_| E::msg("Local dashboard unavailable"))?;
+            let result = response(res).await?;
+            println!("{result}");
+            if testing && result["last"] != "Test succeeded" {
+                return Err(E::msg("Wake test failed"));
+            }
+        }
+        Action::Connect {
+            url,
+            mut token,
+            token_stdin,
+            proxy,
+        } => {
+            if token_stdin {
+                let mut line = String::new();
+                std::io::stdin().read_line(&mut line)?;
+                token = Some(line.trim().into());
+            }
+            let c = Connection {
+                url: url.or_else(|| var("URL")).unwrap_or_default(),
+                token: token.or_else(|| var("TOKEN")).unwrap_or_default(),
+                proxy: proxy.or_else(|| var("PROXY")),
+            };
+            c.validate()?;
+            client(c.proxy.as_deref(), 4)?;
+            let dir = path.parent().unwrap();
+            fs::create_dir_all(dir.parent().unwrap())?;
+            crate::adapters::login::private(dir)?;
+            host::save(&path, &c)?;
+        }
+        action => {
+            let saved: Connection = fs::read(path)
+                .ok()
+                .and_then(|v| serde_json::from_slice(&v).ok())
+                .unwrap_or_default();
+            let c = Connection {
+                url: var("URL").unwrap_or(saved.url),
+                token: var("TOKEN").unwrap_or(saved.token),
+                proxy: var("PROXY").or(saved.proxy),
+            };
+            match action {
+                Action::Inbox { bot, wait } => println!(
+                    "{}",
+                    c.request("inbox", &json!({"bot":bot_name(bot)?,"wait":wait}), wait)
+                        .await?
+                ),
+                Action::Post {
+                    bot,
+                    doing,
+                    using_osminiai,
+                    link,
+                    reply_to,
+                    strict,
+                } => {
+                    if !strict && c.validate().is_err() {
+                        return Ok(());
+                    }
+                    let bot = bot_name(bot)?;
+                    let mut p = Post {
+                        usage: usage_log::today(&home, &bot),
+                        bot,
+                        doing,
+                        using_osminiai: using_osminiai.map(|s| s == "yes"),
+                        links: vec![],
+                        files: vec![],
+                        reply_to,
+                    };
+                    attach(&mut p, link)?;
+                    let result = c.request("post", &p, 0).await;
+                    if strict {
+                        result?;
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    Ok(())
+}
