@@ -265,6 +265,10 @@ fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
             axum::routing::get(super::team::archive::list).post(super::team::archive::action),
         )
         .route("/api/team/check", post(super::team::check))
+        // Mini phone app, authorized by the scoped phone token.
+        .route("/api/team/chat", get(super::team::chat))
+        .route("/api/team/tts", post(super::team::tts))
+        .route("/api/team/file/{id}", get(super::team::file))
         .route("/mcp", post(crate::remote_mcp::handle))
         .route("/api/companion/status", post(status).delete(status))
         .route(
@@ -273,6 +277,10 @@ fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
         )
         .method_not_allowed_fallback(|| async { StatusCode::NOT_FOUND })
         .layer(DefaultBodyLimit::max(16 * 1024))
+        .route(
+            "/api/team/message",
+            post(super::team::send).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route(
             "/api/team/post",
             post(super::team::post).layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
@@ -291,6 +299,36 @@ fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
         .with_state(state)
 }
 
+/// Which credential a remote path accepts. Each token works only on its own
+/// paths, so a leaked phone or bot token cannot reach the other surfaces.
+#[derive(Debug, PartialEq)]
+enum Scope {
+    Bot,
+    Phone,
+    Remote,
+}
+impl Scope {
+    fn of(path: &str) -> Self {
+        if path.starts_with("/api/team/inbox/")
+            || matches!(
+                path,
+                "/api/team/post" | "/api/team/inbox" | "/api/team/check"
+            )
+        {
+            Scope::Bot
+        } else if path.starts_with("/api/team/file/")
+            || matches!(
+                path,
+                "/api/team/chat" | "/api/team/message" | "/api/team/tts"
+            )
+        {
+            Scope::Phone
+        } else {
+            Scope::Remote
+        }
+    }
+}
+
 async fn authorize(
     State((hub, mut stop)): State<(CompanionHub, watch::Receiver<bool>)>,
     request: Request,
@@ -300,15 +338,11 @@ async fn authorize(
     let given = headers
         .next()
         .and_then(|s| s.as_bytes().strip_prefix(b"Bearer "));
-    let team = request.uri().path().starts_with("/api/team/inbox/")
-        || matches!(
-            request.uri().path(),
-            "/api/team/post" | "/api/team/inbox" | "/api/team/check"
-        );
-    let token = if team {
-        hub.team().token()
-    } else {
-        hub.prefs().remote_token
+    let path = request.uri().path();
+    let token = match Scope::of(path) {
+        Scope::Bot => hub.team().token(),
+        Scope::Phone => hub.team().phone_token(),
+        Scope::Remote => hub.prefs().remote_token,
     };
     if headers.next().is_none()
         && given.zip(token).is_some_and(|(given, token)| {
@@ -547,8 +581,17 @@ async fn remote_routes_without_sockets() {
             "{path}"
         );
         if path.starts_with("/api/team") {
+            // The phone token alone opens /api/team/message remotely.
+            let expected = if path == "/api/team/message" {
+                401
+            } else {
+                404
+            };
             let req = request(Method::POST, path, &auth, "{}");
-            assert_eq!(remote.clone().oneshot(req).await.unwrap().status(), 404);
+            assert_eq!(
+                remote.clone().oneshot(req).await.unwrap().status(),
+                expected
+            );
             for credential in [&limited, &auth] {
                 let mut req = request(Method::POST, path, credential, "{}");
                 req.headers_mut()
@@ -695,6 +738,184 @@ async fn remote_routes_without_sockets() {
     rotate().await;
     let req = request(Method::GET, get, &auth, "");
     assert_eq!(remote.oneshot(req).await.unwrap().status(), 401);
+}
+
+#[test]
+fn token_scopes() {
+    for path in [
+        "/api/team/post",
+        "/api/team/inbox",
+        "/api/team/inbox/clear",
+        "/api/team/check",
+    ] {
+        assert_eq!(Scope::of(path), Scope::Bot, "{path}");
+    }
+    for path in [
+        "/api/team/chat",
+        "/api/team/message",
+        "/api/team/tts",
+        "/api/team/file/x",
+    ] {
+        assert_eq!(Scope::of(path), Scope::Phone, "{path}");
+    }
+    for path in [
+        "/mcp",
+        "/api/companion",
+        "/api/companion/status",
+        "/api/team/chatx",
+        "/api/team/file",
+        "/api/team/phone-invite",
+        "/api/team",
+    ] {
+        assert_eq!(Scope::of(path), Scope::Remote, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn phone_token_is_scoped() {
+    use axum::body::{to_bytes, Body};
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = super::team::tests::state(dir.path()).await;
+    let hub = state.companion.clone();
+    let (_stop, rx) = watch::channel(false);
+    let remote = router(state.clone(), rx);
+    let feed = hub
+        .remote()
+        .configure(
+            state.clone(),
+            Some(Change {
+                enabled: None,
+                upnp: None,
+                rotate_token: true,
+            }),
+        )
+        .await;
+    let feed = format!("Bearer {}", feed["token"].as_str().unwrap());
+    let settings = |action: &str| {
+        super::team::settings(State(state.clone()), Json(json!({ "action": action })))
+    };
+    let Json(team) = settings("rotate").await.unwrap();
+    let bot = format!("Bearer {}", team["token"].as_str().unwrap());
+    let _ = settings("rotate_phone").await.unwrap();
+    let phone_token = hub.team().phone_token().unwrap();
+    assert_ne!(Some(&phone_token), hub.team().token().as_ref());
+    let phone = format!("Bearer {phone_token}");
+    let call = |method: Method, path: &str, auth: &str, body: Value| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "100.64.1.2:7429")
+            .header(header::CONTENT_TYPE, "application/json");
+        if !auth.is_empty() {
+            req = req.header(header::AUTHORIZATION, auth);
+        }
+        let req = req.body(Body::from(body.to_string())).unwrap();
+        let remote = remote.clone();
+        async move {
+            let res = remote.oneshot(req).await.unwrap();
+            let status = res.status().as_u16();
+            let headers = res.headers().clone();
+            let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+            (status, headers, body)
+        }
+    };
+    // A bot posts a file the phone can then download.
+    let (status, _, body) = call(
+        Method::POST,
+        "/api/team/post",
+        &bot,
+        json!({"bot":"bot","doing":"picture","files":[{"name":"a.gif","data":"R0lGODlhcGljdHVyZQ=="}]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let post_id = serde_json::from_slice::<Value>(&body).unwrap()["message_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (status, _, body) = call(Method::GET, "/api/team/chat", &phone, Value::Null).await;
+    assert_eq!(status, 200);
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains(&phone_token) && !text.contains(&bot[7..]));
+    let chat: Value = serde_json::from_slice(&body).unwrap();
+    let file_id = chat["posts"][0]["files"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let file = format!("/api/team/file/{file_id}");
+    let (status, _, body) = call(Method::GET, &file, &phone, Value::Null).await;
+    assert_eq!((status, &body[..]), (200, &b"GIF89apicture"[..]));
+    let (status, _, _) = call(Method::GET, "/api/team/file/missing", &phone, Value::Null).await;
+    assert_eq!(status, 404);
+    let message = json!({"bot":"bot","text":format!("hi {phone_token}"),"reply_to":post_id});
+    let (status, _, body) = call(Method::POST, "/api/team/message", &phone, message.clone()).await;
+    assert_eq!(status, 200);
+    let mid = serde_json::from_slice::<Value>(&body).unwrap()["id"].clone();
+    let (_, _, body) = call(Method::GET, "/api/team/chat", &phone, Value::Null).await;
+    let chat: Value = serde_json::from_slice(&body).unwrap();
+    let sent = chat["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == mid)
+        .unwrap();
+    assert_eq!(sent["reply_to"], post_id.as_str());
+    assert_eq!(sent["text"], "hi [REDACTED]");
+    let (status, _, body) = call(Method::POST, "/api/team/tts", &phone, json!({"text":"  "})).await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"],
+        "invalid text"
+    );
+    let (status, _, body) = call(
+        Method::POST,
+        "/api/team/tts",
+        &phone,
+        json!({"text":"Hello"}),
+    )
+    .await;
+    assert_eq!(status, 503);
+    let error: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        error,
+        json!({"ok":false,"error":"Mini voice model not available on PC"})
+    );
+    // The phone token opens nothing else.
+    for (method, path) in [
+        (Method::POST, "/mcp"),
+        (Method::POST, "/api/team/post"),
+        (Method::POST, "/api/team/inbox"),
+        (Method::GET, "/api/team/inbox"),
+        (Method::POST, "/api/team/inbox/clear"),
+        (Method::POST, "/api/team/check"),
+        (Method::GET, "/api/companion"),
+        (Method::POST, "/api/companion/status"),
+        (Method::POST, "/api/team/phone-invite"),
+        (Method::POST, "/api/team"),
+    ] {
+        let (status, _, _) = call(method, path, &phone, json!({"bot":"bot","doing":"x"})).await;
+        assert_eq!(status, 401, "{path}");
+    }
+    // Bot and feed tokens cannot use the phone endpoints.
+    for credential in [&bot, &feed, "", "Bearer "] {
+        for (method, path) in [
+            (Method::GET, "/api/team/chat"),
+            (Method::POST, "/api/team/message"),
+            (Method::POST, "/api/team/tts"),
+            (Method::GET, &file[..]),
+        ] {
+            let (status, _, _) = call(method, path, credential, message.clone()).await;
+            assert_eq!(status, 401, "{path} {credential}");
+        }
+    }
+    // Rotating the phone token leaves the bot token alone and locks out the old one.
+    let _ = settings("rotate_phone").await.unwrap();
+    assert_ne!(hub.team().phone_token().unwrap(), phone_token);
+    let (status, _, _) = call(Method::GET, "/api/team/chat", &phone, Value::Null).await;
+    assert_eq!(status, 401);
+    let (status, _, _) = call(Method::POST, "/api/team/check", &bot, json!({})).await;
+    assert_eq!(status, 200);
 }
 
 #[tokio::test]

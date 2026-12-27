@@ -404,6 +404,68 @@ impl Worker {
     }
 }
 
+/// Shared Kokoro engine for on-demand synthesis (the phone app's /api/team/tts).
+/// Loaded once per voice directory; a failed load is remembered for a minute so
+/// repeated requests do not re-hash the model on every call.
+struct Shared {
+    dir: std::path::PathBuf,
+    engine: Option<kokoro::Engine>,
+    failed: Option<Instant>,
+}
+static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
+const UNAVAILABLE: &str = "Mini voice model not available on PC";
+
+fn synthesize_blocking(dir: std::path::PathBuf, text: &str) -> Result<Vec<u8>, String> {
+    if std::env::var("OSMINIAI_TTS").as_deref() == Ok("off") {
+        return Err(UNAVAILABLE.into());
+    }
+    let mut shared = SHARED.lock();
+    if shared.as_ref().is_none_or(|s| s.dir != dir) {
+        *shared = Some(Shared {
+            dir: dir.clone(),
+            engine: None,
+            failed: None,
+        });
+    }
+    let slot = shared.as_mut().ok_or(UNAVAILABLE)?;
+    if slot.engine.is_none() {
+        if slot
+            .failed
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return Err(UNAVAILABLE.into());
+        }
+        // Never download from a request: use only files already on this PC.
+        let loaded = std::panic::catch_unwind(|| download::prepare(&dir, || false, |_| {}));
+        match loaded {
+            Ok(Ok(engine)) => slot.engine = Some(engine),
+            _ => {
+                slot.failed = Some(Instant::now());
+                return Err(UNAVAILABLE.into());
+            }
+        }
+    }
+    let engine = slot.engine.as_mut().ok_or(UNAVAILABLE)?;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.synth(text))) {
+        Ok(Some(wav)) => Ok(wav),
+        Ok(None) => Err("Mini voice could not synthesize this text".into()),
+        Err(_) => {
+            slot.engine = None;
+            slot.failed = Some(Instant::now());
+            Err(UNAVAILABLE.into())
+        }
+    }
+}
+
+/// Synthesize `text` with the Kokoro promo voice into a WAV file.
+pub(crate) async fn synthesize_wav(hub: &CompanionHub, text: &str) -> Result<Vec<u8>, String> {
+    let dir = hub.team().home.join("models/kokoro");
+    let text = text.to_owned();
+    tokio::task::spawn_blocking(move || synthesize_blocking(dir, &text))
+        .await
+        .unwrap_or_else(|_| Err(UNAVAILABLE.into()))
+}
+
 fn log(dir: &Path, name: &str, message: &str) {
     let path = dir.join(name);
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {

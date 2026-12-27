@@ -611,6 +611,7 @@ mod tests {
             replies: vec![],
             wake: Some(Pending::default()),
             lease: None,
+            reply_to: None,
         })
         .unwrap();
         for attempt in 1..=3 {
@@ -666,6 +667,7 @@ mod tests {
                 bot: Some(id()),
                 text: url,
                 run: None,
+                reply_to: None,
             }),
         )
         .await
@@ -712,6 +714,7 @@ mod tests {
             replies: vec![],
             wake: Some(Pending::default()),
             lease: None,
+            reply_to: None,
         })
         .unwrap();
         fs::create_dir_all(home.join("team")).unwrap();

@@ -67,6 +67,10 @@
     #wake-dialog::backdrop { background:#0009; }
     #wake-dialog label { display:grid; gap:4px; margin:12px 0; }
     #wake-dialog textarea { min-height:100px; }
+    #phone-dialog { width:min(420px,96vw); max-height:92vh; overflow:auto; color:var(--text); background:var(--surface); }
+    #phone-dialog::backdrop { background:#0009; }
+    #phone-qr { display:grid; place-items:center; margin:12px 0; min-height:120px; }
+    #phone-qr svg { width:min(300px,80vw); height:auto; background:#fff; border-radius:8px; }
     #auth-list > div { padding:12px 0; border-bottom:1px solid var(--line); }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 18px; }
     .card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px; box-shadow: var(--shadow); min-width: 0; }
@@ -333,7 +337,7 @@
       </section>
 
       <section id="team" class="panel">
-        <div class="row"><h1>Team</h1><button class="primary" id="team-add">Add agent</button></div>
+        <div class="row"><h1>Team</h1><button class="primary" id="team-add">Add agent</button><button class="ghost" id="phone-pair">Pair phone</button></div>
         <p class="lead">See what each bot is doing and send the next instruction. External bots check their inbox. Local runs continue on this computer.</p>
         <div class="card">
           <div class="row"><h2>Connect a machine</h2><span class="pill" id="team-state"></span><button class="ghost" id="team-feed">Enable Remote Agent Feed</button></div>
@@ -349,6 +353,20 @@
             </div>
           </div>
         </div>
+        <dialog id="phone-dialog" class="card" aria-labelledby="phone-title">
+          <div class="row"><h2 id="phone-title">Pair the Mini phone app</h2><button type="button" id="phone-close" class="ghost">Close</button></div>
+          <p class="muted">Scan this with the Mini Android app. The phone token only lets the phone read Team chat, send messages, fetch files and use Mini's voice. Keep the code private.</p>
+          <div id="phone-qr" aria-live="polite"></div>
+          <p>Host: <strong id="phone-host" style="overflow-wrap:anywhere"></strong></p>
+          <p id="phone-note" class="muted" hidden></p>
+          <pre id="phone-code" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+          <div class="row">
+            <button type="button" class="primary" id="phone-copy">Copy invite</button>
+            <button type="button" class="ghost" id="phone-show">Show code</button>
+            <button type="button" class="danger" id="phone-rotate">Rotate phone token</button>
+          </div>
+          <p id="phone-status" class="muted" role="status"></p>
+        </dialog>
         <dialog id="wake-dialog" class="card">
           <form id="wake-form">
             <div class="row"><h2>Agent inbox</h2><button type="button" id="wake-close" class="ghost">Close</button></div>
@@ -802,6 +820,244 @@
       }
     }
     const teamPath = "/api/team";
+    // Minimal QR Code encoder (byte mode, ECC M with L fallback, versions 1-40).
+    // Self-contained so the dashboard can render pairing codes offline.
+    const qrEncode = (() => {
+      const LEVELS = {
+        M: {bits: 0, ecc: [10,16,26,18,24,16,18,22,22,26,30,22,22,24,24,28,28,26,26,26,26,28,28,28,28,28,28,28,28,28,28,28,28,28,28,28,28,28,28,28],
+            blocks: [1,1,1,2,2,4,4,4,5,5,5,8,9,9,10,10,11,13,14,16,17,17,18,20,21,23,25,26,28,29,31,33,35,37,38,40,43,45,47,49]},
+        L: {bits: 1, ecc: [7,10,15,20,26,18,20,24,30,18,20,24,26,30,22,24,28,30,28,28,28,28,30,30,26,28,30,30,30,30,30,30,30,30,30,30,30,30,30,30],
+            blocks: [1,1,1,1,1,2,2,2,2,4,4,4,4,4,6,6,6,6,7,8,8,9,9,10,12,12,12,13,14,15,16,17,18,19,19,20,21,22,24,25]}
+      };
+      const bit = (x, i) => ((x >>> i) & 1) !== 0;
+      const rawModules = v => {
+        let r = (16 * v + 128) * v + 64;
+        if (v >= 2) { const n = Math.floor(v / 7) + 2; r -= (25 * n - 10) * n - 55; if (v >= 7) r -= 36; }
+        return r;
+      };
+      const dataCodewords = (v, l) => Math.floor(rawModules(v) / 8) - l.ecc[v - 1] * l.blocks[v - 1];
+      const gfMul = (x, y) => {
+        let z = 0;
+        for (let i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11d); z ^= ((y >>> i) & 1) * x; }
+        return z;
+      };
+      const rsDivisor = degree => {
+        const r = new Array(degree).fill(0); r[degree - 1] = 1;
+        let root = 1;
+        for (let i = 0; i < degree; i++) {
+          for (let j = 0; j < degree; j++) { r[j] = gfMul(r[j], root); if (j + 1 < degree) r[j] ^= r[j + 1]; }
+          root = gfMul(root, 2);
+        }
+        return r;
+      };
+      const rsRemainder = (data, divisor) => {
+        const r = divisor.map(() => 0);
+        for (const b of data) {
+          const factor = b ^ r.shift(); r.push(0);
+          divisor.forEach((c, i) => { r[i] ^= gfMul(c, factor); });
+        }
+        return r;
+      };
+      const alignment = v => {
+        if (v === 1) return [];
+        const n = Math.floor(v / 7) + 2, size = v * 4 + 17;
+        const step = Math.floor((v * 8 + n * 3 + 5) / (n * 4 - 4)) * 2;
+        const out = [6];
+        for (let pos = size - 7; out.length < n; pos -= step) out.splice(1, 0, pos);
+        return out;
+      };
+      const MASKS = [
+        (x, y) => (x + y) % 2 === 0, (x, y) => y % 2 === 0, (x, y) => x % 3 === 0, (x, y) => (x + y) % 3 === 0,
+        (x, y) => (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0, (x, y) => x * y % 2 + x * y % 3 === 0,
+        (x, y) => (x * y % 2 + x * y % 3) % 2 === 0, (x, y) => ((x + y) % 2 + x * y % 3) % 2 === 0
+      ];
+      function penalty(m) {
+        const n = m.length; let score = 0, dark = 0;
+        const line = get => {
+          let run = 0, prev = null, s = 0, bits = "";
+          for (let i = 0; i < n; i++) {
+            const c = get(i); bits += c ? "1" : "0";
+            if (c === prev) { run++; if (run === 5) s += 3; else if (run > 5) s++; } else { prev = c; run = 1; }
+          }
+          bits = "0000" + bits + "0000";
+          for (let i = bits.indexOf("1011101"); i >= 0; i = bits.indexOf("1011101", i + 1)) {
+            if (bits.slice(i - 4, i) === "0000" || bits.slice(i + 7, i + 11) === "0000") s += 40;
+          }
+          return s;
+        };
+        for (let i = 0; i < n; i++) { score += line(j => m[i][j]) + line(j => m[j][i]); }
+        for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+          if (m[y][x]) dark++;
+          if (x < n - 1 && y < n - 1 && m[y][x] === m[y][x + 1] && m[y][x] === m[y + 1][x] && m[y][x] === m[y + 1][x + 1]) score += 3;
+        }
+        const total = n * n;
+        score += (Math.ceil(Math.abs(dark * 20 - total * 10) / total) - 1) * 10;
+        return score;
+      }
+      // Returns a square boolean matrix (true = dark), indexed [row][column].
+      return function encode(text, opts = {}) {
+        const bytes = Array.from(new TextEncoder().encode(text));
+        let version = 0, level = null;
+        for (const name of opts.level ? [opts.level] : ["M", "L"]) {
+          const l = LEVELS[name];
+          for (let v = opts.version || 1; v <= (opts.version || 40); v++) {
+            const capacity = dataCodewords(v, l) * 8;
+            if (4 + (v < 10 ? 8 : 16) + bytes.length * 8 <= capacity) { version = v; level = l; break; }
+          }
+          if (level) break;
+        }
+        if (!level) throw new Error("Pairing code is too long for a QR code");
+        const v = version, size = v * 4 + 17, capacity = dataCodewords(v, level);
+        // Data bits: byte mode indicator, length, payload, terminator, padding.
+        const bits = [];
+        const put = (value, len) => { for (let i = len - 1; i >= 0; i--) bits.push((value >>> i) & 1); };
+        put(4, 4); put(bytes.length, v < 10 ? 8 : 16); bytes.forEach(b => put(b, 8));
+        put(0, Math.min(4, capacity * 8 - bits.length));
+        put(0, (8 - bits.length % 8) % 8);
+        for (let pad = 0xec; bits.length < capacity * 8; pad ^= 0xec ^ 0x11) put(pad, 8);
+        const data = [];
+        for (let i = 0; i < bits.length; i += 8) data.push(bits.slice(i, i + 8).reduce((a, b) => a << 1 | b, 0));
+        // Split into blocks, add Reed-Solomon codewords and interleave.
+        const numBlocks = level.blocks[v - 1], eccLen = level.ecc[v - 1];
+        const raw = Math.floor(rawModules(v) / 8), numShort = numBlocks - raw % numBlocks;
+        const shortData = Math.floor(raw / numBlocks) - eccLen, divisor = rsDivisor(eccLen);
+        const blocks = [];
+        for (let i = 0, k = 0; i < numBlocks; i++) {
+          const d = data.slice(k, k += shortData + (i < numShort ? 0 : 1));
+          blocks.push([d, rsRemainder(d, divisor)]);
+        }
+        const codewords = [];
+        for (let i = 0; i <= shortData; i++) blocks.forEach(([d]) => { if (i < d.length) codewords.push(d[i]); });
+        for (let i = 0; i < eccLen; i++) blocks.forEach(([, e]) => codewords.push(e[i]));
+        // Function patterns.
+        const m = Array.from({length: size}, () => new Array(size).fill(false));
+        const fn = Array.from({length: size}, () => new Array(size).fill(false));
+        const set = (x, y, dark) => { m[y][x] = dark; fn[y][x] = true; };
+        for (let i = 0; i < size; i++) { set(6, i, i % 2 === 0); set(i, 6, i % 2 === 0); }
+        for (const [cx, cy] of [[3, 3], [size - 4, 3], [3, size - 4]]) {
+          for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+            const x = cx + dx, y = cy + dy, dist = Math.max(Math.abs(dx), Math.abs(dy));
+            if (x >= 0 && x < size && y >= 0 && y < size) set(x, y, dist !== 2 && dist !== 4);
+          }
+        }
+        const align = alignment(v), last = align.length - 1;
+        align.forEach((ax, i) => align.forEach((ay, j) => {
+          if ((i === 0 && j === 0) || (i === 0 && j === last) || (i === last && j === 0)) return;
+          for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) set(ax + dx, ay + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+        }));
+        const drawFormat = mask => {
+          const d = level.bits << 3 | mask;
+          let rem = d;
+          for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+          const f = (d << 10 | rem) ^ 0x5412;
+          for (let i = 0; i <= 5; i++) set(8, i, bit(f, i));
+          set(8, 7, bit(f, 6)); set(8, 8, bit(f, 7)); set(7, 8, bit(f, 8));
+          for (let i = 9; i < 15; i++) set(14 - i, 8, bit(f, i));
+          for (let i = 0; i < 8; i++) set(size - 1 - i, 8, bit(f, i));
+          for (let i = 8; i < 15; i++) set(8, size - 15 + i, bit(f, i));
+          set(8, size - 8, true);
+        };
+        drawFormat(0);
+        if (v >= 7) {
+          let rem = v;
+          for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+          const f = v << 12 | rem;
+          for (let i = 0; i < 18; i++) {
+            const a = size - 11 + i % 3, b = Math.floor(i / 3);
+            set(a, b, bit(f, i)); set(b, a, bit(f, i));
+          }
+        }
+        // Data in the zigzag order, right to left in column pairs.
+        let k = 0;
+        for (let right = size - 1; right >= 1; right -= 2) {
+          if (right === 6) right = 5;
+          for (let vert = 0; vert < size; vert++) for (let j = 0; j < 2; j++) {
+            const x = right - j, y = ((right + 1) & 2) === 0 ? size - 1 - vert : vert;
+            if (!fn[y][x] && k < codewords.length * 8) { m[y][x] = bit(codewords[k >>> 3], 7 - (k & 7)); k++; }
+          }
+        }
+        const apply = mask => {
+          for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (!fn[y][x] && MASKS[mask](x, y)) m[y][x] = !m[y][x];
+        };
+        let best = opts.mask;
+        if (best === undefined) {
+          let lowest = Infinity;
+          for (let mask = 0; mask < 8; mask++) {
+            apply(mask); drawFormat(mask);
+            const p = penalty(m);
+            if (p < lowest) { lowest = p; best = mask; }
+            apply(mask);
+          }
+        }
+        apply(best); drawFormat(best);
+        return m;
+      };
+    })();
+    function qrSvg(text) {
+      const m = qrEncode(text), n = m.length, quiet = 4, ns = "http://www.w3.org/2000/svg";
+      const svg = document.createElementNS(ns, "svg");
+      svg.setAttribute("viewBox", `0 0 ${n + quiet * 2} ${n + quiet * 2}`);
+      svg.setAttribute("shape-rendering", "crispEdges");
+      svg.setAttribute("role", "img");
+      svg.setAttribute("aria-label", "Phone pairing QR code");
+      const bg = document.createElementNS(ns, "rect");
+      bg.setAttribute("width", "100%"); bg.setAttribute("height", "100%"); bg.setAttribute("fill", "#fff");
+      let d = "";
+      m.forEach((row, y) => row.forEach((dark, x) => { if (dark) d += `M${x + quiet} ${y + quiet}h1v1h-1z`; }));
+      const path = document.createElementNS(ns, "path");
+      path.setAttribute("d", d); path.setAttribute("fill", "#000");
+      svg.append(bg, path);
+      return svg;
+    }
+    let phoneInvite = null, phoneShown = false;
+    function renderPhone() {
+      const data = phoneInvite;
+      $("phone-show").textContent = phoneShown ? "Hide code" : "Show code";
+      $("phone-code").textContent = data ? (phoneShown ? data.code : "osmphone1.••••••••") : "";
+      if (!data) return;
+      const urls = data.urls || [];
+      const tailscale = urls.find(u => /^http:\/\/100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(u));
+      $("phone-host").textContent = tailscale || data.host || "—";
+      const note = $("phone-note");
+      note.hidden = !!tailscale;
+      note.textContent = tailscale ? "" : "No Tailscale IP detected. The phone can connect only on the same network. Install Tailscale on this PC and the phone to pair from anywhere.";
+      try { $("phone-qr").replaceChildren(qrSvg(data.code)); }
+      catch (err) { $("phone-qr").textContent = err.message; }
+    }
+    async function loadPhoneInvite() {
+      $("phone-status").textContent = "Preparing…";
+      try {
+        phoneInvite = await teamPost("/phone-invite", {});
+        $("phone-status").textContent = "";
+      } catch (err) {
+        phoneInvite = null;
+        $("phone-qr").replaceChildren();
+        $("phone-host").textContent = "—";
+        $("phone-status").textContent = "Could not prepare the phone invite: " + err.message;
+      }
+      renderPhone();
+    }
+    $("phone-pair").onclick = () => {
+      phoneShown = false; phoneInvite = null;
+      $("phone-qr").replaceChildren();
+      renderPhone();
+      $("phone-dialog").showModal();
+      loadPhoneInvite();
+    };
+    $("phone-close").onclick = () => $("phone-dialog").close();
+    $("phone-dialog").onclose = () => { phoneInvite = null; phoneShown = false; $("phone-qr").replaceChildren(); renderPhone(); };
+    $("phone-show").onclick = () => { phoneShown = !phoneShown; renderPhone(); };
+    $("phone-copy").onclick = () => { if (phoneInvite) copyRemote(phoneInvite.code); };
+    $("phone-rotate").onclick = async () => {
+      if (!confirm("Disconnect the paired phone and issue a new phone token? Paired bots are not affected.")) return;
+      $("phone-rotate").disabled = true;
+      try {
+        await teamPost("", {action: "rotate_phone"});
+        await loadPhoneInvite();
+        toast("Phone token rotated");
+      } catch (err) { $("phone-status").textContent = err.message; }
+      finally { $("phone-rotate").disabled = false; }
+    };
     const teamPost = (route, body) => api(teamPath + route, {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const openWeb = url => teamPost("/open",{url}).catch(err => toast(err.message));
     let teamData, revealTeam = false, loadingTeam = false;

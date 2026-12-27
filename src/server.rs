@@ -85,6 +85,8 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         .route("/api/team/chat",get(team::chat))
         .route("/api/team/mini",get(team::mini).post(team::focus))
         .route("/api/team/invite",post(team::invite))
+        .route("/api/team/phone-invite",post(team::phone_invite))
+        .route("/api/team/tts",post(team::tts))
         .route("/api/team/open",post(team::open))
         .route_layer(middleware::from_fn(team::local_only))
         .route("/api/companion/agents", get(agents).post(update_agent))

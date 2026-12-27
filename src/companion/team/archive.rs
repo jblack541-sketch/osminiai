@@ -401,6 +401,7 @@ mod tests {
             replies: vec![],
             wake: None,
             lease: None,
+            reply_to: None,
         };
         team.change(|log| log.append(local.clone())).unwrap();
         let request = |op: &str, remote: bool| {
@@ -445,6 +446,7 @@ mod tests {
                 replies: vec![],
                 wake: None,
                 lease: None,
+                reply_to: None,
             })
         })
         .unwrap();

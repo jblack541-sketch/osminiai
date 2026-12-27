@@ -141,6 +141,9 @@ struct Message {
     /// Sent to the bot but not yet acknowledged. It is offered again after this time.
     #[serde(default)]
     lease: Option<u64>,
+    /// The bot post this message answers, when sent as a reply from the phone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_to: Option<String>,
 }
 const LEASE: u64 = 60;
 impl Message {
@@ -178,6 +181,9 @@ struct Log {
     #[serde(default)]
     receipts: BTreeMap<String, (String, String, u64)>,
     token: Option<String>,
+    /// Scoped credential for the Mini phone app: chat, message, tts and files only.
+    #[serde(default)]
+    phone_token: Option<String>,
     address: Option<String>,
     bots: BTreeMap<String, wake::Settings>,
     posts: Vec<Update>,
@@ -345,6 +351,10 @@ impl Team {
     pub(super) fn token(&self) -> Option<String> {
         self.refresh();
         self.log.lock().as_ref()?.token.clone()
+    }
+    pub(crate) fn phone_token(&self) -> Option<String> {
+        self.refresh();
+        self.log.lock().as_ref()?.phone_token.clone()
     }
     fn dir(&self) -> PathBuf {
         self.home.join("team")
@@ -777,16 +787,66 @@ pub(crate) async fn invite(State(s): State<DashboardState>, Json(v): Json<Value>
     })
     .await
 }
+fn new_token() -> Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|_| IO)?;
+    Ok(hex::encode(bytes))
+}
+/// Pairing code for the Mini phone app. It carries only the scoped phone
+/// token, never the bot token or the remote feed token.
+pub(crate) async fn phone_invite(State(s): State<DashboardState>) -> Reply {
+    let urls = s.companion.remote().invite(s.clone()).await.ok_or(IO)?;
+    let token = s
+        .companion
+        .team()
+        .write(|log| {
+            if log.phone_token.is_none() {
+                log.phone_token = Some(new_token()?);
+            }
+            log.phone_token.clone().ok_or(IO)
+        })
+        .await?;
+    let data = json!({"v":1,"urls":urls,"token":token});
+    let code = format!(
+        "osmphone1.{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data.to_string())
+    );
+    Ok(Json(
+        json!({"ok":true,"code":code,"urls":urls,"host":urls.first(),"token":token}),
+    ))
+}
+pub(crate) async fn tts(State(s): State<DashboardState>, Json(v): Json<Value>) -> Response {
+    let text = v["text"].as_str().map(str::trim).unwrap_or_default();
+    if text.is_empty() || text.chars().count() > 4000 {
+        return (BAD, Json(json!({"ok":false,"error":"invalid text"}))).into_response();
+    }
+    match voice::synthesize_wav(&s.companion, text).await {
+        Ok(wav) => (
+            [
+                (header::CONTENT_TYPE, "audio/wav"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            wav,
+        )
+            .into_response(),
+        Err(error) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({"ok":false,"error":error})),
+        )
+            .into_response(),
+    }
+}
+fn valid_reply_to(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
 pub(crate) async fn settings(State(s): State<DashboardState>, Json(v): Json<Value>) -> Reply {
     let team = s.companion.team();
     team.write(move |log| {
         match v["action"].as_str() {
-            Some("rotate") => {
-                let mut bytes = [0; 32];
-                getrandom::fill(&mut bytes).map_err(|_| IO)?;
-                log.token = Some(hex::encode(bytes))
-            }
+            Some("rotate") => log.token = Some(new_token()?),
             Some("revoke") => log.token = None,
+            Some("rotate_phone") => log.phone_token = Some(new_token()?),
             Some("address") => {
                 let u = web(v["address"].as_str().ok_or(BAD)?)
                     .filter(|u| u.path() == "/" && u.query().is_none() && u.fragment().is_none())
@@ -806,18 +866,31 @@ pub(crate) struct SendMessage {
     bot: Option<String>,
     run: Option<String>,
     text: String,
+    /// Id of the bot post this message answers.
+    #[serde(default)]
+    reply_to: Option<String>,
 }
 pub(crate) async fn send(State(s): State<DashboardState>, Json(input): Json<SendMessage>) -> Reply {
-    if input.text.trim().is_empty() || input.text.len() > 8192 {
+    if input.text.trim().is_empty()
+        || input.text.len() > 8192
+        || input
+            .reply_to
+            .as_deref()
+            .is_some_and(|r| !valid_reply_to(r))
+    {
         return Err(BAD);
     }
     let team = s.companion.team();
     let secrets = secrets::Store::load(&team.home).map_err(|_| IO)?;
     let mut text = secrets.text(&input.text);
-    for token in [team.token(), s.companion.prefs().remote_token]
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_empty())
+    for token in [
+        team.token(),
+        team.phone_token(),
+        s.companion.prefs().remote_token,
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.is_empty())
     {
         text = text.replace(&token, "[REDACTED]");
     }
@@ -825,8 +898,19 @@ pub(crate) async fn send(State(s): State<DashboardState>, Json(input): Json<Send
         return Err(BAD);
     }
     let mid = id();
+    let reply_to = input.reply_to;
     if let Some(run) = input.run {
         launch::queue(&s, &run, &mid, text)?;
+        if let Some(reply_to) = reply_to {
+            let key = mid.clone();
+            team.write(move |log| {
+                if let Some(m) = log.messages.iter_mut().find(|m| m.id == key) {
+                    m.reply_to = Some(reply_to);
+                }
+                Ok(())
+            })
+            .await?;
+        }
     } else {
         let bot = input.bot.filter(|b| secrets.text(b) == *b).ok_or(BAD)?;
         let key = mid.clone();
@@ -843,6 +927,7 @@ pub(crate) async fn send(State(s): State<DashboardState>, Json(input): Json<Send
                     replies: vec![],
                     wake: wake.then(wake::Pending::default),
                     lease: None,
+                    reply_to,
                 })?;
                 Ok(wake)
             })
@@ -915,6 +1000,7 @@ impl Team {
                 replies: vec![],
                 wake: None,
                 lease: None,
+                reply_to: None,
             })
         })
     }
@@ -928,6 +1014,7 @@ impl Team {
                         .map_err(|_| IO)?
                         .with_tokens([
                             log.token.clone(),
+                            log.phone_token.clone(),
                             super::hub::CompanionPrefs::load(&self.home).remote_token,
                         ])
                         .text(&reply.chars().take(8192).collect::<String>()),
@@ -939,7 +1026,7 @@ impl Team {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[test]
     fn upload_boundary() {
@@ -1017,6 +1104,7 @@ mod tests {
                 bot: Some(bot.clone()),
                 text: "hello".into(),
                 run: None,
+                reply_to: None,
             }),
         )
         .await
@@ -1075,7 +1163,109 @@ mod tests {
         assert_eq!(m.status, "replied");
         assert_eq!(m.replies, ["answer"]);
     }
-    pub(super) async fn state(home: &std::path::Path) -> DashboardState {
+    #[tokio::test]
+    async fn send_stores_reply_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path()).await;
+        let message = |reply_to: Option<&str>| SendMessage {
+            bot: Some("bot".into()),
+            run: None,
+            text: "hello".into(),
+            reply_to: reply_to.map(Into::into),
+        };
+        let Json(a) = send(State(s.clone()), Json(message(Some("post-1"))))
+            .await
+            .unwrap();
+        let Json(b) = send(State(s.clone()), Json(message(None))).await.unwrap();
+        assert_eq!(
+            send(State(s.clone()), Json(message(Some("bad id"))))
+                .await
+                .err(),
+            Some(BAD)
+        );
+        let team = s.companion.team();
+        let log = team.log.lock().clone().unwrap();
+        let find = |v: &Value| log.messages.iter().find(|m| m.id == v["id"]).unwrap();
+        assert_eq!(find(&a).reply_to.as_deref(), Some("post-1"));
+        assert_eq!(find(&b).reply_to, None);
+        // Omitted when unset, and older histories without the field still load.
+        let saved = json!(find(&b));
+        assert!(saved.get("reply_to").is_none());
+        let old: Message = serde_json::from_value(saved).unwrap();
+        assert_eq!(old.reply_to, None);
+        let input: SendMessage = serde_json::from_value(json!({"bot":"b","text":"t"})).unwrap();
+        assert_eq!(input.reply_to, None);
+        let old: Log = serde_json::from_value(
+            json!({"token":null,"address":null,"bots":{},"posts":[],"messages":[]}),
+        )
+        .unwrap();
+        assert_eq!(old.phone_token, None);
+    }
+    #[tokio::test]
+    async fn tts_rejects_bad_text_and_reports_missing_voice() {
+        use axum::body::to_bytes;
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path()).await;
+        for (body, status, error) in [
+            (json!({"text":""}), 400, "invalid text"),
+            (json!({"text":"   "}), 400, "invalid text"),
+            (json!({}), 400, "invalid text"),
+            (json!({"text":"x".repeat(4001)}), 400, "invalid text"),
+            (
+                json!({"text":"Hello there"}),
+                503,
+                "Mini voice model not available on PC",
+            ),
+        ] {
+            let res = tts(State(s.clone()), Json(body)).await;
+            assert_eq!(res.status(), status);
+            let v: Value =
+                serde_json::from_slice(&to_bytes(res.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(v, json!({"ok":false,"error":error}));
+        }
+    }
+    #[tokio::test]
+    async fn phone_invite_uses_a_separate_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path()).await;
+        let _ = settings(State(s.clone()), Json(json!({"action":"rotate"})))
+            .await
+            .unwrap();
+        let bot = s.companion.team().token().unwrap();
+        let Json(first) = phone_invite(State(s.clone())).await.unwrap();
+        let Json(again) = phone_invite(State(s.clone())).await.unwrap();
+        s.companion.remote().stop().await;
+        assert_eq!(first["ok"], true);
+        let token = first["token"].as_str().unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(token, bot);
+        assert_ne!(Some(token), s.companion.prefs().remote_token.as_deref());
+        assert_eq!(s.companion.team().phone_token().as_deref(), Some(token));
+        assert_eq!(s.companion.team().token(), Some(bot.clone()));
+        assert_eq!(
+            again["token"], first["token"],
+            "invite reuses the phone token"
+        );
+        let code = first["code"].as_str().unwrap();
+        let payload = code.strip_prefix("osmphone1.").unwrap();
+        let data: Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data["v"], 1);
+        assert_eq!(data["token"], token);
+        assert_eq!(data["urls"], first["urls"]);
+        assert!(!data["urls"].as_array().unwrap().is_empty());
+        assert_eq!(first["host"], first["urls"][0]);
+        assert!(!code.contains(&bot));
+        // The dashboard view never lists the phone token.
+        let Json(view) = view(State(s.clone())).await.unwrap();
+        assert!(!view.to_string().contains(token));
+    }
+    pub(crate) async fn state(home: &std::path::Path) -> DashboardState {
         let mut config = crate::config::KernelConfig::new(home.to_owned());
         config.memory_only = true;
         DashboardState {
@@ -1095,6 +1285,7 @@ mod tests {
             replies: vec![],
             wake: None,
             lease: None,
+            reply_to: None,
         }
     }
     #[test]
