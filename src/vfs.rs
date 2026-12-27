@@ -73,9 +73,31 @@ struct VfsInner {
     state: Mutex<VfsState>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlobStamp {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl BlobStamp {
+    fn from_metadata(meta: fs::Metadata) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 struct VfsState {
     index: BTreeMap<String, IndexEntry>,
+    blob_stamps: HashMap<String, BlobStamp>,
     blob_cache: HashMap<String, Arc<Vec<u8>>>,
     manifests: HashMap<String, Arc<SnapshotManifest>>,
 }
@@ -421,6 +443,7 @@ impl Vfs {
             resolved: PathBuf,
             hash: &'a str,
             size: u64,
+            stamp: Option<BlobStamp>,
             cached: Option<Arc<Vec<u8>>>,
         }
 
@@ -440,6 +463,7 @@ impl Vfs {
                     resolved: self.inner.workspace.join(path),
                     hash: file.hash.as_str(),
                     size: file.size,
+                    stamp: state.blob_stamps.get(&file.hash).copied(),
                     cached: state.blob_cache.get(&file.hash).cloned(),
                 });
             }
@@ -466,6 +490,7 @@ impl Vfs {
                 task.hash,
                 task.size,
                 task.cached.as_ref(),
+                task.stamp,
                 &task.resolved,
                 pid,
             )?;
@@ -764,27 +789,28 @@ impl Vfs {
                     replace = true;
                 }
             }
-            if let Some(cached) = &task.cached {
-                write_blob_direct(&self.inner.blobs, task.hash, cached, pid, replace)?;
-                return Ok(None);
-            }
-            let bytes = read_file_sized(&self.inner.workspace.join(task.path), task.size)?;
-            let hash = sha256_hex(&bytes);
-            if hash != task.hash {
-                return Err(OsMiniError::Invalid(format!(
-                    "workspace file {} changed while snapshotting",
-                    task.path
-                )));
-            }
-            write_blob_direct(&self.inner.blobs, task.hash, &bytes, pid, replace)?;
-            Ok(Some((hash, Arc::new(bytes))))
+            let data = if let Some(cached) = &task.cached {
+                Arc::clone(cached)
+            } else {
+                let bytes = read_file_sized(&self.inner.workspace.join(task.path), task.size)?;
+                if sha256_hex(&bytes) != task.hash {
+                    return Err(OsMiniError::Invalid(format!(
+                        "workspace file {} changed while snapshotting",
+                        task.path
+                    )));
+                }
+                Arc::new(bytes)
+            };
+            let stamp = write_blob_direct(&self.inner.blobs, task.hash, &data, pid, replace)?;
+            Ok(Some((task.hash, data, stamp)))
         })?;
 
-        if newly_cached.iter().any(Option::is_some) {
-            let mut state = self.inner.state.lock();
-            for (hash, data) in newly_cached.into_iter().flatten() {
-                state.blob_cache.entry(hash).or_insert(data);
+        let mut state = self.inner.state.lock();
+        for (hash, data, stamp) in newly_cached.into_iter().flatten() {
+            if let Some(stamp) = stamp {
+                state.blob_stamps.insert(hash.to_owned(), stamp);
             }
+            state.blob_cache.entry(hash.to_owned()).or_insert(data);
         }
         Ok(())
     }
@@ -816,50 +842,75 @@ impl Vfs {
         hash: &str,
         expected_size: u64,
         cached: Option<&Arc<Vec<u8>>>,
+        stamp: Option<BlobStamp>,
         dest: &Path,
         pid: u32,
     ) -> Result<u128> {
         let blob_path = self.inner.blobs.join(hash);
-        let bytes: Cow<'_, [u8]> = match read_file_sized(&blob_path, expected_size) {
-            Ok(disk_bytes) => {
-                if sha256_hex(&disk_bytes) == hash {
-                    Cow::Owned(disk_bytes)
-                } else if let Some(good) = cached {
-                    if sha256_hex(good) == hash {
-                        write_blob_atomic(&self.inner.blobs, hash, good, pid, false)?;
-                        Cow::Borrowed(good.as_slice())
-                    } else {
-                        return Err(OsMiniError::Invalid(format!(
-                            "blob {hash} failed integrity check"
-                        )));
-                    }
-                } else {
-                    return Err(OsMiniError::Invalid(format!(
-                        "blob {hash} failed integrity check"
-                    )));
+        let current = fs::metadata(&blob_path)
+            .ok()
+            .and_then(BlobStamp::from_metadata);
+        let bytes: Cow<'_, [u8]> = if let Some(data) = cached.filter(|data| {
+            stamp.is_some() && stamp == current && data.len() as u64 == expected_size
+        }) {
+            Cow::Borrowed(data)
+        } else {
+            let disk = match read_file_sized(&blob_path, expected_size) {
+                Ok(bytes) => Some(bytes),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err.into()),
+            };
+            let missing = disk.is_none();
+            if let Some(bytes) = disk.filter(|bytes| sha256_hex(bytes) == hash) {
+                if let Some(stamp) = current {
+                    self.inner
+                        .state
+                        .lock()
+                        .blob_stamps
+                        .insert(hash.to_owned(), stamp);
                 }
+                Cow::Owned(bytes)
+            } else if let Some(good) = cached.filter(|data| sha256_hex(data) == hash) {
+                write_blob_atomic(&self.inner.blobs, hash, good, pid, false)?;
+                Cow::Borrowed(good)
+            } else if missing {
+                return Err(OsMiniError::NotFound(format!("blob {hash}")));
+            } else {
+                return Err(OsMiniError::Invalid(format!(
+                    "blob {hash} failed integrity check"
+                )));
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(good) = cached {
-                    if sha256_hex(good) == hash {
-                        write_blob_direct(&self.inner.blobs, hash, good, pid, false)?;
-                        Cow::Borrowed(good.as_slice())
-                    } else {
-                        return Err(OsMiniError::Invalid(format!(
-                            "blob {hash} failed integrity check"
-                        )));
-                    }
-                } else {
-                    return Err(OsMiniError::NotFound(format!("blob {hash}")));
-                }
-            }
-            Err(err) => return Err(err.into()),
         };
 
+        // Avoid following symlinks or truncating another hard link's contents.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            if let Ok(mut file) = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(dest)
+            {
+                let meta = file.metadata()?;
+                if meta.is_file() && meta.nlink() == 1 {
+                    if meta.len() > bytes.len() as u64 {
+                        file.set_len(bytes.len() as u64)?;
+                    }
+                    file.write_all(&bytes)?;
+                    return Ok(mtime_ns(&file.metadata()?));
+                }
+            }
+        }
         let parent = dest.parent().unwrap_or(&self.inner.workspace);
         let tmp = temp_path_in(parent, pid);
-        // Write into a sibling temp file then rename so later writes cannot mutate the blob
-        // and a failed restore never leaves a deleted or half-written file behind.
+        #[cfg(not(unix))]
+        if let Ok(mut file) = fs::File::create_new(dest) {
+            file.write_all(&bytes)?;
+            return Ok(mtime_ns(&file.metadata()?));
+        }
+        // Replace links and files we cannot safely overwrite in place.
         if let Err(err) = fs::write(&tmp, &bytes) {
             let _ = fs::remove_file(&tmp);
             return Err(err.into());
@@ -1088,9 +1139,9 @@ fn write_blob_direct(
     data: &[u8],
     pid: u32,
     replace_existing: bool,
-) -> Result<()> {
+) -> Result<Option<BlobStamp>> {
     if replace_existing {
-        return write_blob_atomic(blobs_dir, hash, data, pid, false);
+        return write_blob_atomic(blobs_dir, hash, data, pid, false).map(|_| None);
     }
     let dest = blobs_dir.join(hash);
     match fs::OpenOptions::new()
@@ -1104,16 +1155,16 @@ fn write_blob_direct(
                 let _ = fs::remove_file(&dest);
                 return Err(err.into());
             }
-            Ok(())
+            Ok(file.metadata().ok().and_then(BlobStamp::from_metadata))
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             // If an earlier crash left a truncated blob of the wrong length, heal it atomically.
             if let Ok(meta) = fs::metadata(&dest) {
                 if meta.len() != data.len() as u64 {
-                    return write_blob_atomic(blobs_dir, hash, data, pid, false);
+                    return write_blob_atomic(blobs_dir, hash, data, pid, false).map(|_| None);
                 }
             }
-            Ok(())
+            Ok(None)
         }
         Err(err) => Err(err.into()),
     }
@@ -1824,6 +1875,34 @@ mod tests {
         assert_eq!(st.hash.as_deref(), Some(sha256_hex(b"pre-existing").as_str()));
         assert_eq!(vfs.list("notes").unwrap().len(), 1);
         assert_eq!(vfs.read_to_string("notes/pre.txt").unwrap(), "pre-existing");
+    }
+
+    #[test]
+    fn rollback_rechecks_same_size_and_missing_blobs() {
+        let dir = tempdir().unwrap();
+        let vfs = Vfs::open(dir.path()).unwrap();
+        vfs.write("file", b"base").unwrap();
+        vfs.snapshot_create(Some("base")).unwrap();
+        let hash = sha256_hex(b"base");
+        let blob = dir.path().join("blobs").join(&hash);
+        assert!(vfs.inner.state.lock().blob_stamps.contains_key(&hash));
+
+        fs::write(&blob, b"oops").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&blob)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        for missing in [false, true] {
+            if missing {
+                fs::remove_file(&blob).unwrap();
+            }
+            vfs.write("file", b"longer").unwrap();
+            vfs.snapshot_rollback("base").unwrap();
+            assert_eq!(vfs.read("file").unwrap(), b"base");
+            assert_eq!(fs::read(&blob).unwrap(), b"base");
+        }
     }
 
     #[test]

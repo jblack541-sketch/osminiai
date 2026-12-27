@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v1.9.4
+
+- Reliable Team posts: `osminiai team post` and other Team client commands retry with backoff for ~30s on connect errors, timeouts, and 5xx responses, honor standard proxy env vars for non-loopback targets (including Tailscale's userspace HTTP proxy), and log real redacted errors to `team-client.log`.
+- Local Team outbox: posts that still cannot reach the host after ~30s are queued in `team-outbox.json` (exiting 0 with `state: "queued"`) and delivered automatically with preserved dedupe keys once the host is reachable again. Added `osminiai team outbox list` and `osminiai team outbox flush`, and updated `route_rule` so bots only fall back to chat if the host stays unreachable 10+ minutes.
+- Speed: VFS snapshot rollback uses verified in-memory cached blobs and direct writes (-14% to -28% rollback time on tmpfs), and OSminiBrowser CDP uses `optimizeForSpeed: true` for PNG screenshots and skips `Storage.clearDataForOrigin` on non-http(s) origins (-3% to -12.6% wall-clock).
+
 ## v1.9.3
 
 - Phone speech now shares the desktop Mini voice engine and logs synthesis failures in voice.log.

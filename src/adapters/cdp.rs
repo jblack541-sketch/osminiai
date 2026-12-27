@@ -1205,6 +1205,9 @@ impl CdpClient {
             const SITE_STORAGE_TYPES: &str =
                 "cookies,file_systems,indexeddb,local_storage,websql,service_workers,cache_storage";
             for origin in origins {
+                if !origin.starts_with("https://") && !origin.starts_with("http://") {
+                    continue;
+                }
                 batch.push((
                     "Storage.clearDataForOrigin",
                     json!({"origin": origin, "storageTypes": SITE_STORAGE_TYPES}),
@@ -1357,6 +1360,9 @@ impl CdpClient {
 
     async fn capture_screenshot(&mut self, format: &str, quality: Option<u8>) -> Result<Vec<u8>> {
         let mut params = json!({"format": format});
+        if format == "png" {
+            params["optimizeForSpeed"] = json!(true);
+        }
         if let Some(quality) = quality {
             params["quality"] = json!(quality);
         }
