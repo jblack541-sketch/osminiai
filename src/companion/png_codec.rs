@@ -49,7 +49,8 @@ impl RgbaImage {
 }
 
 pub fn decode_png(bytes: &[u8]) -> Result<RgbaImage> {
-    let decoder = png::Decoder::new(Cursor::new(bytes));
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
         .map_err(|e| OsMiniError::Other(format!("png decode: {e}")))?;

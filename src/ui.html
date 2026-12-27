@@ -53,6 +53,15 @@
     #team-cards .row { margin:8px 0; }
     #team-cards .thread { overflow:auto; max-height:260px; margin-top:10px; }
     #team-cards a, #team-cards summary { color:var(--emerald); cursor:pointer; }
+    #mini-speech img {max-width:100px;max-height:74px;vertical-align:middle}
+    #mini-speech button,#team-cards button.photo {padding:4px;cursor:zoom-in}
+    #mini-speech.speaking:before {content:"";display:inline-block;width:10px;height:8px;margin-right:6px;background:var(--emerald);border-radius:50%;animation:mouth .4s infinite alternate}
+    @keyframes mouth {to{transform:scaleY(.25)}}
+    #mini-chat {padding:0;width:min(360px,94vw);height:min(480px,92vh);border:none;background:#0b1220}
+    #mini-chat iframe {width:100%;height:100%;border:none}
+    #picture {padding:0;border:0;background:transparent;cursor:zoom-out}
+    #picture img {display:block;max-width:94vw;max-height:92vh;object-fit:contain}
+    #picture::backdrop,#mini-chat::backdrop {background:#000c}
     #wake-dialog { width:min(480px,96vw); }
     #wake-dialog::backdrop { background:#0009; }
     #wake-dialog label { display:grid; gap:4px; margin:12px 0; }
@@ -117,6 +126,8 @@
   </style>
 </head>
 <body>
+  <dialog id="picture" aria-label="Full picture. Click or press Escape to close"><img alt="Team attachment"></dialog>
+  <dialog id="mini-chat" aria-label="Mini chat"><iframe title="Message a Team agent"></iframe></dialog>
   <header>
     <div class="logo">
       <div class="mark" aria-hidden="true"></div>
@@ -309,6 +320,8 @@
             <button class="ghost" id="toggle-mini">Hide Mini</button>
             <button class="ghost" id="toggle-bubble">Hide Status Bubble</button>
             <button class="ghost" id="toggle-talking">Talking Summary: On</button>
+            <button class="ghost" id="toggle-speak">Speak Team replies</button>
+            <button class="primary" id="chat-open">Message an agent</button>
             <button class="danger" id="stop-osminiai">Stop OSminiAI</button>
             <span id="mini-speech" class="muted" style="overflow-wrap:anywhere"></span>
             <span id="mini-status" class="muted"></span>
@@ -901,6 +914,53 @@ For instant wake, create an HTTPS POST receiver. Give me its URL and a random sh
       } catch { $("wake-status").textContent="Check the bot name, action and named secrets."; }
     };
 
+    const viewerChat=$("mini-chat"),chatFrame=viewerChat.querySelector("iframe");
+    $("chat-open").onclick=()=>{
+      chatFrame.src="/ui/mini-chat";
+      viewerChat.showModal();
+    };
+    viewerChat.onclose=()=>chatFrame.removeAttribute("src");
+    window.addEventListener("message",event=>{
+      if(event.origin===location.origin&&event.source===chatFrame.contentWindow&&event.data==="close-mini")viewerChat.close();
+    });
+    $("picture").onclick=()=>$("picture").close();
+    function teamPanel(){document.querySelector('[data-panel="team"]').click()}
+    function picture(id){
+      teamPanel();
+      $("picture").querySelector("img").src=teamPath+"/file/"+encodeURIComponent(id);
+      $("picture").showModal();
+    }
+    function photo(box,file){
+      const tile=part(box,"button","","ghost photo");
+      tile.type="button";tile.onclick=()=>picture(file.id);
+      const img=part(tile,"img");
+      img.alt="Open "+file.name;img.loading="lazy";
+      img.src=teamPath+"/file/"+encodeURIComponent(file.id);
+    }
+    let lastFocus="",speechKey="",pendingCard=null;
+    function focusCard(){
+      const card=teamCards.get(pendingCard);
+      if(card){
+        pendingCard=null;
+        card.body.parentElement.scrollIntoView({block:"center"});
+        card.input.focus();
+      }
+    }
+    async function pollMini(){
+      const data=await api(teamPath+"/mini");
+      if(data.focus&&lastFocus!==data.focus.id){
+        lastFocus=data.focus.id;
+        const action=data.focus.action;
+        if(action.chat)$("chat-open").click();
+        else if(action.picture)picture(action.picture);
+        else {
+          pendingCard=action.card;
+          teamPanel();focusCard();
+          if(action.add)editWake();
+        }
+      }
+      return data;
+    }
     function results(parent, post) {
       const box=part(parent,"div","","row");
       for (const url of post.links) {
@@ -912,10 +972,7 @@ For instant wake, create an HTTPS POST receiver. Give me its URL and a random sh
         link.href=path;
         link.download=file.name;
         if (file.image) {
-          const img=part(box,"img");
-          img.alt=file.name;
-          img.loading="lazy";
-          img.src=path;
+          photo(box,file);
         }
       }
     }
@@ -1005,6 +1062,7 @@ For instant wake, create an HTTPS POST receiver. Give me its URL and a random sh
         const past=new Map();
         for (const m of data.messages) if (m.run && !teamCards.has("run/"+m.run)) past.set(m.run,m);
         for (const [id,m] of past) teamCard(m.bot,{id,task:"Previous run",started:m.at,status:"Archived",unavailable:"The dashboard restarted. This run is no longer attached."});
+        focusCard();
         $("team-heading").textContent=teamCards.size?"Agents · "+teamCards.size:"Add an agent or post an update to get started.";
       } catch(err) {toast(err.message);}
       finally {loadingTeam=false;}
@@ -1377,7 +1435,21 @@ osminiai companion say "Running tests" --agent Codex
 curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex","message":"Running tests"}'`;
       const miniBtn = $("toggle-mini");
       $("toggle-talking").textContent = "Talking Summary: " + (data.talking_summary ? "On" : "Off");
-      $("mini-speech").textContent = data.speech;
+      $("toggle-speak").textContent="Speak Team replies: "+(data.speak_team_replies?"On":"Off");
+      const mini=await pollMini().catch(()=>({}));
+      const line=data.talking_summary?(mini.line||data.speech):"";
+      const box=$("mini-speech");
+      box.classList.toggle("speaking",data.talking_summary&&!!(mini.line||data.talking));
+      const signature=JSON.stringify([line,mini.files]);
+      if(speechKey!==signature){
+        speechKey=signature;box.textContent=line;
+        if(line&&mini.files){
+          const images=mini.files.filter(f=>f.image);
+          for(const f of images.slice(0,2))photo(box,f);
+          if(images.length>2)part(box,"span","+"+(images.length-2)+" more","pill");
+          for(const f of mini.files.filter(f=>!f.image))part(box,"span",f.name,"pill");
+        }
+      }
       const bubbleBtn = $("toggle-bubble");
       miniBtn.textContent = data.visible ? "Hide Mini" : "Show Mini";
       bubbleBtn.textContent = data.bubble ? "Hide Status Bubble" : "Show Status Bubble";
@@ -1878,6 +1950,13 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
         toast(err.message);
       }
     });
+    $("toggle-speak").onclick=async()=>{
+      try{
+        const current=await api("/api/companion");
+        await api("/api/companion",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({speak_team_replies:!current.speak_team_replies})});
+        await loadCompanion();
+      }catch(err){toast(err.message)}
+    };
     $("toggle-talking").addEventListener("click", async () => {
       try {
         const current = await api("/api/companion");

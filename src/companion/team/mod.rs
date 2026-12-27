@@ -1,6 +1,7 @@
 //! Only post and inbox are mounted on the remote listener. The dashboard owns
 //! all mutations that can initiate work, including wake configuration.
 mod client;
+pub(crate) mod voice;
 pub(crate) mod wake;
 use super::{discovery::now, launch};
 use crate::{dashboard::DashboardState, host, secrets, transfer, usage_log};
@@ -84,8 +85,8 @@ fn image(b: &[u8]) -> Option<&'static str> {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct Attachment {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Attachment {
     id: String,
     name: String,
     size: usize,
@@ -111,6 +112,8 @@ pub(crate) struct Post {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Update {
+    #[serde(default)]
+    id: String,
     bot: String,
     doing: String,
     using_osminiai: Option<bool>,
@@ -220,6 +223,8 @@ pub(crate) struct Team {
     log: Arc<Mutex<Option<Log>>>,
     seen: Arc<Mutex<Stamp>>,
     owner: Arc<Mutex<Option<fs::File>>>,
+    focus: Arc<Mutex<Option<(std::time::Instant, Value)>>>,
+    pub(super) voice: Arc<voice::State>,
     active: Arc<Mutex<HashSet<String>>>,
     changed: watch::Sender<()>,
 }
@@ -237,6 +242,8 @@ impl Team {
             log: Arc::new(Mutex::new(log)),
             seen: Arc::new(Mutex::new(seen)),
             owner: Default::default(),
+            focus: Default::default(),
+            voice: Default::default(),
             active: Default::default(),
             changed: watch::channel(()).0,
         }
@@ -333,6 +340,7 @@ impl Team {
         host::save(&self.history(), &log).map_err(|_| IO)?;
         *self.seen.lock() = stamp(&self.history());
         *guard = Some(log);
+        self.changed.send_replace(());
         Ok(value)
     }
     async fn write<T: Send + 'static>(
@@ -409,6 +417,7 @@ impl Team {
                 files.push(file);
             }
             log.posts.push(Update {
+                id: id(),
                 bot: p.bot,
                 doing,
                 using_osminiai: p.using_osminiai,
@@ -527,7 +536,11 @@ pub(crate) async fn inbox(
         }
         // Wake periodically for expired leases and for writes by other servers.
         let tick = (tokio::time::Instant::now() + Duration::from_secs(2)).min(until);
-        if tokio::time::timeout_at(tick, changed.changed()).await.is_err() && tick >= until {
+        if tokio::time::timeout_at(tick, changed.changed())
+            .await
+            .is_err()
+            && tick >= until
+        {
             return Ok(Json(json!([])));
         }
     }
@@ -545,23 +558,88 @@ pub(crate) async fn view(State(s): State<DashboardState>) -> Reply {
         "messages":log.messages,"runs":runs,"port":hub.remote().port()
     })))
 }
-pub(crate) async fn invite(State(s):State<DashboardState>,Json(v):Json<Value>)->Reply{
-    let team=s.companion.team();
-    let bot=v["bot"].as_str().filter(|b|valid_bot(b)).ok_or(BAD)?.to_string();
-    if secrets::Store::load(&team.home).map_err(|_|IO)?.text(&bot)!=bot{return Err(BAD)}
-    let urls=s.companion.remote().invite(s.clone()).await.ok_or(IO)?;
-    team.write(move |log|{
+pub(crate) async fn chat(state: State<DashboardState>) -> Reply {
+    let Json(mut data) = view(state).await?;
+    let bots: Vec<_> = data["bots"]
+        .as_object()
+        .ok_or(IO)?
+        .keys()
+        .cloned()
+        .collect();
+    Ok(Json(
+        json!({"bots":bots,"runs":data["runs"].take(),"posts":data["posts"].take(),"messages":data["messages"].take()}),
+    ))
+}
+pub(crate) async fn chat_page() -> Response {
+    let mut res = axum::response::Html(include_str!("../../mini_chat.html")).into_response();
+    res.headers_mut().insert(header::CONTENT_SECURITY_POLICY,header::HeaderValue::from_static("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"));
+    res
+}
+impl Team {
+    pub(super) fn show(&self, action: Value) {
+        *self.focus.lock() = Some((
+            std::time::Instant::now(),
+            json!({"id":id(),"action":action}),
+        ));
+    }
+}
+pub(crate) async fn mini(State(s): State<DashboardState>) -> Reply {
+    let team = s.companion.team();
+    *team.voice.page.lock() = Some(std::time::Instant::now());
+    let status = s.companion.snapshot_status();
+    let focus = team
+        .focus
+        .lock()
+        .clone()
+        .filter(|(t, _)| t.elapsed().as_secs() < 8)
+        .map(|(_, v)| v);
+    Ok(Json(
+        json!({"focus":focus,"line":status.announcement.as_ref().map(|a|&a.line),"files":status.announcement.map(|a|a.files.clone())}),
+    ))
+}
+pub(crate) async fn focus(State(s): State<DashboardState>, Json(v): Json<Value>) -> Reply {
+    if v.to_string().len() > 512 {
+        return Err(BAD);
+    }
+    s.companion.team().show(v);
+    s.companion.request_dashboard_focus(false);
+    Ok(Json(json!({"ok":true})))
+}
+pub(crate) async fn invite(State(s): State<DashboardState>, Json(v): Json<Value>) -> Reply {
+    let team = s.companion.team();
+    let bot = v["bot"]
+        .as_str()
+        .filter(|b| valid_bot(b))
+        .ok_or(BAD)?
+        .to_string();
+    if secrets::Store::load(&team.home).map_err(|_| IO)?.text(&bot) != bot {
+        return Err(BAD);
+    }
+    let urls = s.companion.remote().invite(s.clone()).await.ok_or(IO)?;
+    team.write(move |log| {
         log.register(&bot)?;
-        if log.token.is_none(){
-            let mut bytes=[0;32];
-            getrandom::fill(&mut bytes).map_err(|_|IO)?;
-            log.token=Some(hex::encode(bytes));
+        if log.token.is_none() {
+            let mut bytes = [0; 32];
+            getrandom::fill(&mut bytes).map_err(|_| IO)?;
+            log.token = Some(hex::encode(bytes));
         }
-        if log.address.as_deref().is_none_or(|a|a.starts_with("http://127.0.0.1:")){log.address=urls.first().cloned();}
-        let data=json!({"urls":urls,"token":log.token,"bot":bot});
-        let code=format!("osm1.{}",base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data.to_string()));
-        Ok(Json(json!({"code":code,"command":format!("osminiai team join {code}")})))
-    }).await
+        if log
+            .address
+            .as_deref()
+            .is_none_or(|a| a.starts_with("http://127.0.0.1:"))
+        {
+            log.address = urls.first().cloned();
+        }
+        let data = json!({"urls":urls,"token":log.token,"bot":bot});
+        let code = format!(
+            "osm1.{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data.to_string())
+        );
+        Ok(Json(
+            json!({"code":code,"command":format!("osminiai team join {code}")}),
+        ))
+    })
+    .await
 }
 pub(crate) async fn settings(State(s): State<DashboardState>, Json(v): Json<Value>) -> Reply {
     let team = s.companion.team();
@@ -880,13 +958,15 @@ mod tests {
         })
         .unwrap();
         // b still holds the empty snapshot it loaded at start.
-        b.change(|log| log.append(message("bot", "pending"))).unwrap();
+        b.change(|log| log.append(message("bot", "pending")))
+            .unwrap();
         b.change(|log| {
             log.token = None;
             Ok(())
         })
         .unwrap();
-        a.change(|log| log.append(message("bot", "pending"))).unwrap();
+        a.change(|log| log.append(message("bot", "pending")))
+            .unwrap();
         assert_eq!(a.token(), None, "a revoked token must stay revoked");
         let loaded = Team::new(dir.path().into());
         assert_eq!(loaded.log.lock().as_ref().unwrap().messages.len(), 2);
@@ -920,6 +1000,7 @@ mod tests {
         for i in 0..128 {
             log.register(&format!("bot{i}")).unwrap();
             log.posts.push(Update {
+                id: id(),
                 bot: format!("bot{i}"),
                 doing: "x".into(),
                 using_osminiai: None,

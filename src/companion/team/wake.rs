@@ -627,16 +627,25 @@ mod tests {
         };
         let bot = id();
         let secret = id();
+        let key = id();
         let url = format!("https://example.invalid/{secret}");
         let Json(row) = control(
             State(s.clone()),
             Json(
-                json!({"op":"set","bot":bot,"action":{"kind":"webhook","method":"POST","url":url}}),
+                json!({"op":"set","bot":bot,"action":{"kind":"webhook","method":"POST","url":url,"auth":"stripe","secret_value":key}}),
             ),
         )
         .await
         .unwrap();
         assert!(!row.to_string().contains(&secret));
+        assert!(!row.to_string().contains(&key));
+        assert!(!fs::read_to_string(home.join("team/history.json"))
+            .unwrap()
+            .contains(&key));
+        assert!(!secrets::Store::load(&home)
+            .unwrap()
+            .text(&key)
+            .contains(&key));
         let _ = send(
             State(s.clone()),
             Json(SendMessage {

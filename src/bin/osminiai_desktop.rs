@@ -41,6 +41,7 @@ fn run() -> osminiai::Result<()> {
 
 #[cfg(all(windows, feature = "desktop-gui"))]
 mod windows_desktop {
+    use osminiai::companion::hub::Focus;
     use osminiai::config::{default_home, Capabilities, KernelConfig};
     use osminiai::desktop::{DESKTOP_WINDOW_HEIGHT, DESKTOP_WINDOW_TITLE, DESKTOP_WINDOW_WIDTH};
     use osminiai::kernel::Kernel;
@@ -56,14 +57,17 @@ mod windows_desktop {
 
     #[derive(Debug, Clone, Copy)]
     enum UserEvent {
-        Focus(bool),
+        Focus(Focus),
+        HideChat,
         Quit,
     }
 
     pub fn run() -> osminiai::Result<()> {
         osminiai::updater::cleanup_leftover_old_binary();
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let no_mini = args.iter().any(|a| a == "--no-mini" || a == "--no-companion")
+        let no_mini = args
+            .iter()
+            .any(|a| a == "--no-mini" || a == "--no-companion")
             || osminiai::companion::hub::env_disables_mini();
         let no_update = args.iter().any(|a| a == "--no-update-check")
             || osminiai::updater::env_disables_update();
@@ -144,6 +148,25 @@ mod windows_desktop {
             .build(&window)
             .map_err(|e| osminiai::OsMiniError::Other(e.to_string()))?;
 
+        let chat_window = WindowBuilder::new()
+            .with_title("Mini chat")
+            .with_inner_size(LogicalSize::new(360., 480.))
+            .with_decorations(false)
+            .with_always_on_top(true)
+            .with_visible(false)
+            .build(&event_loop)
+            .map_err(|e| osminiai::OsMiniError::Other(e.to_string()))?;
+        let close = proxy.clone();
+        let chat = WebViewBuilder::new()
+            .with_url(format!("{url}ui/mini-chat#popup"))
+            .with_ipc_handler(move |req| {
+                if req.body() == "close" {
+                    let _ = close.send_event(UserEvent::HideChat);
+                }
+            })
+            .build(&chat_window)
+            .map_err(|e| osminiai::OsMiniError::Other(e.to_string()))?;
+
         let quit_proxy = proxy.clone();
         let health_port = addr.port();
         std::thread::spawn(move || {
@@ -175,7 +198,33 @@ mod windows_desktop {
         event_loop.run(move |event, _, control_flow| {
             *control_flow = ControlFlow::Wait;
             match event {
-                Event::UserEvent(UserEvent::Focus(agents)) => {
+                Event::UserEvent(UserEvent::Focus(Focus::Chat(left,top,right,bottom)))=>{
+                    let size=chat_window.outer_size();
+                    let (w,h)=(size.width as i32,size.height as i32);
+                    let mut x=left-w-6;
+                    let mut y=bottom-h;
+                    if let Some(monitor)=window.available_monitors().find(|m|{
+                        let pos=m.position();
+                        let size=m.size();
+                        left>=pos.x && left<pos.x+size.width as i32 && top>=pos.y && top<pos.y+size.height as i32
+                    }){
+                        let pos=monitor.position();
+                        let size=monitor.size();
+                        if x<pos.x{x=right+6;}
+                        x=x.min(pos.x+size.width as i32-w).max(pos.x);
+                        y=y.min(pos.y+size.height as i32-h).max(pos.y);
+                    }
+                    chat_window.set_outer_position(PhysicalPosition::new(x,y));
+                    chat_window.set_visible(true);
+                    chat_window.set_focus();
+                    let _=chat.focus();
+                    let _=chat.evaluate_script("window.openPicker?.()");
+                }
+                Event::WindowEvent{window_id,event:WindowEvent::CloseRequested,..} if window_id==chat_window.id()=>chat_window.set_visible(false),
+                Event::UserEvent(UserEvent::HideChat)=>chat_window.set_visible(false),
+                Event::UserEvent(UserEvent::Focus(Focus::Dashboard(agents))) => {
+                    chat_window.set_visible(false);
+                    let _=webview.evaluate_script("window.pollMini?.()");
                     if agents {
                         let _ = webview.evaluate_script(
                             "if (location.hash === '#agents') openAgents(); else location.hash = 'agents';",

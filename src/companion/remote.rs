@@ -132,18 +132,40 @@ impl RemoteListener {
     pub(super) fn port(&self) -> u16 {
         self.port.load(std::sync::atomic::Ordering::Relaxed)
     }
-    pub(super) async fn invite(&self,state:DashboardState)->Option<Vec<String>>{
-        if self.port()==0{
-            self.configure(state,Some(Change{enabled:Some(true),upnp:Some(false),rotate_token:false})).await;
+    pub(super) async fn invite(&self, state: DashboardState) -> Option<Vec<String>> {
+        if self.port() == 0 {
+            self.configure(
+                state,
+                Some(Change {
+                    enabled: Some(true),
+                    upnp: Some(false),
+                    rotate_token: false,
+                }),
+            )
+            .await;
         }
-        let port=self.port();
-        if port==0{return None}
-        let (ts,lan)=tokio::task::spawn_blocking(addresses).await.ok()?;
-        let ips=match std::env::var("OSMINIAI_FEED_BIND").ok().and_then(|v|v.parse::<std::net::IpAddr>().ok()).filter(|ip|!ip.is_unspecified()){
-            Some(ip)=>vec![ip],
-            None=>[ts,lan,Some(Ipv4Addr::LOCALHOST)].into_iter().flatten().map(Into::into).collect()
+        let port = self.port();
+        if port == 0 {
+            return None;
+        }
+        let (ts, lan) = tokio::task::spawn_blocking(addresses).await.ok()?;
+        let ips = match std::env::var("OSMINIAI_FEED_BIND")
+            .ok()
+            .and_then(|v| v.parse::<std::net::IpAddr>().ok())
+            .filter(|ip| !ip.is_unspecified())
+        {
+            Some(ip) => vec![ip],
+            None => [ts, lan, Some(Ipv4Addr::LOCALHOST)]
+                .into_iter()
+                .flatten()
+                .map(Into::into)
+                .collect(),
         };
-        Some(ips.into_iter().map(|ip|format!("http://{}",std::net::SocketAddr::new(ip,port))).collect())
+        Some(
+            ips.into_iter()
+                .map(|ip| format!("http://{}", std::net::SocketAddr::new(ip, port)))
+                .collect(),
+        )
     }
     async fn configure(&self, state: DashboardState, change: Option<Change>) -> Value {
         let mut listener = self.state.lock().await;
@@ -211,11 +233,12 @@ impl RemoteListener {
 }
 
 async fn listen(state: DashboardState, port: u16) -> std::io::Result<Running> {
-    let bind=std::env::var("OSMINIAI_FEED_BIND").unwrap_or_else(|_|"0.0.0.0".into()).parse::<std::net::IpAddr>().map_err(std::io::Error::other)?;
+    let bind = std::env::var("OSMINIAI_FEED_BIND")
+        .unwrap_or_else(|_| "0.0.0.0".into())
+        .parse::<std::net::IpAddr>()
+        .map_err(std::io::Error::other)?;
     let socket = match TcpListener::bind((bind, port)).await {
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            TcpListener::bind((bind, 0)).await?
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => TcpListener::bind((bind, 0)).await?,
         result => result?,
     };
     let port = socket.local_addr()?.port();
@@ -237,7 +260,10 @@ async fn listen(state: DashboardState, port: u16) -> std::io::Result<Running> {
 fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
     let status = dashboard::apply_companion_status;
     Router::new()
-        .route("/api/team/check",post(||async{Json(json!({"ok":true}))}))
+        .route(
+            "/api/team/check",
+            post(|| async { Json(json!({"ok":true})) }),
+        )
         .route("/mcp", post(crate::remote_mcp::handle))
         .route("/api/companion/status", post(status).delete(status))
         .route(
@@ -271,7 +297,10 @@ async fn authorize(
     let given = headers
         .next()
         .and_then(|s| s.as_bytes().strip_prefix(b"Bearer "));
-    let team = matches!(request.uri().path(), "/api/team/post" | "/api/team/inbox" | "/api/team/check");
+    let team = matches!(
+        request.uri().path(),
+        "/api/team/post" | "/api/team/inbox" | "/api/team/check"
+    );
     let token = if team {
         hub.team().token()
     } else {
@@ -479,7 +508,26 @@ async fn remote_routes_without_sockets() {
         .await
         .unwrap();
     let limited = format!("Bearer {}", team["token"].as_str().unwrap());
+    for path in ["/ui/mini-chat", "/api/team/mini", "/api/team/chat"] {
+        for (credential, expected) in [("", 200), (&limited[..], 403)] {
+            let mut req = request(Method::GET, path, credential, "");
+            req.headers_mut()
+                .insert(header::HOST, "localhost".parse().unwrap());
+            let res = local.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), expected);
+            if expected == 200 {
+                let bytes = to_bytes(res.into_body(), 65536).await.unwrap();
+                let body = std::str::from_utf8(&bytes).unwrap();
+                assert!(!body.contains("token"));
+                if path == "/ui/mini-chat" {
+                    assert!(body.contains("Open full card") && body.contains("ArrowDown"));
+                }
+            }
+        }
+    }
     for path in [
+        "/api/team/mini",
+        "/api/team/invite",
         "/api/team/message",
         "/api/team/wake",
         "/api/team",
@@ -504,7 +552,7 @@ async fn remote_routes_without_sockets() {
             }
         }
     }
-    for path in ["/api/team/inbox", "/api/team/post"] {
+    for path in ["/api/team/inbox", "/api/team/post", "/api/team/check"] {
         for (credential, expected) in [(&auth, 401), (&limited, 200)] {
             let body = json!({"bot":uuid::Uuid::new_v4().to_string(),"doing":"hello"}).to_string();
             let req = request(Method::POST, path, credential, &body);

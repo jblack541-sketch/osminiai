@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mini chat</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0b1220;color:#ecfdfa;font:14px/1.45 system-ui;height:100dvh;border:1px solid #287477;display:flex;flex-direction:column;padding:12px;gap:9px}
+header,form{display:flex;align-items:center;gap:7px}strong{flex:1;overflow-wrap:anywhere}
+button,textarea{background:#182b40;color:inherit;border:1px solid #38526b;border-radius:9px;padding:9px;font:inherit}
+button{cursor:pointer}button:hover{border-color:#5eead4}button:disabled{opacity:.5}
+:focus-visible{outline:2px solid #5eead4;outline-offset:1px}
+[hidden]{display:none!important}main{overflow:auto;flex:1;padding:4px;overflow-wrap:anywhere}
+main button{display:block;width:100%;text-align:left;margin-bottom:8px}
+small{display:block;color:#a2b9cd}p{white-space:pre-wrap;margin:2px 0 10px}
+.mine{color:#99f6e4}textarea{resize:none;flex:1;min-width:0}form button{background:#5eead4;color:#092630;font-weight:bold}
+main button.photo{display:inline-block;width:auto;margin-right:4px;padding:3px}img{max-width:118px;max-height:92px}
+#notice{color:#ffcb91}#notice:empty{display:none}
+</style>
+<header><button id="back" hidden aria-label="Back to agents">←</button><strong id="title">Message an agent</strong><button id="close" aria-label="Close Mini chat">✕</button></header>
+<main aria-label="Agents and messages" id="list"></main>
+<div role="status" id="notice"></div>
+<button id="card" hidden>Open full card</button>
+<form hidden><textarea rows="2" required maxlength="8192" placeholder="Message · Shift+Enter for a new line" aria-label="Message"></textarea><button>Send</button></form>
+<script>
+const $=id=>document.getElementById(id), list=$("list"), form=document.querySelector("form"), input=form.querySelector("textarea");
+let active=false, key=null, rows=[], snapshot="", fetching=false, sending=false;
+function add(parent,tag,text,cls=""){
+  const el=document.createElement(tag);
+  el.textContent=text;el.className=cls;parent.append(el);return el;
+}
+async function api(route,body){
+  const response=await fetch("/api/team/"+route,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{});
+  if(!response.ok)throw Error("Could not reach this agent. Check its full Team card.");
+  return response.json();
+}
+function closeChat(){
+  active=false;
+  if(window.parent!==window)window.parent.postMessage("close-mini",location.origin);
+  else window.ipc?.postMessage("close");
+}
+async function show(action){
+  try{await api("mini",action);closeChat()}catch(e){$("notice").textContent=e.message}
+}
+const clock=time=>time?new Date(time*1000).toLocaleString():"";
+function row(data,bot,run){
+  const id=run?"run/"+run.id:"bot/"+bot;
+  const posts=run?[]:data.posts.filter(p=>p.bot===bot);
+  const messages=data.messages.filter(m=>run?m.run===run.id:!m.run&&m.bot===bot);
+  const events=posts.map(p=>({at:p.at,text:p.doing,files:p.files}));
+  for(const m of messages){
+    events.push({at:m.at,text:m.text,mine:true,status:m.status});
+    for(const text of m.replies){
+      if(!posts.some(p=>p.reply_to===m.id&&p.doing===text))events.push({at:m.at,text});
+    }
+  }
+  events.sort((a,b)=>a.at-b.at||Number(!!b.mine)-Number(!!a.mine));
+  const latest=events.at(-1);
+  const last=messages.filter(m=>m.replies.length).at(-1);
+  const stamp=last?last.id+"/"+last.replies.length+"/"+(posts.filter(p=>p.reply_to).at(-1)?.id||""):"";
+  return {id,bot,run,events:events.slice(-24),stamp,at:latest?.at||run?.started,
+    text:latest?.text||run?.task||"Waiting for an update",status:run?.status||messages.at(-1)?.status||(latest?"Posted":"Ready")};
+}
+function render(focus=false){
+  const selected=rows.find(r=>r.id===key);
+  if(!selected)key=null;
+  const prev=document.activeElement?.dataset.key;
+  const next=JSON.stringify([rows,key]);
+  if(snapshot===next&&!focus)return;
+  snapshot=next;
+  list.replaceChildren();
+  $("title").textContent=selected?.bot||"Message an agent";
+  $("back").hidden=$("card").hidden=form.hidden=!selected;
+  if(!selected){
+    if(!rows.length){
+      add(list,"p","No agents yet. Add an agent in Team to start chatting.");
+      add(list,"button","Add agent").onclick=()=>show({add:true});
+    }
+    for(const r of rows){
+      const unread=r.stamp&&localStorage.getItem("mini/"+r.id)!==r.stamp;
+      const button=add(list,"button",(unread?"● Unread · ":"")+r.bot+(r.run?" · Local run":""));
+      button.dataset.key=r.id;
+      add(button,"small",r.status+" · "+clock(r.at));
+      add(button,"div",r.text.slice(0,82));
+      button.onclick=()=>{key=r.id;input.value="";render(true)};
+    }
+    if(focus||prev)(Array.from(list.children).find(b=>b.dataset.key===prev&&prev)||list.querySelector("button"))?.focus();
+    return;
+  }
+  if(selected.stamp)localStorage.setItem("mini/"+key,selected.stamp);
+  if(!selected.events.length)add(list,"p",selected.text);
+  for(const m of selected.events){
+    add(list,"small",(m.mine?"You · "+m.status:selected.bot)+" · "+clock(m.at));
+    add(list,"p",m.text,m.mine?"mine":"");
+    for(const file of (m.files||[]).filter(f=>f.image)){
+      const tile=add(list,"button","","photo");
+      const image=add(tile,"img","");
+      image.alt=file.name;image.src="/api/team/file/"+encodeURIComponent(file.id);
+      tile.onclick=()=>show({picture:file.id});
+    }
+  }
+  list.scrollTop=list.scrollHeight;
+  input.disabled=!!selected.run?.unavailable;
+  form.querySelector("button").disabled=input.disabled||sending;
+  if(input.disabled)add(list,"p",selected.run.unavailable);
+  if(focus)(input.disabled?$("card"):input).focus();
+}
+async function refresh(){
+  if(!active||fetching)return;
+  fetching=true;
+  try{
+    const data=await api("chat");
+    rows=[...data.bots.map(b=>row(data,b)),...data.runs.map(r=>row(data,r.agent,r))].sort((a,b)=>(b.at||0)-(a.at||0));
+    render(!snapshot);
+  }catch(e){$("notice").textContent=e.message}
+  finally{fetching=false}
+}
+function openPicker(){active=true;key=null;snapshot="";$("notice").textContent="";refresh()}
+$("back").onclick=()=>{const old=key;key=null;render(true);Array.from(list.children).find(b=>b.dataset.key===old)?.focus()};
+$("close").onclick=closeChat;
+$("card").onclick=()=>show({card:key});
+document.onkeydown=e=>{
+  if(e.key==="Escape"){e.preventDefault();key?$("back").click():closeChat()}
+  else if(!key&&["ArrowDown","ArrowUp"].includes(e.key)){
+    e.preventDefault();
+    const buttons=Array.from(list.querySelectorAll("button"));
+    const i=buttons.indexOf(document.activeElement);
+    buttons[(i+(e.key==="ArrowDown"?1:-1)+buttons.length)%buttons.length]?.focus();
+  }else if(e.target===input&&e.key==="Enter"&&!e.shiftKey&&!e.isComposing){e.preventDefault();form.requestSubmit()}
+};
+form.onsubmit=async e=>{
+  e.preventDefault();
+  const r=rows.find(r=>r.id===key),text=input.value;
+  if(!r||sending||!text.trim()||input.disabled)return;
+  sending=true;form.querySelector("button").disabled=true;
+  try{
+    await api("message",{bot:r.bot,run:r.run?.id,text});
+    if(key===r.id&&input.value===text)input.value="";
+    $("notice").textContent="";await refresh();
+  }catch(e){$("notice").textContent=e.message}
+  finally{sending=false;form.querySelector("button").disabled=input.disabled}
+};
+setInterval(refresh,1200);
+if(location.hash!=="#popup")openPicker();
+else window.addEventListener("focus",()=>{if(!active)openPicker()});
+</script>
+</html>

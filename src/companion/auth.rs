@@ -90,6 +90,7 @@ impl super::hub::CompanionHub {
         let flow = self.auth().flow.lock();
         if let Some(t) = flow.changed.filter(|t| t.elapsed().as_secs() < 15) {
             status.speech_text.clone_from(&flow.message);
+            status.announcement=None;
             status.bubble_text.clone_from(&flow.message);
             status.bubble_agent.clear();
             status.talking = status.talking_summary && t.elapsed().as_secs() < 5;
