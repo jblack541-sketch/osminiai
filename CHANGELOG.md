@@ -12,6 +12,7 @@
 ### Install
 
 - Added per-user Linux and Windows installers with SHA256 verification, agent connections in the CLI and desktop, a generated CLI and MCP guide, and opt-in daily updates with rollback.
+- Installers re-check a version that is already downloaded against the published SHA256SUMS.txt before switching to it, and refuse if it does not match.
 
 ## v1.8.6 — 2026-12-26
 
