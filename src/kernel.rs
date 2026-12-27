@@ -313,9 +313,13 @@ impl Kernel {
         {
             roots.push(home.canonicalize()?);
         }
-        let client = crate::companion::team::credentials_dir(home);
-        if client.try_exists()? {
-            roots.push(client.canonicalize()?);
+        for client in [
+            crate::companion::team::credentials_dir(home),
+            home.join("team-client"),
+        ] {
+            if client.try_exists()? {
+                roots.push(client.canonicalize()?);
+            }
         }
         if !roots.is_empty() {
             for m in mounts.list() {

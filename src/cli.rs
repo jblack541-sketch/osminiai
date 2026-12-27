@@ -852,7 +852,8 @@ pub async fn run() -> osminiai::Result<()> {
     }
     let log_home = cli.home.clone().unwrap_or_else(default_home);
     if let Some(Commands::Team { action, json, yes }) = cli.command {
-        return osminiai::companion::team::run(log_home, action, json, yes).await;
+        return osminiai::companion::team::run(log_home, cli.home.is_some(), action, json, yes)
+            .await;
     }
     if let Some(Commands::Usage { action, .. }) = cli.command {
         return usage_log::run(log_home, action);

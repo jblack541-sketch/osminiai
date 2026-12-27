@@ -1,32 +1,105 @@
 use std::process::Command;
+
+fn team_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_osminiai"));
+    command
+        .env_remove("OSMINIAI_TEAM_URL")
+        .env_remove("OSMINIAI_TEAM_TOKEN")
+        .env_remove("OSMINIAI_TEAM_PROXY")
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .env("OSMINIAI_TEAM_NO_WATCHER", "1");
+    command
+}
+
+fn save_connection(home: &std::path::Path, url: &str) {
+    let dir = home.join("team-client");
+    std::fs::create_dir_all(&dir).unwrap();
+    let saved = serde_json::json!({"url":url,"token":uuid::Uuid::new_v4().to_string()});
+    std::fs::write(dir.join("connection.json"), saved.to_string()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_home_isolates_team_posts() {
+    use axum::{routing::post, Json, Router};
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    async fn mock(home: &std::path::Path) -> Arc<Mutex<Vec<Value>>> {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        save_connection(home, &format!("http://{}", socket.local_addr().unwrap()));
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let received = posts.clone();
+        let app = Router::new().route(
+            "/api/team/post",
+            post(move |Json(body): Json<Value>| async move {
+                received.lock().unwrap().push(body);
+                Json(json!({"ok":true,"message_id":"abc","duplicate":false,"time":"2026-01-01T00:00:00Z","route_outputs":false}))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        posts
+    }
+
+    let user = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    let shared = mock(user.path()).await;
+    let local = mock(home.path()).await;
+    let run = |explicit: Option<&std::path::Path>| {
+        let mut command = team_command();
+        command
+            .env("OSMINIAI_USER_DIR", user.path())
+            .env("OSMINIAI_HOME", home.path());
+        if let Some(path) = explicit {
+            command.arg("--home").arg(path);
+        }
+        command
+            .args(["team", "post", "--bot", "T", "--doing", "x", "--strict"])
+            .output()
+            .unwrap()
+    };
+
+    let result = run(Some(home.path()));
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(local.lock().unwrap()[0]["doing"], "x");
+    assert!(shared.lock().unwrap().is_empty());
+
+    assert!(!run(Some(empty.path())).status.success());
+    assert!(shared.lock().unwrap().is_empty());
+
+    let result = run(None);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(shared.lock().unwrap()[0]["bot"], "T");
+    assert_eq!(local.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn team_storage_is_hidden_from_overlapping_mounts() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().join("home");
-    let mut cfg = osminiai::KernelConfig::new(home.clone());
-    cfg.memory_only = true;
-    let k = osminiai::Kernel::boot(cfg).await.unwrap();
-    k.mount_add(dir.path().to_str().unwrap(), "parent", false)
-        .unwrap();
-    let path = "mounts/parent/home/team/history.json";
-    std::fs::create_dir_all(home.join("team")).unwrap();
-    std::fs::write(home.join("team/history.json"), "{}").unwrap();
-    // No named secrets and remote MCP off: Team storage alone must hide the mount.
-    assert!(!home.join("private-secrets").exists());
-    assert!(k.vfs_read("default", path).is_err());
+    for file in ["team/history.json", "team-client/connection.json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let mut cfg = osminiai::KernelConfig::new(home.clone());
+        cfg.memory_only = true;
+        let k = osminiai::Kernel::boot(cfg).await.unwrap();
+        k.mount_add(dir.path().to_str().unwrap(), "parent", false)
+            .unwrap();
+        let path = format!("mounts/parent/home/{file}");
+        std::fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+        std::fs::write(home.join(file), "{}").unwrap();
+        // No named secrets and remote MCP off: Team storage alone must hide the mount.
+        assert!(!home.join("private-secrets").exists());
+        assert!(k.vfs_read("default", &path).is_err());
+    }
 }
 #[test]
 fn team_offline_exit() {
     let dir = tempfile::tempdir().unwrap();
     let run = |strict: bool, connected: bool| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_osminiai"));
+        let mut c = team_command();
         c.env("OSMINIAI_HOME", dir.path())
             .env("OSMINIAI_USER_DIR", dir.path())
-            .env("OSMINIAI_TEAM_NO_WATCHER", "1")
             .env("OSMINIAI_TEAM_RETRY_MS", "300")
-            .env_remove("OSMINIAI_TEAM_TOKEN")
-            .env_remove("OSMINIAI_TEAM_URL")
-            .env_remove("OSMINIAI_TEAM_PROXY")
             .args([
                 "team",
                 "post",
@@ -36,8 +109,7 @@ fn team_offline_exit() {
                 "test",
             ]);
         if connected {
-            c.env("OSMINIAI_TEAM_URL", "http://localhost:0")
-                .env("OSMINIAI_TEAM_TOKEN", uuid::Uuid::new_v4().to_string());
+            save_connection(dir.path(), "http://127.0.0.1:0");
         }
         if strict {
             c.arg("--strict");
@@ -111,13 +183,10 @@ async fn join_checks_without_reading_and_remembers_the_bot() {
         );
     let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        team_command()
             .env("OSMINIAI_HOME", dir.path())
             .env("OSMINIAI_USER_DIR", dir.path())
             .env_remove("OSMINIAI_BOT")
-            .env_remove("OSMINIAI_TEAM_TOKEN")
-            .env_remove("OSMINIAI_TEAM_URL")
-            .env_remove("OSMINIAI_TEAM_PROXY")
             .arg("team")
             .args(args)
             .output()
@@ -259,10 +328,9 @@ fn setup_diagnostics() {
         &["usage", "on", "--yes", "--json"],
         &["usage", "off", "--yes", "--json"],
     ] {
-        let r = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        let r = team_command()
             .env("OSMINIAI_HOME", dir.path())
             .env("OSMINIAI_USER_DIR", dir.path())
-            .env("OSMINIAI_TEAM_URL", "http://localhost:0")
             .args(args)
             .output()
             .unwrap();
@@ -296,11 +364,9 @@ async fn host_inbox_lifecycle() {
     .unwrap();
     let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        team_command()
             .env("OSMINIAI_HOME", home.path())
             .env("OSMINIAI_USER_DIR", home.path())
-            .env_remove("OSMINIAI_TEAM_TOKEN")
-            .env_remove("OSMINIAI_TEAM_URL")
             .env_remove("OSMINIAI_BOT")
             .arg("team")
             .args(args)
@@ -423,7 +489,7 @@ async fn host_inbox_lifecycle() {
 #[test]
 fn doctor_without_runtime() {
     let dir = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+    let out = team_command()
         .env("OSMINIAI_HOME", dir.path())
         .env("OSMINIAI_USER_DIR", dir.path())
         .env("OSMINIAI_DOCTOR_SIMULATE_NO_VCREDIST", "1")
@@ -473,11 +539,9 @@ async fn host_route_list_and_answers() {
     .unwrap();
     let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        team_command()
             .env("OSMINIAI_HOME", home.path())
             .env("OSMINIAI_USER_DIR", home.path())
-            .env_remove("OSMINIAI_TEAM_TOKEN")
-            .env_remove("OSMINIAI_TEAM_URL")
             .env_remove("OSMINIAI_BOT")
             .arg("team")
             .args(args)

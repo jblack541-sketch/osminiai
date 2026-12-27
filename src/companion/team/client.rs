@@ -205,14 +205,10 @@ fn var(key: &str) -> Option<String> {
         .ok()
         .filter(|v| !v.is_empty())
 }
-fn config(home: &Path) -> PathBuf {
+pub(crate) fn credentials_dir(home: &Path) -> PathBuf {
     discovery::user_dir()
         .unwrap_or_else(|| home.to_owned())
         .join("team-client")
-        .join("connection.json")
-}
-pub(crate) fn credentials_dir(home: &Path) -> PathBuf {
-    config(home).parent().unwrap().to_owned()
 }
 fn bot_name(bot: Option<String>, saved: Option<String>) -> Result<String> {
     bot.or_else(|| env::var("OSMINIAI_BOT").ok())
@@ -780,8 +776,7 @@ fn host_connection(home: &Path) -> Connection {
         ..Default::default()
     }
 }
-fn connection(home: &Path) -> Connection {
-    let path = config(home);
+fn connection(home: &Path, path: &Path) -> Connection {
     if !path.exists() && var("URL").is_none() && var("TOKEN").is_none() {
         return host_connection(home);
     }
@@ -800,7 +795,7 @@ fn connection(home: &Path) -> Connection {
     }
 }
 pub(crate) async fn reachable(home: &Path) -> bool {
-    connection(home)
+    connection(home, &credentials_dir(home).join("connection.json"))
         .request("check", &json!({}), 0)
         .await
         .is_ok_and(|v| v["ok"] == true)
@@ -865,7 +860,7 @@ fn edit_queue<T>(home: &Path, edit: impl FnOnce(&mut Vec<OutboxEntry>) -> T) -> 
         .map_err(|e| e.error)?;
     Ok(result)
 }
-fn spawn_watcher(home: &Path) -> std::io::Result<()> {
+fn spawn_watcher(home: &Path, explicit_home: bool) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     if var("NO_WATCHER").as_deref() == Some("1") {
         return Ok(());
@@ -881,9 +876,12 @@ fn spawn_watcher(home: &Path) -> std::io::Result<()> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    cmd.arg("--home")
-        .arg(home)
-        .args(["team", "outbox", "flush", "--watch"])
+    if explicit_home {
+        cmd.arg("--home").arg(home);
+    } else {
+        cmd.env("OSMINIAI_HOME", home);
+    }
+    cmd.args(["team", "outbox", "flush", "--watch"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -943,7 +941,7 @@ impl Connection {
         }
         Ok(v)
     }
-    async fn submit(&self, post: Post) -> Result<Value> {
+    async fn submit(&self, post: Post, explicit_home: bool) -> Result<Value> {
         let failure = match self.deliver(&post, budget()).await {
             Ok(v) => return Ok(v),
             Err(f) if f.transient => f,
@@ -970,7 +968,7 @@ impl Connection {
             item.last_error = failure.message;
             json!({"ok":true,"state":"queued","queued":true,"outbox_id":item.id,"queued_at":item.queued_at,"host":item.host,"dedupe_key":item.post.dedupe_key,"error":item.last_error})
         })?;
-        if let Err(e) = spawn_watcher(&self.home) {
+        if let Err(e) = spawn_watcher(&self.home, explicit_home) {
             eprintln!("Cannot start outbox watcher: {e}")
         }
         Ok(result)
@@ -1024,8 +1022,19 @@ impl Connection {
         }
     }
 }
-pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Result<()> {
-    let path = config(&home);
+pub async fn run(
+    home: PathBuf,
+    explicit_home: bool,
+    action: Action,
+    machine: bool,
+    yes: bool,
+) -> Result<()> {
+    let path = if explicit_home {
+        home.join("team-client")
+    } else {
+        credentials_dir(&home)
+    }
+    .join("connection.json");
     match action {
         Action::Invite { bot } => {
             let v = local(home, json!({"op":"invite","bot":bot})).await?;
@@ -1110,7 +1119,7 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
             }
         }
         action => {
-            let c = connection(&home);
+            let c = connection(&home, &path);
             if !matches!(action, Action::Outbox { .. })
                 && home
                     .join("team-outbox.json")
@@ -1333,7 +1342,7 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
                     });
                     attach(&mut p, link)?;
                     redact(&mut p, &crate::secrets::Store::load(&home)?)?;
-                    let v = c.submit(p).await?;
+                    let v = c.submit(p, explicit_home).await?;
                     if machine {
                         println!("{v}")
                     } else if v["queued"] == true {
@@ -1430,7 +1439,7 @@ mod tests {
             return;
         }
         let (_home, c, listener) = fixture().await;
-        let (result, ()) = tokio::join!(c.submit(post()), async {
+        let (result, ()) = tokio::join!(c.submit(post(), false), async {
             reply(&listener, 503, "busy").await;
             reply(&listener, 200, r#"{"ok":true}"#).await;
         });
@@ -1447,9 +1456,12 @@ mod tests {
         }
         let (_home, c, listener) = fixture().await;
         drop(listener);
-        let v = c.submit(post()).await.unwrap();
+        let v = c.submit(post(), false).await.unwrap();
         assert_eq!(v["state"], "queued");
-        assert_eq!(v["outbox_id"], c.submit(post()).await.unwrap()["outbox_id"]);
+        assert_eq!(
+            v["outbox_id"],
+            c.submit(post(), false).await.unwrap()["outbox_id"]
+        );
         let items = read_queue(&c.home).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].post.dedupe_key.as_deref(), Some("stable"));
@@ -1461,7 +1473,7 @@ mod tests {
             return;
         }
         let (_home, c, listener) = fixture().await;
-        let (queued, ()) = tokio::join!(c.submit(post()), async {
+        let (queued, ()) = tokio::join!(c.submit(post(), false), async {
             for _ in 0..2 {
                 reply(&listener, 503, "busy").await;
             }
@@ -1516,7 +1528,7 @@ mod tests {
         }
         let (_home, c, listener) = fixture().await;
         let (result, _) = tokio::join!(
-            c.submit(post()),
+            c.submit(post(), false),
             reply(
                 &listener,
                 401,
