@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v1.9.7
+
+- Agents: the Team tab lists every bot OSminiAI knows about, including bots that posted or reported in through the Remote Agent Feed but were never added, each with an "Add to Team" button. A "Search agents" box and an "Add agent" button sit next to the Agents heading, and each bot card has a Remove button. Mini chat's bot list has a search box too.
+- Disconnect no longer leaves a trailing comma.
+- `osminiai team` client commands now respect an explicit `--home <dir>`: the saved Team connection is read from and written to `<dir>/team-client/connection.json` instead of the per-user `~/.osminiai/team-client` connection, and background outbox retries keep the same choice. Without `--home` the shared per-user connection is unchanged. Added a regression test that uses only local mock servers.
+
 ## v1.9.6
 
 - Send up to four pictures per bot message from Mini chat or the Team tab, including by paste or drag and drop. Preview pictures in both directions. Chat history, inbox delivery and archives retain image attachments.
