@@ -16,11 +16,16 @@ use std::{
 pub enum Action {
     On {
         #[arg(long)]
+        json: bool,
+        #[arg(long)]
         bot: Option<String>,
         #[arg(long)]
         dir: Option<PathBuf>,
     },
-    Off,
+    Off {
+        #[arg(long)]
+        json: bool,
+    },
     Status {
         #[arg(long)]
         json: bool,
@@ -298,7 +303,7 @@ pub fn run(home: PathBuf, action: Action) -> crate::Result<()> {
     let enabled = force.unwrap_or(s.enabled);
     let dest = Destination::resolve(&home, &s);
     match action {
-        Action::On { bot, dir } => {
+        Action::On { bot, dir, json } => {
             s.enabled = true;
             let mut target = dest;
             if let Some(name) = bot {
@@ -311,17 +316,25 @@ pub fn run(home: PathBuf, action: Action) -> crate::Result<()> {
             }
             fs::create_dir_all(&home)?;
             fs::write(path, serde_json::to_vec_pretty(&s)?)?;
+            if json {
+                println!("{}", json!({"ok":true,"enabled":true}));
+                return Ok(());
+            }
             println!(
                 "Usage logging enabled for {} in {}",
                 target.bot,
                 target.dir.join(&target.bot).display()
             );
         }
-        Action::Off => {
+        Action::Off { json } => {
             s.enabled = false;
             fs::create_dir_all(home)?;
             fs::write(path, serde_json::to_vec_pretty(&s)?)?;
-            println!("Usage logging disabled");
+            if json {
+                println!("{}", json!({"ok":true,"enabled":false}))
+            } else {
+                println!("Usage logging disabled");
+            }
         }
         Action::Status { json } => {
             let file = dest.file(Local::now().date_naive());

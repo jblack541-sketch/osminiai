@@ -191,7 +191,7 @@
         </div>
         <div class="card" style="margin-top:14px">
           <p><a href="/host" style="color:var(--emerald)">Host settings · Projects, commands, approvals and undo</a></p>
-          <h2>Record as Skill</h2>
+          <h2>Settings</h2><button class="ghost" id="setup-ai">Let your AI set this up</button><h3>Route outputs to OSminiAI</h3><p>All agents resets individual choices. You can then override each agent.</p><div class="routing"></div></div><div class="card"><h2>Record as Skill</h2>
           <p class="muted">Turn recording on, use OSminiAI as usual, then save the captured steps as a skill you can run later without spending AI tokens.</p>
           <div class="row">
             <label class="check"><input type="checkbox" id="record-toggle"> Record as Skill</label>
@@ -277,7 +277,7 @@
           </div>
           <p class="muted">On Windows, Mini floats on the desktop while OSminiAI is running. You can hide her, bring her back, or stop the program from here.</p>
           <details class="agent-help" id="agent-help">
-            <summary>Connect Any Agent</summary>
+            <summary>Connect Any Agent</summary><p id="team-rule">When answering a Team message, reply only with `osminiai team post --reply-to &lt;id&gt;`, confirm it was posted from the printed confirmation, then stop. Do not also send a copy in your own chat app, unless the post fails. Check osminiai team route --json. When Route outputs to OSminiAI is on and reachable, send all results, updates, questions and pictures to Team instead of your usual chat. Use --doing for text and --link for files. Read answers from the Team chat box with team inbox. Fall back to normal chat if unreachable or posting fails.</p>
             <p class="muted">Instead of message, try {"thinking":"Running tests"} or {"summary":"Tests passed"}.</p>
             <pre id="agent-examples" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
             <h3>Remote Agent Feed (Tailscale / LAN)</h3>
@@ -390,7 +390,7 @@
             </div><p id="wake-status" role="status"></p>
           </form>
         </dialog>
-        <h2 id="team-heading">Agents</h2>
+        <h3>Route outputs to OSminiAI</h3><p>All agents resets individual choices. You can then override each agent.</p><div class="routing"></div><h2 id="team-heading">Agents</h2>
         <div id="team-cards"></div>
       </section>
       <section id="files" class="panel">
@@ -764,6 +764,31 @@
       if (confirm("Rotate the token? All agents using the old token will lose access immediately.")) loadRemote({ rotate_token: true });
     };
 
+    $("setup-ai").onclick=()=>copyRemote("Read https://osminiai.org/agents.md and install, configure and verify OSminiAI for this machine. Do every step yourself. Ask me only for browser sign-in, UAC approval or a private Team join code.");
+    function routing(data) {
+      for(const container of document.querySelectorAll(".routing")){
+        const snapshot=JSON.stringify([data.all,data.routes,Object.keys(data.bots)]);
+        if(container.dataset.snapshot===snapshot)continue;
+        container.dataset.snapshot=snapshot;
+        container.replaceChildren();
+        for(const bot of [null,...Object.keys(data.bots)]){
+          const label=document.createElement("label"), toggle=document.createElement("input");
+          toggle.type="checkbox";
+          toggle.setAttribute("role","switch");
+          toggle.checked=bot?(Object.hasOwn(data.routes,bot)?data.routes[bot]:data.all):data.all;
+          toggle.onchange=async()=>{
+            toggle.disabled=true;
+            try{
+              await teamPost("/route",{bot,all:bot===null,on:toggle.checked});
+              routing(await api(teamPath));
+            }catch(e){toggle.checked=!toggle.checked;toast(e.message)}
+            finally{toggle.disabled=false}
+          };
+          label.append(toggle," "+(bot||"All agents"));
+          container.append(label,document.createElement("br"));
+        }
+      }
+    }
     const teamPath = "/api/team";
     const teamPost = (route, body) => api(teamPath + route, {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     const openWeb = url => teamPost("/open",{url}).catch(err => toast(err.message));
@@ -879,6 +904,7 @@ ${command}
 Check messages with osminiai team inbox --bot ${JSON.stringify(bot)}
 Replace <id> with the message ID and answer with
 osminiai team post --bot ${JSON.stringify(bot)} --reply-to <id> --doing "..." --strict
+${$("team-rule").textContent}
 For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routine with Stripe-style signature verification and the header OSminiAI-Wake-Signature). Give me its URL and a random shared secret privately. Verify OSminiAI-Wake-Signature (t=unix,v1=hex HMAC-SHA256 of timestamp + "." + raw body with the secret), reject stale timestamps, deduplicate by Idempotency-Key and return 2xx promptly. Reply using message_id.`);
         await loadTeam();
       }catch(err){$("wake-status").textContent=err.message;$("invite-create").disabled=false;}
@@ -1061,13 +1087,14 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
       }
       thread.scrollTop=thread.scrollHeight;
     }
+    api(teamPath).then(routing).catch(e=>toast(e.message));
     async function loadTeam() {
       if (loadingTeam || state.panel!=="team") return;
       loadingTeam=true;
       try {
         const data=await api(teamPath);
         if (!remoteFeed || remoteFeed.port!== (data.port || null)) await loadRemote();
-        teamData=data;
+        routing(data); teamData=data;
         pairing();
         for (const [bot,settings] of Object.entries(data.bots)) teamCard(bot,null,settings);
         for (const run of data.runs) teamCard(run.agent,run);

@@ -38,7 +38,25 @@ pub enum Action {
         #[arg(long)]
         proxy: Option<String>,
     },
+    Status {
+        message_id: String,
+    },
+    Sent {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Read routing (exit 3 when off), or configure the local dashboard
+    Route {
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long,value_parser=["on","off"])]
+        set: Option<String>,
+        #[arg(long,value_parser=["on","off"],conflicts_with_all=["bot","set"])]
+        all: Option<String>,
+    },
     Post {
+        #[arg(long)]
+        dedupe_key: Option<String>,
         #[arg(long)]
         bot: Option<String>,
         #[arg(long)]
@@ -263,7 +281,9 @@ async fn local(home: PathBuf, body: Value) -> Result<Value> {
     let res = client(None, 12)?
         .post(format!(
             "{url}/api/team/{}",
-            if body["op"] == "invite" {
+            if body["op"] == "route" {
+                "route"
+            } else if body["op"] == "invite" {
                 "invite"
             } else {
                 "wake"
@@ -360,15 +380,55 @@ async fn join(code: &str, bot: Option<String>, proxy: Option<String>) -> Result<
         "Team offline or code revoked. Check the feed and network.",
     ))
 }
-pub async fn run(home: PathBuf, action: Action) -> Result<()> {
+fn connection(home: &Path) -> Connection {
+    let saved: Connection = fs::read(config(home))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    Connection {
+        bot: saved.bot,
+        url: var("URL").unwrap_or(saved.url),
+        token: var("TOKEN").unwrap_or(saved.token),
+        proxy: var("PROXY").or(saved.proxy),
+    }
+}
+pub(crate) async fn reachable(home: &Path) -> bool {
+    connection(home)
+        .request("check", &json!({}), 0)
+        .await
+        .is_ok_and(|v| v["ok"] == true)
+}
+fn record(home: &Path, v: &Value) -> std::io::Result<()> {
+    use std::io::Write;
+    fs::create_dir_all(home)?;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(home.join("team-sent.jsonl"))?;
+    f.lock()?;
+    writeln!(
+        f,
+        "{}",
+        json!({"host":v["host"],"time":v["time"],"message_id":v["message_id"],"state":"posted"})
+    )
+}
+pub async fn run(home: PathBuf, action: Action, machine: bool) -> Result<()> {
     let path = config(&home);
     match action {
-        Action::Invite { bot } => println!(
-            "{}",
-            local(home, json!({"op":"invite","bot":bot})).await?["command"]
-                .as_str()
-                .ok_or_else(|| E::msg("Invite failed"))?
-        ),
+        Action::Invite { bot } => {
+            let v = local(home, json!({"op":"invite","bot":bot})).await?;
+            if machine {
+                println!("{v}")
+            } else {
+                println!(
+                    "{}",
+                    v["command"]
+                        .as_str()
+                        .ok_or_else(|| E::msg("Invite failed"))?
+                )
+            }
+        }
         Action::Join {
             code,
             code_stdin,
@@ -384,16 +444,22 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
             fs::create_dir_all(dir.parent().unwrap())?;
             crate::adapters::login::private(dir)?;
             host::save(&path, &c)?;
+            if machine {
+                println!("{}", json!({"ok":true,"bot":c.bot}));
+                return Ok(());
+            }
+            println!("{}", super::INSTRUCTIONS);
             let name = serde_json::to_string(&c.bot)?;
             println!("osminiai team inbox --bot {name}\nosminiai team post --bot {name} --reply-to <id> --doing \"...\" --strict");
         }
         Action::Wake { action } => {
             let testing = matches!(action, Wake::Test { .. });
             let result = local(home, action.body()?).await?;
-            println!("{result}");
+
             if testing && result["last"] != "Test succeeded" {
                 return Err(E::msg("Wake test failed"));
             }
+            println!("{result}");
         }
         Action::Remove { bot } => {
             println!("{}", local(home, json!({"op":"remove","bot":bot})).await?)
@@ -421,25 +487,91 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
             fs::create_dir_all(dir.parent().unwrap())?;
             crate::adapters::login::private(dir)?;
             host::save(&path, &c)?;
+            if machine {
+                println!("{}", json!({"ok":true}))
+            }
         }
         action => {
-            let saved: Connection = fs::read(path)
-                .ok()
-                .and_then(|v| serde_json::from_slice(&v).ok())
-                .unwrap_or_default();
-            let c = Connection {
-                bot: saved.bot,
-                url: var("URL").unwrap_or(saved.url),
-                token: var("TOKEN").unwrap_or(saved.token),
-                proxy: var("PROXY").or(saved.proxy),
-            };
+            let c = connection(&home);
             match action {
+                Action::Sent { limit } => {
+                    let data = match fs::read_to_string(home.join("team-sent.jsonl")) {
+                        Ok(s) => s,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                        Err(e) => return Err(e.into()),
+                    };
+                    let mut seen = std::collections::HashSet::new();
+                    let rows: Vec<Value> = data
+                        .lines()
+                        .rev()
+                        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                        .filter(|v| seen.insert((v["host"].clone(), v["message_id"].clone())))
+                        .take(limit)
+                        .collect();
+                    if machine {
+                        println!("{}", json!(rows))
+                    } else {
+                        for row in rows {
+                            println!("{row}")
+                        }
+                    }
+                }
+                Action::Status { message_id } => {
+                    let v = c
+                        .request("check", &json!({"message_id":message_id}), 0)
+                        .await?;
+                    if !v["exists"].is_boolean() {
+                        return Err(E::msg("Team status unsupported"));
+                    }
+                    println!("{v}")
+                }
+                Action::Route { bot, set, all } => {
+                    if let Some(mode) = set.as_ref().or(all.as_ref()) {
+                        let name = if all.is_some() {
+                            None
+                        } else {
+                            Some(bot_name(bot, c.bot.clone())?)
+                        };
+                        let v = local(
+                            home,
+                            json!({"op":"route","on":mode=="on","all":all.is_some(),"bot":name}),
+                        )
+                        .await?;
+                        if machine {
+                            println!("{v}")
+                        } else {
+                            println!("{mode}")
+                        }
+                    } else {
+                        let name = bot_name(bot, c.bot.clone())?;
+                        let r = c.request("check", &json!({"bot":name}), 0).await;
+                        let on = r.as_ref().is_ok_and(|v| v["route_outputs"] == true);
+                        if machine {
+                            println!(
+                                "{}",
+                                json!({"bot":name,"reachable":r.is_ok(),"route_outputs":on})
+                            )
+                        } else {
+                            println!("{}", if on { "on" } else { "off" })
+                        }
+                        if let Err(e) = r {
+                            eprintln!("{e}");
+                            std::process::exit(1)
+                        }
+                        if !on {
+                            std::process::exit(3)
+                        }
+                    }
+                }
                 Action::Inbox { bot, wait } => {
                     let bot = bot_name(bot, c.bot.clone())?;
                     let rows = c
                         .request("inbox", &json!({"bot":bot,"wait":wait}), wait)
                         .await?;
                     println!("{rows}");
+                    if let Ok(v) = c.request("check", &json!({"bot":bot}), 0).await {
+                        eprintln!("route_outputs={}", v["route_outputs"])
+                    }
                     // Unacknowledged messages are offered again after a short lease.
                     let ack: Vec<_> = rows
                         .as_array()
@@ -457,13 +589,13 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
                     using_osminiai,
                     link,
                     reply_to,
-                    strict,
+                    strict: _,
+                    dedupe_key,
                 } => {
-                    if !strict && c.validate().is_err() {
-                        return Ok(());
-                    }
+                    c.validate()?;
                     let bot = bot_name(bot, c.bot.clone())?;
                     let mut p = Post {
+                        dedupe_key: None,
                         usage: usage_log::today(&home, &bot),
                         bot,
                         doing,
@@ -472,11 +604,52 @@ pub async fn run(home: PathBuf, action: Action) -> Result<()> {
                         files: vec![],
                         reply_to,
                     };
+                    use sha2::{Digest, Sha256};
+                    p.dedupe_key = Some(match dedupe_key {
+                        Some(k) if k.trim().is_empty() => return Err(E::msg("Empty dedupe key")),
+                        Some(k) => format!("user:{:x}", Sha256::digest(k)),
+                        None => format!(
+                            "auto:{:x}",
+                            Sha256::digest(json!([p.bot, p.doing, p.reply_to, link]).to_string())
+                        ),
+                    });
                     attach(&mut p, link)?;
                     redact(&mut p, &crate::secrets::Store::load(&home)?)?;
-                    let result = c.request("post", &p, 0).await;
-                    if strict {
-                        result?;
+                    let mut v = match c.request("post", &p, 0).await {
+                        // Servers older than 1.9.0 reject the dedupe_key field and answer {"ok":true} only.
+                        Err(e) if e.to_string().contains("(422") => {
+                            p.dedupe_key = None;
+                            c.request("post", &p, 0).await?
+                        }
+                        other => other?,
+                    };
+                    if v["ok"] == true && v.get("message_id").is_none() {
+                        v["legacy"] = json!(true);
+                        v["message_id"] = json!("unknown");
+                        v["time"] = json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                    }
+                    if v["ok"] != true
+                        || v["message_id"].as_str().is_none_or(str::is_empty)
+                        || v["time"]
+                            .as_str()
+                            .is_none_or(|s| chrono::DateTime::parse_from_rfc3339(s).is_err())
+                    {
+                        return Err(E::msg("Team did not confirm the post"));
+                    }
+                    v["host"] = json!(web(&c.url).unwrap().origin().ascii_serialization());
+                    if let Err(e) = record(&home, &v) {
+                        eprintln!("Cannot save sent log: {e}")
+                    }
+                    if machine {
+                        println!("{v}")
+                    } else {
+                        println!(
+                            "posted {} at {} to {}",
+                            v["message_id"].as_str().unwrap(),
+                            v["time"].as_str().unwrap(),
+                            v["host"].as_str().unwrap()
+                        );
+                        eprintln!("route_outputs={}", v["route_outputs"])
                     }
                 }
                 _ => unreachable!(),
@@ -501,6 +674,7 @@ mod tests {
         crate::secrets::update(dir.path(), "sample".into(), Some(setting)).unwrap();
         let store = crate::secrets::Store::load(dir.path()).unwrap();
         let post = || Post {
+            dedupe_key: None,
             bot: "bot".into(),
             doing: format!("token is {value}"),
             using_osminiai: None,

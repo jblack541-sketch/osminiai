@@ -35,6 +35,32 @@ impl Pending {
         self.attempt > 0 && !self.claimed
     }
 }
+fn payload(team: &Team, bot: &str, mid: &str, text: &str) -> Option<Value> {
+    let guard = team.log.lock();
+    let log = guard.as_ref()?;
+    let reply_url = log.address.as_ref().map(|a| format!("{a}/api/team/post"));
+    Some(
+        json!({"bot":bot,"text":text,"route_outputs":log.route(bot),"message_id":mid,"reply_url":reply_url}),
+    )
+}
+#[test]
+fn webhook_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let team = Team::new(dir.path().into());
+    assert_eq!(
+        payload(&team, "Bot", "id", "text").unwrap()["route_outputs"],
+        false
+    );
+    team.change(|log| {
+        log.all = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        payload(&team, "Bot", "id", "text").unwrap()["route_outputs"],
+        true
+    );
+}
 fn signature(secret: &str, data: &[u8]) -> String {
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
     format!("sha256={}", hex::encode(hmac::sign(&key, data)))
@@ -198,17 +224,7 @@ impl Action {
         Ok(())
     }
     async fn execute(&self, team: &Team, bot: &str, mid: &str, text: &str) -> Option<()> {
-        let reply_url = team
-            .log
-            .lock()
-            .as_ref()?
-            .address
-            .as_ref()
-            .map(|a| format!("{a}/api/team/post"));
-        let data = serde_json::to_vec(
-            &json!({"bot":bot,"text":text,"message_id":mid,"reply_url":reply_url}),
-        )
-        .ok()?;
+        let data = serde_json::to_vec(&payload(team, bot, mid, text)?).ok()?;
         match self {
             Self::Command { argv } => {
                 let mut cmd = tokio::process::Command::new(&argv[0]);

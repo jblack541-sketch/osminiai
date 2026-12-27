@@ -14,7 +14,9 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 pub(crate) use client::credentials_dir;
+pub(crate) use client::reachable;
 pub use client::{run, Action};
+pub const INSTRUCTIONS: &str = "When answering a Team message, reply only with `osminiai team post --reply-to <id>`, confirm it was posted from the printed confirmation, then stop. Do not also send a copy in your own chat app, unless the post fails. Check osminiai team route --json. When Route outputs to OSminiAI is on and reachable, send all results, updates, questions and pictures to Team instead of your usual chat. Use --doing for text and --link for files. Read answers from the Team chat box with team inbox. Fall back to normal chat if unreachable or posting fails.";
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -100,6 +102,8 @@ pub(crate) struct Upload {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Post {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dedupe_key: Option<String>,
     bot: String,
     doing: String,
     using_osminiai: Option<bool>,
@@ -156,6 +160,12 @@ impl Message {
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Log {
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    routes: BTreeMap<String, bool>,
+    #[serde(default)]
+    receipts: BTreeMap<String, (String, String, u64)>,
     token: Option<String>,
     address: Option<String>,
     bots: BTreeMap<String, wake::Settings>,
@@ -163,6 +173,9 @@ struct Log {
     messages: Vec<Message>,
 }
 impl Log {
+    fn route(&self, bot: &str) -> bool {
+        self.routes.get(bot).copied().unwrap_or(self.all)
+    }
     fn register(&mut self, bot: &str) -> Result<&mut wake::Settings> {
         if !valid_bot(bot) {
             return Err(BAD);
@@ -184,12 +197,15 @@ impl Log {
                 .min_by_key(|(b, _)| last(b))
                 .map(|(b, _)| b.clone())
                 .ok_or(StatusCode::INSUFFICIENT_STORAGE)?;
+            self.routes.remove(&idle);
             self.bots.remove(&idle);
         }
         Ok(self.bots.entry(bot.into()).or_default())
     }
     /// Forget a bot, its posts and its inbox. Runs are not affected.
     fn remove(&mut self, bot: &str) {
+        self.routes.remove(bot);
+        self.receipts.retain(|_, r| r.0 != bot);
         self.bots.remove(bot);
         self.posts.retain(|p| p.bot != bot);
         self.messages.retain(|m| m.bot != bot || m.run.is_some());
@@ -365,7 +381,7 @@ impl Team {
             }
         }
     }
-    fn add(&self, p: Post) -> Result<()> {
+    fn add(&self, p: Post) -> Result<Value> {
         if !valid_bot(&p.bot)
             || p.doing.trim().is_empty()
             || p.doing.len() > 8192
@@ -391,6 +407,30 @@ impl Team {
             return Err(BAD);
         }
         let result = self.change(|log| {
+            let at = now();
+            let window = std::env::var("OSMINIAI_TEAM_DEDUPE_SECONDS")
+                .ok()
+                .and_then(|x| x.parse().ok())
+                .unwrap_or(600);
+            log.receipts.retain(|_, r| at.saturating_sub(r.2) < window);
+            let route = log.route(&p.bot);
+            let receipt = |mid: &str, time: u64, duplicate: bool| {
+                let time = chrono::DateTime::from_timestamp(time as i64, 0).unwrap_or_default();
+                json!({"ok":true,"message_id":mid,"duplicate":duplicate,
+                       "route_outputs":route,"time":time.to_rfc3339()})
+            };
+            let mid = id();
+            if let Some(key) = p.dedupe_key {
+                use sha2::{Digest, Sha256};
+                if key.trim().is_empty() || key.len() > 512 {
+                    return Err(BAD);
+                }
+                let hash = format!("{:x}", Sha256::digest(json!([p.bot, key]).to_string()));
+                if let Some((_, original, time)) = log.receipts.get(&hash) {
+                    return Ok(receipt(original, *time, true));
+                }
+                log.receipts.insert(hash, (p.bot.clone(), mid.clone(), at));
+            }
             log.register(&p.bot)?;
             if let Some(id) = &p.reply_to {
                 let message = log
@@ -417,12 +457,12 @@ impl Team {
                 files.push(file);
             }
             log.posts.push(Update {
-                id: id(),
+                id: mid.clone(),
                 bot: p.bot,
                 doing,
                 using_osminiai: p.using_osminiai,
                 usage: p.usage,
-                at: now(),
+                at,
                 links: p.links,
                 files,
                 reply_to: p.reply_to,
@@ -432,7 +472,7 @@ impl Team {
             {
                 log.posts.remove(0);
             }
-            Ok(())
+            Ok(receipt(&mid, at, false))
         });
         self.clean_files();
         result
@@ -450,10 +490,44 @@ pub(crate) async fn local_only(req: Request, next: Next) -> Response {
     res
 }
 pub(crate) async fn post(State(s): State<DashboardState>, Json(p): Json<Post>) -> Reply {
-    tokio::task::spawn_blocking(move || s.companion.team().add(p))
+    let v = tokio::task::spawn_blocking(move || s.companion.team().add(p))
         .await
         .map_err(|_| IO)??;
-    Ok(Json(json!({"ok":true})))
+    Ok(Json(v))
+}
+pub(crate) async fn check(State(s): State<DashboardState>, Json(q): Json<Value>) -> Reply {
+    let team = s.companion.team();
+    team.refresh();
+    let guard = team.log.lock();
+    let log = guard.as_ref().ok_or(IO)?;
+    let mut v = json!({"ok":true});
+    if let Some(bot) = q["bot"].as_str() {
+        v["route_outputs"] = json!(log.route(bot));
+    }
+    if let Some(mid) = q["message_id"].as_str() {
+        let found = log.posts.iter().any(|p| p.id == mid);
+        v = json!({"ok":true,"message_id":mid,"exists":found,"state":if found{"posted"}else{"missing"}});
+    }
+    Ok(Json(v))
+}
+pub(crate) async fn route(State(s): State<DashboardState>, Json(q): Json<Value>) -> Reply {
+    let on = q["on"].as_bool().ok_or(BAD)?;
+    s.companion
+        .team()
+        .write(move |log| {
+            if let Some(bot) = q["bot"].as_str() {
+                log.register(bot)?;
+                log.routes.insert(bot.into(), on);
+            } else if q["all"] == true {
+                log.all = on;
+                log.routes.clear()
+            } else {
+                return Err(BAD);
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(Json(json!({"ok":true,"route_outputs":on})))
 }
 #[derive(Deserialize)]
 pub(crate) struct Inbox {
@@ -554,7 +628,7 @@ pub(crate) async fn view(State(s): State<DashboardState>) -> Reply {
         .map_err(|_| IO)?
         .clean(&mut runs);
     Ok(Json(json!({
-        "token":log.token,"address":log.address,"bots":log.bots,"posts":log.posts,
+        "all":log.all,"routes":log.routes,"token":log.token,"address":log.address,"bots":log.bots,"posts":log.posts,
         "messages":log.messages,"runs":runs,"port":hub.remote().port()
     })))
 }
@@ -827,6 +901,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let team = Team::new(dir.path().into());
         let post = Post {
+            dedupe_key: None,
             bot: id(),
             doing: "update".into(),
             using_osminiai: None,
@@ -908,6 +983,7 @@ mod tests {
         assert_eq!(status(), "delivered");
         assert_eq!(query(0).await.unwrap().0, json!([]));
         let mut p = Post {
+            dedupe_key: None,
             bot: id(),
             doing: "answer".into(),
             using_osminiai: None,
@@ -921,8 +997,19 @@ mod tests {
             Err(BAD)
         );
         p.bot = bot;
-        team.add(p).unwrap();
+        p.dedupe_key = Some("retry".into());
+        let first = team.add(serde_json::from_value(json!(p)).unwrap()).unwrap();
+        assert_eq!(first["route_outputs"], false);
+        assert_eq!(first["duplicate"], false);
+        let _ = route(State(s.clone()), Json(json!({"bot":p.bot,"on":true})))
+            .await
+            .unwrap();
         let loaded = Team::new(home);
+        let retry = loaded.add(p).unwrap();
+        assert_eq!(retry["duplicate"], true);
+        assert_eq!(retry["message_id"], first["message_id"]);
+        assert_eq!(retry["route_outputs"], true);
+        assert_eq!(loaded.log.lock().as_ref().unwrap().posts.len(), 1);
         let log = loaded.log.lock();
         let m = &log.as_ref().unwrap().messages[0];
         assert_eq!(m.status, "replied");

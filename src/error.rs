@@ -5,6 +5,8 @@ pub type Result<T> = std::result::Result<T, OsMiniError>;
 #[derive(Debug, Error)]
 pub enum OsMiniError {
     #[error("{0}")]
+    BrowserInput(serde_json::Value),
+    #[error("{0}")]
     Message(String),
 
     #[error("not found: {0}")]

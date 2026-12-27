@@ -5,7 +5,12 @@ param(
 )
 & {
     $ErrorActionPreference = 'Stop'
-    $root = Join-Path $env:LOCALAPPDATA 'OSminiAI'
+    $prefix = $env:LOCALAPPDATA
+    if ($env:OSMINIAI_PREFIX) {
+        if ($env:OSMINIAI_PREFIX -notmatch '^[A-Za-z]:[\\/]') { throw 'Use an absolute local drive path for OSMINIAI_PREFIX' }
+        $prefix = [IO.Path]::GetFullPath($env:OSMINIAI_PREFIX)
+    }
+    $root = Join-Path $prefix 'OSminiAI'
     $current = Join-Path $root 'current'
     $versions = Join-Path $root 'versions'
     $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\OSminiAI.lnk'

@@ -83,7 +83,8 @@ pub fn render(machine: bool) -> String {
         }
     }
     let version = env!("CARGO_PKG_VERSION");
-    let start = "Run `osminiai connect --list`, then `osminiai connect <agent>` and restart the agent. For manual MCP setup use stdio with `osminiai mcp`. Start with kernel_info and vfs_list before editing. For Team, use Add agent on the dashboard and share the code privately. Run `osminiai team join --code-stdin` on the agent machine. Click Mini to chat. Check with `osminiai update --check` or enable daily checks with `osminiai update --auto on`.";
+    let team = crate::companion::team::INSTRUCTIONS;
+    let start = format!("Run `osminiai connect --list`, then `osminiai connect <agent>` and restart the agent. For manual MCP setup use stdio with `osminiai mcp`. Start with kernel_info and vfs_list before editing. For Team, use Add agent on the dashboard and share the code privately. Run `osminiai team join --code-stdin` on the agent machine. {team} Click Mini to chat. Check with `osminiai update --check` or enable daily checks with `osminiai update --auto on`.");
     if machine {
         return json!({
             "version": version,

@@ -1,6 +1,11 @@
 //! The watch loop owns playback. A separate worker prepares the model and
 //! synthesizes audio so that mute never waits for inference or downloads.
 mod download;
+pub(crate) fn setup(dir: &std::path::Path) -> crate::Result<()> {
+    download::prepare(dir, || true, |_| {})
+        .map(drop)
+        .map_err(crate::OsMiniError::msg)
+}
 mod kokoro;
 use super::{Attachment, Team, MAX};
 use crate::companion::{hub::VoiceEngine, CompanionPrefs};
@@ -471,7 +476,11 @@ impl Playback {
                     if let Some(reason) = reason {
                         self.system(&team.dir(), &job.line, reason)
                     } else {
-                        log(&team.dir(), "voice.log", &format!("engine=kokoro line={}", job.line))
+                        log(
+                            &team.dir(),
+                            "voice.log",
+                            &format!("engine=kokoro line={}", job.line),
+                        )
                     }
                 }
             }
@@ -755,6 +764,7 @@ fn history_is_silent_and_shared_writes_are_seen() {
     let post = |text: &str| {
         writer
             .add(super::Post {
+                dedupe_key: None,
                 bot: "Helper".into(),
                 doing: text.into(),
                 files: vec![],
@@ -802,6 +812,7 @@ fn check_bubble(speak: bool) {
     let worker = watch(hub.clone());
     hub.team()
         .add(super::Post {
+            dedupe_key: None,
             bot: "Bee".into(),
             doing: "Ready!".into(),
             files: vec![],

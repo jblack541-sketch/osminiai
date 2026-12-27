@@ -44,7 +44,7 @@ fn offline_exit() {
     };
     for connected in [false, true] {
         let result = run(false, connected);
-        assert!(result.status.success() && result.stdout.is_empty() && result.stderr.is_empty());
+        assert!(!result.status.success() && result.stdout.is_empty() && !result.stderr.is_empty());
         assert!(!run(true, connected).status.success());
     }
 }
@@ -65,15 +65,16 @@ async fn join_checks_without_reading_and_remembers_the_bot() {
     let app = Router::new()
         .route(
             "/api/team/check",
-            post(move |headers: HeaderMap| async move {
-                Json(json!({"ok": headers["authorization"] == expected}))
+            post(move |headers: HeaderMap,Json(q):Json<Value>| async move {
+                Json(json!({"ok": headers["authorization"] == expected,"exists":q["message_id"]=="abc","route_outputs":q["bot"]=="On"}))
             }),
         )
         .route(
             "/api/team/post",
             post(|Json(body): Json<Value>| async move {
                 assert_eq!(body["bot"], "Test bot");
-                Json(json!({"ok":true}))
+                assert!(body["dedupe_key"].is_string());
+ Json(json!({"ok":true,"message_id":"abc","duplicate":false,"time":"2026-01-01T00:00:00Z","route_outputs":false}))
             }),
         );
     let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
@@ -99,6 +100,26 @@ async fn join_checks_without_reading_and_remembers_the_bot() {
     assert!(run(&["post", "--doing", "Done", "--strict"])
         .status
         .success());
+    let parse = |args: &[&str]| serde_json::from_slice::<Value>(&run(args).stdout).unwrap();
+    assert!(String::from_utf8(run(&["post", "--doing", "Hello"]).stdout)
+        .unwrap()
+        .starts_with("posted abc at 2026-01-01T00:00:00Z to http"));
+    assert_eq!(
+        parse(&["post", "--doing", "Hello", "--json"])["duplicate"],
+        false
+    );
+    assert_eq!(
+        parse(&["sent", "--json", "--limit", "1"])[0]["message_id"],
+        "abc"
+    );
+    assert_eq!(parse(&["status", "abc"])["exists"], true);
+    assert_eq!(run(&["route"]).status.code(), Some(3));
+    assert_eq!(run(&["route", "--bot", "On"]).stdout, b"on\n");
+    assert_eq!(parse(&["route", "--json"])["route_outputs"], false);
+    assert_eq!(
+        parse(&["post", "--doing", "Hi", "--link", "//bad", "--json"])["ok"],
+        false
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -106,4 +127,32 @@ async fn join_checks_without_reading_and_remembers_the_bot() {
         assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
     }
     server.abort();
+}
+
+#[test]
+fn setup_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["setup", "--yes", "--json"][..],
+        &["doctor", "--json"],
+        &["usage", "on", "--yes", "--json"],
+        &["usage", "off", "--yes", "--json"],
+    ] {
+        let r = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+            .env("OSMINIAI_HOME", dir.path())
+            .env("OSMINIAI_USER_DIR", dir.path())
+            .env("OSMINIAI_TEAM_URL", "http://localhost:0")
+            .args(args)
+            .output()
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_slice(&r.stdout).unwrap_or_else(|_| panic!("{:?}", r));
+        assert_eq!(v["ok"], r.status.success());
+        if args[0] == "doctor" {
+            assert!(v["checks"].as_array().unwrap().len() >= 4);
+            assert!(v["graphics"].is_object())
+        } else {
+            assert!(r.status.success())
+        }
+    }
 }

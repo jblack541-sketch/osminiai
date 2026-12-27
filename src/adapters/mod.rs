@@ -642,9 +642,17 @@ impl AdapterRegistry {
                 _ => session.close().await,
             }
         }
-        if !timed_out {
-            outcome.unwrap()?;
-        }
+        let input_error = if timed_out {
+            None
+        } else {
+            match outcome.unwrap() {
+                Err(OsMiniError::BrowserInput(v)) => Some(v),
+                result => {
+                    result?;
+                    None
+                }
+            }
+        };
         if options.max_ms.is_some() {
             logs["timed_out"] = json!(timed_out);
         }
@@ -715,7 +723,7 @@ impl AdapterRegistry {
             binary: binary.display().to_string(),
             args: cmd_args,
             status: 0,
-            stdout: serde_json::to_string_pretty(&body)?,
+            stdout: serde_json::to_string_pretty(input_error.as_ref().unwrap_or(&body))?,
             stderr: String::new(),
             outputs,
             host_outputs,

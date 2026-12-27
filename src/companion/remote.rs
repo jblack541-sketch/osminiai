@@ -260,10 +260,7 @@ async fn listen(state: DashboardState, port: u16) -> std::io::Result<Running> {
 fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
     let status = dashboard::apply_companion_status;
     Router::new()
-        .route(
-            "/api/team/check",
-            post(|| async { Json(json!({"ok":true})) }),
-        )
+        .route("/api/team/check", post(super::team::check))
         .route("/mcp", post(crate::remote_mcp::handle))
         .route("/api/companion/status", post(status).delete(status))
         .route(
@@ -529,6 +526,7 @@ async fn remote_routes_without_sockets() {
         "/api/team/mini",
         "/api/team/invite",
         "/api/team/message",
+        "/api/team/route",
         "/api/team/wake",
         "/api/team",
         "/api/team/open",

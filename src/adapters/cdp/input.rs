@@ -118,6 +118,23 @@ fn mouse(step: &BrowserStep, x: f64, y: f64) -> Vec<Value> {
     events
 }
 
+fn pointer_error(code: &str, selector: &str) -> OsMiniError {
+    let message = if code == "element_covered" {
+        "element hidden or covered"
+    } else {
+        "selector not found"
+    };
+    OsMiniError::BrowserInput(
+        json!({"ok":false,"error":{"code":code,"selector":selector,"message":message}}),
+    )
+}
+#[test]
+fn covered_json() {
+    let e = pointer_error("element_covered", "[title=\"a\"]");
+    let v: Value = serde_json::from_str(&e.to_string()).unwrap();
+    assert_eq!(v["error"]["code"], "element_covered");
+    assert_eq!(v["ok"], false);
+}
 pub(super) async fn pointer(
     c: &mut CdpClient,
     step: &BrowserStep,
@@ -126,7 +143,7 @@ pub(super) async fn pointer(
     let point = if let Some(s) = selector {
         c.evaluate(&format!(
             r#"(()=>{{
-            const e=document.querySelector({}); if(!e)throw Error('selector not found');
+            const e=document.querySelector({}); if(!e)return 'selector_not_found';
             e.scrollIntoView({{block:'center',inline:'nearest',behavior:'instant'}});
             for(const r of e.getClientRects()){{
                 const l=Math.max(0,r.left), t=Math.max(0,r.top);
@@ -137,7 +154,7 @@ pub(super) async fn pointer(
                     if(e.contains(document.elementFromPoint(x,y)))return [x,y];
                 }}
             }}
-            throw Error('element hidden or covered');
+            return 'element_covered';
         }})()"#,
             serde_json::to_string(s)?
         ))
@@ -145,6 +162,9 @@ pub(super) async fn pointer(
     } else {
         c.evaluate("[innerWidth/2,innerHeight/2]").await?
     };
+    if let Some(code) = point.as_str() {
+        return Err(pointer_error(code, selector.unwrap_or_default()));
+    }
     let coord = |i: usize| {
         point[i]
             .as_f64()

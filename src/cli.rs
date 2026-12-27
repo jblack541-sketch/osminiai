@@ -1,4 +1,5 @@
 mod announce;
+mod setup;
 mod watch;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -49,8 +50,25 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Prepare the home and requested desktop integrations
+    Setup {
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        shortcut: bool,
+        #[arg(long)]
+        autostart: bool,
+        #[arg(long)]
+        voice: bool,
+    },
     /// Pair, post updates, read an inbox or configure local wake actions
     Team {
+        #[arg(long, global = true)]
+        json: bool,
+        #[arg(long, global = true)]
+        yes: bool,
         #[command(subcommand)]
         action: osminiai::companion::team::Action,
     },
@@ -65,6 +83,8 @@ enum Commands {
     },
     /// Manage the opt-in local usage log
     Usage {
+        #[arg(long, global = true)]
+        yes: bool,
         #[command(subcommand)]
         action: usage_log::Action,
     },
@@ -179,6 +199,10 @@ enum Commands {
     },
     /// Check for a newer OSminiAI release and install it
     Update {
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        json: bool,
         /// Control background updates
         #[arg(long,value_parser=["on","off","status"],conflicts_with_all=["check","rollback"])]
         auto: Option<String>,
@@ -479,7 +503,11 @@ enum AdapterCmd {
         /// Serve requests matching a URL pattern from a local file, as
         /// pattern=path (repeatable). path is a VFS path or mounts/<alias>/...
         /// e.g. --override-urls '*://example.com/app.js=local/app.js'
-        #[arg(long = "override-urls", visible_alias = "route", value_name = "PATTERN=PATH")]
+        #[arg(
+            long = "override-urls",
+            visible_alias = "route",
+            value_name = "PATTERN=PATH"
+        )]
         override_urls: Vec<String>,
         #[arg(long)]
         scene: Option<String>,
@@ -785,7 +813,12 @@ async fn companion_command(
 
 pub async fn run() -> osminiai::Result<()> {
     crate::auto_update::startup().await;
-    let mut matches = Cli::command().get_matches();
+    let mut matches = Cli::command().try_get_matches().unwrap_or_else(|e|{
+        if e.use_stderr() && std::env::args_os().any(|s|s=="--json"){
+            println!("{}",serde_json::json!({"ok":false,"error":e.kind().to_string()}));
+        }
+        e.exit()
+    });
     // Only clap's declared command names are safe to record.
     let task = matches.subcommand().and_then(|(name, args)| match name {
         "usage" | "mcp" | "serve" | "ui" => None,
@@ -802,16 +835,21 @@ pub async fn run() -> osminiai::Result<()> {
             println!("{}", crate::guide::render(format == "json"));
             return Ok(());
         }
-        Some(Commands::Update { ref auto, rollback, .. }) if auto.is_some() || rollback => {
-            return crate::auto_update::control(auto.as_deref());
+        Some(Commands::Update {
+            ref auto,
+            rollback,
+            json,
+            ..
+        }) if auto.is_some() || rollback => {
+            return crate::auto_update::control(auto.as_deref(), json);
         }
         _ => {}
     }
     let log_home = cli.home.clone().unwrap_or_else(default_home);
-    if let Some(Commands::Team { action }) = cli.command {
-        return osminiai::companion::team::run(log_home, action).await;
+    if let Some(Commands::Team { action, json, .. }) = cli.command {
+        return osminiai::companion::team::run(log_home, action, json).await;
     }
-    if let Some(Commands::Usage { action }) = cli.command {
+    if let Some(Commands::Usage { action, .. }) = cli.command {
         return usage_log::run(log_home, action);
     }
     let timer = task.and_then(|name| usage_log::Timer::start(log_home, name));
@@ -1048,10 +1086,34 @@ async fn dispatch(cli: Cli, home: PathBuf, code: &mut i32) -> osminiai::Result<(
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             handle_tools(&kernel, action).await
         }
-        Commands::Update { check, .. } => osminiai::updater::run_cli_update(&home, check).await,
-        Commands::Doctor { json } => {
-            let report = osminiai::doctor::report()?;
+        Commands::Setup {
+            shortcut,
+            autostart,
+            voice,
+            json,
+            ..
+        } => setup::run(&home, shortcut, autostart, voice, json).await,
+        Commands::Update { check, json, .. } => {
             if json {
+                let hub = osminiai::updater::UpdateHub::new(home.clone(), false);
+                let status = if check {
+                    hub.check_now().await?
+                } else {
+                    hub.install_latest().await?
+                };
+                println!("{}", serde_json::json!({"ok":true,"status":status}));
+                Ok(())
+            } else {
+                osminiai::updater::run_cli_update(&home, check).await
+            }
+        }
+        Commands::Doctor { json } => {
+            let mut report = osminiai::doctor::report()?;
+            if json {
+                setup::checks(&home, &mut report).await;
+                if report["ok"] != true {
+                    *code = 1;
+                }
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print!("{}", osminiai::doctor::human_report(&report));
@@ -1272,10 +1334,12 @@ async fn handle_adapters(
                     }
                     // Merge with any override_urls/route given in --json; CLI rules win.
                     let mut merged: Vec<serde_json::Value> =
-                        osminiai::adapters::cdp::parse_overrides(&serde_json::Value::Object(obj.clone()))?
-                            .into_iter()
-                            .map(|r| serde_json::json!({"pattern": r.pattern, "path": r.path}))
-                            .collect();
+                        osminiai::adapters::cdp::parse_overrides(&serde_json::Value::Object(
+                            obj.clone(),
+                        ))?
+                        .into_iter()
+                        .map(|r| serde_json::json!({"pattern": r.pattern, "path": r.path}))
+                        .collect();
                     merged.extend(rules);
                     obj.remove("route");
                     obj.insert("override_urls".into(), serde_json::Value::Array(merged));
@@ -2257,8 +2321,8 @@ mod tests {
                             "*://example.com/app.css=mounts/site/app.css"
                         ]
                     );
-                    let rule = osminiai::adapters::cdp::parse_override_spec(&override_urls[1])
-                        .unwrap();
+                    let rule =
+                        osminiai::adapters::cdp::parse_override_spec(&override_urls[1]).unwrap();
                     assert_eq!(rule.pattern, "*://example.com/app.css");
                     assert_eq!(rule.path, "mounts/site/app.css");
                 }

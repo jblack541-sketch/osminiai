@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v1.9.0
+
+- Team posts print confirmation, fail visibly and deduplicate retries across restarts. Check delivery with `team status` and `team sent`.
+- Browser clicks return structured JSON for covered, hidden and missing elements.
+- Agent guides explain how to reply once and confirm delivery.
+- Route all output to Team globally or per agent. Routing defaults to off and appears in CLI and wake responses.
+- Added agent installation instructions, a copyable setup prompt, non-interactive setup and JSON diagnostics for PATH, home, Team, voice and the Windows runtime.
+
 ## v1.8.9
 
 - Mini shows and speaks the full Team reply instead of a short summary. The bubble grows to fit up to 8 lines, then pages through the rest while she speaks, and stays up until speech ends or for a reading time based on length when muted. Replies over about 4,000 characters end with "…full message in Team".

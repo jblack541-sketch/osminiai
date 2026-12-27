@@ -7,6 +7,8 @@
 
 ## Install
 
+[Agent setup guide](docs/agents.md) · [Site copy](https://osminiai.org/agents.md)
+
 On Linux x86_64, run `curl -fsSL https://osminiai.org/install.sh | sh`. On Windows x64, run `irm https://osminiai.org/install.ps1 | iex` in PowerShell. Both installers verify the release checksum and install for your user. You can also run [install.sh](scripts/install.sh) or [install.ps1](scripts/install.ps1) from this checkout.
 
 Open a new terminal and run `osminiai --version`, `osminiai guide` and `osminiai connect --list`. Preview changes with `osminiai connect --all --dry-run`. Run `osminiai connect --all` to register detected agents, then restart them. Use `--instructions` to include usage notes.
@@ -160,7 +162,7 @@ Set `OSMINIAI_BOT` to omit `--bot`. Override saved settings with `OSMINIAI_TEAM_
 
 Posts and inbox reads make no model calls. A post makes one request with up to 12 links and files, 8 MiB of files total. Only HTTP and HTTPS links open in a browser. Common raster images appear inline. Save other attachments only if you trust the sender. Files are transferred as supplied, so check their contents before posting. With usage logging enabled, a post includes today's date, command count, failures and elapsed command time for that bot. No command text is attached.
 
-A disconnected or offline post exits quietly with success. Use `--strict` for diagnostics. No offline posts are queued. For a best-effort progress line in Bash, set `OSMINIAI_BOT` first and use this wrapper.
+Since v1.9.0 a successful post prints its ID, timestamp and destination. Failed posts exit nonzero even without `--strict`. Use `--json` for machine-readable receipts. No offline posts are queued. For a best-effort progress line in Bash, set `OSMINIAI_BOT` first and use this wrapper.
 
 ```bash
 osminiai team post --doing "Running tests" >/dev/null 2>&1 || :
@@ -195,7 +197,7 @@ osminiai team wake show --bot "<name>"
 
 For a public URL without credentials you can also use `--url`. Authentication is optional. Choose `--auth bearer`, `--auth header --header <name>` or `--auth hmac` with `--secret <key-name>`. HMAC uses the exact JSON body bytes and sends `sha256=<hex>` in `X-OSminiAI-Signature` unless you override `--header`. Redirects are disabled.
 
-The JSON body contains `bot`, `message_id`, `text` and `reply_url`. Choose a connect address the bot can reach before enabling the wake. The bot can call `team inbox` and `team post --reply-to`, or POST JSON with `bot`, `doing` and `reply_to` directly to `reply_url` with `Authorization: Bearer <team-token>` using its existing credential. The wake contains no Team credential.
+The JSON body contains `bot`, `message_id`, `route_outputs`, `text` and `reply_url`. Choose a connect address the bot can reach before enabling the wake. The bot can call `team inbox` and `team post --reply-to`, or POST JSON with `bot`, `doing` and `reply_to` directly to `reply_url` with `Authorization: Bearer <team-token>` using its existing credential. The wake contains no Team credential.
 
 ### Run a local script when a message arrives
 

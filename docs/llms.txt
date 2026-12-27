@@ -1,0 +1,11 @@
+# OSminiAI
+
+> Local workspace, MCP tools, browser automation and Team messaging for AI agents.
+
+- [Agent setup and messaging](https://osminiai.org/agents.md) covers verified installs, unattended configuration, diagnostics, routing, retries and rollback.
+- [Windows x64 installer](https://osminiai.org/install.ps1)
+- [Linux x86_64 installer](https://osminiai.org/install.sh)
+- [Source and documentation](https://github.com/jblack541-sketch/osminiai)
+- [Releases and checksums](https://github.com/jblack541-sketch/osminiai/releases)
+
+Run osminiai guide --format json for the installed tool reference. Keep join codes private. Confirm Team replies once and stop.

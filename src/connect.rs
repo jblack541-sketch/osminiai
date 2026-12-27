@@ -18,7 +18,9 @@ pub struct Options {
     /// Show agent detection, connection status and config paths
     #[arg(long, conflicts_with = "agent")]
     list: bool,
-    #[arg(long, requires = "list")]
+    #[arg(long)]
+    yes: bool,
+    #[arg(long)]
     json: bool,
     /// Preview config and instruction changes without writing
     #[arg(long)]
@@ -968,6 +970,7 @@ fn block(text: &str, remove: bool) -> Result<String> {
     let start = "<!-- osminiai:instructions:start ";
     let end = "<!-- osminiai:instructions:end -->";
     let version = env!("CARGO_PKG_VERSION");
+    let team = crate::companion::team::INSTRUCTIONS;
     let content = if remove {
         String::new()
     } else {
@@ -980,7 +983,7 @@ OSminiAI is a local MCP server giving AI agents private workspace folders (VFS),
 ### Full Guide\n\
 - Read MCP resource `osminiai://guide`, invoke MCP prompt `osminiai_guide`, or run `osminiai guide` (add `--format json` for JSON).\n\
 \n\
-### Typical Workflow (MCP Tools)\n\
+### Team\n{team}\n\n### Typical Workflow (MCP Tools)\n\
 - **Inspect:** call `kernel_info` and `vfs_list`, then read or locate files with `vfs_read` and `vfs_search`.\n\
 - **Edit & undo:** take a checkpoint with `snapshot_create` before risky or multi-file edits, write with `vfs_write`, review with `snapshot_diff`, and undo with `snapshot_rollback`.\n\
 - **Skills:** list and run saved multi-step recipes with `skills_list` and `skills_run`.\n\
@@ -1223,7 +1226,13 @@ fn execute(o: Options, remove: bool) -> Result<String> {
 }
 
 pub fn run(o: Options, remove: bool) -> Result<()> {
-    println!("{}", execute(o, remove)?);
+    let machine = o.json && !o.list;
+    let message = execute(o, remove)?;
+    if machine {
+        println!("{}", json!({"ok":true,"message":message}));
+    } else {
+        println!("{message}");
+    }
     Ok(())
 }
 

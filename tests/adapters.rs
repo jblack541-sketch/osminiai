@@ -786,7 +786,12 @@ def handle_cdp(req):
         elif "querySelector" in expr and "!!" in expr:
             value = True
         elif "getClientRects" in expr:
-            value = [45, 67]
+            if '#covered' in expr and "return 'element_covered'" in expr:
+                value = "element_covered"
+            elif '#missing' in expr and "return 'selector_not_found'" in expr:
+                value = "selector_not_found"
+            else:
+                value = [45, 67]
         elif "?.value" in expr:
             value = STATE["value"]
         elif stripped == "keys":
@@ -968,6 +973,23 @@ async fn interactive_browser_runs_cdp_steps() {
     let result: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
     assert_eq!(result["steps"][3]["value"]["value"], "hello");
     assert_eq!(result["steps"][5]["value"], json!([2, 2]));
+}
+
+#[tokio::test]
+async fn click_failures_are_json_on_adapter_stdout() {
+    let (_dir, kernel) = boot_with_interactive_stub().await;
+    for (selector, code) in [("#covered", "element_covered"), ("#missing", "selector_not_found")] {
+        let result = kernel.adapter_run(
+            "default",
+            "headless_browser_interact",
+            json!({"steps":[{"action":"click","selector":selector}]}),
+        ).await.unwrap();
+        let body: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"]["selector"], selector);
+        assert_eq!(body["error"]["code"], code);
+        assert!(body["error"]["message"].is_string());
+    }
 }
 
 async fn boot_with_interactive_stub() -> (tempfile::TempDir, Kernel) {

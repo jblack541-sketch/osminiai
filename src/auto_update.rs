@@ -566,7 +566,7 @@ impl Install {
     }
 }
 
-pub fn control(mode: Option<&str>) -> Result<()> {
+pub fn control(mode: Option<&str>, machine: bool) -> Result<()> {
     let install = Install::locate()?;
     let mut lock = install.lock()?;
     let _guard = lock.write()?;
@@ -587,9 +587,17 @@ pub fn control(mode: Option<&str>) -> Result<()> {
             install.switch(None, &mut state)?;
             state.staged = None;
             install.save(&state)?;
-            println!("Restored previous release.");
+            if machine {
+                println!("{}", serde_json::json!({"ok":true}))
+            } else {
+                println!("Restored previous release.");
+            }
             return Ok(());
         }
+    }
+    if machine {
+        println!("{}", serde_json::json!({"ok":true,"enabled":state.enabled}));
+        return Ok(());
     }
     println!(
         "Auto-update {}{}",
