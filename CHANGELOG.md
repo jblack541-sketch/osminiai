@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## v1.9.5
+
+- Menu cleanup (option A): the duplicate "Route outputs to OSminiAI" control is removed from Overview → Settings and stays in the Team tab. Agents setup and the Remote Agent Feed move into the Team tab, and Record as Skill moves from Overview into Skills. Existing element ids are unchanged, and the Overview Agents button opens the Team tab.
+- Windows release packaging (`scripts/package-release.ps1`) uses sccache when it is installed, which shortens repeat release rebuilds. sccache stays optional: if it is not installed, or `OSMINIAI_NO_SCCACHE=1`, the release builds as before.
+
 ## v1.9.4
 
 - Reliable Team posts: `osminiai team post` and other Team client commands retry with backoff for ~30s on connect errors, timeouts, and 5xx responses, honor standard proxy env vars for non-loopback targets (including Tailscale's userspace HTTP proxy), and log real redacted errors to `team-client.log`.

@@ -21,6 +21,28 @@ foreach ($Required in @("README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LIC
     }
 }
 
+# Our own Windows release builds use sccache when it is installed.
+# End users do not need sccache: if it is missing, or OSMINIAI_NO_SCCACHE=1, the build runs normally.
+# sccache refuses incremental compilation, so turn incremental off only while sccache is wrapping rustc.
+$Sccache = $null
+if ($env:OSMINIAI_NO_SCCACHE -ne "1") {
+    if ($env:OSMINIAI_SCCACHE -and (Test-Path -LiteralPath $env:OSMINIAI_SCCACHE)) {
+        $Sccache = $env:OSMINIAI_SCCACHE
+    } else {
+        $FoundSccache = Get-Command sccache -ErrorAction SilentlyContinue
+        if ($FoundSccache) { $Sccache = $FoundSccache.Source }
+    }
+}
+$PrevWrapper = $env:RUSTC_WRAPPER
+$PrevIncremental = $env:CARGO_INCREMENTAL
+if ($Sccache) {
+    $env:RUSTC_WRAPPER = $Sccache
+    $env:CARGO_INCREMENTAL = "0"
+    Write-Host "Using sccache for this Windows release build: $Sccache"
+} else {
+    Write-Host "sccache not used; building Windows release normally"
+}
+
 Write-Host "Building Windows x86_64 release binaries"
 cargo build --release --locked --bins --features desktop-gui --target x86_64-pc-windows-msvc
 if ($LASTEXITCODE -ne 0) {
@@ -82,3 +104,6 @@ Copy-Item $Sums (Join-Path $Releases "SHA256SUMS.txt") -Force
 
 Write-Host "wrote $ZipPath"
 Get-Content $Sums
+
+if ($null -eq $PrevWrapper) { Remove-Item Env:RUSTC_WRAPPER -ErrorAction SilentlyContinue } else { $env:RUSTC_WRAPPER = $PrevWrapper }
+if ($null -eq $PrevIncremental) { Remove-Item Env:CARGO_INCREMENTAL -ErrorAction SilentlyContinue } else { $env:CARGO_INCREMENTAL = $PrevIncremental }
