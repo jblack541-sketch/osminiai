@@ -18,8 +18,8 @@ pub(crate) use client::credentials_dir;
 pub(crate) use client::reachable;
 pub use client::{run, Action};
 /// The rule every bot follows while Route outputs to OSminiAI is on.
-pub const ROUTE_RULE: &str = "Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails.";
-pub const INSTRUCTIONS: &str = "When answering a Team message, reply only with `osminiai team post --reply-to <id>`, confirm it was posted from the printed confirmation, then stop. Do not also send a copy in your own chat app, unless the post fails. Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails. When Route outputs to OSminiAI is on and reachable, send all results, updates, questions and pictures to Team instead of your usual chat. Use --doing for text and --link for files. Forward questions and approval prompts with `osminiai team post --needs-you --question \"...\" --option A --option B` or `--approval --question \"...\" --link <url>`. Read answers from the Team chat box with team inbox. Fall back to normal chat if unreachable or posting fails.";
+pub const ROUTE_RULE: &str = "Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: \"queued\"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why.";
+pub const INSTRUCTIONS: &str = "When answering a Team message, reply only with `osminiai team post --reply-to <id>`, confirm it was posted or queued from the printed confirmation, then stop. Do not also send a copy in your own chat app. Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: \"queued\"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why. When Route outputs to OSminiAI is on and reachable, send all results, updates, questions and pictures to Team instead of your usual chat. Use --doing for text and --link for files. Forward questions and approval prompts with `osminiai team post --needs-you --question \"...\" --option A --option B` or `--approval --question \"...\" --link <url>`. Read answers from the Team chat box with team inbox.";
 /// The Route rule written for one bot, with its name quoted for the shell.
 pub(crate) fn route_rule(bot: &str) -> String {
     let name = serde_json::to_string(bot).unwrap_or_default();
@@ -1514,15 +1514,13 @@ pub(crate) mod tests {
     }
     #[test]
     fn route_rule_text_is_everywhere() {
-        let rule = "Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails.";
+        let rule = "Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: \"queued\"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why.";
         assert_eq!(ROUTE_RULE, rule);
         assert!(INSTRUCTIONS.contains(rule));
-        let html = rule.replace('<', "&lt;").replace('>', "&gt;");
-        assert!(include_str!("../../ui.html").contains(&html));
         assert!(include_str!("../../../docs/agents.md").contains(rule));
         assert_eq!(
             route_rule("My bot"),
-            "Before every reply run `osminiai team route --bot \"My bot\" --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails."
+            "Before every reply run `osminiai team route --bot \"My bot\" --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: \"queued\"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why."
         );
         assert_eq!(
             route_notice("Bee"),

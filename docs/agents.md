@@ -69,11 +69,11 @@ osminiai team status ID --json
 osminiai team sent --limit 20 --json
 ```
 
-Prefer stdin for the private code. Use --bot NAME to override the saved bot. A route query returns 0 for on, 3 for off, 1 on connection failure. When route_outputs is true and reachable, send **all** results, updates, questions and pictures to Team instead of your chat app. Attach each picture with --link PATH. The user can answer questions in the Team chat box. Read those answers with team inbox. Fall back to normal chat if unreachable or posting fails. Wake bodies and post receipts carry route_outputs. Inbox keeps its JSON array unchanged and reports route_outputs on stderr.
+Prefer stdin for the private code. Use --bot NAME to override the saved bot. A route query returns 0 for on, 3 for off, 1 on connection failure. When route_outputs is true and reachable, send **all** results, updates, questions and pictures to Team instead of your chat app. Attach each picture with --link PATH. The user can answer questions in the Team chat box. Read those answers with team inbox. Wake bodies and post receipts carry route_outputs. Inbox keeps its JSON array unchanged and reports route_outputs on stderr.
 
-When answering a Team message, reply only with `osminiai team post --reply-to <id>`, confirm it was posted from the printed confirmation, then stop. Do not also send a copy in your own chat app, unless the post fails. Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails.
+When answering a Team message, reply only with `osminiai team post --reply-to <id>`, confirm it was posted or queued from the printed confirmation, then stop. Do not also send a copy in your own chat app. Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: "queued"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why.
 
-Include --doing TEXT. Keep the same --dedupe-key KEY for retries or omit it for automatic matching by bot, text, reply ID and ordered links. Change the key for a deliberately repeated message. The server retains retry receipts for 600 seconds by default (OSMINIAI_TEAM_DEDUPE_SECONDS). A duplicate returns the original ID and time. Status checks current server history (posted or missing), while sent shows local receipts. Neither proves a human read the post. No offline queue exists.
+Include --doing TEXT. Keep the same --dedupe-key KEY for retries or omit it for automatic matching by bot, text, reply ID and ordered links. Change the key for a deliberately repeated message. The server retains retry receipts for 600 seconds by default (OSMINIAI_TEAM_DEDUPE_SECONDS). A duplicate returns the original ID and time. Status checks current server history (posted or missing), while sent shows local receipts. Neither proves a human read the post. Use `osminiai team outbox list --json` to inspect queued posts and `osminiai team outbox flush` to retry delivery manually. Automatic retries run every 15 seconds for up to 15 minutes.
 
 ## Human handoffs
 
@@ -89,7 +89,7 @@ Close other running instances. Run `osminiai update --rollback --yes --json` to 
 
 **Route rule.** While Route outputs to OSminiAI is on for a bot, follow this rule exactly:
 
-Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails.
+Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: "queued"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why.
 
 When a bot's effective routing turns from off to on (its own toggle or Route all), OSminiAI sends it one `[System] Route outputs to OSminiAI is now ON for NAME.` Team message containing the rule with its name filled in. The message arrives through the normal inbox and wake. Repeating the toggle while already on sends nothing. Turning routing off and on again sends it once more. Wake bodies, `team route --bot NAME --json` and `/api/team/check` include `route_rule` while routing is on.
 

@@ -16,12 +16,14 @@ async fn team_storage_is_hidden_from_overlapping_mounts() {
     assert!(k.vfs_read("default", path).is_err());
 }
 #[test]
-fn offline_exit() {
+fn team_offline_exit() {
     let dir = tempfile::tempdir().unwrap();
     let run = |strict: bool, connected: bool| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_osminiai"));
         c.env("OSMINIAI_HOME", dir.path())
             .env("OSMINIAI_USER_DIR", dir.path())
+            .env("OSMINIAI_TEAM_NO_WATCHER", "1")
+            .env("OSMINIAI_TEAM_RETRY_MS", "300")
             .env_remove("OSMINIAI_TEAM_TOKEN")
             .env_remove("OSMINIAI_TEAM_URL")
             .env_remove("OSMINIAI_TEAM_PROXY")
@@ -43,9 +45,15 @@ fn offline_exit() {
         c.output().unwrap()
     };
     for connected in [false, true] {
-        let result = run(false, connected);
-        assert!(!result.status.success() && result.stdout.is_empty() && !result.stderr.is_empty());
-        assert!(!run(true, connected).status.success());
+        for strict in [true, false] {
+            let result = run(strict, connected);
+            assert_eq!(result.status.success(), connected);
+            if connected {
+                assert!(result.stdout.starts_with(b"queued "));
+            } else {
+                assert!(result.stdout.is_empty() && !result.stderr.is_empty());
+            }
+        }
     }
 }
 
@@ -122,7 +130,7 @@ async fn join_checks_without_reading_and_remembers_the_bot() {
     assert!(!out.contains(&token) && !out.contains(&code));
     assert!(out.contains("osminiai team inbox --bot \"Test bot\""));
     assert!(out.contains(
-        "Before every reply run `osminiai team route --bot \"Test bot\" --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails."
+        "Before every reply run `osminiai team route --bot \"Test bot\" --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: \"queued\"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why."
     ));
     assert!(run(&["post", "--doing", "Done", "--strict"])
         .status
@@ -559,7 +567,7 @@ async fn host_route_list_and_answers() {
     let inbox = cli(&["inbox", "--bot", "Bob"]);
     assert_eq!(
         inbox[0]["text"],
-        "[System] Route outputs to OSminiAI is now ON for Bob. Before every reply run `osminiai team route --bot \"Bob\" --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails."
+        "[System] Route outputs to OSminiAI is now ON for Bob. Before every reply run `osminiai team route --bot \"Bob\" --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: \"queued\"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why."
     );
     assert_eq!(run(&["route", "--all", "off"]).stdout, b"off\n");
     assert_eq!(cli(&["route", "--all"])["route_all"], false);

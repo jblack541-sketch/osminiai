@@ -13,6 +13,10 @@ use std::{
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
+    Outbox {
+        #[command(subcommand)]
+        action: OutboxAction,
+    },
     /// Check an invitation and save a private Team connection
     Join {
         #[arg(conflicts_with = "code_stdin")]
@@ -186,6 +190,8 @@ impl Wake {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Connection {
     #[serde(skip)]
+    home: PathBuf,
+    #[serde(skip)]
     dashboard: bool,
     #[serde(skip)]
     host: bool,
@@ -214,23 +220,130 @@ fn bot_name(bot: Option<String>, saved: Option<String>) -> Result<String> {
         .filter(|s| super::valid_bot(s))
         .ok_or_else(|| E::msg("Set --bot or OSMINIAI_BOT"))
 }
-fn client(proxy: Option<&str>, seconds: u64) -> Result<reqwest::Client> {
+fn client(url: &str, proxy: Option<&str>, seconds: u64) -> Result<reqwest::Client> {
+    let url = web(url).ok_or_else(|| E::msg("Invalid Team URL"))?;
     let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(2))
+        .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(seconds))
         .redirect(reqwest::redirect::Policy::none());
-    if let Some(proxy) = proxy {
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    if host.trim_end_matches('.') == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    {
+        builder = builder.no_proxy();
+    } else if let Some(proxy) = proxy {
         if !proxy.starts_with("http://") {
             return Err(E::msg("Expected an HTTP proxy"));
         }
         builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|_| E::msg("Invalid proxy"))?);
+    } else {
+        let keys = if url.scheme() == "https" {
+            ["HTTPS_PROXY", "https_proxy"]
+        } else {
+            ["HTTP_PROXY", "http_proxy"]
+        };
+        if let Some(p) = keys
+            .into_iter()
+            .chain(["ALL_PROXY", "all_proxy"])
+            .filter_map(|k| env::var(k).ok())
+            .find(|p| !p.is_empty())
+        {
+            builder = builder.proxy(
+                reqwest::Proxy::all(p)
+                    .map_err(|_| E::msg("Invalid environment proxy"))?
+                    .no_proxy(reqwest::NoProxy::from_env()),
+            );
+        }
     }
     builder
         .build()
         .map_err(|_| E::msg("Cannot start HTTP client"))
 }
+
+#[derive(Debug)]
+struct Failure {
+    message: String,
+    transient: bool,
+    status: u16,
+    attempts: u32,
+}
+impl Failure {
+    fn permanent(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            transient: false,
+            status: 0,
+            attempts: 1,
+        }
+    }
+    fn network(e: reqwest::Error) -> Self {
+        use std::error::Error;
+        let e = e.without_url();
+        let mut message = e.to_string();
+        let mut source = e.source();
+        while let Some(cause) = source {
+            message.push_str(&format!(": {cause}"));
+            source = cause.source();
+        }
+        Self {
+            transient: !e.is_builder()
+                && (e.is_connect()
+                    || e.is_timeout()
+                    || e.is_request()
+                    || e.is_body()
+                    || e.is_decode()),
+            ..Self::permanent(message)
+        }
+    }
+}
+impl From<Failure> for E {
+    fn from(f: Failure) -> Self {
+        E::msg(f.message)
+    }
+}
+
+async fn response(req: reqwest::RequestBuilder) -> std::result::Result<Value, Failure> {
+    let res = req.send().await.map_err(Failure::network)?;
+    let status = res.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let body = res.text().await.unwrap_or_default();
+        return Err(Failure {
+            status: code,
+            transient: matches!(code, 408 | 429 | 500..=599),
+            ..Failure::permanent(format!("Team request failed ({status}): {body}"))
+        });
+    }
+    let bytes = res.bytes().await.map_err(Failure::network)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| Failure::permanent(format!("Invalid Team response: {e}")))
+}
+fn budget() -> Duration {
+    Duration::from_millis(
+        var("RETRY_MS")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(30000)
+            .clamp(0, 120000) as u64,
+    )
+}
 impl Connection {
+    fn origin(&self) -> String {
+        web(&self.url)
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default()
+    }
+    fn log(&self, route: &str, f: &Failure) -> std::io::Result<()> {
+        use std::io::Write;
+        fs::create_dir_all(&self.home)?;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.home.join("team-client.log"))?;
+        let row = json!({"time":chrono::Utc::now(),"route":route,"attempt":f.attempts,"transient":f.transient,"error":f.message,"host":self.origin()});
+        file.write_all(format!("{row}\n").as_bytes())
+    }
     fn validate(&self) -> Result<()> {
         if (!self.dashboard && self.token.trim().is_empty())
             || web(&self.url)
@@ -240,49 +353,70 @@ impl Connection {
         }
         Ok(())
     }
-    async fn get(&self, route: &str) -> Result<Value> {
-        self.validate()?;
-        let req = client(self.proxy.as_deref(), 4)?.get(format!(
-            "{}/api/team/{route}",
-            self.url.trim_end_matches('/')
-        ));
-        let req = if self.dashboard {
-            req
-        } else {
-            req.bearer_auth(&self.token)
-        };
-        let res = req
-            .send()
-            .await
-            .map_err(|_| E::msg("Team is offline or timed out"))?;
-        response(res).await
-    }
     async fn request(&self, route: &str, body: &impl Serialize, wait: u64) -> Result<Value> {
-        self.validate()?;
-        let req = client(self.proxy.as_deref(), wait + 4)?.post(format!(
-            "{}/api/team/{route}",
-            self.url.trim_end_matches('/')
-        ));
-        let req = if self.dashboard {
-            req
-        } else {
-            req.bearer_auth(&self.token)
-        };
-        let res = req
-            .json(body)
-            .send()
-            .await
-            .map_err(|_| E::msg("Team is offline or timed out"))?;
-        response(res).await
+        let mut limit = budget();
+        if route == "inbox" && wait > 0 {
+            limit = limit.min(Duration::from_secs(wait))
+        }
+        Ok(self
+            .call(route, Some(serde_json::to_value(body)?), wait, limit)
+            .await?)
     }
-}
-async fn response(res: reqwest::Response) -> Result<Value> {
-    if !res.status().is_success() {
-        return Err(E::msg(format!("Team request failed ({})", res.status())));
+    async fn call(
+        &self,
+        route: &str,
+        body: Option<Value>,
+        wait: u64,
+        limit: Duration,
+    ) -> std::result::Result<Value, Failure> {
+        let start = std::time::Instant::now();
+        let http = self
+            .validate()
+            .and_then(|_| client(&self.url, self.proxy.as_deref(), (wait + 8).max(10)))
+            .map_err(|e| {
+                let f = Failure::permanent(e.to_string());
+                let _ = self.log(route, &f);
+                f
+            })?;
+        let url = format!("{}/api/team/{route}", self.url.trim_end_matches('/'));
+        let mut delay = Duration::from_millis(500);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut req = match &body {
+                Some(b) => http.post(&url).json(b),
+                None => http.get(&url),
+            };
+            if !self.dashboard {
+                req = req.bearer_auth(&self.token)
+            }
+            let mut failure = match response(req).await {
+                Ok(v) => return Ok(v),
+                Err(f) => f,
+            };
+            failure.attempts = attempt;
+            if !self.token.is_empty() {
+                failure.message = failure.message.replace(&self.token, "[redacted]")
+            }
+            let lower = failure.message.to_ascii_lowercase();
+            if let Some(i) = ["authorization", "bearer ", "\"token\"", "access_token"]
+                .iter()
+                .filter_map(|s| lower.find(s))
+                .min()
+            {
+                failure.message.truncate(i);
+                failure.message.push_str("[redacted]")
+            }
+            failure.message = failure.message.chars().take(200).collect();
+            let _ = self.log(route, &failure);
+            let left = limit.saturating_sub(start.elapsed());
+            if !failure.transient || left.is_zero() {
+                return Err(failure);
+            }
+            tokio::time::sleep(delay.min(left)).await;
+            delay = (delay * 2).min(Duration::from_secs(6));
+        }
     }
-    res.json()
-        .await
-        .map_err(|_| E::msg("Invalid Team response"))
 }
 fn attach(p: &mut Post, links: Vec<String>) -> Result<()> {
     if links.len() > 12 {
@@ -320,23 +454,20 @@ async fn local(home: PathBuf, body: Value) -> Result<Value> {
     if env::var_os(crate::native::AGENT_MARKER).is_some() {
         return Err(E::msg("Local dashboard access required"));
     }
-    let (url, _) = discovery::discover(home)?;
-    let res = client(None, 12)?
-        .post(format!(
-            "{url}/api/team/{}",
-            if body["op"] == "route" {
-                "route"
-            } else if body["op"] == "invite" {
-                "invite"
-            } else {
-                "wake"
-            }
-        ))
-        .json(&body)
-        .send()
-        .await
-        .map_err(|_| E::msg("Local dashboard unavailable"))?;
-    response(res).await
+    let (url, _) = discovery::discover(home.clone())?;
+    let route = match body["op"].as_str() {
+        Some("route") => "route",
+        Some("invite") => "invite",
+        _ => "wake",
+    };
+    Connection {
+        home,
+        url,
+        dashboard: true,
+        ..Default::default()
+    }
+    .request(route, &body, 0)
+    .await
 }
 // The receiver cannot recognize secrets that exist only on this machine.
 fn redact(p: &mut Post, store: &crate::secrets::Store) -> Result<()> {
@@ -397,7 +528,12 @@ struct Invite {
 fn clean(input: &str) -> &str {
     input.trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
 }
-async fn join(code: &str, bot: Option<String>, proxy: Option<String>) -> Result<Connection> {
+async fn join(
+    home: &Path,
+    code: &str,
+    bot: Option<String>,
+    proxy: Option<String>,
+) -> Result<Connection> {
     let bad = || E::msg("Invalid Team join code");
     if code.len() > 65536 {
         return Err(bad());
@@ -410,10 +546,12 @@ async fn join(code: &str, bot: Option<String>, proxy: Option<String>) -> Result<
     if !super::valid_bot(&name) || invite.urls.is_empty() || invite.urls.len() > 12 {
         return Err(bad());
     }
+    let proxy = proxy.or_else(|| var("PROXY"));
     let mut attempts = vec![];
     let mut fallback = vec![];
     for url in invite.urls {
         let c = Connection {
+            home: home.to_owned(),
             dashboard: false,
             host: false,
             url,
@@ -446,17 +584,35 @@ async fn join(code: &str, bot: Option<String>, proxy: Option<String>) -> Result<
         }
         attempts.push(c);
     }
+    // Try every advertised address before spending the retry window on one.
+    let mut retry = Vec::new();
+    let mut last = E::msg("Team code revoked");
     for c in attempts.into_iter().chain(fallback) {
-        if c.request("check", &json!({}), 0)
-            .await
-            .is_ok_and(|v| v["ok"] == true)
-        {
-            return Ok(c);
+        match c.call("check", Some(json!({})), 0, Duration::ZERO).await {
+            Ok(v) if v["ok"] == true => return Ok(c),
+            Ok(_) => last = E::msg("Team code revoked"),
+            Err(f) => {
+                if f.transient {
+                    retry.push(c)
+                }
+                last = f.into();
+            }
         }
     }
-    Err(E::msg(
-        "Team offline or code revoked. Check the feed and network.",
-    ))
+    let limit = budget();
+    let start = std::time::Instant::now();
+    for c in retry {
+        let remaining = limit.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        match c.call("check", Some(json!({})), 0, remaining).await {
+            Ok(v) if v["ok"] == true => return Ok(c),
+            Ok(_) => last = E::msg("Team code revoked"),
+            Err(f) => last = f.into(),
+        }
+    }
+    Err(last)
 }
 #[derive(Debug, Subcommand)]
 pub enum InboxAction {
@@ -616,6 +772,7 @@ fn host_connection(home: &Path) -> Connection {
         .or_else(|| prefs["remote_token"].as_str())
         .unwrap_or_default();
     Connection {
+        home: home.to_owned(),
         dashboard,
         host: true,
         url: format!("http://127.0.0.1:{port}"),
@@ -633,6 +790,7 @@ fn connection(home: &Path) -> Connection {
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     Connection {
+        home: home.to_owned(),
         dashboard: false,
         host: false,
         bot: saved.bot.filter(|b| !b.trim().is_empty()),
@@ -662,6 +820,210 @@ fn record(home: &Path, v: &Value) -> std::io::Result<()> {
         json!({"host":v["host"],"time":v["time"],"message_id":v["message_id"],"state":"posted"})
     )
 }
+#[derive(Debug, Subcommand)]
+pub enum OutboxAction {
+    List,
+    Flush {
+        #[arg(long)]
+        watch: bool,
+    },
+}
+#[derive(Serialize, Deserialize)]
+struct OutboxEntry {
+    id: uuid::Uuid,
+    queued_at: chrono::DateTime<chrono::Utc>,
+    attempts: u32,
+    last_error: String,
+    host: String,
+    post: Post,
+}
+fn lockfile(home: &Path, name: &str) -> Result<fs::File> {
+    fs::create_dir_all(home)?;
+    Ok(fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(home.join(name))?)
+}
+fn read_queue(home: &Path) -> Result<Vec<OutboxEntry>> {
+    match fs::read(home.join("team-outbox.json")) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e.into()),
+    }
+}
+fn edit_queue<T>(home: &Path, edit: impl FnOnce(&mut Vec<OutboxEntry>) -> T) -> Result<T> {
+    let lock = lockfile(home, "team-outbox.data.lock")?;
+    lock.lock()?;
+    let mut items = read_queue(home)?;
+    let result = edit(&mut items);
+    let mut tmp = tempfile::NamedTempFile::new_in(home)?;
+    serde_json::to_writer(&mut tmp, &items)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(home.join("team-outbox.json"))
+        .map_err(|e| e.error)?;
+    Ok(result)
+}
+fn spawn_watcher(home: &Path) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    if var("NO_WATCHER").as_deref() == Some("1") {
+        return Ok(());
+    }
+    let mut cmd = Command::new(env::current_exe()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.arg("--home")
+        .arg(home)
+        .args(["team", "outbox", "flush", "--watch"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+impl Connection {
+    async fn deliver(&self, post: &Post, limit: Duration) -> std::result::Result<Value, Failure> {
+        // Downgrade only the wire copy for pre-1.9.2 and pre-1.9.0 hosts.
+        let mut body = serde_json::to_value(post).map_err(|e| Failure::permanent(e.to_string()))?;
+        let start = std::time::Instant::now();
+        let mut v = loop {
+            match self
+                .call(
+                    "post",
+                    Some(body.clone()),
+                    0,
+                    limit.saturating_sub(start.elapsed()),
+                )
+                .await
+            {
+                Err(f) if f.status == 422 => {
+                    let fields = body.as_object_mut().unwrap();
+                    if fields.remove("needs_you").is_some() {
+                        for key in ["question", "options", "needs_you_kind"] {
+                            fields.remove(key);
+                        }
+                    } else if fields.remove("dedupe_key").is_none() {
+                        return Err(f);
+                    }
+                }
+                result => break result?,
+            }
+        };
+        if v["ok"] == true && v.get("message_id").is_none() {
+            v["legacy"] = json!(true);
+            v["message_id"] = json!("unknown");
+            v["time"] =
+                json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        }
+        if v["ok"] != true
+            || v["message_id"].as_str().is_none_or(str::is_empty)
+            || v["time"]
+                .as_str()
+                .is_none_or(|s| chrono::DateTime::parse_from_rfc3339(s).is_err())
+        {
+            let f = Failure::permanent("Team did not confirm the post");
+            let _ = self.log("post", &f);
+            return Err(f);
+        }
+
+        v["host"] = json!(self.origin());
+        v["state"] = json!("posted");
+        v["queued"] = json!(false);
+        if let Err(e) = record(&self.home, &v) {
+            eprintln!("Cannot save sent log: {e}")
+        }
+        Ok(v)
+    }
+    async fn submit(&self, post: Post) -> Result<Value> {
+        let failure = match self.deliver(&post, budget()).await {
+            Ok(v) => return Ok(v),
+            Err(f) if f.transient => f,
+            Err(f) => return Err(f.into()),
+        };
+        let host = self.origin();
+        let result = edit_queue(&self.home, |items| {
+            let index = items
+                .iter()
+                .position(|item| item.host == host && item.post.dedupe_key == post.dedupe_key)
+                .unwrap_or_else(|| {
+                    items.push(OutboxEntry {
+                        id: uuid::Uuid::new_v4(),
+                        queued_at: chrono::Utc::now(),
+                        attempts: 0,
+                        last_error: String::new(),
+                        host,
+                        post,
+                    });
+                    items.len() - 1
+                });
+            let item = &mut items[index];
+            item.attempts = item.attempts.saturating_add(failure.attempts);
+            item.last_error = failure.message;
+            json!({"ok":true,"state":"queued","queued":true,"outbox_id":item.id,"queued_at":item.queued_at,"host":item.host,"dedupe_key":item.post.dedupe_key,"error":item.last_error})
+        })?;
+        if let Err(e) = spawn_watcher(&self.home) {
+            eprintln!("Cannot start outbox watcher: {e}")
+        }
+        Ok(result)
+    }
+    async fn flush(&self, quick: bool) -> Result<usize> {
+        // Serialize deliveries, but allow enqueues while the network is slow.
+        let lock = lockfile(&self.home, "team-outbox.flush.lock")?;
+        match lock.try_lock() {
+            Ok(()) => (),
+            Err(fs::TryLockError::WouldBlock) => return Ok(0),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let mut sent = 0;
+        for entry in read_queue(&self.home)? {
+            if entry.host != self.origin() {
+                continue;
+            }
+            let result = self
+                .deliver(&entry.post, if quick { Duration::ZERO } else { budget() })
+                .await;
+            edit_queue(&self.home, |items| {
+                if let Some(i) = items.iter().position(|item| item.id == entry.id) {
+                    match result {
+                        Ok(_) => {
+                            items.remove(i);
+                            sent += 1;
+                        }
+                        Err(f) => {
+                            items[i].attempts = items[i].attempts.saturating_add(f.attempts);
+                            items[i].last_error = f.message;
+                        }
+                    }
+                }
+            })?;
+        }
+        Ok(sent)
+    }
+    async fn watch(&self) -> Result<()> {
+        let lock = lockfile(&self.home, "team-outbox.lock")?;
+        match lock.try_lock() {
+            Ok(()) => (),
+            Err(fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        loop {
+            self.flush(true).await?;
+            if read_queue(&self.home)?.is_empty() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+    }
+}
 pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Result<()> {
     let path = config(&home);
     match action {
@@ -688,7 +1050,7 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
             if code_stdin {
                 std::io::stdin().read_line(&mut code)?;
             }
-            let c = join(clean(&code), bot, proxy).await?;
+            let c = join(&home, clean(&code), bot, proxy).await?;
             let dir = path.parent().unwrap();
             fs::create_dir_all(dir.parent().unwrap())?;
             crate::adapters::login::private(dir)?;
@@ -729,6 +1091,7 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
                 token = Some(clean(&line).into());
             }
             let c = Connection {
+                home: home.to_owned(),
                 dashboard: false,
                 host: false,
                 bot: None,
@@ -737,7 +1100,7 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
                 proxy: proxy.or_else(|| var("PROXY")),
             };
             c.validate()?;
-            client(c.proxy.as_deref(), 4)?;
+            client(&c.url, c.proxy.as_deref(), 10)?;
             let dir = path.parent().unwrap();
             fs::create_dir_all(dir.parent().unwrap())?;
             crate::adapters::login::private(dir)?;
@@ -748,7 +1111,48 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
         }
         action => {
             let c = connection(&home);
+            if !matches!(action, Action::Outbox { .. })
+                && home
+                    .join("team-outbox.json")
+                    .metadata()
+                    .is_ok_and(|m| m.len() > 2)
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(2), c.flush(true)).await;
+            }
             match action {
+                Action::Outbox { action } => match action {
+                    OutboxAction::List => {
+                        let items = read_queue(&home)?;
+                        let age = items.first().map_or(0, |i| {
+                            (chrono::Utc::now() - i.queued_at).num_seconds().max(0)
+                        });
+                        if machine {
+                            println!(
+                                "{}",
+                                json!({"count":items.len(),"oldest_age_secs":age,"items":items})
+                            )
+                        } else {
+                            println!("{} queued", items.len());
+                            for i in items {
+                                println!("{} {} {} {}", i.id, i.queued_at, i.host, i.last_error)
+                            }
+                        }
+                    }
+                    OutboxAction::Flush { watch: true } => {
+                        tokio::time::timeout(Duration::from_secs(900), c.watch())
+                            .await
+                            .unwrap_or(Ok(()))?
+                    }
+                    OutboxAction::Flush { watch: false } => {
+                        let sent = c.flush(false).await?;
+                        let remaining = read_queue(&home)?.len();
+                        if machine {
+                            println!("{}", json!({"sent":sent,"remaining":remaining}))
+                        } else {
+                            println!("{sent} posted, {remaining} queued")
+                        }
+                    }
+                },
                 Action::Sent { limit } => {
                     let data = match fs::read_to_string(home.join("team-sent.jsonl")) {
                         Ok(s) => s,
@@ -791,7 +1195,7 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
                     set: None,
                     all: Some(mode),
                 } if mode == "list" => {
-                    let v = c.get("routes").await?;
+                    let v = c.call("routes", None, 0, budget()).await?;
                     let bots = v["bots"]
                         .as_array()
                         .ok_or_else(|| E::msg("Team route list unsupported"))?;
@@ -863,7 +1267,12 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
                         .request("inbox", &json!({"bot":bot,"wait":wait}), wait)
                         .await?;
                     println!("{rows}");
-                    if let Ok(v) = c.request("check", &json!({"bot":bot}), 0).await {
+                    let followup = if wait > 0 {
+                        budget().min(Duration::from_secs(wait))
+                    } else {
+                        budget()
+                    };
+                    if let Ok(v) = c.call("check", Some(json!({"bot":bot})), 0, followup).await {
                         eprintln!("route_outputs={}", v["route_outputs"])
                     }
                     // Unacknowledged messages are offered again after a short lease.
@@ -874,7 +1283,8 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
                         .filter_map(|r| r["id"].as_str())
                         .collect();
                     if !ack.is_empty() {
-                        c.request("inbox", &json!({"bot":bot,"ack":ack}), 0).await?;
+                        c.call("inbox", Some(json!({"bot":bot,"ack":ack})), 0, followup)
+                            .await?;
                     }
                 }
                 Action::Post {
@@ -923,51 +1333,16 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
                     });
                     attach(&mut p, link)?;
                     redact(&mut p, &crate::secrets::Store::load(&home)?)?;
-                    let rejected = |e: &E| e.to_string().contains("(422");
-                    let mut v = match c.request("post", &p, 0).await {
-                        // Servers older than 1.9.2 reject the needs-you fields; the
-                        // question is still in doing, so send a plain post instead.
-                        Err(e) if rejected(&e) && p.needs_you => {
-                            p.needs_you = false;
-                            p.question = None;
-                            p.options.clear();
-                            p.needs_you_kind = None;
-                            match c.request("post", &p, 0).await {
-                                Err(e) if rejected(&e) => {
-                                    p.dedupe_key = None;
-                                    c.request("post", &p, 0).await?
-                                }
-                                other => other?,
-                            }
-                        }
-                        // Servers older than 1.9.0 reject the dedupe_key field and answer {"ok":true} only.
-                        Err(e) if rejected(&e) => {
-                            p.dedupe_key = None;
-                            c.request("post", &p, 0).await?
-                        }
-                        other => other?,
-                    };
-                    if v["ok"] == true && v.get("message_id").is_none() {
-                        v["legacy"] = json!(true);
-                        v["message_id"] = json!("unknown");
-                        v["time"] =
-                            json!(chrono::Utc::now()
-                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-                    }
-                    if v["ok"] != true
-                        || v["message_id"].as_str().is_none_or(str::is_empty)
-                        || v["time"]
-                            .as_str()
-                            .is_none_or(|s| chrono::DateTime::parse_from_rfc3339(s).is_err())
-                    {
-                        return Err(E::msg("Team did not confirm the post"));
-                    }
-                    v["host"] = json!(web(&c.url).unwrap().origin().ascii_serialization());
-                    if let Err(e) = record(&home, &v) {
-                        eprintln!("Cannot save sent log: {e}")
-                    }
+                    let v = c.submit(p).await?;
                     if machine {
                         println!("{v}")
+                    } else if v["queued"] == true {
+                        println!(
+                            "queued {} for {} (will retry automatically): {}",
+                            v["outbox_id"].as_str().unwrap(),
+                            v["host"].as_str().unwrap(),
+                            v["error"].as_str().unwrap()
+                        )
                     } else {
                         println!(
                             "posted {} at {} to {}",
@@ -988,6 +1363,172 @@ pub async fn run(home: PathBuf, action: Action, machine: bool, yes: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
+
+    // Run each case in its own process so proxy variables never race other tests.
+    fn isolated() -> bool {
+        if env::var_os("TEAM_TEST_CHILD").is_some() {
+            return true;
+        }
+        let status = std::process::Command::new(env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .env("TEAM_TEST_CHILD", "1")
+            .env("OSMINIAI_TEAM_RETRY_MS", "300")
+            .env("OSMINIAI_TEAM_NO_WATCHER", "1")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        false
+    }
+    async fn fixture() -> (tempfile::TempDir, Connection, TcpListener) {
+        let home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = Connection {
+            home: home.path().into(),
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            token: "private-test-token".into(),
+            ..Default::default()
+        };
+        (home, c, listener)
+    }
+    async fn reply(listener: &TcpListener, status: u16, body: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut data = vec![];
+        loop {
+            assert!(socket.read_buf(&mut data).await.unwrap() > 0);
+            let text = String::from_utf8_lossy(&data);
+            if let Some((head, payload)) = text.split_once("\r\n\r\n") {
+                let len = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: ")?.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if payload.len() >= len {
+                    break;
+                }
+            }
+        }
+        socket.write_all(format!("HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        String::from_utf8(data).unwrap()
+    }
+    fn post() -> Post {
+        Post {
+            bot: "Bee".into(),
+            doing: "hello".into(),
+            dedupe_key: Some("stable".into()),
+            ..Default::default()
+        }
+    }
+    #[tokio::test]
+    async fn retries_service_unavailable() {
+        if !isolated() {
+            return;
+        }
+        let (_home, c, listener) = fixture().await;
+        let (result, ()) = tokio::join!(c.submit(post()), async {
+            reply(&listener, 503, "busy").await;
+            reply(&listener, 200, r#"{"ok":true}"#).await;
+        });
+        let v = result.unwrap();
+        assert_eq!(v["state"], "posted");
+        assert_eq!(v["queued"], false);
+        let log = fs::read_to_string(c.home.join("team-client.log")).unwrap();
+        assert!(log.contains("503") && log.contains("busy"));
+    }
+    #[tokio::test]
+    async fn offline_posts_queue_once() {
+        if !isolated() {
+            return;
+        }
+        let (_home, c, listener) = fixture().await;
+        drop(listener);
+        let v = c.submit(post()).await.unwrap();
+        assert_eq!(v["state"], "queued");
+        assert_eq!(v["outbox_id"], c.submit(post()).await.unwrap()["outbox_id"]);
+        let items = read_queue(&c.home).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].post.dedupe_key.as_deref(), Some("stable"));
+        assert!(items[0].last_error.to_lowercase().contains("connect"));
+    }
+    #[tokio::test]
+    async fn flush_preserves_key_and_records_delivery() {
+        if !isolated() {
+            return;
+        }
+        let (_home, c, listener) = fixture().await;
+        let (queued, ()) = tokio::join!(c.submit(post()), async {
+            for _ in 0..2 {
+                reply(&listener, 503, "busy").await;
+            }
+        });
+        assert_eq!(queued.unwrap()["queued"], true);
+        let (sent, request) = tokio::join!(
+            c.flush(false),
+            reply(
+                &listener,
+                200,
+                r#"{"ok":true,"message_id":"confirmed","time":"2026-01-01T00:00:00Z"}"#
+            )
+        );
+        assert_eq!(sent.unwrap(), 1);
+        assert!(request.contains(r#""dedupe_key":"stable""#));
+        assert!(read_queue(&c.home).unwrap().is_empty());
+        let row: Value =
+            serde_json::from_slice(&fs::read(c.home.join("team-sent.jsonl")).unwrap()).unwrap();
+        assert_eq!(row["state"], "posted");
+        assert_eq!(row["message_id"], "confirmed");
+    }
+    #[tokio::test]
+    async fn proxy_selection() {
+        if !isolated() {
+            return;
+        }
+        let (_home, mut c, listener) = fixture().await;
+        let (direct, _) = tokio::join!(
+            c.call("routes", None, 0, Duration::ZERO),
+            reply(&listener, 200, "{}")
+        );
+        direct.unwrap();
+        env::set_var("HTTP_PROXY", &c.url);
+        c.url = "http://remote.invalid".into();
+        for explicit in [false, true] {
+            if explicit {
+                c.proxy = env::var("HTTP_PROXY").ok();
+                env::set_var("HTTP_PROXY", "http://127.0.0.1:1");
+            }
+            let (result, request) = tokio::join!(
+                c.call("routes", None, 0, Duration::ZERO),
+                reply(&listener, 200, "{}")
+            );
+            result.unwrap();
+            assert!(request.starts_with("GET http://remote.invalid/"));
+        }
+    }
+    #[tokio::test]
+    async fn logs_cause_without_credentials() {
+        if !isolated() {
+            return;
+        }
+        let (_home, c, listener) = fixture().await;
+        let (result, _) = tokio::join!(
+            c.submit(post()),
+            reply(
+                &listener,
+                401,
+                "denied private-test-token Authorization: Bearer private-test-token"
+            )
+        );
+        assert!(result.is_err());
+        let log = fs::read_to_string(c.home.join("team-client.log")).unwrap();
+        assert!(log.contains("401") && log.contains("denied"));
+        assert!(!log.contains(&c.token) && !log.contains("Authorization"));
+        assert!(read_queue(&c.home).unwrap().is_empty());
+    }
     #[test]
     fn piped_text_drops_byte_order_mark() {
         assert_eq!(clean("\u{feff}osm1.abc\r\n"), "osm1.abc");
