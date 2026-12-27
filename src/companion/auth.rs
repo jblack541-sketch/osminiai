@@ -270,27 +270,38 @@ async fn start_server(s: &DashboardState, name: &str) -> Result<Json<Flow>, Stat
         ..Default::default()
     }))
 }
-async fn lms_json(args: &[String], flags: &[&str]) -> Option<Value> {
-    let mut cmd = tokio::process::Command::new(&args[0]);
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000);
-    let out = timeout(
-        Duration::from_secs(4),
-        cmd.args(&args[1..])
-            .args(flags)
-            .arg("--json")
-            .env(crate::native::AGENT_MARKER, "1")
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !out.status.success() {
+/// LM Studio's server port, read from its own config without running `lms`.
+fn lms_port(home: &Path) -> u16 {
+    std::fs::read(home.join(".lmstudio/.internal/http-server-config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v["port"].as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p != 0)
+        .unwrap_or(1234)
+}
+/// Counts model folders holding a GGUF file or MLX weights, without waking LM Studio.
+fn lms_models(root: &Path) -> Option<usize> {
+    if !root.is_dir() {
         return None;
     }
-    serde_json::from_slice(&out.stdout).ok()
+    let mut models = std::collections::HashSet::new();
+    for entry in walkdir::WalkDir::new(root)
+        .max_depth(4)
+        .into_iter()
+        .take(20_000)
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file())
+    {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let parent = entry.path().parent().unwrap_or(root);
+        if (name.ends_with(".gguf") && !name.starts_with("mmproj"))
+            || (name.ends_with(".safetensors") && parent.join("config.json").is_file())
+        {
+            models.insert(parent.to_path_buf());
+        }
+    }
+    Some(models.len())
 }
 fn local_label(running: Option<bool>, models: Option<usize>) -> &'static str {
     match (running, models) {
@@ -301,36 +312,49 @@ fn local_label(running: Option<bool>, models: Option<usize>) -> &'static str {
         _ => "Couldn’t check · Server or model list did not respond",
     }
 }
-async fn local_status(name: &str, args: Vec<String>) -> &'static str {
-    if name == "LM Studio" {
-        let (status, models) = tokio::join!(
-            lms_json(&args, &["server", "status"]),
-            lms_json(&args, &["ls", "--llm"])
-        );
-        return local_label(
-            status.and_then(|v| v["running"].as_bool()),
-            models.and_then(|v| v.as_array().map(Vec::len)),
-        );
-    }
+/// Detection stays passive: it never runs `lms` or `ollama`, which could start a service.
+async fn local_status(name: &str) -> &'static str {
+    let lms = name == "LM Studio";
+    let home = std::env::home_dir().unwrap_or_default();
+    let url = if lms {
+        format!("http://127.0.0.1:{}/v1/models", lms_port(&home))
+    } else {
+        "http://127.0.0.1:11434/api/tags".into()
+    };
+    let files = lms
+        .then(|| tokio::task::spawn_blocking(move || lms_models(&home.join(".lmstudio/models"))));
+    let (running, listed) = local_probe(&url, if lms { "data" } else { "models" }).await;
+    let models = match files {
+        // The server may list only loaded models, so the files on disk decide.
+        Some(task) => match (timeout(Duration::from_secs(3), task).await, listed) {
+            (_, Some(n)) if n > 0 => Some(n),
+            (Ok(Ok(found)), _) => found,
+            _ => listed,
+        },
+        None => listed,
+    };
+    local_label(running, models)
+}
+async fn local_probe(url: &str, key: &str) -> (Option<bool>, Option<usize>) {
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()
     else {
-        return local_label(None, None);
+        return (None, None);
     };
-    match client.get("http://127.0.0.1:11434/api/tags").send().await {
-        Ok(response) => local_label(
+    match client.get(url).send().await {
+        Ok(response) => (
             Some(true),
             response
                 .json::<Value>()
                 .await
                 .ok()
-                .and_then(|v| v["models"].as_array().map(Vec::len)),
+                .and_then(|v| v[key].as_array().map(Vec::len)),
         ),
-        Err(e) if e.is_connect() => local_label(Some(false), None),
-        _ => local_label(None, None),
+        Err(e) if e.is_connect() => (Some(false), None),
+        _ => (None, None),
     }
 }
 pub(crate) async fn list(State(s): State<DashboardState>) -> Json<Value> {
@@ -370,8 +394,8 @@ pub(crate) async fn list(State(s): State<DashboardState>) -> Json<Value> {
                     );
                 }
             }
-            for (name, args) in programs {
-                tasks.spawn(async move { (name, local_status(name, args).await) });
+            for name in programs.into_keys() {
+                tasks.spawn(async move { (name, local_status(name).await) });
             }
         }
         while let Some(result) = tasks.join_next().await {
@@ -1084,6 +1108,28 @@ fn agent_checks() {
     assert!(local_label(Some(false), None).contains("not running"));
     assert!(local_label(Some(true), Some(0)).contains("No model"));
     assert!(local_label(Some(true), Some(1)).contains("no sign-in"));
+}
+#[test]
+fn lm_studio_detection_reads_files() {
+    let home = tempfile::tempdir().unwrap();
+    assert_eq!(lms_port(home.path()), 1234);
+    let internal = home.path().join(".lmstudio/.internal");
+    std::fs::create_dir_all(&internal).unwrap();
+    std::fs::write(internal.join("http-server-config.json"), r#"{"port":4321}"#).unwrap();
+    assert_eq!(lms_port(home.path()), 4321);
+    let models = home.path().join(".lmstudio/models");
+    assert_eq!(lms_models(&models), None);
+    let gguf = models.join("lmstudio-community/Qwen-GGUF");
+    let mlx = models.join("mlx-community/Llama-4bit");
+    std::fs::create_dir_all(&gguf).unwrap();
+    std::fs::create_dir_all(&mlx).unwrap();
+    assert_eq!(lms_models(&models), Some(0));
+    std::fs::write(gguf.join("mmproj-model.gguf"), "").unwrap();
+    std::fs::write(mlx.join("model.safetensors"), "").unwrap();
+    assert_eq!(lms_models(&models), Some(0));
+    std::fs::write(gguf.join("qwen-Q4_K_M.gguf"), "").unwrap();
+    std::fs::write(mlx.join("config.json"), "{}").unwrap();
+    assert_eq!(lms_models(&models), Some(2));
     assert_eq!(
         TOOLS
             .iter()
