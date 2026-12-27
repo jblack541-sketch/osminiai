@@ -1,7 +1,8 @@
 mod announce;
 mod watch;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use osminiai::usage_log;
 use osminiai::bench::{run_bench, BenchConfig};
 use osminiai::config::{default_home, Capabilities, KernelConfig};
 use osminiai::demo::{demo_config, run_demo};
@@ -48,6 +49,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Manage the opt-in local usage log
+    Usage {
+        #[command(subcommand)]
+        action: usage_log::Action,
+    },
     /// Configure host access. Shells grant arbitrary execution as your user.
     Host {
         #[command(subcommand)]
@@ -681,7 +687,7 @@ async fn companion_command(
     token: Option<String>,
     action: CompanionAction,
     json: bool,
-) -> osminiai::Result<()> {
+) -> osminiai::Result<i32> {
     use reqwest::Method;
     use serde_json::json;
     let (method, body) = match action {
@@ -722,11 +728,37 @@ async fn companion_command(
             }
         }
     }
-    Ok(())
+    Ok(0)
 }
 
 pub async fn run() -> osminiai::Result<()> {
-    let cli = Cli::parse();
+    let mut matches = Cli::command().get_matches();
+    // Only clap's declared command names are safe to record.
+    let task = matches.subcommand().and_then(|(name, args)| match name {
+        "usage" | "mcp" | "serve" | "ui" => None,
+        _ => Some(match args.subcommand_name() {
+            Some(child) => format!("{name} {child}"),
+            None => name.to_owned(),
+        }),
+    });
+    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
+    let log_home = cli.home.clone().unwrap_or_else(default_home);
+    if let Some(Commands::Usage { action }) = cli.command {
+        return usage_log::run(log_home, action);
+    }
+    let timer = task.and_then(|name| usage_log::Timer::start(log_home, name));
+    let mut code = 0;
+    let result = run_command(cli, &mut code).await;
+    if let Some(timer) = timer {
+        timer.finish(if result.is_err() { 1 } else { code });
+    }
+    if code != 0 {
+        std::process::exit(code);
+    }
+    result
+}
+
+async fn run_command(cli: Cli, code: &mut i32) -> osminiai::Result<()> {
     let is_host = matches!(cli.command, Some(Commands::Host { .. }));
     // Refuse before touching anything else, including the app discovery file.
     if is_host && std::env::var_os(osminiai::native::AGENT_MARKER).is_some() {
@@ -744,17 +776,18 @@ pub async fn run() -> osminiai::Result<()> {
         cli.home.clone().unwrap_or_else(default_home)
     };
     let announcement = announce::start(&cli, &home).await;
-    let result = dispatch(cli, home, &announcement).await;
-    announce::finish(&announcement, result.is_ok()).await;
+    let result = dispatch(cli, home, code).await;
+    announce::finish(&announcement, result.is_ok() && *code == 0).await;
     result
 }
 
 async fn dispatch(
     cli: Cli,
     home: PathBuf,
-    announcement: &Option<announce::Announcement>,
+    code: &mut i32,
 ) -> osminiai::Result<()> {
     match resolved_command(cli.command) {
+        Commands::Usage { .. } => unreachable!(),
         Commands::Host { mut action } => {
             if std::env::var_os(osminiai::native::AGENT_MARKER).is_some() {
                 return Err(host_refused());
@@ -770,7 +803,10 @@ async fn dispatch(
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
         }
-        Commands::Companion { action, url, token, json } => companion_command(home, url, token, action, json).await,
+        Commands::Companion { action, url, token, json } => {
+            *code = companion_command(home, url, token, action, json).await?;
+            Ok(())
+        }
         Commands::Mcp => {
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             kernel.enable_warm_browser();
@@ -883,10 +919,7 @@ async fn dispatch(
                     .await?;
                 print!("{}", result.stdout);
                 eprint!("{}", result.stderr);
-                if result.status != 0 {
-                    announce::finish(announcement, false).await;
-                    std::process::exit(result.status);
-                }
+                *code = result.status;
                 Ok(())
             } else {
                 Err(osminiai::OsMiniError::Invalid(

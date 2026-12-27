@@ -438,7 +438,10 @@ version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
+ "iana-time-zone",
  "num-traits",
+ "serde",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2237,6 +2240,7 @@ dependencies = [
  "percent-encoding",
  "png",
  "redb",
+ "regex-automata",
  "reqwest",
  "rusqlite",
  "same-file",

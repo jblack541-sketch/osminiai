@@ -88,7 +88,7 @@ fn named(label: &str, name: &str) -> String {
 fn summary(command: &Commands) -> Option<[String; 3]> {
     use Commands::*;
     let (verb, object) = match command {
-        Host { .. } | Companion { .. } | Serve { .. } | Ui { .. } | Mcp => return None,
+        Usage { .. } | Host { .. } | Companion { .. } | Serve { .. } | Ui { .. } | Mcp => return None,
         Vfs { action } => match action {
             VfsCmd::Read { path } => ("read", named("file", path)),
             VfsCmd::Write { path, .. } => ("write", named("file", path)),

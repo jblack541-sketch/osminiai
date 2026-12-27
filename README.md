@@ -98,6 +98,29 @@ On Windows PowerShell:
 
 The v1.8.5 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
+## Usage log (opt-in)
+
+Logging starts disabled. Enable it to save local daily JSONL files under
+`<dir>/<bot>/YYYY-MM-DD.jsonl`. Nothing is uploaded. Automatic entries include
+command names, time and exit status. Arguments and output are excluded.
+Manual text is redacted and capped at 2,000 characters per field. Keep secrets
+out of notes and bot names.
+
+```sh
+osminiai usage on --bot builder --dir ./usage
+osminiai usage status --json
+osminiai usage log --task compile --status ok --duration-ms 850 --retries 1
+osminiai usage idea "Cache build inputs"
+osminiai usage off
+osminiai usage summary --bot builder --since 2026-01-01 --json
+```
+
+Settings live in `usage-log.json` in the OSminiAI home. Set
+`OSMINIAI_USAGE_LOG=1` or `0` to override logging for a process.
+`OSMINIAI_BOT` and `OSMINIAI_USAGE_DIR` override saved write destinations.
+Summary reads all bots by default and prefers the saved directory over
+the environment. Turning logging off preserves existing files.
+
 ## Visual dashboard
 
 OSminiAI includes a local web dashboard inside the same program. No extra app, Electron window, or internet connection is required.

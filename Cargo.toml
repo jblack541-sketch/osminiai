@@ -28,7 +28,8 @@ desktop-gui = ["dep:tao", "dep:wry"]
 dunce = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 shlex = "2"
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+regex-automata = "0.4"
 tempfile = "3"
 same-file = "1"
 fd-lock = "4"
