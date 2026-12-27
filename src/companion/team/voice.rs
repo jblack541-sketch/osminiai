@@ -40,19 +40,33 @@ fn summary(bot: &str, text: &str) -> String {
         .step_by(2)
         .collect::<Vec<_>>()
         .join(" ")
-        .replace(['[', ']', '(', ')', '>', '<', '|'], " ")
         .replace(char::is_control, " ");
+    use regex_automata::meta::Regex;
+    static LINKS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)\[([^\]]+)\]\((?:[^()]|\([^()]*\))*\)|\(\s*(?:[a-z]+://|www\.)(?:[^\s()]|\([^()]*\))*\s*\)").unwrap()
+    });
+    let mut plain = String::new();
+    let mut end = 0;
+    for link in LINKS.captures_iter(&clean) {
+        let span = link.get_match().unwrap();
+        plain.push_str(&clean[end..span.start()]);
+        if let Some(label) = link.get_group(1) {
+            plain.push_str(&clean[label.range()]);
+        }
+        end = span.end();
+    }
+    plain.push_str(&clean[end..]);
     let mut line = format!("{bot} says:");
     let mut sentences = 0;
-    for word in clean.split_whitespace() {
+    for word in plain.split_whitespace() {
         let lower = word.to_ascii_lowercase();
         if lower.contains("://") || lower.starts_with("www.") {
             continue;
         }
-        let word = word.trim_matches(['*', '_', '`', '#', '~']);
-        if word.is_empty() || matches!(word, "-" | "+" | "!") {
-            continue;
-        }
+        let word = word
+            .strip_prefix("**")
+            .and_then(|w| w.strip_suffix("**"))
+            .unwrap_or(word);
         line.push(' ');
         line.push_str(word);
         if word.ends_with(['.', '!', '?', '。', '！', '？']) {
@@ -172,7 +186,7 @@ pub(crate) fn watch(hub: CompanionHub) -> std::thread::JoinHandle<()> {
             }
             let priority = hub.snapshot_status().last_event.starts_with("Approve?")
                 || hub.update_message().is_some();
-            if priority || prefs.muted_agents.contains(&bot) {
+            if priority || !prefs.speak_team_replies || prefs.muted_agents.contains(&bot) {
                 audio.stop();
             }
             if audio.busy() || Instant::now() < until {
@@ -213,6 +227,13 @@ pub(crate) fn watch(hub: CompanionHub) -> std::thread::JoinHandle<()> {
         }
     })
 }
+#[cfg(any(windows, test))]
+const WINDOWS_SPEECH: &str = r#"[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
+Add-Type -AssemblyName System.Speech
+$s=New-Object System.Speech.Synthesis.SpeechSynthesizer
+$s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Female)
+$s.Speak([Console]::In.ReadToEnd())"#;
+
 #[derive(Default)]
 struct Playback(Option<(Child, Instant)>);
 impl Drop for Playback {
@@ -255,7 +276,12 @@ impl Playback {
         let commands = {
             use std::os::windows::process::CommandExt;
             let mut c = Command::new("powershell.exe");
-            c.creation_flags(0x08000000).args(["-NoProfile","-NonInteractive","-Command",r#"[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Speak([Console]::In.ReadToEnd())"#]);
+            c.creation_flags(0x08000000).args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                WINDOWS_SPEECH,
+            ]);
             vec![c]
         };
         #[cfg(target_os = "macos")]
@@ -377,6 +403,34 @@ fn windows_picture(path: &Path) -> Option<RgbaImage> {
     }
 }
 #[test]
+fn windows_selects_female_voice_before_speaking() {
+    let select = WINDOWS_SPEECH
+        .find("$s.SelectVoiceByHints([System.Speech.Synthesis.VoiceGender]::Female)")
+        .unwrap();
+    assert!(select < WINDOWS_SPEECH.find("$s.Speak(").unwrap());
+}
+
+#[test]
+fn punctuation_and_links() {
+    assert_eq!(
+        summary("A", "[label](url) (https://example.org/a(b))"),
+        "A says: label"
+    );
+    assert_eq!(summary("A", "Click me (Mini)"), "A says: Click me (Mini)");
+    assert_eq!(
+        summary("A", "[x] <y> | + - #1!"),
+        "A says: [x] <y> | + - #1!"
+    );
+    assert_eq!(
+        summary(
+            "A",
+            "See [my page](https://example.org)! ( www.example.org ) https://example.org"
+        ),
+        "A says: See my page!"
+    );
+}
+
+#[test]
 fn short_and_bounded() {
     assert_eq!(
         summary(
@@ -431,10 +485,16 @@ fn history_is_silent_and_shared_writes_are_seen() {
 }
 
 #[test]
-fn bubble_without_audio_and_turning_off_clears_it() {
+fn muting_preserves_the_bubble_until_summaries_are_disabled() {
+    check_bubble(true);
+    check_bubble(false);
+}
+
+#[cfg(test)]
+fn check_bubble(speak: bool) {
     let dir = tempfile::tempdir().unwrap();
     let (hub, _rx) = CompanionHub::new(dir.path().into(), true);
-    hub.set_speak_team_replies(false);
+    hub.set_speak_team_replies(speak);
     let worker = watch(hub.clone());
     hub.team()
         .add(super::Post {
@@ -453,13 +513,21 @@ fn bubble_without_audio_and_turning_off_clears_it() {
         }
         std::thread::sleep(Duration::from_millis(30));
     }
+    let bubble = hub.team().voice.current.lock().clone().unwrap();
+    hub.set_speak_team_replies(false);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(Arc::ptr_eq(
+        &bubble,
+        hub.team().voice.current.lock().as_ref().unwrap()
+    ));
+    assert!(!crate::companion::CompanionPrefs::load(dir.path()).speak_team_replies);
     let before = hub.snapshot_status();
     hub.set_talking_summary(false);
     hub.request_shutdown();
     worker.join().unwrap();
     assert_eq!(before.speech_text, "Bee says: Ready!");
     assert!(hub.snapshot_status().announcement.is_none());
-    assert!(!dir.path().join("team/speech.log").exists());
+    assert_eq!(dir.path().join("team/speech.log").exists(), speak);
 }
 
 #[cfg(windows)]

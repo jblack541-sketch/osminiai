@@ -417,7 +417,6 @@ impl CompanionHub {
     pub fn set_speak_team_replies(&self,on:bool){
         let mut prefs=self.inner.prefs.lock();
         prefs.speak_team_replies=on;
-        if !on {self.team().voice.stop();}
         prefs.save(&self.inner.home);
     }
 

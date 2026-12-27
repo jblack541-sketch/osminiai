@@ -16,7 +16,7 @@ small{display:block;color:#a2b9cd}p{white-space:pre-wrap;margin:2px 0 10px}
 main button.photo{display:inline-block;width:auto;margin-right:4px;padding:3px}img{max-width:118px;max-height:92px}
 #notice{color:#ffcb91}#notice:empty{display:none}
 </style>
-<header><button id="back" hidden aria-label="Back to agents">←</button><strong id="title">Message an agent</strong><button id="close" aria-label="Close Mini chat">✕</button></header>
+<header><button id="back" hidden aria-label="Back to agents">←</button><strong id="title">Message an agent</strong><button id="voice" aria-pressed="false" disabled>Voice off</button><button id="close" aria-label="Close Mini chat">✕</button></header>
 <main aria-label="Agents and messages" id="list"></main>
 <div role="status" id="notice"></div>
 <button id="card" hidden>Open full card</button>
@@ -28,18 +28,35 @@ function add(parent,tag,text,cls=""){
   const el=document.createElement(tag);
   el.textContent=text;el.className=cls;parent.append(el);return el;
 }
-async function api(route,body){
-  const response=await fetch("/api/team/"+route,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{});
+async function api(path,body){
+  const response=await fetch(path,body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{});
   if(!response.ok)throw Error("Could not reach this agent. Check its full Team card.");
   return response.json();
 }
+const voice=$("voice");
+let voiceRequest=0, savingVoice=false;
+async function syncVoice(body){
+  if(savingVoice)return;
+  const request=++voiceRequest;
+  if(body)savingVoice=voice.disabled=true;
+  try{
+    const data=await api("/api/companion",body);
+    if(request!==voiceRequest)return;
+    voice.textContent=data.speak_team_replies?"Voice on":"Voice off";
+    voice.setAttribute("aria-pressed",String(data.speak_team_replies));
+    voice.disabled=false;
+  }catch(e){
+    if(body)$("notice").textContent="Could not change voice settings.";
+  }finally{if(body)savingVoice=voice.disabled=false}
+}
+voice.onclick=()=>syncVoice({speak_team_replies:voice.getAttribute("aria-pressed")!=="true"});
 function closeChat(){
   active=false;
   if(window.parent!==window)window.parent.postMessage("close-mini",location.origin);
   else window.ipc?.postMessage("close");
 }
 async function show(action){
-  try{await api("mini",action);closeChat()}catch(e){$("notice").textContent=e.message}
+  try{await api("/api/team/mini",action);closeChat()}catch(e){$("notice").textContent=e.message}
 }
 const clock=time=>time?new Date(time*1000).toLocaleString():"";
 function row(data,bot,run){
@@ -107,8 +124,9 @@ function render(focus=false){
 async function refresh(){
   if(!active||fetching)return;
   fetching=true;
+  syncVoice();
   try{
-    const data=await api("chat");
+    const data=await api("/api/team/chat");
     rows=[...data.bots.map(b=>row(data,b)),...data.runs.map(r=>row(data,r.agent,r))].sort((a,b)=>(b.at||0)-(a.at||0));
     render(!snapshot);
   }catch(e){$("notice").textContent=e.message}
@@ -133,7 +151,7 @@ form.onsubmit=async e=>{
   if(!r||sending||!text.trim()||input.disabled)return;
   sending=true;form.querySelector("button").disabled=true;
   try{
-    await api("message",{bot:r.bot,run:r.run?.id,text});
+    await api("/api/team/message",{bot:r.bot,run:r.run?.id,text});
     if(key===r.id&&input.value===text)input.value="";
     $("notice").textContent="";await refresh();
   }catch(e){$("notice").textContent=e.message}
