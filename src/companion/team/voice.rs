@@ -237,10 +237,14 @@ impl Playback {
         false
     }
     fn start(&mut self, dir: &Path, line: &str) {
+        let log = dir.join("speech.log");
+        if std::fs::metadata(&log).is_ok_and(|m| m.len() > 256 * 1024) {
+            let _ = std::fs::remove_file(&log);
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(dir.join("speech.log"))
+            .open(log)
         {
             let _ = writeln!(f, "{line}");
         }

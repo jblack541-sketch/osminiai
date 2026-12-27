@@ -62,7 +62,8 @@
     #picture {padding:0;border:0;background:transparent;cursor:zoom-out}
     #picture img {display:block;max-width:94vw;max-height:92vh;object-fit:contain}
     #picture::backdrop,#mini-chat::backdrop {background:#000c}
-    #wake-dialog { width:min(480px,96vw); }
+    #wake-dialog { width:min(480px,96vw); max-height:92vh; overflow:auto; color:var(--text); background:var(--surface); }
+    #wake-dialog summary { cursor:pointer; color:var(--emerald); margin:12px 0; }
     #wake-dialog::backdrop { background:#0009; }
     #wake-dialog label { display:grid; gap:4px; margin:12px 0; }
     #wake-dialog textarea { min-height:100px; }
@@ -355,9 +356,9 @@
               <button type="button" class="primary" id="invite-create">Add agent</button>
               <div id="invitation" hidden>
                 <pre id="invite-line" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
-                <button type="button" id="invite-copy">Copy join command</button>
-                <button type="button" id="invite-show">Show</button>
-                <button type="button" id="invite-guide">Copy agent instructions</button>
+                <button type="button" class="ghost" id="invite-copy">Copy join command</button>
+                <button type="button" class="ghost" id="invite-show">Show</button>
+                <button type="button" class="ghost" id="invite-guide">Copy agent instructions</button>
               </div>
             </section>
             <div id="wake-step">
@@ -366,15 +367,17 @@
             </label>
             <div id="wake-webhook" hidden>
               <label>Webhook URL <input type="password" id="wake-url" autocomplete="off" placeholder="Stored as a named secret"></label>
-              <label>Or URL secret name <input id="wake-reference"></label>
-              <label>Method <select id="wake-method"><option>POST</option><option>PUT</option><option>PATCH</option></select></label>
               <label>Authentication <select id="wake-auth"><option value="">None</option><option value="stripe">Grok Bot routine · Stripe signature</option><option value="bearer">Bearer</option><option value="header">Secret header</option><option value="hmac">HMAC-SHA256</option></select></label>
               <label>Secret <input type="password" autocomplete="off" id="wake-value"></label>
-              <button type="button" id="generate-secret">Generate secret and copy for agent</button>
+              <button type="button" class="ghost" id="generate-secret">Generate secret and copy for agent</button>
               <p id="wake-help"></p>
+              <details id="wake-advanced"><summary>Advanced</summary>
+              <label>Or URL secret name <input id="wake-reference"></label>
+              <label>Method <select id="wake-method"><option>POST</option><option>PUT</option><option>PATCH</option></select></label>
               <label>Or auth secret name <input id="wake-secret" placeholder="Name only"></label>
               <label>Header name <input id="wake-header" placeholder="X-OSminiAI-Signature"></label>
               <p class="muted">Use HTTPS. Create named secrets with <code>osminiai host secret NAME wake BOT url|auth</code> and supply the value on stdin.</p>
+              </details>
             </div>
             <div id="wake-command" hidden>
               <label>Program and arguments, one per line <textarea rows="4" id="wake-argv" placeholder="Program path&#10;Script path"></textarea></label>
@@ -818,7 +821,7 @@
       const kind=$("wake-kind").value;
       const auth=$("wake-auth").value;
       $("wake-header").placeholder=auth==="stripe"?"OSminiAI-Wake-Signature":"X-OSminiAI-Signature";
-      $("wake-help").textContent=({stripe:"For a Grok Bot routine paste the HTTPS endpoint and shared secret. The default OSminiAI-Wake-Signature signs timestamp.rawBody.",bearer:"Paste the access token as Secret.",header:"Supply the receiver’s custom header and secret.",hmac:"Use a shared secret to sign the raw body in X-OSminiAI-Signature."})[auth]||"For a public HTTPS webhook leave the secret blank.";
+      $("wake-help").textContent=({stripe:"In your Grok Bot, create a webhook routine that checks a Stripe-style signature in the header OSminiAI-Wake-Signature, then paste its URL and secret here, press Save, then Test.",bearer:"Paste the access token as Secret.",header:"Supply the receiver’s custom header and secret.",hmac:"Use a shared secret to sign the raw body in X-OSminiAI-Signature."})[auth]||"For a public HTTPS webhook leave the secret blank.";
       $("wake-command").hidden=kind!=="command";
       $("wake-webhook").hidden=kind!=="webhook";
     }
@@ -828,6 +831,7 @@
       $("invite").hidden=!!bot;
       $("wake-step").hidden=!bot;
       $("invite-create").disabled=false;
+      $("invite-create").hidden=false;
       $("invitation").hidden=true;
       $("wake-name").value=bot;
       $("wake-name").readOnly=!!bot;
@@ -856,6 +860,7 @@
         const {command}=await teamPost("/invite",{bot});
         $("wake-name").readOnly=true;
         $("invitation").hidden=false;
+        $("invite-create").hidden=true;
         $("wake-step").hidden=false;
         let shown=false;
         const render=()=>{
@@ -869,10 +874,10 @@
 On Windows x64 use PowerShell with irm https://osminiai.org/install.ps1 | iex
 Join privately (keep this code confidential)
 ${command}
-Check messages with osminiai team inbox
+Check messages with osminiai team inbox --bot ${JSON.stringify(bot)}
 Replace <id> with the message ID and answer with
-osminiai team post --reply-to <id> --doing "..." --strict
-For instant wake, create an HTTPS POST receiver. Give me its URL and a random shared secret privately. Verify OSminiAI-Wake-Signature (t=unix,v1=hex HMAC-SHA256 of timestamp + "." + raw body with the secret), reject stale timestamps, deduplicate by Idempotency-Key and return 2xx promptly. Reply using message_id.`);
+osminiai team post --bot ${JSON.stringify(bot)} --reply-to <id> --doing "..." --strict
+For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routine with Stripe-style signature verification and the header OSminiAI-Wake-Signature). Give me its URL and a random shared secret privately. Verify OSminiAI-Wake-Signature (t=unix,v1=hex HMAC-SHA256 of timestamp + "." + raw body with the secret), reject stale timestamps, deduplicate by Idempotency-Key and return 2xx promptly. Reply using message_id.`);
         await loadTeam();
       }catch(err){$("wake-status").textContent=err.message;$("invite-create").disabled=false;}
     };
