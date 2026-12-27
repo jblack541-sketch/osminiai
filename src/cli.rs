@@ -447,8 +447,20 @@ enum AdapterCmd {
         url: Option<String>,
         #[arg(long)]
         html_path: Option<String>,
+        /// Output path inside the session VFS
         #[arg(long)]
         output: Option<String>,
+        /// Also write screenshot/dump_dom/pdf output to this host path. Must be
+        /// inside the session workspace, the current directory or a registered
+        /// mount (no `..` or symlink escapes). For headless_browser_interact use
+        /// the step field output_host instead.
+        #[arg(long = "output-host")]
+        output_host: Option<String>,
+        /// Serve requests matching a URL pattern from a local file, as
+        /// pattern=path (repeatable). path is a VFS path or mounts/<alias>/...
+        /// e.g. --override-urls '*://example.com/app.js=local/app.js'
+        #[arg(long = "override-urls", visible_alias = "route", value_name = "PATTERN=PATH")]
+        override_urls: Vec<String>,
         #[arg(long)]
         scene: Option<String>,
         #[arg(long)]
@@ -457,6 +469,8 @@ enum AdapterCmd {
         name: Option<String>,
         #[arg(long)]
         snapshot: bool,
+        /// Whole-call timeout in milliseconds, honored end to end (launch,
+        /// navigation, waits, screenshots). Default 30000.
         #[arg(long)]
         timeout_ms: Option<u64>,
         /// Use Chrome GPU / hardware acceleration
@@ -480,7 +494,9 @@ enum AdapterCmd {
         /// JavaScript to run before page scripts on every navigation
         #[arg(long)]
         init_script: Option<String>,
-        /// JSON array of interactive browser steps including sample, save_storage and restore_storage
+        /// JSON array of interactive browser steps including sample, save_storage and restore_storage.
+        /// screenshot, dump_dom and save_storage take output (session VFS path) and/or
+        /// output_host (host path inside the workspace, current directory or a mount)
         #[arg(long)]
         steps: Option<String>,
         /// AI-native headless speed mode
@@ -1143,6 +1159,8 @@ async fn handle_adapters(
             url,
             html_path,
             output,
+            output_host,
+            override_urls,
             scene,
             script,
             name,
@@ -1197,6 +1215,25 @@ async fn handle_adapters(
                 }
                 if let Some(output) = output {
                     obj.insert("output".into(), serde_json::Value::String(output));
+                }
+                if let Some(output_host) = output_host {
+                    obj.insert("output_host".into(), serde_json::Value::String(output_host));
+                }
+                if !override_urls.is_empty() {
+                    let mut rules = Vec::new();
+                    for spec in &override_urls {
+                        let rule = osminiai::adapters::cdp::parse_override_spec(spec)?;
+                        rules.push(serde_json::json!({"pattern": rule.pattern, "path": rule.path}));
+                    }
+                    // Merge with any override_urls/route given in --json; CLI rules win.
+                    let mut merged: Vec<serde_json::Value> =
+                        osminiai::adapters::cdp::parse_overrides(&serde_json::Value::Object(obj.clone()))?
+                            .into_iter()
+                            .map(|r| serde_json::json!({"pattern": r.pattern, "path": r.path}))
+                            .collect();
+                    merged.extend(rules);
+                    obj.remove("route");
+                    obj.insert("override_urls".into(), serde_json::Value::Array(merged));
                 }
                 if let Some(scene) = scene {
                     obj.insert("scene".into(), serde_json::Value::String(scene));
@@ -2133,6 +2170,53 @@ mod tests {
                     assert!(force_reload);
                     assert!(no_auto);
                     assert!(daemon);
+                }
+                other => panic!("expected adapters run, got {other:?}"),
+            },
+            other => panic!("expected adapters, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn adapter_run_output_host_overrides_and_timeout_parse() {
+        let cli = Cli::try_parse_from([
+            "osminiai",
+            "adapters",
+            "run",
+            "headless_browser_screenshot",
+            "--url",
+            "https://example.com",
+            "--timeout-ms",
+            "90000",
+            "--output-host",
+            "shots/home.png",
+            "--override-urls",
+            "*://example.com/app.js=local/app.js",
+            "--route",
+            "*://example.com/app.css=mounts/site/app.css",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Adapters { action }) => match *action {
+                AdapterCmd::Run {
+                    output_host,
+                    override_urls,
+                    timeout_ms,
+                    ..
+                } => {
+                    assert_eq!(output_host.as_deref(), Some("shots/home.png"));
+                    assert_eq!(timeout_ms, Some(90_000));
+                    assert_eq!(
+                        override_urls,
+                        [
+                            "*://example.com/app.js=local/app.js",
+                            "*://example.com/app.css=mounts/site/app.css"
+                        ]
+                    );
+                    let rule = osminiai::adapters::cdp::parse_override_spec(&override_urls[1])
+                        .unwrap();
+                    assert_eq!(rule.pattern, "*://example.com/app.css");
+                    assert_eq!(rule.path, "mounts/site/app.css");
                 }
                 other => panic!("expected adapters run, got {other:?}"),
             },

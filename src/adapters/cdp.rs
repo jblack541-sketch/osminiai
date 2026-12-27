@@ -1,5 +1,10 @@
 mod capture;
 mod input;
+pub mod route;
+pub use route::{
+    content_type_for, parse_override_spec, parse_overrides, url_pattern_matches, LoadedOverride,
+    UrlOverride,
+};
 use crate::adapters::browser::{
     file_url, init_scripts_from_args, wait_until_from_args, BrowserLaunchOpts, Viewport, WaitUntil,
     DEFAULT_NAV_TIMEOUT_MS, REDUCED_MOTION_SCRIPT, WAIT_STABLE_INTERVAL_MS,
@@ -62,6 +67,10 @@ pub struct BrowserStep {
     pub script: Option<String>,
     #[serde(default)]
     pub output: Option<String>,
+    /// Host filesystem path for screenshot, dump_dom and save_storage output,
+    /// sandboxed to the session workspace, the current directory and mounts.
+    #[serde(default)]
+    pub output_host: Option<String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
@@ -154,6 +163,9 @@ pub struct StepResult {
     pub value: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+    /// Host filesystem path written for `output_host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
 }
@@ -168,19 +180,55 @@ pub struct InteractOptions {
     pub wait_until: WaitUntil,
     pub viewport: Viewport,
     pub init_scripts: Vec<String>,
+    /// Whole-call budget. Raised to cover `max_ms` when the caller did not pass `timeout_ms`.
     pub timeout_ms: u64,
+    /// True when the caller passed `timeout_ms` explicitly.
+    pub explicit_timeout: bool,
     pub launch: BrowserLaunchOpts,
     pub live_tab: bool,
     pub force_reload: bool,
+    pub url_overrides: Vec<UrlOverride>,
+}
+
+/// Slack past `max_ms` so the clean partial-result cap fires before the hard timeout.
+pub const MAX_MS_TIMEOUT_GRACE_MS: u64 = 5_000;
+
+/// Effective whole-call timeout: the caller's `timeout_ms` is honored as given;
+/// without one, the default is raised so it never fires before `max_ms`.
+pub fn effective_timeout_ms(default_ms: u64, explicit: bool, max_ms: Option<u64>) -> u64 {
+    match max_ms {
+        Some(cap) if !explicit => default_ms.max(cap.saturating_add(MAX_MS_TIMEOUT_GRACE_MS)),
+        _ => default_ms,
+    }
+    .max(1)
 }
 
 impl InteractOptions {
+    /// Per-navigation timeout. Uses the full call budget when the caller passed
+    /// `timeout_ms` or `max_ms`; otherwise keeps the 30 s navigation default.
+    pub fn nav_timeout_ms(&self) -> u64 {
+        if self.explicit_timeout || self.max_ms.is_some() {
+            self.timeout_ms.max(1)
+        } else {
+            self.timeout_ms.min(DEFAULT_NAV_TIMEOUT_MS).max(1)
+        }
+    }
+
     pub fn from_args(args: &Value, timeout_ms: u64) -> Result<Self> {
         let launch = launch_opts_from_args(args)?;
         let mut init_scripts = init_scripts_from_args(args)?;
         if launch.reduced_motion() {
             init_scripts.insert(0, REDUCED_MOTION_SCRIPT.to_string());
         }
+        let explicit_timeout = args.get("timeout_ms").and_then(Value::as_u64).is_some();
+        let max_ms = args
+            .get("max_ms")
+            .map(|v| {
+                v.as_u64().ok_or_else(|| {
+                    OsMiniError::Invalid("max_ms requires unsigned milliseconds".into())
+                })
+            })
+            .transpose()?;
         Ok(Self {
             console_log: args["console_log"].as_bool().unwrap_or(false),
             network_all: args["network_log"] == "all",
@@ -194,22 +242,17 @@ impl InteractOptions {
                     ))
                 }
             },
-            max_ms: args
-                .get("max_ms")
-                .map(|v| {
-                    v.as_u64().ok_or_else(|| {
-                        OsMiniError::Invalid("max_ms requires unsigned milliseconds".into())
-                    })
-                })
-                .transpose()?,
+            max_ms,
             wait_ms: launch.wait_ms,
             wait_until: wait_until_from_args(args)?,
             viewport: Viewport::from_args(args)?,
             init_scripts,
-            timeout_ms,
+            timeout_ms: effective_timeout_ms(timeout_ms, explicit_timeout, max_ms),
+            explicit_timeout,
             launch,
             live_tab: crate::adapters::live_tabs::keep_live_tab(args),
             force_reload: crate::adapters::live_tabs::force_reload(args),
+            url_overrides: parse_overrides(args)?,
         })
     }
 }
@@ -586,6 +629,11 @@ pub struct CdpClient {
     reduced_motion_enabled: bool,
     last_known_url: String,
     visited_origins: HashSet<String>,
+    url_overrides: Vec<LoadedOverride>,
+    applied_override_patterns: Vec<String>,
+    fetch_enabled: bool,
+    fetch_pending: VecDeque<Value>,
+    override_hits: u64,
 }
 
 impl CdpClient {
@@ -615,6 +663,11 @@ impl CdpClient {
             reduced_motion_enabled: false,
             last_known_url: String::new(),
             visited_origins: HashSet::new(),
+            url_overrides: Vec::new(),
+            applied_override_patterns: Vec::new(),
+            fetch_enabled: false,
+            fetch_pending: VecDeque::new(),
+            override_hits: 0,
         })
     }
 
@@ -741,6 +794,21 @@ impl CdpClient {
     }
 
     async fn recv_value(&mut self) -> Result<Value> {
+        // Paused requests block the page until answered, so answer them while
+        // any caller is reading, including ones left over from a cancelled read.
+        self.flush_fetch_pending().await?;
+        loop {
+            let value = self.recv_raw().await?;
+            if value.get("method").and_then(Value::as_str) == Some("Fetch.requestPaused") {
+                self.fetch_pending.push_back(value);
+                self.flush_fetch_pending().await?;
+                continue;
+            }
+            return Ok(value);
+        }
+    }
+
+    async fn recv_raw(&mut self) -> Result<Value> {
         loop {
             let msg = self
                 .ws
@@ -1127,6 +1195,9 @@ impl CdpClient {
         if !self.applied_blocked_urls.is_empty() {
             batch.push(("Network.setBlockedURLs", json!({ "urls": [] }), false));
         }
+        if self.fetch_enabled {
+            batch.push(("Fetch.disable", json!({}), false));
+        }
         if !keep_login {
             batch.push(("Network.clearBrowserCookies", json!({}), false));
             // Clear site state WITHOUT clearing shader_cache (which "all" includes),
@@ -1151,6 +1222,10 @@ impl CdpClient {
 
         self.init_scripts_dirty = !self.init_script_ids.is_empty() || !self.applied_init_scripts.is_empty();
         self.applied_blocked_urls.clear();
+        self.fetch_enabled = false;
+        self.url_overrides.clear();
+        self.applied_override_patterns.clear();
+        self.fetch_pending.clear();
         self.reduced_motion_enabled = false;
         self.visited_origins.clear();
         self.last_known_url = BLANK_RESET_URL.into();
@@ -1339,6 +1414,39 @@ pub struct InteractContext<'a> {
     pub max_output_bytes: usize,
     pub vfs: &'a Vfs,
     pub resolve_html: &'a (dyn Fn(&str) -> Result<PathBuf> + Send + Sync),
+    /// Writes step `output_host` files; returns the host path written.
+    pub write_host: Option<&'a (dyn Fn(&str, &[u8]) -> Result<String> + Send + Sync)>,
+    /// Request overrides with their file bodies already loaded.
+    pub url_overrides: &'a [LoadedOverride],
+}
+
+impl InteractContext<'_> {
+    /// Write `output` (session VFS) and/or `output_host` (host path) for a step.
+    /// Returns the VFS output (if any) and the host path written (if any).
+    fn write_step_output(
+        &self,
+        step: &BrowserStep,
+        default_vfs: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<(Option<String>, Option<String>)> {
+        let host = match step.output_host.as_deref().filter(|p| !p.trim().is_empty()) {
+            Some(raw) => {
+                let write = self.write_host.ok_or_else(|| {
+                    OsMiniError::Policy("output_host is not available here".into())
+                })?;
+                Some(write(raw, bytes)?)
+            }
+            None => None,
+        };
+        let vfs_path = step
+            .output
+            .clone()
+            .or_else(|| host.is_none().then(|| default_vfs.map(str::to_owned)).flatten());
+        if let Some(path) = &vfs_path {
+            self.vfs.write(path, bytes)?;
+        }
+        Ok((vfs_path, host))
+    }
 }
 
 fn first_navigation_before_dom_access(
@@ -1361,7 +1469,7 @@ fn first_navigation_before_dom_access(
 
 fn storage_path(step: &BrowserStep) -> Result<&str> {
     let path = if step.action == "save_storage" {
-        step.output.as_deref()
+        step.output.as_deref().or(step.output_host.as_deref())
     } else {
         step.path.as_deref().or(step.output.as_deref())
     };
@@ -1388,8 +1496,9 @@ impl CdpClient {
         self.collect_until(Instant::now() + Duration::from_millis(3))
             .await;
     }
-    async fn collect_until(&mut self, until: Instant) {
-        if !self.capture.console_enabled && !self.capture.network_enabled {
+    pub(crate) async fn collect_until(&mut self, until: Instant) {
+        // Keep reading while overrides are active so paused requests are answered.
+        if !self.capture.console_enabled && !self.capture.network_enabled && !self.fetch_enabled {
             tokio::time::sleep_until(until).await;
             return;
         }
@@ -1443,6 +1552,9 @@ pub async fn run_steps(
             need_network,
         )
         .await?;
+    // Install (or update/remove) request overrides before any navigation so
+    // the document and early scripts can be served from local files.
+    client.set_url_overrides(ctx.url_overrides.to_vec()).await?;
     // If the warm tab was reset via BLANK_RESET_URL and the caller executes
     // steps without a leading navigate, land on about:blank AFTER prepare_page_for
     // reconciles stale init scripts so prior call scripts do not run on about:blank.
@@ -1456,7 +1568,7 @@ pub async fn run_steps(
         outputs,
         dom: last_dom,
     } = progress;
-    let nav_timeout = options.timeout_ms.min(DEFAULT_NAV_TIMEOUT_MS).max(1);
+    let nav_timeout = options.nav_timeout_ms();
 
     for step in steps {
         let step_started = Instant::now();
@@ -1528,17 +1640,21 @@ pub async fn run_steps(
                     json!(step.origin)
                 );
                 let mut response = client.evaluate(&expression).await?;
+                let (mut vfs_out, mut host_out) = (None, None);
                 if save {
-                    ctx.vfs
-                        .write(path, &serde_json::to_vec(&response["state"])?)?;
-                    outputs.push(path.into());
+                    let bytes = serde_json::to_vec(&response["state"])?;
+                    (vfs_out, host_out) = ctx.write_step_output(step, None, &bytes)?;
+                    outputs.extend(vfs_out.clone());
+                    response["summary"]["output"] = json!(vfs_out);
+                    if let Some(host) = &host_out {
+                        response["summary"]["output_host"] = json!(host);
+                    }
+                } else {
+                    response["summary"]["output"] = json!(path);
                 }
-                response["summary"]["output"] = json!(path);
-                results.push(ok_step(
-                    step,
-                    Some(response["summary"].take()),
-                    save.then(|| path.into()),
-                ));
+                let mut result = ok_step(step, Some(response["summary"].take()), vfs_out.take());
+                result.output_host = host_out.take();
+                results.push(result);
             }
             "navigate" => {
                 let target = resolve_navigate_target(ctx, step)?;
@@ -1584,6 +1700,7 @@ pub async fn run_steps(
                         "skipped_navigate": skipped
                     })),
                     output: None,
+                    output_host: None,
                     duration_ms: None,
                 });
             }
@@ -1722,13 +1839,10 @@ pub async fn run_steps(
                         .unwrap_or(options.launch.wait_stable_timeout_ms);
                     wait_for_stable_frame(client, timeout).await?;
                 }
-                let output = step
-                    .output
-                    .clone()
-                    .unwrap_or_else(|| "screenshot.png".into());
                 let bytes = client.capture_png().await?;
-                ctx.vfs.write(&output, &bytes)?;
-                outputs.push(output.clone());
+                let (output, host_out) =
+                    ctx.write_step_output(step, Some("screenshot.png"), &bytes)?;
+                outputs.extend(output.clone());
                 let mut value = json!({});
                 if step.check_blank == Some(true) {
                     value["blank"] =
@@ -1745,20 +1859,21 @@ pub async fn run_steps(
                 } else {
                     Some(value)
                 };
-                results.push(ok_step(step, payload, Some(output)));
+                let mut result = ok_step(step, payload, output);
+                result.output_host = host_out;
+                results.push(result);
             }
             "dump_dom" => {
                 let html = client
                     .evaluate("document.documentElement ? document.documentElement.outerHTML : ''")
                     .await?;
                 *last_dom = html.as_str().unwrap_or("").to_string();
-                let mut output_name = None;
-                if let Some(output) = &step.output {
-                    ctx.vfs.write(output, last_dom.as_bytes())?;
-                    outputs.push(output.clone());
-                    output_name = Some(output.clone());
-                }
-                results.push(ok_step(step, Some(json!(last_dom)), output_name));
+                let (output_name, host_out) =
+                    ctx.write_step_output(step, None, last_dom.as_bytes())?;
+                outputs.extend(output_name.clone());
+                let mut result = ok_step(step, Some(json!(last_dom)), output_name);
+                result.output_host = host_out;
+                results.push(result);
             }
             _ => unreachable!(),
         }
@@ -1768,6 +1883,10 @@ pub async fn run_steps(
     }
     if options.console_log || options.network_log {
         client.drain_events().await;
+    }
+    if client.url_overrides_active() {
+        // Answer any request paused while the last step finished.
+        client.flush_fetch_pending().await?;
     }
     Ok(())
 }
@@ -2062,6 +2181,7 @@ fn ok_step(step: &BrowserStep, value: Option<Value>, output: Option<String>) -> 
         ok: true,
         value,
         output,
+        output_host: None,
         duration_ms: None,
     }
 }
@@ -2840,6 +2960,8 @@ mod tests {
             home: dir.path(), max_output_bytes: 1024,
             vfs: &vfs,
             resolve_html: &resolve,
+            write_host: None,
+            url_overrides: &[],
         };
 
         let nav_first = parse_steps(&json!({
@@ -2869,6 +2991,116 @@ mod tests {
             .unwrap()
             .is_none());
     }
+}
+
+#[test]
+fn navigation_timeout_honors_caller_timeout_above_30s() {
+    // Caller passes timeout_ms larger than the 30 s navigation default: no cap.
+    let opts = InteractOptions::from_args(&json!({"timeout_ms": 90_000}), 90_000).unwrap();
+    assert!(opts.explicit_timeout);
+    assert_eq!(opts.timeout_ms, 90_000);
+    assert_eq!(opts.nav_timeout_ms(), 90_000);
+    assert!(opts.nav_timeout_ms() > DEFAULT_NAV_TIMEOUT_MS);
+
+    // Caller passes a smaller timeout: honored as given.
+    let small = InteractOptions::from_args(&json!({"timeout_ms": 5_000}), 5_000).unwrap();
+    assert_eq!(small.nav_timeout_ms(), 5_000);
+
+    // No timeout_ms: keep the existing defaults (30 s call, 30 s navigation),
+    // even if adapters.json raised the browser timeout.
+    let default = InteractOptions::from_args(&json!({}), 30_000).unwrap();
+    assert!(!default.explicit_timeout);
+    assert_eq!(default.timeout_ms, 30_000);
+    assert_eq!(default.nav_timeout_ms(), DEFAULT_NAV_TIMEOUT_MS);
+    let file_cfg = InteractOptions::from_args(&json!({}), 120_000).unwrap();
+    assert_eq!(file_cfg.nav_timeout_ms(), DEFAULT_NAV_TIMEOUT_MS);
+
+    // max_ms larger than 30 s without timeout_ms: no hidden 30 s cap fires first.
+    let capped = InteractOptions::from_args(&json!({"max_ms": 60_000}), 30_000).unwrap();
+    assert_eq!(capped.timeout_ms, 60_000 + MAX_MS_TIMEOUT_GRACE_MS);
+    assert!(capped.nav_timeout_ms() > 60_000);
+
+    // Explicit timeout_ms always wins, even below max_ms.
+    let both = InteractOptions::from_args(&json!({"timeout_ms": 40_000, "max_ms": 60_000}), 40_000)
+        .unwrap();
+    assert_eq!(both.timeout_ms, 40_000);
+    assert_eq!(both.nav_timeout_ms(), 40_000);
+    assert_eq!(effective_timeout_ms(30_000, false, Some(10)), 30_000);
+    assert_eq!(effective_timeout_ms(0, true, None), 1);
+}
+
+#[test]
+fn steps_accept_output_host_and_options_parse_overrides() {
+    let steps = parse_steps(&json!({"steps":[
+        {"action":"screenshot","output_host":"/tmp/a.png"},
+        {"action":"dump_dom","output":"d.html","output_host":"d.html"},
+        {"action":"save_storage","output_host":"state.json"}
+    ]}))
+    .unwrap();
+    assert_eq!(steps[0].output_host.as_deref(), Some("/tmp/a.png"));
+    assert!(steps[0].output.is_none());
+    assert_eq!(steps[2].output_host.as_deref(), Some("state.json"));
+    assert!(parse_steps(&json!({"steps":[{"action":"save_storage"}]})).is_err());
+    let opts = InteractOptions::from_args(
+        &json!({"override_urls":[{"pattern":"*://example.com/app.js","path":"local/app.js"}]}),
+        30_000,
+    )
+    .unwrap();
+    assert_eq!(opts.url_overrides[0].path, "local/app.js");
+    assert!(InteractOptions::from_args(&json!({"route": 5}), 30_000).is_err());
+}
+
+#[test]
+fn step_output_writes_vfs_and_host_and_reports_host_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let vfs = Vfs::open(dir.path()).unwrap();
+    let host_dir = tempfile::tempdir().unwrap();
+    let roots = crate::adapters::host_output::HostRoots::new([host_dir.path().to_path_buf()], None);
+    let write = |raw: &str, bytes: &[u8]| -> Result<String> {
+        Ok(roots.write(raw, bytes, None)?.display().to_string())
+    };
+    let resolve = |p: &str| Ok(dir.path().join(p));
+    let ctx = InteractContext {
+        home: dir.path(),
+        max_output_bytes: 1024,
+        vfs: &vfs,
+        resolve_html: &resolve,
+        write_host: Some(&write),
+        url_overrides: &[],
+    };
+    let step = |v: Value| -> BrowserStep { serde_json::from_value(v).unwrap() };
+    let inside = host_dir.path().join("out/shot.png");
+    let (vfs_out, host) = ctx
+        .write_step_output(
+            &step(json!({"action":"screenshot","output":"shot.png","output_host":inside})),
+            Some("screenshot.png"),
+            b"png",
+        )
+        .unwrap();
+    assert_eq!(vfs_out.as_deref(), Some("shot.png"));
+    assert_eq!(vfs.read("shot.png").unwrap(), b"png");
+    assert_eq!(std::fs::read(host.unwrap()).unwrap(), b"png");
+    // output_host alone does not also drop a default screenshot.png into the VFS.
+    let (vfs_out, host) = ctx
+        .write_step_output(
+            &step(json!({"action":"screenshot","output_host":inside})),
+            Some("screenshot.png"),
+            b"png2",
+        )
+        .unwrap();
+    assert!(vfs_out.is_none() && host.is_some());
+    assert!(vfs.read("screenshot.png").is_err());
+    // Outside the allowed folders: rejected, nothing written.
+    let other = tempfile::tempdir().unwrap();
+    let outside = other.path().join("x.png");
+    assert!(ctx
+        .write_step_output(
+            &step(json!({"action":"screenshot","output_host":outside})),
+            None,
+            b"x",
+        )
+        .is_err());
+    assert!(!outside.exists());
 }
 
 #[test]

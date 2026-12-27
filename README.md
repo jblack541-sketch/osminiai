@@ -445,6 +445,44 @@ Use these options with `adapters run headless_browser_interact`. The JSON names 
 | `--chrome-args=--mute-audio` | `chrome_args` | Repeat the flag or supply a string or string array of allowed Chrome switches. |
 | `--autoplay` | `autoplay: true` | Add `--autoplay-policy=no-user-gesture-required`. |
 | `--max-ms 15000` | `max_ms: 15000` | Include launch time in the budget. Return status 0, completed steps, partial samples and `timed_out: true` at the cap, or `timed_out: false` on completion. Cancellation can close a live tab. An earlier `timeout_ms` remains an error. |
+| `--timeout-ms 90000` | `timeout_ms: 90000` | Hard limit for the whole call, honored end to end: navigation, waits, screenshots and CDP commands all use it, with no hidden 30 s navigation cap. Without it the default stays 30,000 ms (navigation 30 s); if `max_ms` is given without `timeout_ms`, the default is raised to `max_ms` + 5 s so the clean cap always fires first. The browser daemon forward path (`--daemon`) keeps its HTTP request open for the larger of the two plus 30 s. |
+| `--override-urls '*://example.com/app.js=local/app.js'` (repeatable, alias `--route`) | `override_urls` or `route` | Serve matching requests from a local file. See [Request overrides](#request-overrides). |
+| `--output-host shots/home.png` (screenshot, dump_dom, pdf tools) | step field `output_host` | Write output to a host path inside an allowed folder. See [Host output paths](#host-output-paths). |
+
+A call that times out, hits `max_ms`, errors or is cancelled (for example the MCP client or daemon caller disconnects) never leaves its named tab busy. Timeouts and cancellations discard the tab because its CDP connection may be mid-command; other errors release it. Either way the next call with the same `--tab` runs immediately instead of failing with "already in use" until the 5-minute idle expiry.
+
+### Host output paths
+
+`output` is always a path inside the session VFS. `output_host` is a host filesystem path. It must resolve inside one of these allowed folders:
+
+- the session VFS workspace
+- the process current working directory (relative `output_host` paths start here)
+- a registered mount folder (`osminiai mounts add`)
+
+Paths that use `..`, or that escape through a symlink, are rejected. Missing parent folders are created only inside an allowed folder. If you set both, both files are written. If you set only `output_host`, no default VFS file (such as `screenshot.png`) is written. Writes need the `vfs_write` capability and ask for approval when the approval gate is on.
+
+In `headless_browser_interact`, set `output_host` on `screenshot`, `dump_dom` and `save_storage` steps. Each step result reports the written path as `output_host`, and the result lists them all in `host_outputs`. For `headless_browser_screenshot`, `headless_browser_dump_dom` and `headless_browser_pdf`, pass a call-level `output_host` (CLI `--output-host`). The adapter result envelope reports it in `host_outputs`.
+
+```json
+[
+  {"action":"navigate","url":"https://example.com"},
+  {"action":"screenshot","output":"shots/home.png","output_host":"/home/me/qa/home.png"},
+  {"action":"dump_dom","output_host":"qa/home.html"}
+]
+```
+
+### Request overrides
+
+`override_urls` (alias `route`) works like Playwright's `page.route`: requests whose URL matches a pattern are answered from a local file, so you can test unpushed JavaScript or CSS against a live site. Each `path` is a session VFS path or `mounts/<alias>/...` for a mounted host file. Use either shape:
+
+```json
+{"override_urls": [{"pattern": "*://example.com/app.js", "path": "local/app.js"}]}
+{"route": {"*://example.com/app.js": "mounts/site/dist/app.js"}}
+```
+
+On the CLI, repeat `--override-urls pattern=path` (or `--route pattern=path`). The value is split at the last `=`. Patterns use CDP wildcards: `*` matches any run of characters, `?` matches one character, and `\` escapes. Query strings are part of the URL, so end a pattern with `*` to match `app.js?v=123`.
+
+Interception uses CDP Fetch (`Fetch.enable`, `Fetch.requestPaused`, `Fetch.fulfillRequest`). It is installed before the first navigation, so the document and early scripts can be overridden. Matching requests get status 200, the file body, a content type from the file extension (`.js`, `.mjs`, `.css`, `.html`, `.json`, `.wasm`, `.svg`, images, fonts and media), `Cache-Control: no-store` and `Access-Control-Allow-Origin: *`. Other requests continue unchanged. `block_urls` still applies. Files are read again on every call and may be up to 32 MiB. The interact result includes `url_overrides` with the rules and the number of `hits`. Live tabs keep their interception between calls, so a matching request the page makes while no call is running waits until the next call answers it. A later call with different overrides updates it, and a call with none turns it off. Overrides also work with the screenshot, dump_dom, pdf, page_map and observe tools. Reading override files needs the `vfs_read` capability.
 
 Logging defaults to off. Live tabs retain each log since its last requested return, including activity between calls. Each queue holds up to 2,000 entries. Watch for `console_truncated` or `network_truncated`. One-shot logs cover only the current call.
 
@@ -462,7 +500,7 @@ After navigating to the application, use steps such as these.
 
 `sample` evaluates immediately and returns `samples` as elapsed milliseconds and value pairs, plus `interval_ms` and actual `count`. Exceptions produce an error object for that sample. The interval defaults to 250 ms with a 10 ms minimum. Supply a positive count or duration or both. The first limit reached wins. Neither limit may imply more than 500 samples.
 
-`save_storage` writes version 1 JSON in the session VFS. Optional `origin` must match the page. Treat this file as sensitive. `restore_storage` accepts `output` as an alias for `path` and checks the saved origin before writing. It replaces local and session storage and the records in each saved IndexedDB store. Missing stores and their indexes are recreated. Other stores, databases and existing schemas remain in place. Close other database connections before schema upgrades. Results report the path and counts of keys, databases, records and unsupported value placeholders. Dates and binary values use tagged JSON. Unsupported values restore as null.
+`save_storage` writes version 1 JSON in the session VFS (`output`), on the host (`output_host`), or both. Optional `origin` must match the page. Treat this file as sensitive. `restore_storage` accepts `output` as an alias for `path` and checks the saved origin before writing. It replaces local and session storage and the records in each saved IndexedDB store. Missing stores and their indexes are recreated. Other stores, databases and existing schemas remain in place. Close other database connections before schema upgrades. Results report the path and counts of keys, databases, records and unsupported value placeholders. Dates and binary values use tagged JSON. Unsupported values restore as null.
 
 ### Remote Windows headless job
 

@@ -306,18 +306,25 @@ pub async fn daemon_status(home: &Path) -> Value {
     }
 }
 
+/// HTTP budget for a forwarded call: never shorter than the caller's
+/// `timeout_ms` or `max_ms` (plus slack for launch and response), so the
+/// daemon's own timeout or clean max_ms partial result always arrives first.
+pub fn forward_request_timeout_ms(args: &Value) -> u64 {
+    let field = |name: &str| args.get(name).and_then(|v| v.as_u64());
+    let budget = match (field("timeout_ms"), field("max_ms")) {
+        (None, None) => 120_000,
+        (a, b) => a.unwrap_or(0).max(b.unwrap_or(0)),
+    };
+    budget.saturating_add(30_000).max(120_000)
+}
+
 pub async fn forward_adapter_run(
     meta: &DaemonMeta,
     session: &str,
     tool: &str,
     args: Value,
 ) -> Result<crate::adapters::AdapterRunResult> {
-    let req_timeout_ms = args
-        .get("timeout_ms")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(120_000)
-        .saturating_add(30_000)
-        .max(120_000);
+    let req_timeout_ms = forward_request_timeout_ms(&args);
     let client = daemon_http_client()?;
     let body = json!({
         "jsonrpc": "2.0",
@@ -611,6 +618,19 @@ mod tests {
         assert_eq!(idle_timeout_secs(None), 300);
         assert_eq!(idle_timeout_secs(Some(0)), 1);
         assert_eq!(idle_timeout_secs(Some(12)), 12);
+    }
+
+    #[test]
+    fn forward_timeout_covers_caller_timeout_and_max_ms() {
+        use serde_json::json;
+        assert_eq!(forward_request_timeout_ms(&json!({})), 150_000);
+        assert_eq!(forward_request_timeout_ms(&json!({"timeout_ms": 1_000})), 120_000);
+        assert_eq!(forward_request_timeout_ms(&json!({"timeout_ms": 300_000})), 330_000);
+        assert_eq!(forward_request_timeout_ms(&json!({"max_ms": 200_000})), 230_000);
+        assert_eq!(
+            forward_request_timeout_ms(&json!({"timeout_ms": 90_000, "max_ms": 200_000})),
+            230_000
+        );
     }
 
     #[test]
