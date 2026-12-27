@@ -1,6 +1,6 @@
 [package]
 name = "osminiai"
-version = "1.8.5"
+version = "1.8.6"
 edition = "2021"
 rust-version = "1.86"
 description = "OSminiAI: a lightweight headless micro-kernel OS for AI agents"
@@ -28,7 +28,8 @@ desktop-gui = ["dep:tao", "dep:wry"]
 dunce = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 shlex = "2"
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+regex-automata = "0.4"
 tempfile = "3"
 same-file = "1"
 fd-lock = "4"

@@ -242,7 +242,7 @@ pub(super) async fn run(
     home: PathBuf,
     url: Option<String>,
     token: Option<String>,
-) -> osminiai::Result<()> {
+) -> osminiai::Result<i32> {
     let gap = interval(args.every, std::env::var("OSMINIAI_WATCH_EVERY").ok());
     let mini = Mini::discover(home, url, token, args.agent.clone());
     if args.sessions {
@@ -269,7 +269,7 @@ pub(super) async fn run(
                     for (agent, folder) in scanner.active() {
                         eprintln!("{agent} {folder} stopped");
                     }
-                    return Ok(())
+                    return Ok(0)
                 }
                 _ = tokio::time::sleep(Duration::from_secs(2)) => {}
             }
@@ -297,11 +297,7 @@ pub(super) async fn run(
             mini.post("done", "message", "Done").await;
         }
     }
-    let code = result?;
-    if code != 0 {
-        std::process::exit(code);
-    }
-    Ok(())
+    Ok(result?)
 }
 
 #[cfg(test)]

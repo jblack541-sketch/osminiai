@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v1.8.6 — 2026-12-26
+
+- Added opt-in local usage logs with command timings, redacted manual notes, ideas and per-bot summaries via `osminiai usage`.
+
 ## v1.8.5 — 2026-12-26
 
 - Added the **Agents** panel: reporters and their history, live coding sessions with optional narration, background launch of detected coders with output and Stop, and copy commands for connecting another computer.

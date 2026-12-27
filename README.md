@@ -11,7 +11,11 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.8.5:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.5/osminiai-v1.8.5-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.5/osminiai-v1.8.5-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.5/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.8.6:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.6/osminiai-v1.8.6-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.6/osminiai-v1.8.6-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.6/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+
+## What's new in v1.8.6
+
+- **Opt-in usage log.** `osminiai usage on` keeps a local record of what you ran, how long it took and whether it failed, plus your own workarounds and ideas, and `osminiai usage summary` totals it. It is off by default, never records command arguments or output, and nothing is uploaded. See [Usage log](#usage-log-opt-in).
 
 ## What's new in v1.8.5
 
@@ -78,7 +82,7 @@ This release also raises the auto-updater archive size limit from 64 MiB to 512 
 
 ## Quick start
 
-1. Download the v1.8.5 build for your computer from the links above and unpack it.
+1. Download the v1.8.6 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `OSminiAI-Desktop.exe` for a native desktop window with no console and no browser tab. If you double-click `osminiai.exe` and `OSminiAI-Desktop.exe` is beside it, OSminiAI opens that desktop window and exits. Desktop Mini still appears with a system tray icon.
    - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
@@ -96,7 +100,30 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.8.5 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.8.6 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+
+## Usage log (opt-in)
+
+Logging starts disabled. Enable it to save local daily JSONL files under
+`<dir>/<bot>/YYYY-MM-DD.jsonl`. Nothing is uploaded. Automatic entries include
+command names, time and exit status. Arguments and output are excluded.
+Manual text is redacted and capped at 2,000 characters per field. Keep secrets
+out of notes and bot names.
+
+```sh
+osminiai usage on --bot builder --dir ./usage
+osminiai usage status --json
+osminiai usage log --task compile --status ok --duration-ms 850 --retries 1
+osminiai usage idea "Cache build inputs"
+osminiai usage off
+osminiai usage summary --bot builder --since 2026-01-01 --json
+```
+
+Settings live in `usage-log.json` in the OSminiAI home. Set
+`OSMINIAI_USAGE_LOG=1` or `0` to override logging for a process.
+`OSMINIAI_BOT` and `OSMINIAI_USAGE_DIR` override saved write destinations.
+Summary reads all bots by default and prefers the saved directory over
+the environment. Turning logging off preserves existing files.
 
 ## Visual dashboard
 
@@ -261,7 +288,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.8.5-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.8.5-win64.zip`. The Linux archive contains the `osminiai` binary. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`. When the `OSMINIBROWSER_RUNTIME_DIR` environment variable points at an existing OSminiBrowser runtime folder, the packaging scripts copy its contents into `osminibrowser/` inside the Linux tarball and the Windows zip (the PowerShell script always does this for the Windows zip; the bash script does it for both the Linux tarball and the Windows zip). If the variable is unset, packaging behaves as before.
+The Linux script writes `dist/releases/osminiai-v1.8.6-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.8.6-win64.zip`. The Linux archive contains the `osminiai` binary. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`. When the `OSMINIBROWSER_RUNTIME_DIR` environment variable points at an existing OSminiBrowser runtime folder, the packaging scripts copy its contents into `osminibrowser/` inside the Linux tarball and the Windows zip (the PowerShell script always does this for the Windows zip; the bash script does it for both the Linux tarball and the Windows zip). If the variable is unset, packaging behaves as before.
 
 The bash script can also bundle the VROOOM Vulkan CPU renderer into the **Linux tarball only**. Set `VROOOM_ICD_DIR` to a directory containing the prebuilt ICD `libvulkan_vrooom.stripped.so` (or `libvulkan_vrooom.so`) and optionally its `vrooom_icd.json` (its `api_version` is reused; the default is `1.4.369`). The script stages `vrooom/` next to the binary with `libvulkan_vrooom.so` (the stripped file, copied under that name), a freshly generated `vrooom_icd.json` whose `library_path` is the relative `"./libvulkan_vrooom.so"`, and `LICENSE-VROOOM.txt` (from `VROOOM_LICENSE_FILE`, or a `LICENSE` / `LICENSE.txt` / `LICENSE-VROOOM.txt` file found alongside the ICD; packaging fails if no license is found). VROOOM is Apache-2.0. Without `VROOOM_ICD_DIR`, the script prints a note and the tarball ships without VROOOM (SwiftShader stays the default). The Windows zip never includes VROOOM — it is a Linux-only component — and CI performs no network downloads for it; bundling requires the prebuilt ICD to be provided through `VROOOM_ICD_DIR`.
 
@@ -539,7 +566,7 @@ The bundled VROOOM files live in a `vrooom/` folder next to the `osminiai` execu
 
 ```json
 {
-  "version": "1.8.5",
+  "version": "1.8.6",
   "graphics": {
     "os": "linux",
     "arch": "x86_64",

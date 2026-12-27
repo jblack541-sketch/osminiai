@@ -27,6 +27,7 @@ pub mod server;
 pub mod skills;
 pub mod tools;
 pub mod updater;
+pub mod usage_log;
 pub mod vfs;
 pub mod wasm;
 

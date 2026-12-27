@@ -438,7 +438,10 @@ version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
 dependencies = [
+ "iana-time-zone",
  "num-traits",
+ "serde",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -2217,7 +2220,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "osminiai"
-version = "1.8.5"
+version = "1.8.6"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2237,6 +2240,7 @@ dependencies = [
  "percent-encoding",
  "png",
  "redb",
+ "regex-automata",
  "reqwest",
  "rusqlite",
  "same-file",
