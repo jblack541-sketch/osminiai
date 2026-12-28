@@ -8,6 +8,7 @@ pub mod parse;
 pub mod sessions;
 mod upnp;
 pub(crate) mod remote;
+mod tailnet;
 pub mod discovery;
 mod feed;
 pub mod animator;

@@ -1974,3 +1974,11 @@ pub(crate) mod tests {
         assert!(log.messages.is_empty());
     }
 }
+
+pub(crate) async fn tailnet(State(s): State<DashboardState>, Json(body): Json<Value>) -> Reply {
+    let action = body["action"].as_str().ok_or(BAD)?;
+    if !matches!(action, "enable" | "disable" | "status") {
+        return Err(BAD);
+    }
+    Ok(Json(s.companion.remote().tailnet(action).await))
+}

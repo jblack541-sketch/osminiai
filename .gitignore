@@ -6,3 +6,6 @@
 *.swp
 __pycache__/
 *.pyc
+
+/android/app/libs/*.aar
+/android/app/libs/minitailnet-sources.jar

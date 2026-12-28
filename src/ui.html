@@ -267,6 +267,11 @@
             <button type="button" class="ghost" id="phone-show">Show code</button>
             <button type="button" class="danger" id="phone-rotate">Rotate phone token</button>
           </div>
+          <hr>
+          <label><input type="checkbox" role="switch" id="tail-enable" disabled> Connect from anywhere with built-in Tailscale</label>
+          <p id="tail-state" role="status"></p>
+          <a id="tail-login" hidden target="_blank" rel="noopener noreferrer">Sign in to Tailscale</a>
+          <p class="muted">Sign in to the same Tailscale account on this PC and your phone. Then scan the updated QR code again to save this PC’s Tailscale address.</p>
           <p id="phone-status" class="muted" role="status"></p>
         </dialog>
         <dialog id="wake-dialog" class="card">
@@ -1037,7 +1042,7 @@
       $("phone-host").textContent = tailscale || data.host || "—";
       const note = $("phone-note");
       note.hidden = !!tailscale;
-      note.textContent = tailscale ? "" : "Your phone connects directly on the same Wi-Fi. Install Tailscale on both devices to connect when away.";
+      note.textContent = tailscale ? "" : "Your phone connects directly on the same Wi-Fi. Enable built-in Tailscale on both devices to connect when away.";
       try { $("phone-qr").replaceChildren(qrSvg(data.code)); }
       catch (err) { $("phone-qr").textContent = err.message; }
     }
@@ -1054,15 +1059,36 @@
       }
       renderPhone();
     }
+    let tailTimer, tailIP = "", tailRequest = 0;
+    async function tailStatus(action = "status") {
+      clearTimeout(tailTimer);
+      const id = ++tailRequest, toggle = $("tail-enable"), link = $("tail-login");
+      if (action !== "status") toggle.disabled = true;
+      try {
+        const data = await teamPost("/tailnet", {action});
+        if (id !== tailRequest) return;
+        toggle.checked = data.enabled;
+        toggle.disabled = false;
+        link.hidden = data.state !== "needs_login" || !data.auth_url?.startsWith("https://");
+        if (link.hidden) link.removeAttribute("href");
+        else link.href = data.auth_url;
+        const ip = data.state === "running" ? data.ip4 : "";
+        $("tail-state").textContent = data.error || (ip ? "Connected as " + ip :
+          data.state === "needs_login" ? "Waiting for sign-in" : data.enabled ? "Starting…" : "Off");
+        if (tailIP !== ip) { tailIP = ip; await loadPhoneInvite(); }
+      } catch (err) { $("tail-state").textContent = err.message; }
+      if (id === tailRequest && $("phone-dialog").open) tailTimer = setTimeout(() => tailStatus(), 2000);
+    }
+    $("tail-enable").onchange = e => tailStatus(e.target.checked ? "enable" : "disable");
     $("phone-pair").onclick = () => {
       phoneShown = false; phoneInvite = null;
       $("phone-qr").replaceChildren();
       renderPhone();
       $("phone-dialog").showModal();
-      loadPhoneInvite();
+      loadPhoneInvite().then(() => { if ($("phone-dialog").open) tailStatus(); });
     };
     $("phone-close").onclick = () => $("phone-dialog").close();
-    $("phone-dialog").onclose = () => { phoneInvite = null; phoneShown = false; $("phone-qr").replaceChildren(); renderPhone(); };
+    $("phone-dialog").onclose = () => { clearTimeout(tailTimer); ++tailRequest; $("tail-login").removeAttribute("href"); $("tail-login").hidden = true; phoneInvite = null; phoneShown = false; $("phone-qr").replaceChildren(); renderPhone(); };
     $("phone-show").onclick = () => { phoneShown = !phoneShown; renderPhone(); };
     $("phone-copy").onclick = () => { if (phoneInvite) copyRemote(phoneInvite.code); };
     $("phone-rotate").onclick = async () => {

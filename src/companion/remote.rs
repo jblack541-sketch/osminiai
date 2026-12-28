@@ -32,6 +32,7 @@ pub(crate) struct RemoteListener {
 
 #[derive(Default)]
 struct ListenerState {
+    helper: super::tailnet::Helper,
     mapping: Option<super::upnp::Mapping>,
     running: Option<Running>,
     error: Option<String>,
@@ -45,6 +46,7 @@ struct Running {
 
 impl ListenerState {
     async fn stop(&mut self) {
+        self.helper = Default::default();
         if let Some(mapping) = self.mapping.take() {
             mapping.stop().await;
         }
@@ -129,6 +131,9 @@ impl RemoteListener {
         });
     }
 
+    pub(super) async fn tailnet(&self, action: &str) -> Value {
+        self.state.lock().await.helper.update(self.port(), action)
+    }
     pub(super) fn port(&self) -> u16 {
         self.port.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -149,7 +154,7 @@ impl RemoteListener {
             return None;
         }
         let (ts, lan) = tokio::task::spawn_blocking(addresses).await.ok()?;
-        let ips = match std::env::var("OSMINIAI_FEED_BIND")
+        let mut ips = match std::env::var("OSMINIAI_FEED_BIND")
             .ok()
             .and_then(|v| v.parse::<std::net::IpAddr>().ok())
             .filter(|ip| !ip.is_unspecified())
@@ -157,6 +162,7 @@ impl RemoteListener {
             Some(ip) => vec![ip],
             None => [ts, lan].into_iter().flatten().map(Into::into).collect(),
         };
+        super::tailnet::append(&mut ips, self.tailnet("status").await);
         Some(
             ips.into_iter()
                 .filter(phone_address)
@@ -200,6 +206,7 @@ impl RemoteListener {
                 std::sync::atomic::Ordering::Relaxed,
             );
             hub.team().listening(self.port());
+            listener.helper.update(self.port(), "status");
             upnp = enabled && change.upnp.unwrap_or(upnp);
             if upnp {
                 if let Some(server) = &listener.running {

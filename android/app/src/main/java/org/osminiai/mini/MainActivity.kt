@@ -305,6 +305,59 @@ private fun SetupScreen(initialInvite: String?) {
             }
 
             // Checklist
+            SectionCard("Tailscale (built in)") {
+                var enabled by remember { mutableStateOf(store.builtInTailnet) }
+                var login by remember { mutableStateOf(false) }
+                var message by remember { mutableStateOf("Off") }
+                LifecycleResumeEffect(enabled) {
+                    val poll = scope.launch {
+                        while (enabled) {
+                            try {
+                                val info = Tailnet.status(context)
+                                message = when (info.getString("state")) {
+                                    "running" -> {
+                                        login = false
+                                        "Connected as " + info.optString("ip4")
+                                    }
+                                    "needs_login" -> {
+                                        val url = info.optString("authUrl")
+                                        if (login && url.startsWith("https://")) {
+                                            login = false
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                        }
+                                        if (url.isEmpty()) "Not signed in" else "Waiting for sign-in"
+                                    }
+                                    "error" -> info.optString("error")
+                                    else -> "Starting…"
+                                }
+                            } catch (e: Exception) {
+                                message = e.message ?: "Cannot load Tailscale"
+                            }
+                            kotlinx.coroutines.delay(1000)
+                        }
+                    }
+                    onPauseOrDispose { poll.cancel() }
+                }
+                Text("No Tailscale app needed. Sign in with the same Tailscale account as your PC.")
+                Text("Use built-in Tailscale when away from Wi-Fi")
+                Switch(checked = enabled, onCheckedChange = {
+                    enabled = it
+                    store.builtInTailnet = it
+                    if (!it) {
+                        login = false
+                        message = "Off"
+                        runCatching { Tailnet.stop() }
+                    }
+                })
+                Text(message)
+                if (!message.startsWith("Connected as")) {
+                    OutlinedButton(onClick = {
+                        login = true
+                        store.builtInTailnet = true
+                        enabled = true
+                    }) { Text("Sign in to Tailscale") }
+                }
+            }
             SectionCard("Setup checklist") {
                 ChecklistRow(
                     Icons.Filled.Layers, "Display over other apps",

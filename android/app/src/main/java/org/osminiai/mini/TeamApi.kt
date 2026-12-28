@@ -43,6 +43,7 @@ internal class AttemptGate {
 /** Thin OkHttp client for the OSminiAI team API. */
 class TeamApi(private val config: PairingConfig, private val host: String = config.host) {
 
+    private var proxyInfo: JSONObject? = null
     private var gate: AttemptGate? = null
 
     fun withHost(other: String) = TeamApi(config, other)
@@ -92,8 +93,9 @@ class TeamApi(private val config: PairingConfig, private val host: String = conf
         .header("Accept", "application/json")
 
     // Keep cancellation attached to the call until the entire body has been read.
-    private suspend fun <T> execute(req: Request, c: OkHttpClient, read: (Response) -> T): T =
+    private suspend fun <T> execute(req: Request, base: OkHttpClient, read: (Response) -> T): T =
         suspendCancellableCoroutine { cont ->
+            val c = proxyInfo?.let { base.tunnel(it, req.url.host) } ?: base
             val transport = if (req.method == "POST") c.newBuilder()
                 .retryOnConnectionFailure(false)
                 .followRedirects(false)
@@ -133,41 +135,71 @@ class TeamApi(private val config: PairingConfig, private val host: String = conf
         val saved = store?.load()?.takeIf { it.token == config.token } ?: config
         var active: String? = null
         val tried = mutableSetOf<String>()
-        val success = withTimeoutOrNull(20_000L) {
+        var pending: AttemptGate? = null
+        var candidates = saved.candidates
+        suspend fun attempt(address: String, proxy: JSONObject?, discovered: Boolean): Result<T>? {
+            val guard = AttemptGate()
+            pending = guard
+            val api = TeamApi(saved, address).also { it.gate = guard; it.proxyInfo = proxy }
+            val label = if (proxy == null) address else tailLabel(address)
+            active = label
+            try {
+                val result = withTimeoutOrNull(TRY_TIMEOUT_MS) {
+                    Result.success(block(api, address))
+                } ?: throw SocketTimeoutException("12 s per address")
+                if (discovered) clearDiscoveryCache()
+                if (store?.load()?.token == saved.token) store.setActiveHost(address)
+                return result
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failures += label to e
+                if (!guard.allowFallback()) throw HostFailures(failures)
+                pending = null
+                active = null
+                return null
+            }
+        }
+
+        val direct = withTimeoutOrNull(20_000L) {
             for (round in 0..1) {
-                val hosts = if (round == 0) saved.candidates else {
-                    if (store == null) break
-                    saved.merge(discover(store.app, saved))
-                }
-                for (address in hosts) {
+                if (round == 1 && store != null) candidates = saved.merge(discover(store.app, saved))
+                for (address in candidates) {
                     if (!tried.add(address)) continue
-                    val attemptGate = AttemptGate()
-                    val attempt = TeamApi(saved, address).also { it.gate = attemptGate }
-                    active = address
-                    try {
-                        val result = withTimeoutOrNull(TRY_TIMEOUT_MS) {
-                            Result.success(block(attempt, address))
-                        } ?: throw SocketTimeoutException("12 s per address")
-                        if (round == 1) clearDiscoveryCache()
-                        if (store?.load()?.token == saved.token) store.setActiveHost(address)
-                        return@withTimeoutOrNull result
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        failures += address to e
-                        if (!attemptGate.allowFallback()) throw HostFailures(failures)
-                    }
-                    active = null
+                    attempt(address, null, round == 1)?.let { return@withTimeoutOrNull it }
                 }
             }
-            if (failures.isEmpty()) throw IOException("No usable PC address saved or discovered")
-            throw HostFailures(failures)
+            Result.failure<T>(HostFailures(failures))
         }
-        if (success == null) {
+        if (direct?.isSuccess == true) return direct.getOrThrow()
+        if (direct == null) {
             active?.let { failures += it to SocketTimeoutException("overall time limit reached") }
-            throw HostFailures(failures, overall = true)
+            // Retire even a connection still racing the direct phase deadline.
+            if (pending?.allowFallback() == false) throw HostFailures(failures, true)
         }
-        return success.getOrThrow()
+        val retry = tailCandidates(candidates)
+        if (store?.builtInTailnet == true && retry.isNotEmpty()) {
+            active = "built-in Tailscale"
+            val via = withTimeoutOrNull(10_000L) {
+                val proxy = try {
+                    Tailnet.proxy(store.app)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failures += "built-in Tailscale" to e
+                    throw HostFailures(failures)
+                }
+                for (address in retry) {
+                    attempt(address, proxy, false)?.let { return@withTimeoutOrNull it }
+                }
+                throw HostFailures(failures)
+            }
+            if (via != null) return via.getOrThrow()
+            failures += (active ?: "built-in Tailscale") to SocketTimeoutException("10 s tailnet limit")
+            throw HostFailures(failures, true)
+        }
+        if (failures.isEmpty()) throw IOException("No usable PC address saved or discovered")
+        throw HostFailures(failures, direct == null)
     }
 
     companion object {

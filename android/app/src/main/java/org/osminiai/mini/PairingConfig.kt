@@ -47,6 +47,9 @@ data class PairingConfig(
 
 /** Private SharedPreferences store for pairing + user preferences. */
 class PairingStore(context: Context) {
+    var builtInTailnet: Boolean
+        get() = prefs.getBoolean("builtInTailnet", false)
+        set(value) = prefs.edit().putBoolean("builtInTailnet", value).apply()
     val app = context.applicationContext
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
