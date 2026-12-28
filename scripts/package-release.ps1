@@ -72,6 +72,33 @@ if (Test-Path $Payload) {
 New-Item -ItemType Directory -Force -Path $Payload | Out-Null
 Copy-Item $Binary (Join-Path $Payload "osminiai.exe")
 Copy-Item $DesktopBinary (Join-Path $Payload "OSminiAI-Desktop.exe")
+
+# The built-in Tailscale helper (tailnet) ships beside the OSminiAI program.
+# OSMINIAI_TAILNET_HELPER_DIR may point at a folder with a prebuilt osminiai-tailnet.exe.
+$HelperDest = Join-Path $Payload "osminiai-tailnet.exe"
+$PrebuiltHelper = $null
+if ($env:OSMINIAI_TAILNET_HELPER_DIR) {
+    $Candidate = Join-Path $env:OSMINIAI_TAILNET_HELPER_DIR "osminiai-tailnet.exe"
+    if (Test-Path -LiteralPath $Candidate -PathType Leaf) { $PrebuiltHelper = $Candidate }
+}
+if ($PrebuiltHelper) {
+    Copy-Item -LiteralPath $PrebuiltHelper -Destination $HelperDest -Force
+} elseif (Get-Command go -ErrorAction SilentlyContinue) {
+    $PrevCgo = $env:CGO_ENABLED; $PrevGoos = $env:GOOS; $PrevGoarch = $env:GOARCH; $PrevToolchain = $env:GOTOOLCHAIN
+    $env:CGO_ENABLED = "0"; $env:GOOS = "windows"; $env:GOARCH = "amd64"; $env:GOTOOLCHAIN = "auto"
+    Push-Location (Join-Path $Root "tailnet")
+    try {
+        go build -trimpath -ldflags "-s -w" -o $HelperDest ./helper
+        if ($LASTEXITCODE -ne 0) { throw "go build of osminiai-tailnet.exe failed" }
+    } finally {
+        Pop-Location
+        $env:CGO_ENABLED = $PrevCgo; $env:GOOS = $PrevGoos; $env:GOARCH = $PrevGoarch; $env:GOTOOLCHAIN = $PrevToolchain
+    }
+} else {
+    throw "cannot provide osminiai-tailnet.exe: install Go or set OSMINIAI_TAILNET_HELPER_DIR to a folder with the prebuilt helper"
+}
+if (-not (Test-Path -LiteralPath $HelperDest -PathType Leaf)) { throw "osminiai-tailnet.exe was not bundled" }
+Write-Host "bundled osminiai-tailnet.exe beside the OSminiAI program"
 Copy-Item "README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LICENSE.md", "THIRD_PARTY_NOTICES", "adapters.json" $Payload
 New-Item -ItemType Directory -Force -Path (Join-Path $Payload "skills") | Out-Null
 Copy-Item "skills\*.json" (Join-Path $Payload "skills")

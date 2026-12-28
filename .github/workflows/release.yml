@@ -16,6 +16,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
       - name: Test
         run: |
           rustup target add x86_64-unknown-linux-gnu
@@ -41,6 +44,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
       - name: Cross-platform check
         run: cargo check --locked --all-targets --features desktop-gui
       - name: Package

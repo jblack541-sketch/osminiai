@@ -25,8 +25,8 @@ android {
         applicationId = "org.osminiai.mini"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.9.7"
+        versionCode = 8
+        versionName = "1.9.8"
     }
 
     val releaseKey = signingConfigs.create("release") {

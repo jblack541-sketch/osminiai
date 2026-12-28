@@ -33,6 +33,22 @@ need_file adapters.json
 need_file skills/page-snapshot.json
 need_file skills/blender-preview.json
 
+# The built-in Tailscale helper (tailnet/) ships beside the OSminiAI program.
+# OSMINIAI_TAILNET_HELPER_DIR may point at prebuilt osminiai-tailnet / osminiai-tailnet.exe files.
+build_tailnet_helper() {
+  local goos="$1" name="$2" dest="$3"
+  if [[ -n "${OSMINIAI_TAILNET_HELPER_DIR:-}" && -f "$OSMINIAI_TAILNET_HELPER_DIR/$name" ]]; then
+    cp "$OSMINIAI_TAILNET_HELPER_DIR/$name" "$dest"
+  elif command -v go >/dev/null 2>&1; then
+    (cd "$ROOT/tailnet" && CGO_ENABLED=0 GOOS="$goos" GOARCH=amd64 GOTOOLCHAIN=auto go build -trimpath -ldflags "-s -w" -o "$dest" ./helper)
+  else
+    echo "cannot provide $name: install Go or set OSMINIAI_TAILNET_HELPER_DIR to a folder with the prebuilt helper" >&2
+    exit 1
+  fi
+  chmod 755 "$dest"
+  echo "bundled $name beside the OSminiAI program"
+}
+
 copy_common() {
   local dest="$1"
   cp README.md BENCHMARKS.md LICENSE COMMERCIAL-LICENSE.md THIRD_PARTY_NOTICES adapters.json "$dest/"
@@ -49,6 +65,7 @@ rm -rf "$LINUX_DIR"
 mkdir -p "$LINUX_DIR"
 cp "target/x86_64-unknown-linux-gnu/release/osminiai" "$LINUX_DIR/osminiai"
 chmod 755 "$LINUX_DIR/osminiai"
+build_tailnet_helper linux osminiai-tailnet "$LINUX_DIR/osminiai-tailnet"
 copy_common "$LINUX_DIR"
 if [[ -n "${OSMINIBROWSER_RUNTIME_DIR:-}" ]]; then
   if [[ ! -d "$OSMINIBROWSER_RUNTIME_DIR" ]]; then
@@ -127,6 +144,7 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 \
   mkdir -p "$WIN_DIR"
   cp "target/x86_64-pc-windows-gnu/release/osminiai.exe" "$WIN_DIR/osminiai.exe"
   cp "target/x86_64-pc-windows-gnu/release/OSminiAI-Desktop.exe" "$WIN_DIR/OSminiAI-Desktop.exe"
+  build_tailnet_helper windows osminiai-tailnet.exe "$WIN_DIR/osminiai-tailnet.exe"
   copy_common "$WIN_DIR"
   if [[ -n "${OSMINIBROWSER_RUNTIME_DIR:-}" && -d "$OSMINIBROWSER_RUNTIME_DIR" ]]; then
     mkdir -p "$WIN_DIR/osminibrowser"
