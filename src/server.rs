@@ -73,6 +73,7 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
     // Keep token controls outside the permissive CORS layer.
     use crate::companion::team;
     let controls = Router::new()
+        .merge(crate::bots::routes())
         .route("/api/team",get(team::view).post(team::settings))
         .route("/api/team/check",post(team::check))
         .route("/api/team/inbox",get(team::archive::active).post(team::local_inbox))

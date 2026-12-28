@@ -39,6 +39,12 @@
     nav button.active, nav button:hover { background: var(--emerald-dim); color: #d1fae5; }
     main { padding: 22px; min-width: 0; }
     .panel { display: none; }
+    #bot-thread { min-height:24vh; max-height:50vh; overflow:auto; overflow-wrap:anywhere; padding:12px 0; }
+    #bot-thread article { border-top:1px solid var(--line); padding:12px 0; }
+    #bot-thread p { white-space:pre-wrap; margin:6px 0; }
+    #bot-form { margin:14px 0; }
+    #bot-form .row { margin:10px 0; }
+    #bot-info, #stack-models { overflow-wrap:anywhere; }
     .panel.active { display: block; }
     h1, h2 { margin: 0 0 8px; font-weight: 650; }
     h1 { font-size: 26px; }
@@ -160,6 +166,8 @@
     <nav>
       <button data-panel="overview" class="active">Overview</button>
       <button data-panel="team">Team</button>
+      <button data-panel="free-stack">Free AI Stack</button>
+      <button data-panel="bot-chat">Agents</button>
       <button data-panel="files">Workspace files</button>
       <button data-panel="snapshots">Undo &amp; snapshots</button>
       <button data-panel="activity">Live activity</button>
@@ -179,6 +187,65 @@
             <button class="warn" id="undo-latest">Undo</button>
           </div>
         </div>
+      <section id="free-stack" class="panel">
+        <div class="row"><h1>Free AI Stack</h1><button class="ghost" id="stack-refresh">Refresh</button></div>
+        <p id="stack-health" class="row" aria-live="polite"></p>
+        <div class="card">
+          <h2>Model lanes</h2>
+          <div class="row" id="stack-lanes"></div>
+          <p class="muted">The bundled router sends reason-smart and reason-deep to the same reasoning group. Only local-private stays on Ollama.</p>
+          <h2>Installed Ollama models</h2>
+          <div id="stack-models" class="row"></div>
+        </div>
+        <div class="card" style="margin-top:14px">
+          <h2>Let your AI set it up for you</h2>
+          <p id="stack-kit" class="muted"></p>
+          <p id="stack-prompt" style="white-space:pre-wrap">Set up the OSminiAI Free AI Stack for me. Read free-ai-stack/AGENT-SETUP.md and follow it step by step.
+Run the installer, help me add my free API keys straight into .env without showing them, then start the router and run the smoke test.
+Tell me which lanes passed, and never print any key or token.</p>
+          <button class="primary" id="stack-copy">Copy setup prompt</button>
+          <p>Ask your assistant to run the <code>setup-free-stack</code> skill. Already configured? In <code>free-ai-stack/</code>, run <code>start-router.bat</code> on Windows or <code>bash start-router.sh</code> on macOS/Linux.</p>
+        </div>
+      </section>
+      <section id="bot-chat" class="panel">
+        <h1>Agents</h1>
+        <div class="row">
+          <select aria-label="Active agent" id="bot-select"></select>
+          <button class="primary" id="bot-add">+ New Agent</button>
+          <button class="ghost" id="bot-edit">Edit</button>
+          <button class="danger" id="bot-delete">Delete</button>
+        </div>
+        <form class="card" id="bot-form" hidden>
+          <div class="row">
+            <label>Name <input id="bot-name" required maxlength="80"></label>
+            <label>Provider <select id="bot-provider">
+              <option value="http://127.0.0.1:4000/v1">Free AI Stack · :4000/v1</option>
+              <option value="http://127.0.0.1:11434/v1">Local Ollama · :11434/v1</option>
+              <option value="">Custom</option>
+            </select></label>
+            <input id="bot-url" type="url" aria-label="Provider base URL" placeholder="https://example.org/v1" required>
+            <label>Model <input id="bot-model" list="bot-models" required></label><datalist id="bot-models"></datalist>
+            <label>Key variable <input id="bot-env" placeholder="Optional · MY_API_KEY" autocomplete="off"></label>
+          </div>
+          <p class="muted">Use an installed model name with Ollama. Enter only the environment variable name. Your provider receives this agent’s recent conversation and enabled context.</p>
+          <label>System prompt<textarea id="bot-role" style="min-height:90px"></textarea></label>
+          <div class="row">
+            <label><input type="checkbox" id="bot-feed"> Read workspace chat/feed</label>
+            <label><input type="checkbox" id="bot-files"> Read workspace files</label>
+            <button class="primary">Save agent</button><button type="button" class="ghost" id="bot-cancel">Cancel</button>
+          </div>
+        </form>
+        <p class="muted" id="bot-info"></p>
+        <div class="card">
+          <div class="row"><h2>Conversation</h2><button class="ghost" id="bot-clear">Clear Chat</button></div>
+          <div id="bot-thread" role="log"></div>
+          <p id="bot-status" role="status"></p>
+          <form class="row" id="bot-send">
+            <input id="bot-input" aria-label="Message" style="flex:1;min-width:0" placeholder="Ask this agent…" required autocomplete="off">
+            <button class="primary" id="bot-submit">Send</button>
+          </form>
+        </div>
+      </section>
       <section id="overview" class="panel active">
         <h1>See what OSminiAI is doing</h1>
         <p class="lead">This page talks only to the OSminiAI program running on your computer. You can browse files, save restore points, and watch assistant activity as it happens.</p>
@@ -652,6 +719,134 @@
       if (!res.ok) throw new Error(data.error || ("Request failed: " + res.status));
       return data;
     }
+
+    const bots = (() => {
+      const lanes = ["reason-fast","reason-smart","reason-deep","local-private","burst-llm"];
+      const pick = $("bot-select"), provider = $("bot-provider"), form = $("bot-form");
+      const root = "/api/agents", current = () => root + "/" + pick.value;
+      let agents = [], installed = [], editing = "";
+      const active = () => agents.find(a => a.id === pick.value);
+      const request = (url,method,body) => api(url,{method,headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+      const run = fn => event => {
+        event.preventDefault();
+        fn().catch(err => { $("bot-status").textContent = err.message; toast(err.message); });
+      };
+      function pill(text,ok) {
+        const el = document.createElement("span");
+        el.className = "pill";
+        el.textContent = text;
+        if (ok !== undefined) el.style.color = ok ? "var(--emerald)" : "var(--muted)";
+        return el;
+      }
+      function choices() {
+        const models = provider.selectedIndex === 1 ? installed : [...lanes,...installed];
+        $("bot-models").replaceChildren(...models.map(m => new Option(m,m)));
+      }
+      async function refresh() {
+        const health = $("stack-health");
+        health.textContent = "Checking local services…";
+        try {
+          const s = await api("/api/free-stack/status");
+          installed = s.models;
+          choices();
+          health.replaceChildren(...[["Router :4000",s.router],["Ollama :11434",s.ollama],["ComfyUI :8188",s.comfyui]].map(([name,on]) => pill("● "+name+(on?" · Online":" · Offline"),on)));
+          $("stack-models").replaceChildren(...(installed.length ? installed : [s.ollama?"No models installed":"Ollama offline"]).map(m => pill(m)));
+          $("stack-kit").textContent = Object.entries({Kit:s.kit,...s.skills}).map(([k,v]) => k+(v?" present":" missing")).join(" · ");
+        } catch(err) { health.textContent = err.message; }
+      }
+      $("stack-lanes").replaceChildren(...lanes.map(m => pill(m)));
+      $("stack-refresh").onclick = refresh;
+      $("stack-copy").onclick = async () => {
+        try { await navigator.clipboard.writeText($("stack-prompt").textContent); toast("Setup prompt copied"); }
+        catch { toast("Select the prompt and copy it manually"); }
+      };
+      async function thread() {
+        const a = active(), box = $("bot-thread");
+        form.hidden = true;
+        box.replaceChildren();
+        $("bot-status").textContent = "";
+        if (!a) return;
+        $("bot-info").textContent = [a.model,a.base_url,"Shared context: "+([a.read_workspace_chat && "Team & feed",a.read_workspace_files && "workspace files"].filter(Boolean).join(", ") || "off")].join(" · ");
+        const history = await api(current()+"/messages");
+        if (a !== active()) return;
+        if (!history.length) box.textContent = "Start a conversation with "+a.name+".";
+        for (const m of history) {
+          const row = document.createElement("article"), body = document.createElement("p");
+          body.textContent = m.content;
+          row.append(pill(m.role==="user"?"You":a.name,m.role==="assistant"),body);
+          if (m.context) {
+            const note = document.createElement("small");
+            note.className = "muted";
+            note.textContent = "Attached: "+m.context.feed+" feed messages, "+m.context.files+" workspace files";
+            row.append(note);
+          }
+          box.append(row);
+        }
+        box.scrollTop = box.scrollHeight;
+      }
+      async function load(id=pick.value) {
+        const previous = pick.value;
+        agents = await api(root);
+        pick.replaceChildren(...agents.map(a => new Option(a.name,a.id)));
+        if (agents.some(a => a.id === id)) pick.value = id;
+        if (previous !== pick.value) $("bot-input").value = "";
+        await thread();
+      }
+      function edit(a={}) {
+        editing = a.id || "";
+        $("bot-name").value = a.name || "";
+        $("bot-role").value = a.system_prompt || "";
+        $("bot-env").value = a.api_key_env || "";
+        provider.value = a.base_url || provider.options[0].value;
+        if (provider.selectedIndex < 0) provider.value = "";
+        $("bot-url").value = a.base_url || "";
+        $("bot-url").hidden = $("bot-url").disabled = !!provider.value;
+        $("bot-model").value = a.model || lanes[1];
+        $("bot-feed").checked = !!a.read_workspace_chat;
+        $("bot-files").checked = !!a.read_workspace_files;
+        choices();
+        form.hidden = false;
+        $("bot-name").focus();
+      }
+      provider.onchange = () => {
+        $("bot-url").hidden = $("bot-url").disabled = !!provider.value;
+        $("bot-url").value = "";
+        $("bot-model").value = provider.selectedIndex===1 ? installed[0]||"" : provider.value ? lanes[1] : "";
+        $("bot-env").value = "";
+        choices();
+      };
+      pick.onchange = run(async () => { $("bot-input").value = ""; await thread(); });
+      $("bot-add").onclick = () => edit();
+      $("bot-edit").onclick = () => edit(active());
+      $("bot-cancel").onclick = () => form.hidden = true;
+      form.onsubmit = run(async () => {
+        if (editing && active().base_url !== (provider.value || $("bot-url").value.trim()) &&
+            !confirm("Changing providers shares recent history with the new provider on your next message. Continue?")) return;
+        const a = await request(editing ? root+"/"+editing : root,editing?"PUT":"POST",{
+          name:$("bot-name").value.trim(),system_prompt:$("bot-role").value,
+          base_url:provider.value || $("bot-url").value.trim().replace(/\/+$/,""),
+          model:$("bot-model").value.trim(),api_key_env:$("bot-env").value.trim(),
+          read_workspace_chat:$("bot-feed").checked,read_workspace_files:$("bot-files").checked
+        });
+        await load(a.id);
+      });
+      $("bot-delete").onclick = run(async () => {
+        if (confirm("Delete "+active().name+" and its history?")) { await request(current(),"DELETE"); await load(); }
+      });
+      $("bot-clear").onclick = run(async () => {
+        if (confirm("Clear this conversation?")) { await request(current()+"/messages","DELETE"); await thread(); }
+      });
+      $("bot-send").onsubmit = run(async () => {
+        const input = $("bot-input"), url = current();
+        $("bot-submit").disabled = input.disabled = true;
+        $("bot-status").textContent = "Waiting for reply…";
+        try {
+          await request(url+"/chat","POST",{message:input.value,session:state.session});
+          if (url===current()) { input.value = ""; await thread(); }
+        } finally { $("bot-submit").disabled = input.disabled = false; }
+      });
+      return {refresh,load};
+    })();
 
     function sessionParam() {
       return "session=" + encodeURIComponent(state.session);
@@ -2374,6 +2569,8 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
         btn.classList.add("active");
         $(btn.dataset.panel).classList.add("active");
         state.panel = btn.dataset.panel;
+        if (["bot-chat","free-stack"].includes(state.panel)) bots.refresh();
+        if (state.panel === "bot-chat") bots.load().catch(err => toast(err.message));
         if (state.panel === "team") {
           loadTeam();
           loadAgentArea();

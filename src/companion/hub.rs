@@ -529,6 +529,10 @@ impl CompanionHub {
         self.report_from(kernel, input, "local")
     }
 
+    pub(crate) fn redact_access_tokens(&self, store: crate::secrets::Store) -> crate::secrets::Store {
+        store.with_tokens([self.team().token(), self.team().phone_token(), self.prefs().remote_token])
+    }
+
     pub(crate) fn history(&self) -> serde_json::Value {
         let feed = self.inner.feed.lock();
         let prefs = self.inner.prefs.lock();

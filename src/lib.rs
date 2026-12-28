@@ -29,6 +29,7 @@ pub mod memory;
 pub mod mounts;
 pub mod native;
 pub mod scheduler;
+mod bots;
 pub mod server;
 pub mod skills;
 pub mod tools;
