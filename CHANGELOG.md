@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Free AI Stack kit in `free-ai-stack/`: local LiteLLM router on port 4000, agent setup playbook, installers, smoke tests, and optional Modal GPU burst. Built-in `free-stack` and `setup-free-stack` skills ship in `skills/`. No API keys or personal data are stored in the repository.
+
 ## v1.9.8
 
 - Mini phone: Wi-Fi auto-connect. After pairing once with the QR code, the Mini Android app finds the PC on the same Wi-Fi by itself, even if the PC's address changes. Each connection attempt gives up after 20 seconds and shows the real error for each address.

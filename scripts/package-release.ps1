@@ -15,7 +15,7 @@ $Stage = Join-Path $Root "dist\stage"
 $Releases = Join-Path $Root "releases"
 New-Item -ItemType Directory -Force -Path $Dist, $Stage, $Releases | Out-Null
 
-foreach ($Required in @("README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LICENSE.md", "THIRD_PARTY_NOTICES", "adapters.json", "skills\page-snapshot.json", "skills\blender-preview.json")) {
+foreach ($Required in @("README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LICENSE.md", "THIRD_PARTY_NOTICES", "adapters.json", "skills\page-snapshot.json", "skills\blender-preview.json", "skills\free-stack.json", "skills\setup-free-stack.json", "free-ai-stack\AGENT-SETUP.md", "free-ai-stack\install.ps1", "free-ai-stack\router\litellm_config.yaml")) {
     if (-not (Test-Path (Join-Path $Root $Required))) {
         throw "missing required release file: $Required"
     }
@@ -102,6 +102,14 @@ Write-Host "bundled osminiai-tailnet.exe beside the OSminiAI program"
 Copy-Item "README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LICENSE.md", "THIRD_PARTY_NOTICES", "adapters.json" $Payload
 New-Item -ItemType Directory -Force -Path (Join-Path $Payload "skills") | Out-Null
 Copy-Item "skills\*.json" (Join-Path $Payload "skills")
+$FreeStackDest = Join-Path $Payload "free-ai-stack"
+New-Item -ItemType Directory -Force -Path $FreeStackDest | Out-Null
+Get-ChildItem -Force "free-ai-stack" | Copy-Item -Destination $FreeStackDest -Recurse -Force
+foreach ($Skip in @(".env", ".venv", ".modal-secret.env", "router\.litellm_config.runtime.yaml", "router\.litellm_config.cloud.yaml")) {
+    $SkipPath = Join-Path $FreeStackDest $Skip
+    if (Test-Path -LiteralPath $SkipPath) { Remove-Item -LiteralPath $SkipPath -Recurse -Force }
+}
+Get-ChildItem -Path $FreeStackDest -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 
 $BrowserRuntimeDir = $env:OSMINIBROWSER_RUNTIME_DIR
 if ($BrowserRuntimeDir -and (Test-Path $BrowserRuntimeDir -PathType Container)) {

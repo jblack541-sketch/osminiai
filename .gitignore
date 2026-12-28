@@ -1,6 +1,11 @@
 /target
 /dist
 /.osminiai
+/free-ai-stack/.env
+/free-ai-stack/.venv/
+/free-ai-stack/.modal-secret.env
+/free-ai-stack/router/.litellm_config.runtime.yaml
+/free-ai-stack/router/.litellm_config.cloud.yaml
 **/*.rs.bk
 .DS_Store
 *.swp

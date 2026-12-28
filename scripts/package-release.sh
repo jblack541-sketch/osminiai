@@ -32,6 +32,11 @@ need_file THIRD_PARTY_NOTICES
 need_file adapters.json
 need_file skills/page-snapshot.json
 need_file skills/blender-preview.json
+need_file skills/free-stack.json
+need_file skills/setup-free-stack.json
+need_file free-ai-stack/AGENT-SETUP.md
+need_file free-ai-stack/install.sh
+need_file free-ai-stack/router/litellm_config.yaml
 
 # The built-in Tailscale helper (tailnet/) ships beside the OSminiAI program.
 # OSMINIAI_TAILNET_HELPER_DIR may point at prebuilt osminiai-tailnet / osminiai-tailnet.exe files.
@@ -54,6 +59,15 @@ copy_common() {
   cp README.md BENCHMARKS.md LICENSE COMMERCIAL-LICENSE.md THIRD_PARTY_NOTICES adapters.json "$dest/"
   mkdir -p "$dest/skills"
   cp skills/*.json "$dest/skills/"
+  mkdir -p "$dest/free-ai-stack"
+  tar -C "$ROOT/free-ai-stack" \
+    --exclude='.env' \
+    --exclude='.venv' \
+    --exclude='__pycache__' \
+    --exclude='.modal-secret.env' \
+    --exclude='router/.litellm_config.runtime.yaml' \
+    --exclude='router/.litellm_config.cloud.yaml' \
+    -cf - . | tar -C "$dest/free-ai-stack" -xf -
 }
 
 echo "Building Linux x86_64 release binary"

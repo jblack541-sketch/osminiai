@@ -1,0 +1,17 @@
+# Secrets: never commit these
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+modal.toml
+.modal.toml
+
+# Outputs and caches
+outputs/
+*.glb
+__pycache__/
+.ipynb_checkpoints/
+.venv/
+.modal-secret.env
+router/.litellm_config.runtime.yaml
