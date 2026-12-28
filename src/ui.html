@@ -42,6 +42,10 @@
     #bot-thread { min-height:24vh; max-height:50vh; overflow:auto; overflow-wrap:anywhere; padding:12px 0; }
     #bot-thread article { border-top:1px solid var(--line); padding:12px 0; }
     #bot-thread p { white-space:pre-wrap; margin:6px 0; }
+    #bot-send[hidden] { display:none; }
+    #bot-form small { display:block; max-width:38ch; }
+    #bot-thread summary { cursor:pointer; margin:6px 0; }
+    #bot-thread pre { overflow-wrap:anywhere; }
     #bot-form { margin:14px 0; }
     #bot-form .row { margin:10px 0; }
     #bot-info, #stack-models { overflow-wrap:anywhere; }
@@ -215,7 +219,9 @@ Tell me which lanes passed, and never print any key or token.</p>
           <button class="ghost" id="bot-edit">Edit</button>
           <button class="danger" id="bot-delete">Delete</button>
         </div>
+        <div class="row" id="bot-from">+ From Preset</div>
         <form class="card" id="bot-form" hidden>
+          <div class="row" id="bot-presets">Quick Presets</div>
           <div class="row">
             <label>Name <input id="bot-name" required maxlength="80"></label>
             <label>Provider <select id="bot-provider">
@@ -224,11 +230,17 @@ Tell me which lanes passed, and never print any key or token.</p>
               <option value="">Custom</option>
             </select></label>
             <input id="bot-url" type="url" aria-label="Provider base URL" placeholder="https://example.org/v1" required>
-            <label>Model <select id="bot-model"></select></label>
+            <label>Model <select id="bot-model"></select><small class="muted" id="bot-lane-help"></small></label>
+            <label>PC Access <select id="bot-tool-mode">
+              <option value="off">Off (chat only)</option>
+              <option value="read-only" selected>Read-only (inspect files &amp; workspace)</option>
+              <option value="ask">Ask before running (confirm shell/file changes)</option>
+              <option value="auto">Auto-run (full PC &amp; workspace control)</option>
+            </select><small class="muted" id="bot-mode-help"></small></label>
             <input id="bot-custom-model" aria-label="Custom model" placeholder="Custom model name" hidden disabled required>
             <label>Key variable <input id="bot-env" placeholder="Optional · MY_API_KEY" autocomplete="off"></label>
           </div>
-          <p class="muted">Use an installed model name with Ollama. Enter only the environment variable name. Your provider receives this agent’s recent conversation and enabled context.</p>
+          <p class="muted">Use an installed model name with Ollama. Enter only the environment variable name. Your provider receives this agent’s recent conversation and enabled context. Shared context adds initial snippets. Tools can independently read files and Team chat unless PC Access is off.</p>
           <label>System prompt<textarea id="bot-role" style="min-height:90px"></textarea></label>
           <div class="row">
             <label><input type="checkbox" id="bot-feed"> Read workspace chat/feed</label>
@@ -741,7 +753,48 @@ Tell me which lanes passed, and never print any key or token.</p>
       }
       const model = $("bot-model"), customModel = $("bot-custom-model");
       const selectedModel = () => model.value || customModel.value;
+      const mode = $("bot-tool-mode");
+      const modes = {off:"Off", "read-only":"Read-only", ask:"Ask before running", auto:"Auto-run"};
+      mode.onchange = () => {
+        $("bot-mode-help").textContent = ({
+          off:"Chat with shared context only.",
+          "read-only":"Inspect files, Team and system without making changes.",
+          ask:"Reads run freely. Confirm each command, edit or post.",
+          auto:"Commands, edits and posts run without confirmation."
+        })[mode.value];
+      };
+      function button(parent, label, action, style="ghost") {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = style;
+        b.textContent = label;
+        b.onclick = action;
+        parent.append(b);
+        return b;
+      }
+      for (const [name,lane,access,prompt] of [
+        ["PC Setup & Ops",1,"ask","Inspect the OS, installed tools and project instructions first. Explain each proposed install, script or configuration change and its rollback before requesting approval. Prefer minimal changes. Verify results and offer a short Team update."],
+        ["Workspace Director",1,"ask","Read recent Team activity and map the workspace with glob and search. Check relevant files. Plan dependencies, owners and acceptance checks. Avoid duplicate assignments. Propose concise Team updates with blockers and verified outcomes."],
+        ["Fast Helper",0,"read-only","Answer directly. Search across workspace files, read relevant lines and cite paths. Check Team for current status when relevant. Distinguish verified facts from guesses."],
+        ["Local Private",3,"read-only","Work offline with local Ollama. Use only local workspace and system information. Never send information externally. Cite relevant files and explain any missing evidence."]
+      ]) {
+        for (const target of ["bot-from","bot-presets"]) {
+          button($(target),name,()=>edit({id:target==="bot-presets"?editing:"",name,model:lanes[lane],tool_mode:access,
+            system_prompt:prompt,read_workspace_chat:true,read_workspace_files:true}));
+        }
+      }
+      function actions(row, steps) {
+        for (const step of steps || []) {
+          const detail = document.createElement("details"), summary = document.createElement("summary");
+          summary.append(pill(step.tool+" · "+(step.ok?"OK":"Error"),step.ok)," "+step.args_summary);
+          const preview = document.createElement("p");
+          preview.textContent = step.output_preview;
+          detail.append(summary,preview);
+          row.append(detail);
+        }
+      }
       function toggleCustom() {
+        $("bot-lane-help").textContent = (["Quick replies","Balanced reasoning","Complex planning","Offline Ollama without cloud fallback","Cloud capacity for busy periods"])[lanes.indexOf(model.value)] || "Use the provider’s exact model name.";
         customModel.hidden = customModel.disabled = !!model.value;
       }
       model.onchange = toggleCustom;
@@ -788,13 +841,22 @@ Tell me which lanes passed, and never print any key or token.</p>
         $("bot-status").textContent = "";
         if (!a) return;
         $("bot-info").textContent = [a.model,a.base_url,"Shared context: "+([a.read_workspace_chat && "Team & feed",a.read_workspace_files && "workspace files"].filter(Boolean).join(", ") || "off")].join(" · ");
-        const history = await api(current()+"/messages");
+        $("bot-info").append(" ",pill("PC: "+modes[a.tool_mode]));
+        const url = current();
+        const [history,{pending_approval:pending}] = await Promise.all([api(url+"/messages"),api(url+"/pending")]);
         if (a !== active()) return;
-        if (!history.length) box.textContent = "Start a conversation with "+a.name+".";
+        $("bot-send").hidden = !!pending;
+        if (!history.length && !pending) {
+          for (const prompt of ["Inspect my workspace and summarize what’s active","Check my PC tools & Free AI Stack setup","List all files in workspace/files"]) {
+            button(box,prompt,()=>{ $("bot-input").value = prompt; $("bot-input").focus(); });
+          }
+        }
         for (const m of history) {
           const row = document.createElement("article"), body = document.createElement("p");
           body.textContent = m.content;
-          row.append(pill(m.role==="user"?"You":a.name,m.role==="assistant"),body);
+          row.append(pill(m.role==="user"?"You":a.name,m.role==="assistant"));
+          actions(row,m.tool_steps);
+          row.append(body);
           if (m.context) {
             const note = document.createElement("small");
             note.className = "muted";
@@ -802,6 +864,30 @@ Tell me which lanes passed, and never print any key or token.</p>
             row.append(note);
           }
           box.append(row);
+        }
+        if (pending) {
+          const card = document.createElement("article"), title = document.createElement("strong"), args = document.createElement("pre");
+          card.className = "card";
+          const question = document.createElement("p");
+          question.textContent = pending.message;
+          card.append(question);
+          actions(card,pending.tool_steps);
+          title.textContent = "Confirm "+pending.tool+" · "+pending.summary;
+          args.style.whiteSpace = "pre-wrap";
+          args.textContent = JSON.stringify(pending.args,null,2);
+          card.append(title,args);
+          const decide = approve => run(async () => {
+            yes.disabled = no.disabled = true;
+            $("bot-status").textContent = approve ? "Running approved action…" : "Declining action…";
+            try {
+              await request(url+"/approve","POST",{approval_id:pending.id,approve});
+            } finally {
+              if (url===current()) await thread();
+            }
+          });
+          const yes = button(card,"Approve & Run",decide(true),"primary"), no = button(card,"Deny",decide(false));
+          box.append(card);
+          $("bot-status").textContent = "Approve or deny the pending action to continue.";
         }
         box.scrollTop = box.scrollHeight;
       }
@@ -815,6 +901,8 @@ Tell me which lanes passed, and never print any key or token.</p>
       }
       function edit(a={}) {
         editing = a.id || "";
+        mode.value = a.tool_mode || "read-only";
+        mode.onchange();
         $("bot-name").value = a.name || "";
         $("bot-role").value = a.system_prompt || "";
         $("bot-env").value = a.api_key_env || "";
@@ -842,7 +930,7 @@ Tell me which lanes passed, and never print any key or token.</p>
         if (editing && active().base_url !== (provider.value || $("bot-url").value.trim()) &&
             !confirm("Changing providers shares recent history with the new provider on your next message. Continue?")) return;
         const a = await request(editing ? root+"/"+editing : root,editing?"PUT":"POST",{
-          name:$("bot-name").value.trim(),system_prompt:$("bot-role").value,
+          tool_mode:mode.value,name:$("bot-name").value.trim(),system_prompt:$("bot-role").value,
           base_url:provider.value || $("bot-url").value.trim().replace(/\/+$/,""),
           model:selectedModel().trim(),api_key_env:$("bot-env").value.trim(),
           read_workspace_chat:$("bot-feed").checked,read_workspace_files:$("bot-files").checked
