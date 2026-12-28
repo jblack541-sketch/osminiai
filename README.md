@@ -66,6 +66,12 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 **Download OSminiAI v1.8.9:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/osminiai-v1.8.9-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/osminiai-v1.8.9-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
+## What's new in v1.9.9
+
+- **Free AI Stack & free-model workspace agents.** Includes the `free-ai-stack/` kit (local LiteLLM router on port 4000, Ollama/ComfyUI detection, free cloud reasoning lanes, optional Modal GPU burst), built-in `free-stack` / `setup-free-stack` skills, a Free AI Stack dashboard panel, and built-in workspace agents that run on your free models with workspace chat and file context.
+- **Headless browser & WebGL QA upgrades.** `headless_browser_interact` adds CDP Fetch network overrides, `--timeout-ms` >30 s propagation, stale named-tab recovery, `wait_enabled` clicks, host screenshot paths, and generic resumable `localStorage` / `--init-script` / `fast-webgl` QA helpers.
+- **Reliability & diagnostics.** `adapters run` logs redacted errors and backs off on instant-failure bursts; `team wake set` supports `--command-json` / `--args-file` / `--command-file` and surfaces HTTP 4xx/5xx error details; `osminiai doctor` and Pair Phone warn on Windows Public Wi-Fi firewall blocks for port 7429; and Mini Android 1.9.9 fixes header title contrast on dark backgrounds.
+
 ## What's new in v1.9.8
 
 - **Mini phone connects on Wi-Fi by itself.** After you pair once with the QR code, Mini finds your PC on the same Wi-Fi, even if the PC's address changes.

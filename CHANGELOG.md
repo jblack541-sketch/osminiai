@@ -2,7 +2,15 @@
 
 ## Unreleased
 
-- Free AI Stack kit in `free-ai-stack/`: local LiteLLM router on port 4000, agent setup playbook, installers, smoke tests, and optional Modal GPU burst. Built-in `free-stack` and `setup-free-stack` skills ship in `skills/`. No API keys or personal data are stored in the repository.
+## v1.9.9
+
+- Free AI Stack kit, UI & workspace agents: added `free-ai-stack/` (local LiteLLM router on port 4000, agent setup playbook, installers, smoke tests, and optional Modal GPU burst), built-in `free-stack` and `setup-free-stack` skills, a Free AI Stack dashboard panel, and built-in free-model workspace agents that read workspace chat and files for context. No API keys or personal data are stored in the repository.
+- Headless browser interact: added CDP Fetch network request overrides (glob/regex URL pattern to local file or inline body/status/headers), propagated `--timeout-ms` past the 30-second cap, added stale named-tab lock recovery, added `wait_enabled` clicks, and fixed direct host screenshot paths.
+- Generic WebGL QA & resumable probe helpers: added segmented runs with automatic `localStorage` save/restore, `--init-script` / `--hook-js` injection with optional event counters, and a `fast-webgl` preset.
+- Adapter error logging & backoff: failed `adapters run` calls now log redacted error/stderr text, and 5 consecutive instant (`<20 ms`) failures within 30 seconds trigger exponential backoff (2 s to 30 s).
+- `team wake set` reliability: added `--command-json`, `--args-file`, and `--command-file` to avoid remote PowerShell quote mangling, and surfaced server error bodies on HTTP 4xx/5xx responses.
+- Windows Public Wi-Fi firewall check: added a non-elevated hidden PowerShell probe (`HNetCfg.FwPolicy2`) plus warnings and fix guidance in both `osminiai doctor` and the Desktop Pair Phone banner when Wi-Fi is `Public` with Private-only port 7429 rules.
+- Mini Android 1.9.9 (versionCode 9): switched the "Mini" and "Mini Team" header titles to explicit high-contrast light text on the dark navy background.
 
 ## v1.9.8
 
