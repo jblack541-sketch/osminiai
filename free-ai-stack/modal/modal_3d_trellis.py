@@ -57,9 +57,16 @@ image = (
     .run_commands(
         "git clone -b main https://github.com/microsoft/TRELLIS.2.git --recursive /opt/TRELLIS.2",
         # Official installer for dependencies and CUDA extensions.
-        "cd /opt/TRELLIS.2 && . ./setup.sh --basic --flash-attn --nvdiffrast --nvdiffrec"
-        " --cumesh --o-voxel --flexgemm",
+        # Run under bash because Ubuntu's /bin/sh (dash) drops flags passed to sourced scripts.
+        "cd /opt/TRELLIS.2 && bash -c 'source ./setup.sh --basic --flash-attn --nvdiffrast --nvdiffrec"
+        " --cumesh --o-voxel --flexgemm && python -c \"import o_voxel, cumesh, nvdiffrast, flex_gemm\"'",
         gpu=GPU,
+    )
+    # setup.sh's own flash-attn install fails (build isolation cannot see torch), so add the prebuilt wheel here.
+    .run_commands(
+        "python -m pip install --index-url https://pypi.org/simple https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.3/flash_attn-2.7.3%2Bcu12torch2.6cxx11abiFALSE-cp311-cp311-linux_x86_64.whl"
+        " && PYTHONPATH=/opt/TRELLIS.2 python -c \"import flash_attn, o_voxel, cumesh, nvdiffrast, flex_gemm; from trellis2.pipelines import Trellis2ImageTo3DPipeline\"",
+        gpu=GPU,  # flex_gemm imports Triton, which needs a GPU present
     )
     .env(
         {
