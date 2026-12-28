@@ -111,8 +111,11 @@ foreach ($Skip in @(".env", ".venv", ".modal-secret.env", "router\.litellm_confi
 }
 Get-ChildItem -Path $FreeStackDest -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 
-$BrowserRuntimeDir = $env:OSMINIBROWSER_RUNTIME_DIR
-if ($BrowserRuntimeDir -and (Test-Path $BrowserRuntimeDir -PathType Container)) {
+$BrowserRuntimeDir = $env:OSMINIBROWSER_RUNTIME_DIR_WINDOWS
+if ($BrowserRuntimeDir) {
+    if (-not (Test-Path -LiteralPath $BrowserRuntimeDir -PathType Container)) { throw "Missing Windows browser directory" }
+    python scripts/check-browser-payload.py windows $BrowserRuntimeDir
+    if ($LASTEXITCODE -ne 0) { throw "Invalid Windows browser runtime" }
     New-Item -ItemType Directory -Force -Path (Join-Path $Payload "osminibrowser") | Out-Null
     Copy-Item (Join-Path $BrowserRuntimeDir "*") (Join-Path $Payload "osminibrowser") -Recurse -Force
     Write-Host "bundled OSminiBrowser runtime from $BrowserRuntimeDir into osminibrowser\"

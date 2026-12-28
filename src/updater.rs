@@ -911,19 +911,15 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
 mod windows;
 
 #[cfg(windows)]
-pub(crate) use windows::bundle as replace_windows_bundle;
+pub(crate) use windows::{bundle as replace_windows_bundle, prepare_managed_browser};
 
 fn find_extracted_binary(root: &Path) -> Result<PathBuf> {
     let preferred = expected_binary_name();
-    let fallback = if cfg!(windows) {
-        "osminiai"
-    } else {
-        "osminiai.exe"
-    };
     if let Some(found) = find_file_named(root, preferred) {
         return Ok(found);
     }
-    if let Some(found) = find_file_named(root, fallback) {
+    #[cfg(not(windows))]
+    if let Some(found) = find_file_named(root, "osminiai.exe") {
         return Ok(found);
     }
     Err(OsMiniError::NotFound(format!(

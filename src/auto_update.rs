@@ -384,7 +384,7 @@ impl Install {
 
     fn staged_binary_path(&self) -> PathBuf {
         let stage = self.dir.join("staged");
-        if cfg!(windows) && !self.managed && stage.is_dir() {
+        if cfg!(windows) && !self.managed {
             return stage.join("osminiai.exe");
         }
         if self.managed {
@@ -455,7 +455,7 @@ impl Install {
             tmp.flush()?;
             tmp.persist(previous).map_err(|e| e.error)?;
             #[cfg(windows)]
-            if version.is_some() && self.dir.join("staged").is_dir() {
+            if version.is_some() {
                 let deferred = replace_windows_bundle(&source, &self.exe, true)?;
                 return Ok((self.exe.clone(), deferred));
             }
@@ -518,6 +518,8 @@ impl Install {
         if !dest.join(binary).is_file() {
             return Err(Invalid("Missing release binary".into()));
         }
+        #[cfg(windows)]
+        prepare_managed_browser(&dest, &current)?;
         let work = tempfile::tempdir_in(&self.dir)?;
         let next = work.path().join("next");
         #[cfg(unix)]
@@ -767,7 +769,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let i = Install {
             dir: tmp.path().into(),
-            exe: tmp.path().join("program"),
+            exe: tmp.path().join(if cfg!(windows) {
+                "osminiai.exe"
+            } else {
+                "program"
+            }),
             managed: false,
         };
         assert!(!i.state().unwrap().enabled);
@@ -780,7 +786,10 @@ mod tests {
         i.save(&state).unwrap();
         assert_eq!(i.state().unwrap().last_check, 100);
         fs::write(&i.exe, "old").unwrap();
-        fs::write(i.dir.join("staged"), "new").unwrap();
+        if cfg!(windows) {
+            fs::create_dir(i.dir.join("staged")).unwrap();
+        }
+        fs::write(i.staged_binary_path(), "new").unwrap();
         i.switch(Some("2.0.0"), &mut state).unwrap();
         assert_eq!(fs::read(&i.exe).unwrap(), b"new");
         // Rollback works even when auto-update is off

@@ -9,6 +9,9 @@ on:
 permissions:
   contents: write
 
+env:
+  HEADLESS_VERSION: "159.0.8154.112"
+
 jobs:
   linux:
     name: linux-x86_64
@@ -20,6 +23,14 @@ jobs:
         run: |
           rustup target add x86_64-unknown-linux-gnu
           RUSTFLAGS="-D warnings" cargo test --locked --all-targets
+      - name: Fetch pinned browser
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fSL --retry 3 "https://storage.googleapis.com/chrome-for-testing-public/$HEADLESS_VERSION/linux64/chrome-headless-shell-linux64.zip" -o browser.zip
+          unzip -q browser.zip
+          mv chrome-headless-shell-linux64/chrome-headless-shell chrome-headless-shell-linux64/headless_shell
+          echo "OSMINIBROWSER_RUNTIME_DIR=$RUNNER_TEMP/chrome-headless-shell-linux64" >> "$GITHUB_ENV"
       - name: Package
         run: |
           sudo apt-get update
@@ -27,6 +38,9 @@ jobs:
           chmod +x scripts/package-release.sh
           scripts/package-release.sh
           ls dist/releases/osminiai-v*-linux-x86_64.tar.gz
+      - name: Verify linux browser
+        shell: bash
+        run: python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-x86_64.tar.gz --required
       - uses: actions/upload-artifact@v4
         with:
           name: osminiai-linux-x86_64
@@ -43,9 +57,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Cross-platform check
         run: cargo check --locked --all-targets --features desktop-gui
+      - name: Fetch pinned browser
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fSL --retry 3 "https://storage.googleapis.com/chrome-for-testing-public/$HEADLESS_VERSION/win64/chrome-headless-shell-win64.zip" -o browser.zip
+          unzip -q browser.zip
+          mv chrome-headless-shell-win64/chrome-headless-shell.exe chrome-headless-shell-win64/headless_shell.exe
+          echo "OSMINIBROWSER_RUNTIME_DIR_WINDOWS=$RUNNER_TEMP/chrome-headless-shell-win64" >> "$GITHUB_ENV"
       - name: Package
         shell: pwsh
         run: scripts/package-release.ps1
+      - name: Verify windows browser
+        shell: bash
+        run: python scripts/check-browser-payload.py windows dist/releases/osminiai-v*-win64.zip --required
       - uses: actions/upload-artifact@v4
         with:
           name: osminiai-win64
@@ -58,6 +83,7 @@ jobs:
     runs-on: ubuntu-24.04
     if: startsWith(github.ref, 'refs/tags/')
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -65,6 +91,8 @@ jobs:
         run: |
           mkdir -p dist/releases
           find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} dist/releases/ \;
+          python3 scripts/check-browser-payload.py windows dist/releases/osminiai-v*-win64.zip --required
+          python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-x86_64.tar.gz --required
           (cd dist/releases && sha256sum osminiai-v*-linux-x86_64.tar.gz osminiai-v*-win64.zip > SHA256SUMS.txt)
           cat dist/releases/SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2

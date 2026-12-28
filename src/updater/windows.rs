@@ -207,7 +207,10 @@ pub(super) fn error(path: &Path, err: std::io::Error) -> OsMiniError {
         }
         _ => "the installation failed",
     };
-    let msg = format!("Could not update {} because {detail} ({err}). Download the new version from {RELEASES_PAGE}",path.display());
+    let msg = format!(
+        "Could not update {} because {detail} ({err}). Download the new version from {RELEASES_PAGE}",
+        path.display()
+    );
     if err.kind() == std::io::ErrorKind::PermissionDenied {
         OsMiniError::Permission(msg)
     } else {
@@ -293,7 +296,10 @@ impl Batch {
             PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
                 .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
         let launch_error = |e| {
-            OsMiniError::Other(format!("{} is in use by another program and OSminiAI could not start the update helper ({e}). Download the update from {RELEASES_PAGE}", self.0[0].0.display()))
+            OsMiniError::Other(format!(
+                "{} is in use by another program and OSminiAI could not start the update helper ({e}). Download the update from {RELEASES_PAGE}",
+                self.0[0].0.display()
+            ))
         };
         // Spawn outside the managed process tree. Fail before handoff if
         // an enclosing job forbids breakaway.
@@ -338,14 +344,133 @@ impl Batch {
     }
 }
 
+fn programs(root: &Path, current: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let active = PROGRAMS
+        .into_iter()
+        .find(|name| {
+            current
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case(std::ffi::OsStr::new(name)))
+        })
+        .ok_or_else(|| OsMiniError::Invalid("Unknown Windows update target".into()))?;
+    let mut files = Vec::new();
+    // Swap the running program last, after checking all required sources.
+    for name in PROGRAMS
+        .into_iter()
+        .filter(|n| *n != active)
+        .chain([active])
+    {
+        let source = root.join(name);
+        if !source.is_file() && name != active && name != PROGRAMS[0] {
+            continue;
+        }
+        if !source.is_file() || source.metadata()?.len() == 0 {
+            return Err(OsMiniError::Invalid(format!(
+                "Missing or empty update file {name}"
+            )));
+        }
+        files.push((source, current.with_file_name(name)));
+    }
+    Ok(files)
+}
+
+fn validate_browser(browser: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut shell = false;
+    for entry in walkdir::WalkDir::new(browser).follow_root_links(false) {
+        let entry = entry.map_err(std::io::Error::from)?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        let mut magic = Vec::new();
+        if entry.file_type().is_file() {
+            fs::File::open(entry.path())?
+                .take(4)
+                .read_to_end(&mut magic)?;
+        }
+        if !entry.file_type().is_file()
+            || name.ends_with(".so")
+            || name.contains(".so.")
+            || magic == b"\x7fELF"
+        {
+            return Err(OsMiniError::Invalid(format!(
+                "Unexpected Windows browser file {}",
+                entry.path().display()
+            )));
+        }
+        if entry.depth() == 1
+            && matches!(
+                name.as_str(),
+                "headless_shell.exe" | "chrome-headless-shell.exe"
+            )
+        {
+            if !magic.starts_with(b"MZ") {
+                return Err(OsMiniError::Invalid(format!(
+                    "Invalid Windows executable {name}"
+                )));
+            }
+            shell = true;
+        }
+    }
+    if !shell {
+        return Err(OsMiniError::Invalid(
+            "Missing Windows headless shell executable".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn invalid_browser(browser: &Path) -> bool {
+    if browser.exists() {
+        if let Err(err) = validate_browser(browser) {
+            eprintln!(
+                "Skipping incompatible osminibrowser update, keeping installed browser: {err}"
+            );
+            return true;
+        }
+    }
+    false
+}
+
+// A managed switch changes the entire current junction, including on rollback.
+// Quarantine incompatible files and carry the working browser into that version.
+#[cfg(windows)]
+pub(crate) fn prepare_managed_browser(dest: &Path, current: &Path) -> Result<()> {
+    let browser = dest.join("osminibrowser");
+    if invalid_browser(&browser) {
+        let previous = current.join("osminibrowser");
+        let work = tempfile::tempdir_in(dest)?;
+        let next = work.path().join("next");
+        if previous.is_dir() && !invalid_browser(&previous) {
+            for entry in walkdir::WalkDir::new(&previous).follow_root_links(false) {
+                let entry = entry.map_err(std::io::Error::from)?;
+                let path = next.join(entry.path().strip_prefix(&previous).unwrap());
+                if entry.file_type().is_dir() {
+                    fs::create_dir(&path)?;
+                } else if entry.file_type().is_file() {
+                    fs::copy(entry.path(), path)?;
+                }
+            }
+        }
+        fs::rename(&browser, work.path().join("rejected"))?;
+        if next.exists() {
+            fs::rename(next, browser)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub(crate) fn bundle(cli: &Path, current: &Path, relaunch: bool) -> Result<bool> {
     use std::os::windows::fs::MetadataExt;
     let root = cli.parent().unwrap();
+    let files = programs(root, current)?;
     let dir = current.parent().unwrap();
     let mut batch = Batch::default();
     let browser = root.join("osminibrowser");
-    if browser.is_dir() {
+    if browser.is_dir() && !invalid_browser(&browser) {
         for entry in walkdir::WalkDir::new(browser).follow_root_links(false) {
             let entry = entry.map_err(std::io::Error::from)?;
             let rel = entry.path().strip_prefix(root).unwrap();
@@ -364,40 +489,63 @@ pub(crate) fn bundle(cli: &Path, current: &Path, relaunch: bool) -> Result<bool>
             }
         }
     }
-    let mut main = cli.to_owned();
-    for name in PROGRAMS {
-        let source = root.join(name);
-        if !source.is_file() {
-            continue;
-        }
-        if source.metadata()?.len() == 0 {
-            return Err(OsMiniError::Invalid(format!("Empty update file {name}")));
-        }
-        if current
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case(std::ffi::OsStr::new(name)))
-        {
-            main = source;
-        } else {
-            batch.replace(&dir.join(name), &fs::read(source)?)?;
-        }
+    for (source, target) in files {
+        batch.replace(&target, &fs::read(source)?)?;
     }
-    if current
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case(std::ffi::OsStr::new(PROGRAMS[1])))
-        && main == cli
-    {
-        return Err(OsMiniError::Invalid(
-            "Desktop executable missing from update".into(),
-        ));
-    }
-    batch.replace(current, &fs::read(main)?)?;
     batch.finish(relaunch)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_never_fall_back_to_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in PROGRAMS {
+            fs::write(root.join(name), name).unwrap();
+        }
+        for name in PROGRAMS {
+            let current = Path::new("installed").join(name);
+            let files = programs(root, &current).unwrap();
+            assert_eq!(files.len(), 3);
+            assert_eq!(files.last().unwrap().1, current);
+            for (src, dst) in files {
+                assert_eq!(src.file_name(), dst.file_name());
+            }
+        }
+        assert!(programs(root, Path::new("renamed.exe")).is_err());
+        for name in &PROGRAMS[1..] {
+            fs::remove_file(root.join(name)).unwrap();
+            assert!(programs(root, Path::new(name)).is_err());
+        }
+    }
+
+    #[test]
+    fn browser_checks_every_file_before_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(validate_browser(root).is_err());
+        for shell in ["headless_shell.exe", "chrome-headless-shell.exe"] {
+            fs::write(root.join(shell), b"bad").unwrap();
+            assert!(validate_browser(root).is_err());
+            fs::write(root.join(shell), b"MZ").unwrap();
+            assert!(validate_browser(root).is_ok());
+            fs::remove_file(root.join(shell)).unwrap();
+        }
+        fs::write(root.join("headless_shell.exe"), b"MZ").unwrap();
+        fs::create_dir(root.join("bin")).unwrap();
+        for (name, data) in [
+            ("bin/x.so", "x"),
+            ("bin/x.SO.1", "x"),
+            ("bin/data", "\x7fELF"),
+        ] {
+            fs::write(root.join(name), data).unwrap();
+            assert!(validate_browser(root).is_err());
+            fs::remove_file(root.join(name)).unwrap();
+        }
+    }
 
     #[test]
     fn windows_errors() {

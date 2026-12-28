@@ -91,6 +91,7 @@ if [[ -n "${OSMINIBROWSER_RUNTIME_DIR:-}" ]]; then
     echo "OSMINIBROWSER_RUNTIME_DIR does not contain an executable headless_shell: $OSMINIBROWSER_RUNTIME_DIR" >&2
     exit 1
   fi
+  python3 scripts/check-browser-payload.py linux "$OSMINIBROWSER_RUNTIME_DIR"
   mkdir -p "$LINUX_DIR/osminibrowser"
   cp -a "$OSMINIBROWSER_RUNTIME_DIR"/. "$LINUX_DIR/osminibrowser/"
   echo "bundled OSminiBrowser runtime from $OSMINIBROWSER_RUNTIME_DIR into osminibrowser/"
@@ -160,10 +161,12 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1 \
   cp "target/x86_64-pc-windows-gnu/release/OSminiAI-Desktop.exe" "$WIN_DIR/OSminiAI-Desktop.exe"
   build_tailnet_helper windows osminiai-tailnet.exe "$WIN_DIR/osminiai-tailnet.exe"
   copy_common "$WIN_DIR"
-  if [[ -n "${OSMINIBROWSER_RUNTIME_DIR:-}" && -d "$OSMINIBROWSER_RUNTIME_DIR" ]]; then
+  if [[ -n "${OSMINIBROWSER_RUNTIME_DIR_WINDOWS:-}" ]]; then
+    [[ -d "$OSMINIBROWSER_RUNTIME_DIR_WINDOWS" ]] || { echo "Missing Windows browser directory" >&2; exit 1; }
+    python3 scripts/check-browser-payload.py windows "$OSMINIBROWSER_RUNTIME_DIR_WINDOWS"
     mkdir -p "$WIN_DIR/osminibrowser"
-    cp -a "$OSMINIBROWSER_RUNTIME_DIR"/. "$WIN_DIR/osminibrowser/"
-    echo "bundled OSminiBrowser runtime from $OSMINIBROWSER_RUNTIME_DIR into osminibrowser/"
+    cp -a "$OSMINIBROWSER_RUNTIME_DIR_WINDOWS"/. "$WIN_DIR/osminibrowser/"
+    echo "bundled OSminiBrowser runtime from $OSMINIBROWSER_RUNTIME_DIR_WINDOWS into osminibrowser/"
   fi
   # VROOOM is a Linux-only Vulkan CPU renderer: it is never bundled into the
   # Windows zip, even when VROOOM_ICD_DIR is set.
