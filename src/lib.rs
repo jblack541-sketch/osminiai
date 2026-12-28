@@ -15,6 +15,7 @@ pub mod recorder;
 pub mod demo;
 pub mod desktop;
 pub mod doctor;
+mod wifi_firewall;
 pub mod error;
 pub mod http_tool;
 pub mod host;

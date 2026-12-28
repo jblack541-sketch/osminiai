@@ -1051,7 +1051,8 @@ pub(crate) async fn phone_invite(State(s): State<DashboardState>) -> Reply {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data.to_string())
     );
     Ok(Json(
-        json!({"ok":true,"code":code,"urls":urls,"host":urls.first(),"token":token}),
+        json!({"ok":true,"code":code,"urls":urls,"host":urls.first(),"token":token,
+            "wifi_firewall_warning":crate::wifi_firewall::check(s.companion.remote().port()).await}),
     ))
 }
 pub(crate) async fn tts(State(s): State<DashboardState>, Json(v): Json<Value>) -> Response {
@@ -1551,6 +1552,7 @@ pub(crate) mod tests {
         let bot = s.companion.team().token().unwrap();
         let Json(first) = phone_invite(State(s.clone())).await.unwrap();
         let Json(again) = phone_invite(State(s.clone())).await.unwrap();
+        assert!(first.get("wifi_firewall_warning").is_some());
         s.companion.remote().stop().await;
         assert_eq!(first["ok"], true);
         let token = first["token"].as_str().unwrap();

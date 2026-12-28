@@ -70,6 +70,7 @@
     #wake-dialog textarea { min-height:100px; }
     #phone-dialog { width:min(420px,96vw); max-height:92vh; overflow:auto; color:var(--text); background:var(--surface); }
     #phone-dialog::backdrop { background:#0009; }
+    #phone-warning { padding:12px; background:#382609; color:#ffedbf; border:1px solid #fbbf24; border-radius:8px; }
     #phone-qr { display:grid; place-items:center; margin:12px 0; min-height:120px; }
     #phone-qr svg { width:min(300px,80vw); height:auto; background:#fff; border-radius:8px; }
     #auth-list > div { padding:12px 0; border-bottom:1px solid var(--line); }
@@ -258,6 +259,7 @@
         <dialog id="phone-dialog" class="card" aria-labelledby="phone-title">
           <div class="row"><h2 id="phone-title">Pair the Mini phone app</h2><button type="button" id="phone-close" class="ghost">Close</button></div>
           <p class="muted">Scan this with the Mini Android app. The phone token only lets the phone read Team chat, send messages, fetch files and use Mini's voice. Keep the code private.</p>
+          <p id="phone-warning" role="alert" hidden></p>
           <div id="phone-qr" aria-live="polite"></div>
           <p>Host: <strong id="phone-host" style="overflow-wrap:anywhere"></strong></p>
           <p id="phone-note" class="muted" hidden></p>
@@ -1034,6 +1036,8 @@
     let phoneInvite = null, phoneShown = false;
     function renderPhone() {
       const data = phoneInvite;
+      $("phone-warning").textContent = data?.wifi_firewall_warning || "";
+      $("phone-warning").hidden = !data?.wifi_firewall_warning;
       $("phone-show").textContent = phoneShown ? "Hide code" : "Show code";
       $("phone-code").textContent = data ? (phoneShown ? data.code : "osmphone1.••••••••") : "";
       if (!data) return;

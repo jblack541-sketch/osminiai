@@ -493,6 +493,8 @@ pub(crate) async fn control(
     data["urls"] = urls;
     data["tailscale_ip"] = json!(tailscale);
     data["lan_ip"] = json!(lan);
+    let port = data["port"].as_u64().unwrap_or_default() as u16;
+    data["wifi_firewall_warning"] = json!(crate::wifi_firewall::check(port).await);
     ([(header::CACHE_CONTROL, "no-store")], Json(data)).into_response()
 }
 

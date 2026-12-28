@@ -191,7 +191,7 @@ private fun SetupScreen(initialInvite: String?) {
                 MiniAvatar(56.dp)
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("Mini", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                    Text("Mini", color = MiniColors.Text, fontSize = 26.sp, fontWeight = FontWeight.Bold)
                     Text(
                         config?.let { "Paired with ${it.host}" } ?: "Your OSminiAI companion — not paired yet",
                         color = MiniColors.Muted, fontSize = 13.sp,

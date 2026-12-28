@@ -1130,7 +1130,7 @@ async fn dispatch(cli: Cli, home: PathBuf, code: &mut i32) -> osminiai::Result<(
             }
         }
         Commands::Doctor { json } => {
-            let mut report = osminiai::doctor::report()?;
+            let mut report = osminiai::doctor::report().await?;
             setup::checks(&home, &mut report).await;
             if report["ok"] != true {
                 *code = 1;

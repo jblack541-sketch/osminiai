@@ -335,7 +335,7 @@ private fun ChatScreen(filterFlow: MutableStateFlow<String?>) {
                         }
                         Spacer(Modifier.width(10.dp))
                         Column {
-                            Text("Mini Team", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                            Text("Mini Team", color = MiniColors.Text, fontWeight = FontWeight.Bold, fontSize = 18.sp)
                             Text(
                                 when (connection) {
                                     Connection.CONNECTED -> "Connected · ${bots.size} bot${if (bots.size == 1) "" else "s"}"

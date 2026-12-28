@@ -112,9 +112,11 @@ pub fn build_report(version: &str, inputs: &GraphicsInputs) -> Value {
 /// Collects real inputs from this host and builds the report.
 /// An invalid `OSMINIAI_CPU_RENDERER` value fails with the same clear error
 /// the browser launch path produces.
-pub fn report() -> Result<Value> {
+pub async fn report() -> Result<Value> {
     let inputs = collect_graphics_inputs()?;
-    Ok(build_report(env!("CARGO_PKG_VERSION"), &inputs))
+    let mut report = build_report(env!("CARGO_PKG_VERSION"), &inputs);
+    report["wifi_firewall_warning"] = json!(crate::wifi_firewall::check(7429).await);
+    Ok(report)
 }
 
 fn collect_graphics_inputs() -> Result<GraphicsInputs> {
@@ -313,6 +315,9 @@ pub fn human_report(report: &Value) -> String {
         str_field("recommended_cpu_renderer")
     ));
     out.push_str(&format!("hint: {}\n", str_field("hint")));
+    if let Some(message) = report["wifi_firewall_warning"].as_str() {
+        out.push_str(&format!("Warning: {message}\n"));
+    }
     out
 }
 
