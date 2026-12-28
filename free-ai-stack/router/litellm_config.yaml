@@ -17,6 +17,7 @@ model_list:
       model: nvidia_nim/moonshotai/kimi-k3.1-pro
       api_key: os.environ/NVIDIA_NIM_API_KEY
       rpm: 40
+      timeout: 8
   - model_name: reasoning
     litellm_params:
       model: openrouter/prime-intellect/intellect-4:free
@@ -40,6 +41,7 @@ model_list:
       model: nvidia_nim/z-ai/glm-5.3-flash
       api_key: os.environ/NVIDIA_NIM_API_KEY
       rpm: 40
+      timeout: 8
   - model_name: fast
     litellm_params:
       model: openrouter/nvidia/nemotron-3.5-lightning:free
@@ -80,10 +82,10 @@ model_list:
 
 router_settings:
   routing_strategy: latency-based-routing
-  num_retries: 2
-  timeout: 15
+  num_retries: 3
+  timeout: 35
   allowed_fails: 1
-  cooldown_time: 120
+  cooldown_time: 300
 
 litellm_settings:
   drop_params: true
