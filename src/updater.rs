@@ -366,12 +366,27 @@ impl UpdateHub {
         let _ = fs::remove_dir_all(&extract_dir);
         fs::create_dir_all(&extract_dir)?;
         let new_binary = extract_osminiai_binary(&downloaded.archive_path, &extract_dir)?;
-        let bytes = fs::read(&new_binary)?;
-        replace_binary(&target, &bytes)?;
-        replace_windows_desktop_binaries(&extract_dir, &target)?;
+        let relaunch = self.inner.relaunch_ui.load(Ordering::SeqCst);
+        #[cfg(windows)]
+        let deferred = windows::bundle(&new_binary, &target, relaunch)?;
+        #[cfg(not(windows))]
+        let deferred = {
+            replace_binary(&target, &fs::read(&new_binary)?)?;
+            false
+        };
+        // Deferred files are staged beside their installed targets, outside work.
         let _ = fs::remove_dir_all(&work);
 
-        if self.inner.relaunch_ui.load(Ordering::SeqCst) {
+        if deferred {
+            self.set_phase(
+                UpdatePhase::Restarting,
+                "File in use. The update helper will retry after this process exits.".into(),
+                None,
+            );
+            if let Some(companion) = self.companion() {
+                companion.request_shutdown();
+            }
+        } else if relaunch {
             self.set_phase(
                 UpdatePhase::Restarting,
                 format!("Restarting OSminiAI v{}...", info.version),
@@ -892,28 +907,11 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn replace_windows_desktop_binaries(extract_dir: &Path, current_exe: &Path) -> Result<()> {
-    if !cfg!(windows) {
-        return Ok(());
-    }
-    let Some(dir) = current_exe.parent() else {
-        return Ok(());
-    };
-    if let Some(cli) = find_file_named(extract_dir, "osminiai.exe") {
-        let target = dir.join("osminiai.exe");
-        if target != current_exe {
-            replace_binary(&target, &fs::read(cli)?)?;
-        }
-    }
-    if let Some(desktop) = find_file_named(extract_dir, "OSminiAI-Desktop.exe") {
-        let target = dir.join("OSminiAI-Desktop.exe");
-        if target.exists() || current_exe.file_name().and_then(|n| n.to_str()) == Some("OSminiAI-Desktop.exe")
-        {
-            replace_binary(&target, &fs::read(desktop)?)?;
-        }
-    }
-    Ok(())
-}
+#[cfg(any(windows, test))]
+mod windows;
+
+#[cfg(windows)]
+pub(crate) use windows::bundle as replace_windows_bundle;
 
 fn find_extracted_binary(root: &Path) -> Result<PathBuf> {
     let preferred = expected_binary_name();
@@ -962,8 +960,12 @@ pub fn leftover_old_path(exe: &Path) -> PathBuf {
 
 pub fn cleanup_leftover_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
-        let old = leftover_old_path(&exe);
-        let _ = fs::remove_file(old);
+        #[cfg(windows)]
+        if let Some(dir) = exe.parent() {
+            windows::cleanup(dir);
+        }
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(leftover_old_path(&exe));
     }
 }
 
@@ -989,6 +991,10 @@ fn work_dir(exe: &Path) -> Result<PathBuf> {
 }
 
 pub fn replace_binary(target: &Path, new_bytes: &[u8]) -> Result<()> {
+    replace_for_update(target, new_bytes, false).map(|_| ())
+}
+
+pub(crate) fn replace_for_update(target: &Path, new_bytes: &[u8], _relaunch: bool) -> Result<bool> {
     if new_bytes.is_empty() {
         return Err(OsMiniError::Invalid(
             "the update archive contained an empty program file".into(),
@@ -1001,28 +1007,14 @@ pub fn replace_binary(target: &Path, new_bytes: &[u8]) -> Result<()> {
 
     #[cfg(windows)]
     {
-        replace_binary_windows(target, new_bytes)
+        let mut batch = windows::Batch::default();
+        batch.replace(target, new_bytes)?;
+        batch.finish(_relaunch)
     }
     #[cfg(not(windows))]
     {
-        replace_binary_unix(target, new_bytes)
+        replace_binary_unix(target, new_bytes).map(|_| false)
     }
-}
-
-#[cfg(windows)]
-fn replace_binary_windows(target: &Path, new_bytes: &[u8]) -> Result<()> {
-    let old = leftover_old_path(target);
-    let _ = fs::remove_file(&old);
-    if target.exists() {
-        if let Err(err) = fs::rename(target, &old) {
-            return Err(permission_or_io(target, err));
-        }
-    }
-    if let Err(err) = write_new_binary(target, new_bytes) {
-        let _ = fs::rename(&old, target);
-        return Err(err);
-    }
-    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -1046,6 +1038,7 @@ fn staged_path(target: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
+#[cfg(not(windows))]
 fn write_new_binary(path: &Path, new_bytes: &[u8]) -> Result<()> {
     let mut file = File::create(path).map_err(|err| permission_or_io(path, err))?;
     file.write_all(new_bytes)
@@ -1061,6 +1054,9 @@ fn write_new_binary(path: &Path, new_bytes: &[u8]) -> Result<()> {
 }
 
 fn permission_or_io(path: &Path, err: std::io::Error) -> OsMiniError {
+    #[cfg(windows)]
+    return windows::error(path, err);
+    #[cfg(not(windows))]
     if err.kind() == std::io::ErrorKind::PermissionDenied {
         OsMiniError::Permission(format!(
             "OSminiAI could not install the update because {} is read-only or protected. Download the new version from {RELEASES_PAGE}",
@@ -1275,10 +1271,7 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *osminiai-v1.4.
             assert_eq!(mode, 0o755);
         }
         let old = leftover_old_path(&target);
-        if cfg!(windows) {
-            assert!(old.exists() || !target.exists());
-        }
-        let _ = fs::remove_file(old);
+        assert!(!old.exists());
     }
 
     #[test]

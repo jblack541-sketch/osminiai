@@ -352,7 +352,7 @@ impl Install {
             return Err(Invalid("Empty update".into()));
         }
         let stage = self.dir.join("staged");
-        if self.managed {
+        if self.managed || cfg!(windows) {
             let bundle = binary
                 .parent()
                 .ok_or_else(|| Invalid("Invalid release bundle layout".into()))?;
@@ -362,7 +362,9 @@ impl Install {
                 fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
             }
             fs::write(bundle.join(".osminiai-version"), version)?;
-            if stage.exists() {
+            if cfg!(windows) && stage.is_file() {
+                fs::remove_file(&stage)?;
+            } else if stage.exists() {
                 fs::remove_dir_all(&stage)?;
             }
             fs::rename(bundle, &stage)?;
@@ -382,6 +384,9 @@ impl Install {
 
     fn staged_binary_path(&self) -> PathBuf {
         let stage = self.dir.join("staged");
+        if cfg!(windows) && !self.managed && stage.is_dir() {
+            return stage.join("osminiai.exe");
+        }
         if self.managed {
             let name = self.exe.file_name().unwrap_or_else(|| {
                 std::ffi::OsStr::new(if cfg!(windows) {
@@ -433,22 +438,29 @@ impl Install {
         Ok(())
     }
 
-    fn switch(&self, version: Option<&str>, state: &mut State) -> Result<PathBuf> {
+    fn switch(&self, version: Option<&str>, state: &mut State) -> Result<(PathBuf, bool)> {
         if !self.managed {
             let mut name = self.exe.as_os_str().to_owned();
             name.push(".previous");
             let previous = PathBuf::from(name);
-            let bytes = fs::read(if version.is_some() {
-                self.dir.join("staged")
+            let source = if version.is_some() {
+                self.staged_binary_path()
             } else {
                 previous.clone()
-            })?;
+            };
+            // Read rollback bytes before replacing the .previous snapshot.
+            let bytes = fs::read(&source)?;
             let mut tmp = tempfile::NamedTempFile::new_in(self.exe.parent().unwrap())?;
             fs::copy(&self.exe, tmp.path())?;
             tmp.flush()?;
             tmp.persist(previous).map_err(|e| e.error)?;
-            replace_binary(&self.exe, &bytes)?;
-            return Ok(self.exe.clone());
+            #[cfg(windows)]
+            if version.is_some() && self.dir.join("staged").is_dir() {
+                let deferred = replace_windows_bundle(&source, &self.exe, true)?;
+                return Ok((self.exe.clone(), deferred));
+            }
+            let deferred = replace_for_update(&self.exe, &bytes, version.is_some())?;
+            return Ok((self.exe.clone(), deferred));
         }
         let versions = self.dir.join("versions");
         let current = self.dir.join("current");
@@ -543,7 +555,7 @@ impl Install {
                 let _ = fs::remove_dir_all(p);
             }
         }
-        Ok(current.join(binary))
+        Ok((current.join(binary), false))
     }
 
     async fn stage(&self) -> Result<()> {
@@ -584,11 +596,13 @@ pub fn control(mode: Option<&str>, machine: bool) -> Result<()> {
                         .into(),
                 ));
             }
-            install.switch(None, &mut state)?;
+            let (_, deferred) = install.switch(None, &mut state)?;
             state.staged = None;
             install.save(&state)?;
             if machine {
                 println!("{}", serde_json::json!({"ok":true}))
+            } else if deferred {
+                println!("File in use. OSminiAI will restore the previous release on exit.");
             } else {
                 println!("Restored previous release.");
             }
@@ -681,12 +695,16 @@ where
                 return Ok(true);
             }
             let prev_before_switch = state.previous.clone();
-            let path = i.switch(Some(&v), &mut state)?;
+            let (path, deferred) = i.switch(Some(&v), &mut state)?;
             let recorded_previous = state.previous.clone();
             i.discard_staged();
             state.staged = None;
             i.save(&state)?;
             drop(guard);
+            if deferred {
+                eprintln!("File in use. The update helper will retry after this process exits.");
+                std::process::exit(0);
+            }
             match launch(&path) {
                 Ok(Some(code)) => std::process::exit(code),
                 Ok(None) => return Ok(true),
