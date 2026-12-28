@@ -21,6 +21,7 @@ pub struct LiveTabRecord {
     pub url: String,
     pub last_used: Instant,
     pub busy: bool,
+    pub lease: Duration,
 }
 
 #[derive(Debug, Default)]
@@ -194,6 +195,7 @@ mod tests {
             url: url.into(),
             last_used: Instant::now(),
             busy: false,
+            lease: Duration::ZERO,
         }
     }
 

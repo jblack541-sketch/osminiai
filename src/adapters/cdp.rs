@@ -45,6 +45,8 @@ pub struct BrowserReady {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserStep {
     pub action: String,
+    #[serde(default)]
+    pub wait_enabled: bool,
     pub key: Option<String>,
     #[serde(default)]
     pub modifiers: Vec<String>,
@@ -220,6 +222,7 @@ impl InteractOptions {
         if launch.reduced_motion() {
             init_scripts.insert(0, REDUCED_MOTION_SCRIPT.to_string());
         }
+        let timeout_ms = args["timeout_ms"].as_u64().unwrap_or(timeout_ms);
         let explicit_timeout = args.get("timeout_ms").and_then(Value::as_u64).is_some();
         let max_ms = args
             .get("max_ms")
@@ -258,15 +261,7 @@ impl InteractOptions {
 }
 
 pub fn parse_steps(args: &Value) -> Result<Vec<BrowserStep>> {
-    let raw = args
-        .get("steps")
-        .cloned()
-        .ok_or_else(|| OsMiniError::Invalid("interactive browser requires steps".into()))?;
-    let steps: Vec<BrowserStep> = if let Some(text) = raw.as_str() {
-        serde_json::from_str(text)?
-    } else {
-        serde_json::from_value(raw)?
-    };
+    let steps = super::qa::steps(args)?;
     if steps.is_empty() {
         return Err(OsMiniError::Invalid(
             "interactive browser steps cannot be empty".into(),
@@ -325,11 +320,16 @@ fn validate_step(step: &BrowserStep) -> Result<()> {
             }
             WaitPolling::parse(step.polling.as_ref(), step.interval_ms)?;
         }
-        "click" => {
-            if step.selector.as_deref().unwrap_or("").is_empty() && step_ref(step).is_none() {
-                return Err(OsMiniError::Invalid(
-                    "click requires selector or click_ref".into(),
-                ));
+        "click" | "wait_enabled" => {
+            WaitPolling::parse(step.polling.as_ref(), step.interval_ms)?;
+            if step.text.as_deref().unwrap_or("").trim().is_empty()
+                && step.selector.as_deref().unwrap_or("").is_empty()
+                && step_ref(step).is_none()
+            {
+                return Err(OsMiniError::Invalid(format!(
+                    "{} requires selector, text or ref",
+                    step.action
+                )));
             }
         }
         "click_ref" => {
@@ -1029,7 +1029,8 @@ impl CdpClient {
             ));
             update_viewport = true;
         }
-        let replace_init_scripts = self.init_scripts_dirty
+        let replace_init_scripts = (self.init_scripts_dirty
+            || !self.applied_init_scripts.is_empty())
             && (self.applied_init_scripts != init_scripts
                 || self.init_script_ids.len() != self.applied_init_scripts.len());
         if replace_init_scripts {
@@ -1741,7 +1742,11 @@ pub async fn run_steps(
             }
             "wait_for_selector" => {
                 let selector = step.selector.clone().unwrap_or_default();
-                let timeout = step.timeout_ms.unwrap_or(5_000);
+                let timeout = step.timeout_ms.unwrap_or(if options.explicit_timeout {
+                    options.timeout_ms
+                } else {
+                    5_000
+                });
                 let polling = WaitPolling::parse(step.polling.as_ref(), step.interval_ms)?;
                 wait_for_selector_with(client, &selector, timeout, polling).await?;
                 results.push(ok_step(
@@ -1752,7 +1757,11 @@ pub async fn run_steps(
             }
             "wait_for" => {
                 let expression = step_expression(step);
-                let timeout = step.timeout_ms.unwrap_or(5_000);
+                let timeout = step.timeout_ms.unwrap_or(if options.explicit_timeout {
+                    options.timeout_ms
+                } else {
+                    5_000
+                });
                 let polling = WaitPolling::parse(step.polling.as_ref(), step.interval_ms)?;
                 wait_for_expression_with(client, &expression, timeout, polling).await?;
                 results.push(ok_step(
@@ -1778,12 +1787,28 @@ pub async fn run_steps(
                 if let Some(path) = &result.output { outputs.push(path.clone()); }
                 results.push(result);
             }
-            "click" | "click_ref" => {
+            "click" | "click_ref" | "wait_enabled" => {
                 if step_ref(step).is_some() && step.selector.as_deref().unwrap_or("").is_empty() {
                     ensure_page_map(client).await?;
                 }
-                let selector = resolve_step_selector(step)?;
-                input::pointer(client, step, Some(&selector)).await?;
+                let selector = if step.selector.is_none() && step.text.is_some() {
+                    String::new()
+                } else {
+                    resolve_step_selector(step)?
+                };
+                if step.action == "wait_enabled" || step.wait_enabled {
+                    let expr = format!("!!({})", input::enabled_element(step, &selector));
+                    wait_for_expression_with(
+                        client,
+                        &expr,
+                        step.timeout_ms.unwrap_or(options.timeout_ms),
+                        WaitPolling::parse(step.polling.as_ref(), step.interval_ms)?,
+                    )
+                    .await?;
+                }
+                if step.action != "wait_enabled" {
+                    input::pointer(client, step, Some(&selector)).await?;
+                }
                 let mut value = json!({"selector": selector, "ref": step_ref(step)});
                 if step.return_map == Some(true) {
                     let map = capture_page_map(client).await?;

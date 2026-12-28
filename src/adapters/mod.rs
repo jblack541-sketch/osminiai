@@ -10,6 +10,7 @@ pub mod page_map;
 pub(crate) mod login;
 pub mod pool;
 pub mod profile;
+pub(crate) mod qa;
 pub mod site_profiles;
 pub mod stage;
 pub mod visual;
@@ -412,7 +413,8 @@ impl AdapterRegistry {
         }
         let timeout_ms = self.adapter_timeout(args, "browser");
         let url_hint = arg_str(args, "url");
-        let explicit_gpu = args.get("gpu").and_then(|v| v.as_bool()) == Some(true);
+        let explicit_gpu = args["preset"] == "fast-webgl"
+            || args.get("gpu").and_then(|v| v.as_bool()) == Some(true);
         let checkout = pool::TabCheckout {
             name: arg_str(args, "tab").filter(|s| !s.trim().is_empty()),
             url: url_hint.clone(),
@@ -467,7 +469,8 @@ impl AdapterRegistry {
             .iter()
             .find_map(|step| step.url.clone())
             .or_else(|| arg_str(args, "url"));
-        let explicit_gpu = args.get("gpu").and_then(|v| v.as_bool()) == Some(true);
+        let explicit_gpu = args["preset"] == "fast-webgl"
+            || args.get("gpu").and_then(|v| v.as_bool()) == Some(true);
         let checkout = pool::TabCheckout {
             name: arg_str(args, "tab").filter(|s| !s.trim().is_empty()),
             url: url_hint.clone(),
@@ -493,6 +496,8 @@ impl AdapterRegistry {
                 obj.insert("_explicit_gpu".into(), Value::Bool(true));
             }
         }
+        let roots = host_output::HostRoots::for_session(vfs, mounts);
+        qa::prepare(&mut args_owned, &roots, vfs)?;
         let args = &args_owned;
         let mut launch = cdp::launch_opts_from_args(args)?;
         let binary = if let Some((pinned_binary, pinned_launch)) = pinned {
@@ -506,8 +511,9 @@ impl AdapterRegistry {
                 OsMiniError::NotFound("no Chromium/Chrome/Edge binary discovered".into())
             })?
         };
-        let options =
+        let mut options =
             cdp::InteractOptions::from_args(args, self.adapter_timeout(args, "browser"))?;
+        qa::restore(args, &roots, vfs, &mut options)?;
         // Caller's timeout_ms (or a default raised to cover max_ms) for the whole call.
         let timeout_ms = options.timeout_ms;
         if args.get("output_host").is_some() {
@@ -516,9 +522,8 @@ impl AdapterRegistry {
             ));
         }
         let url_overrides = load_url_overrides(vfs, mounts, &options.url_overrides)?;
-        let host_roots = host_output::HostRoots::for_session(vfs, mounts);
         let write_host = |raw: &str, bytes: &[u8]| -> Result<String> {
-            Ok(host_roots.write(raw, bytes, Some(vfs))?.display().to_string())
+            Ok(roots.write(raw, bytes, Some(vfs))?.display().to_string())
         };
         let stage = StageDir::create_short()?;
         link_mounts_into_stage(&stage, mounts)?;
@@ -560,9 +565,7 @@ impl AdapterRegistry {
                 url_overrides: &url_overrides,
             };
             let run = cdp::run_steps(client, &ctx, &steps, &options, &mut progress, deadline);
-            let result = tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), run)
-                .await
-                .map_err(|_| OsMiniError::Timeout(timeout_ms))?;
+            let result = run.await;
             if site_profiles::auto_enabled(args) {
                 if let Some(url) = url_hint.as_deref() {
                     if site_profiles::should_collect_telemetry(&self.home, url, session.reused_live)
@@ -607,9 +610,15 @@ impl AdapterRegistry {
             };
             result
         };
+        let hard_end =
+            tokio::time::Instant::from_std(started) + Duration::from_millis(timeout_ms.max(1));
         let outcome = match deadline {
-            Some(end) => tokio::time::timeout_at(end, run_call).await.ok(),
-            None => Some(run_call.await),
+            Some(end) if end <= hard_end => tokio::time::timeout_at(end, run_call).await.ok(),
+            _ => Some(
+                tokio::time::timeout_at(hard_end, run_call)
+                    .await
+                    .unwrap_or(Err(OsMiniError::Timeout(timeout_ms))),
+            ),
         };
         let timed_out =
             outcome.is_none() || deadline.is_some_and(|end| tokio::time::Instant::now() >= end);
@@ -617,12 +626,21 @@ impl AdapterRegistry {
         let mut cmd_args = Vec::new();
         let mut profile_mode = String::new();
         let mut launch_ms = started.elapsed().as_millis() as u64;
+        let mut exported = Ok(None);
         let mut override_hits = 0;
         if let Some(mut session) = opened {
             cmd_args = session.cmd_args.clone();
             profile_mode = session.profile_mode.clone();
             launch_ms = session.browser_launch_ms;
             if let Some(client) = session.page.as_mut() {
+                if let Some(path) = args["state_out"].as_str().filter(|_| {
+                    matches!(
+                        outcome,
+                        None | Some(Ok(())) | Some(Err(OsMiniError::Timeout(_)))
+                    )
+                }) {
+                    exported = qa::export(client, &roots, vfs, path).await;
+                }
                 override_hits = client.take_override_hits();
                 if timed_out || matches!(outcome, Some(Ok(()))) {
                     logs = client.take_logs(&options);
@@ -631,7 +649,7 @@ impl AdapterRegistry {
             match &outcome {
                 // Timeout or max_ms cancellation: the CDP client may be mid-command,
                 // so discard the tab instead of handing a desynced client back.
-                _ if timed_out => session.discard().await,
+                _ if timed_out || exported.is_err() => session.discard().await,
                 Some(Err(OsMiniError::Timeout(_))) => session.discard().await,
                 Some(Err(_)) => {
                     // Other errors: release the tab (busy cleared) but reconnect
@@ -697,10 +715,15 @@ impl AdapterRegistry {
             .filter(|step| step.action == "screenshot")
             .filter_map(|step| step.output.clone())
             .collect();
-        let host_outputs: Vec<String> = step_results
+        let mut host_outputs: Vec<String> = step_results
             .iter()
             .filter_map(|step| step.output_host.clone())
             .collect();
+        if input_error.is_none() {
+            if let Some(path) = exported? {
+                host_outputs.push(path);
+            }
+        }
         let mut body = json!({"steps":step_results,"dom":last_dom,"screenshots":screenshots,"outputs":outputs,"timings":timings});
         if !host_outputs.is_empty() {
             body["host_outputs"] = json!(host_outputs);
@@ -746,9 +769,22 @@ impl AdapterRegistry {
         let stage = StageDir::create_short()?;
         link_mounts_into_stage(&stage, mounts)?;
         let target = resolve_browser_target(vfs, mounts, &stage, args)?;
-        let options = cdp::InteractOptions::from_args(args, timeout_ms)?;
+        let host_roots = host_output::HostRoots::for_session(vfs, mounts);
+        let mut normalized = args.clone();
+        qa::prepare(&mut normalized, &host_roots, vfs)?;
+        let options = cdp::InteractOptions::from_args(&normalized, timeout_ms)?;
         let timeout_ms = options.timeout_ms;
         let url_overrides = load_url_overrides(vfs, mounts, &options.url_overrides)?;
+        if tool == "headless_browser_screenshot" {
+            if let Some(path) = qa::screenshot_path(args) {
+                if let Some(rel) = path.strip_prefix("vfs://") {
+                    normalized["output"] = json!(rel);
+                } else {
+                    normalized["output_host"] = json!(path);
+                }
+            }
+        }
+        let args = &normalized;
         let output_host = arg_str(args, "output_host").filter(|p| !p.trim().is_empty());
         if output_host.is_some()
             && !matches!(
@@ -760,7 +796,6 @@ impl AdapterRegistry {
                 "output_host is supported by screenshot, dump_dom and pdf, not {tool}"
             )));
         }
-        let host_roots = host_output::HostRoots::for_session(vfs, mounts);
         // output_host is a host path (sandboxed); output stays a session VFS path.
         let write_outputs = |default_vfs: Option<&str>,
                              bytes: &[u8]|
@@ -778,16 +813,21 @@ impl AdapterRegistry {
         };
         let mut host_written = None;
         let started = std::time::Instant::now();
-        let mut session = self
-            .open_cdp_session(
+        let hard_end =
+            tokio::time::Instant::from_std(started) + Duration::from_millis(timeout_ms.max(1));
+        let mut session = tokio::time::timeout_at(
+            hard_end,
+            self.open_cdp_session(
                 binary,
                 launch.clone(),
                 options.viewport,
                 timeout_ms,
                 &stage,
                 args,
-            )
-            .await?;
+            ),
+        )
+        .await
+        .map_err(|_| OsMiniError::Timeout(timeout_ms))??;
         let cmd_args = session.cmd_args.clone();
         let profile_mode = session.profile_mode.clone();
         let launch_ms = session.browser_launch_ms;
@@ -943,8 +983,7 @@ impl AdapterRegistry {
                 skipped,
             ))
         };
-        let outcome = match tokio::time::timeout(Duration::from_millis(timeout_ms.max(1)), work).await
-        {
+        let outcome = match tokio::time::timeout_at(hard_end, work).await {
             Ok(outcome) => outcome,
             Err(_) => {
                 // The client may be mid-command: free the tab now, never reuse it.
@@ -1057,8 +1096,7 @@ impl AdapterRegistry {
         );
         let vk_icd = crate::adapters::vrooom::browser_vk_icd_manifest(&launch);
         let mut child = spawn_browser_daemon(binary, &cmd_args, &stage.path, vk_icd.as_deref())?;
-        let ready = match wait_for_browser_ready(&mut child, &profile, timeout_ms.min(15_000)).await
-        {
+        let ready = match wait_for_browser_ready(&mut child, &profile, timeout_ms).await {
             Ok(ready) => ready,
             Err(err) => {
                 kill_process_tree(&mut child).await;
@@ -1709,7 +1747,16 @@ fn load_url_overrides(
     rules
         .iter()
         .map(|rule| {
-            let bytes = if MountTable::is_mount_path(&rule.path) {
+            if let Some(body) = &rule.body {
+                return cdp::LoadedOverride::new(rule, body.as_bytes());
+            }
+            let bytes = if Path::new(&rule.path).is_absolute() || rule.path.starts_with("./") {
+                let host = host_output::HostRoots::for_session(vfs, mounts).resolve(&rule.path)?;
+                if host.metadata()?.len() > cdp::route::MAX_OVERRIDE_BYTES as u64 {
+                    return Err(OsMiniError::Limit("route file too large".into()));
+                }
+                std::fs::read(host)?
+            } else if MountTable::is_mount_path(&rule.path) {
                 let host = mounts.resolve_existing(&rule.path)?;
                 let len = std::fs::metadata(&host)?.len();
                 if len > cdp::route::MAX_OVERRIDE_BYTES as u64 {
@@ -2293,7 +2340,7 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
             "name": "headless_browser_interact",
             "description": "Drive headless Chrome over the DevTools Protocol with JSON steps including click, type, press (key, modifiers), hover, scroll (delta_y), upload (selector, path) and download (url, output)",
             "inputSchema": {"type":"object","properties":{
-                "session": session, "steps":{"type":"array","description":"Includes sample (expression, interval_ms, count or duration_ms), save_storage (output, optional origin), restore_storage (path or output)"}, "gpu":{"type":"boolean"},
+                "session": session, "url":{"type":"string"}, "steps":{"type":"array","description":"Includes wait_enabled (selector or text), click with wait_enabled, sample (expression, interval_ms, count or duration_ms), save_storage (output, optional origin), restore_storage (path or output)"}, "gpu":{"type":"boolean"},
                 "console_log":{"type":"boolean"}, "network_log":{"enum":[true,false,"all"]},
                 "max_ms":{"type":"integer","minimum":0}, "autoplay":{"type":"boolean"},
                 "chrome_args":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},
@@ -2311,7 +2358,7 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "auto":{"type":"boolean"}, "no_auto":{"type":"boolean"},
                 "tab":{"type":"string"}, "reuse_tab":{"type":"boolean"},
                 "force_reload":{"type":"boolean"}, "daemon":{"type":"boolean"}
-            }, "required":["steps"]}
+            }, "anyOf":[{"required":["steps"]},{"required":["url"]}]}
         }),
         json!({
             "name": "visual_diff",
@@ -2378,10 +2425,10 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
 /// Shared schema text for timeout_ms, output_host and override_urls/route.
 fn add_browser_qa_schema_fields(schemas: &mut [Value]) {
     let override_schema = json!({
-        "description": "Serve requests matching a URL pattern (* and ? wildcards) from a local file via CDP Fetch interception, applied before navigation. path is a session VFS path or mounts/<alias>/...",
+        "description": "Serve a file (path) or inline body before navigation. Use a glob, prefix:, contains: or regex: pattern. Status defaults to 200.",
         "oneOf": [
             {"type":"array","items":{"type":"object","properties":{
-                "pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern","path"]}},
+                "pattern":{"type":"string"},"path":{"type":"string"},"body":{"type":"string"},"status":{"type":"integer","minimum":100,"maximum":599},"headers":{"type":"object","additionalProperties":{"type":"string"}},"content_type":{"type":"string"}},"required":["pattern"],"oneOf":[{"required":["path"]},{"required":["body"]}]}},
             {"type":"object","additionalProperties":{"type":"string"}}
         ]
     });
@@ -2403,6 +2450,29 @@ fn add_browser_qa_schema_fields(schemas: &mut [Value]) {
             continue;
         };
         props.insert("timeout_ms".into(), timeout.clone());
+        for key in ["routes", "intercept", "overrides"] {
+            props.insert(key.into(), override_schema.clone());
+        }
+        if name == "headless_browser_interact" || name == "headless_browser_screenshot" {
+            for key in ["screenshot_path", "out_path", "preset"] {
+                props.insert(key.into(), json!({"type":"string"}));
+            }
+        }
+        if name == "headless_browser_interact" {
+            for key in [
+                "state_in",
+                "state_out",
+                "hook_js",
+                "url_param",
+                "state_skip_param",
+            ] {
+                props.insert(key.into(), json!({"type":"string"}));
+            }
+            props.insert(
+                "track_events".into(),
+                json!({"type":"array","items":{"type":"string"}}),
+            );
+        }
         props.insert("override_urls".into(), override_schema.clone());
         props.insert("route".into(), json!({"description": "Alias of override_urls", "oneOf": override_schema["oneOf"].clone()}));
         if matches!(
@@ -2412,7 +2482,7 @@ fn add_browser_qa_schema_fields(schemas: &mut [Value]) {
             props.insert("output_host".into(), output_host.clone());
         }
         if name == "headless_browser_interact" {
-            props.insert("steps".into(), json!({"type":"array","description":"Includes sample (expression, interval_ms, count or duration_ms), save_storage (output and/or output_host, optional origin), restore_storage (path or output). screenshot, dump_dom and save_storage accept output (session VFS path) and output_host (host path inside the session workspace, current directory or a registered mount); the step result reports output_host."}));
+            props.insert("steps".into(), json!({"type":"array","description":"Includes wait_enabled (selector or text), click with wait_enabled, sample (expression, interval_ms, count or duration_ms), save_storage (output and/or output_host, optional origin), restore_storage (path or output). screenshot, dump_dom and save_storage accept output (session VFS path) and output_host (host path inside the session workspace, current directory or a registered mount); the step result reports output_host."}));
         }
     }
 }

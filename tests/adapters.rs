@@ -1657,3 +1657,107 @@ async fn live_chrome_warm_pool_back_to_back_isolation_and_gap_reset() {
     kernel.shutdown_warm_browser().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn live_chrome_segmented_qa() {
+    let Some(chrome) = chrome_binary() else {
+        return;
+    };
+    let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let mut cfg = KernelConfig::new(dir.path().join("home"));
+    cfg.memory_only = true;
+    let kernel = Kernel::boot(cfg).await.unwrap();
+    kernel.set_adapter_config(AdapterFileConfig {
+        overrides: HashMap::from([("browser".into(), chrome.display().to_string())]),
+        ..Default::default()
+    });
+    let path = dir.path().join("state.json");
+    let image = dir.path().join("nested/shot.png");
+    let hook = dir.path().join("hook.js");
+    fs::write(&hook, "window.early = 42").unwrap();
+    let url = "https://example.test/probe";
+    let routes = json!([
+        {"pattern":"prefix:https://example.test/probe","content_type":"text/html","body":r#"
+        <button disabled aria-disabled="true" style="pointer-events:none">Start</button>
+        <script>
+        const button=document.querySelector("button");
+        window.before=[localStorage.k,sessionStorage.s,window.early];
+        button.onclick=()=>{localStorage.k="one";sessionStorage.s="two"};
+        fetch('/chunk.js').then(async r=>{
+            if (r.status===201 && r.headers.get("X-Test")==="ok" && await r.text()==="body") {
+                button.disabled=false;
+                setTimeout(()=>{button.style.pointerEvents="auto";button.removeAttribute("aria-disabled")},100)
+            }
+        });
+        </script>"#},
+        {"pattern":"*chunk*.js","body":"body","status":201,"headers":{"X-Test":"ok"}}
+    ]);
+    let tool = "headless_browser_interact";
+    kernel.adapter_run("default",tool,json!({
+        "timeout_ms":90000,"init_script":hook,"routes":routes,"url_param":"skip=1","track_events":["click"],
+        "state_out":path,"screenshot_path":image,"steps":[
+            {"action":"navigate","url":url},
+            {"action":"wait_enabled","text":"Start","timeout_ms":4000},
+            {"action":"click","selector":"button","wait_enabled":true},
+            {"action":"eval_js","expression":"if(before[2]!==42 || location.search!=='?skip=1' || window.__osminiai_qa.click!==1) throw Error('hook failed'); true"}
+        ]
+    })).await.unwrap();
+    assert!(fs::read(image).unwrap().starts_with(b"\x89PNG"));
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["localStorage"]["k"], "one");
+    assert_eq!(saved["sessionStorage"]["s"], "two");
+    let next = dir.path().join("next.json");
+    kernel.adapter_run("default",tool,json!({
+        "state_in":path,"state_out":next,"routes":routes,"max_ms":3000,"steps":[
+            {"action":"navigate","url":url},
+            {"action":"eval_js","expression":"localStorage.restored=before.slice(0,2).join(',')"},
+            {"action":"wait_ms","ms":5000}
+        ]
+    })).await.unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(next).unwrap()).unwrap();
+    assert_eq!(saved["localStorage"]["restored"], "one,two");
+}
+
+#[tokio::test]
+async fn qa_adapter_schema_paths_and_budgets() {
+    use osminiai::adapters::{cdp, daemon, host_output::HostRoots};
+
+    let (_dir, kernel, _, _) = boot_with_stubs().await;
+    let tools = McpServer::new(kernel)
+        .handle_value(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+        .await
+        .unwrap();
+    let schema = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "headless_browser_interact")
+        .unwrap();
+    for key in [
+        "routes", "timeout_ms", "state_in", "state_out", "init_script", "track_events",
+        "preset", "url_param", "screenshot_path",
+    ] {
+        assert!(schema["inputSchema"]["properties"][key].is_object(), "{key}");
+    }
+
+    let cwd = std::env::current_dir().unwrap();
+    let output = tempfile::tempdir_in(&cwd).unwrap();
+    let relative = output.path().strip_prefix(&cwd).unwrap().join("qa/shot.png");
+    let args = json!({
+        "url":"https://example.test/",
+        "timeout_ms":150000,
+        "preset":"fast-webgl",
+        "routes":[{"pattern":"*chunk*.js","body":"void 0","content_type":"text/javascript"}],
+        "screenshot_path":relative
+    });
+    let opts = cdp::InteractOptions::from_args(&args, 30000).unwrap();
+    assert_eq!(opts.url_overrides[0].body.as_deref(),Some("void 0"));
+    assert_eq!(opts.nav_timeout_ms(), 150000);
+    assert_eq!(daemon::forward_request_timeout_ms(&args),180000);
+    let steps = cdp::parse_steps(&args).unwrap();
+    let shot = steps.last().unwrap();
+    assert!(shot.output.is_none());
+    let roots = HostRoots::new([cwd],None);
+    roots.write(shot.output_host.as_deref().unwrap(), b"image",None).unwrap();
+    assert_eq!(fs::read(output.path().join("qa/shot.png")).unwrap(), b"image");
+}

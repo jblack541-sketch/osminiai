@@ -211,7 +211,8 @@ impl BrowserLaunchOpts {
     }
 
     pub fn from_args(args: &serde_json::Value) -> crate::error::Result<Self> {
-        let gpu = args.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false);
+        let fast = args["preset"] == "fast-webgl";
+        let gpu = fast || args.get("gpu").and_then(|v| v.as_bool()).unwrap_or(false);
         let wait_ms = args.get("wait_ms").and_then(|v| v.as_u64());
         let mut opts = Self::new(gpu, wait_ms)?;
         opts.ai_fast = bool_arg(args, "ai_fast");
@@ -221,7 +222,11 @@ impl BrowserLaunchOpts {
         opts.block_media = bool_arg(args, "block_media") || opts.ai_fast;
         opts.wait_stable = bool_arg(args, "wait_stable");
         opts.timings = bool_arg(args, "timings") || opts.ai_fast;
-        if let Some(timeout) = args.get("wait_stable_timeout_ms").and_then(|v| v.as_u64()) {
+        if let Some(timeout) = args
+            .get("wait_stable_timeout_ms")
+            .or_else(|| args.get("timeout_ms"))
+            .and_then(|v| v.as_u64())
+        {
             opts.wait_stable_timeout_ms = timeout.max(1);
         }
         if let Some(raw) = args.get("chrome_args") {
@@ -262,6 +267,10 @@ impl BrowserLaunchOpts {
                     )));
                 }
             }
+        }
+        if fast {
+            // GPU mode already selects WebGL and the platform ANGLE backend.
+            opts.chrome_args.push("--force-prefers-reduced-motion".into());
         }
         if bool_arg(args, "autoplay") {
             opts.chrome_args
@@ -388,12 +397,31 @@ pub fn clamp_wait_ms(wait_ms: u64) -> crate::error::Result<u64> {
 }
 
 pub fn wait_until_from_args(args: &serde_json::Value) -> crate::error::Result<WaitUntil> {
+    if args["preset"] == "fast-webgl" && args.get("wait_until").is_none() {
+        return Ok(WaitUntil::DomContentLoaded);
+    }
     WaitUntil::parse(args.get("wait_until").and_then(|v| v.as_str()))
 }
 
 pub fn init_scripts_from_args(args: &serde_json::Value) -> crate::error::Result<Vec<String>> {
     let mut scripts = Vec::new();
+    if let Some(events) = args.get("track_events") {
+        let events: Vec<String> = serde_json::from_value(events.clone())?;
+        scripts.push(format!(
+            r#"(() => {{
+                const counters = window.__osminiai_qa = Object.create(null);
+                for (const event of new Set({})) {{
+                    counters[event] = 0;
+                    window.addEventListener(event, () => counters[event]++, true);
+                }}
+            }})()"#,
+            serde_json::to_string(&events)?
+        ));
+    }
     if let Some(value) = args.get("init_script") {
+        push_init_script(&mut scripts, value)?;
+    }
+    if let Some(value) = args.get("hook_js") {
         push_init_script(&mut scripts, value)?;
     }
     if let Some(value) = args.get("evaluate_on_new_document") {

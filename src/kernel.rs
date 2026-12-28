@@ -402,7 +402,14 @@ impl Kernel {
             let reads_files = steps
                 .iter()
                 .any(|s| matches!(s.action.as_str(), "upload" | "restore_storage"))
-                || !crate::adapters::cdp::parse_overrides(&args)?.is_empty();
+                || args.get("state_in").is_some()
+                || ["hook_js", "init_script"]
+                    .iter()
+                    .filter_map(|k| args[*k].as_str())
+                    .any(crate::adapters::qa::script_path)
+                || crate::adapters::cdp::parse_overrides(&args)?
+                    .iter()
+                    .any(|r| r.body.is_none());
             if reads_files && !session.caps.vfs_read {
                 Self::require(&session, false, "vfs_read")?;
             }
@@ -412,7 +419,22 @@ impl Kernel {
             let host_paths: Vec<String> = steps
                 .iter()
                 .filter_map(|s| s.output_host.clone())
-                .chain(args.get("output_host").and_then(|v| v.as_str()).map(String::from))
+                .chain(
+                    [
+                        args["state_out"].as_str(),
+                        crate::adapters::qa::screenshot_path(&args)
+                            .filter(|_| tool == "headless_browser_screenshot"),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| !p.starts_with("vfs://"))
+                    .map(String::from),
+                )
+                .chain(
+                    args.get("output_host")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                )
                 .filter(|p| !p.trim().is_empty())
                 .collect();
             if !host_paths.is_empty() {

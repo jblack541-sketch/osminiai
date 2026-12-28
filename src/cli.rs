@@ -507,7 +507,7 @@ enum AdapterCmd {
         /// e.g. --override-urls '*://example.com/app.js=local/app.js'
         #[arg(
             long = "override-urls",
-            visible_alias = "route",
+            visible_aliases = ["route","override"],
             value_name = "PATTERN=PATH"
         )]
         override_urls: Vec<String>,
@@ -542,8 +542,20 @@ enum AdapterCmd {
         #[arg(long)]
         device_scale_factor: Option<f64>,
         /// JavaScript to run before page scripts on every navigation
-        #[arg(long)]
+        #[arg(long, visible_alias = "hook-js")]
         init_script: Option<String>,
+        #[arg(long)]
+        storage_in: Option<String>,
+        #[arg(long)]
+        storage_out: Option<String>,
+        #[arg(long)]
+        screenshot: Option<String>,
+        #[arg(long)]
+        preset: Option<String>,
+        #[arg(long)]
+        url_param: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        track_events: Vec<String>,
         /// JSON array of interactive browser steps including sample, save_storage and restore_storage.
         /// screenshot, dump_dom and save_storage take output (session VFS path) and/or
         /// output_host (host path inside the workspace, current directory or a mount)
@@ -1296,6 +1308,12 @@ async fn handle_adapters(
             height,
             device_scale_factor,
             init_script,
+            storage_in,
+            storage_out,
+            screenshot,
+            preset,
+            url_param,
+            track_events,
             steps,
             ai_fast,
             swiftshader,
@@ -1348,17 +1366,32 @@ async fn handle_adapters(
                         let rule = osminiai::adapters::cdp::parse_override_spec(spec)?;
                         rules.push(serde_json::json!({"pattern": rule.pattern, "path": rule.path}));
                     }
-                    // Merge with any override_urls/route given in --json; CLI rules win.
-                    let mut merged: Vec<serde_json::Value> =
-                        osminiai::adapters::cdp::parse_overrides(&serde_json::Value::Object(
-                            obj.clone(),
-                        ))?
+                    let mut merged = match obj.remove("intercept") {
+                        None => vec![],
+                        Some(serde_json::Value::Array(items)) => items,
+                        Some(raw) => osminiai::adapters::cdp::parse_overrides(
+                            &serde_json::json!({"intercept":raw}),
+                        )?
                         .into_iter()
-                        .map(|r| serde_json::json!({"pattern": r.pattern, "path": r.path}))
-                        .collect();
+                        .map(|r| serde_json::json!({"pattern":r.pattern,"path":r.path}))
+                        .collect(),
+                    };
                     merged.extend(rules);
-                    obj.remove("route");
-                    obj.insert("override_urls".into(), serde_json::Value::Array(merged));
+                    obj.insert("intercept".into(), serde_json::Value::Array(merged));
+                }
+                for (key, value) in [
+                    ("state_in", storage_in),
+                    ("state_out", storage_out),
+                    ("screenshot_path", screenshot),
+                    ("preset", preset),
+                    ("url_param", url_param),
+                ] {
+                    if let Some(v) = value {
+                        obj.insert(key.into(), serde_json::json!(v));
+                    }
+                }
+                if !track_events.is_empty() {
+                    obj.insert("track_events".into(), serde_json::json!(track_events));
                 }
                 if let Some(scene) = scene {
                     obj.insert("scene".into(), serde_json::Value::String(scene));
@@ -2301,6 +2334,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn qa_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "osminiai",
+            "adapters",
+            "run",
+            "headless_browser_interact",
+            "--storage-in",
+            "start.json",
+            "--storage-out",
+            "end.json",
+            "--hook-js",
+            "hook.js",
+            "--track-events",
+            "load,click",
+            "--preset",
+            "fast-webgl",
+            "--url-param",
+            "skip=1",
+            "--override",
+            "*chunk.js=chunk.js",
+            "--screenshot",
+            "shot.png",
+        ])
+        .unwrap();
+        let Some(Commands::Adapters { action }) = cli.command else {
+            panic!()
+        };
+        let AdapterCmd::Run {
+            preset,
+            track_events,
+            init_script,
+            storage_out,
+            ..
+        } = *action
+        else {
+            panic!()
+        };
+        assert_eq!(preset.as_deref(), Some("fast-webgl"));
+        assert_eq!(track_events, ["load", "click"]);
+        assert_eq!(init_script.as_deref(), Some("hook.js"));
+        assert_eq!(storage_out.as_deref(), Some("end.json"));
+    }
     #[test]
     fn adapter_run_output_host_overrides_and_timeout_parse() {
         let cli = Cli::try_parse_from([

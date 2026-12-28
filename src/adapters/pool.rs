@@ -391,6 +391,16 @@ impl BrowserPool {
         telemetry: Option<BackgroundTelemetry>,
     ) {
         let mut inner = self.inner.lock().await;
+        // A late release must not overwrite a replacement checkout.
+        if let Some(name) = live_name {
+            if inner
+                .live_tabs
+                .get(name)
+                .is_none_or(|t| Some(t.target_id.as_str()) != target_id)
+            {
+                return;
+            }
+        }
         inner.busy_tabs = inner.busy_tabs.saturating_sub(1);
         inner.last_used = Instant::now();
         let Some(target_id) = target_id.filter(|id| !id.is_empty()) else {
@@ -417,6 +427,7 @@ impl BrowserPool {
                 url: current,
                 last_used: std::time::Instant::now(),
                 busy: false,
+                lease: Duration::ZERO,
             });
             if let Some(client) = page.take() {
                 inner.live_tab_clients.insert(name.to_string(), client);
@@ -742,6 +753,29 @@ impl BrowserPool {
         let Some(name) = name.filter(|n| !n.is_empty()) else {
             return Ok(None);
         };
+        // Use the original caller's budget. A short second call must never
+        // evict a still-running long segment. Allow time for final export.
+        let lease = Duration::from_millis(inner.timeout_ms.saturating_add(5000));
+        if let Some(tab) = inner.live_tabs.get(&name).cloned() {
+            let expired = tab.busy && tab.last_used.elapsed() >= tab.lease;
+            let missing = if let Some(browser) = inner.browser.as_mut() {
+                !browser.page_targets().await?.contains(&tab.target_id)
+            } else {
+                false
+            };
+            if expired || missing {
+                inner.live_tabs.remove(&name);
+                inner.live_tab_clients.remove(&name);
+                if tab.busy {
+                    inner.busy_tabs = inner.busy_tabs.saturating_sub(1);
+                }
+                if !missing {
+                    if let Some(browser) = inner.browser.as_mut() {
+                        let _ = browser.close_page_target(&tab.target_id).await;
+                    }
+                }
+            }
+        }
         if let Some(existing) = inner.live_tabs.get(&name).cloned() {
             if existing.busy {
                 return Err(OsMiniError::Other(format!(
@@ -750,6 +784,7 @@ impl BrowserPool {
             }
             if let Some(tab) = inner.live_tabs.get_mut(&name) {
                 tab.busy = true;
+                tab.lease = lease;
                 tab.last_used = std::time::Instant::now();
             }
             let cached_page = inner.live_tab_clients.remove(&name);
@@ -791,6 +826,7 @@ impl BrowserPool {
             url: String::new(),
             last_used: std::time::Instant::now(),
             busy: true,
+            lease,
         });
         Ok(Some(LiveCheckout {
             name,
@@ -828,6 +864,16 @@ impl BrowserPool {
         live_name: Option<&str>,
         target: Option<&str>,
     ) -> Option<String> {
+        // A late release must not overwrite a replacement checkout.
+        if let Some(name) = live_name {
+            if inner
+                .live_tabs
+                .get(name)
+                .is_none_or(|t| Some(t.target_id.as_str()) != target)
+            {
+                return None;
+            }
+        }
         inner.busy_tabs = inner.busy_tabs.saturating_sub(1);
         inner.last_used = Instant::now();
         let target = target.filter(|t| !t.is_empty())?;
@@ -867,6 +913,7 @@ impl BrowserPool {
     #[cfg(test)]
     pub(crate) async fn test_checkout_busy_live_tab(&self, name: &str, target: &str) {
         let mut inner = self.inner.lock().await;
+        let lease = Duration::from_secs(60);
         inner.live_tabs.insert(LiveTabRecord {
             name: name.into(),
             target_id: target.into(),
@@ -874,6 +921,7 @@ impl BrowserPool {
             url: String::new(),
             last_used: std::time::Instant::now(),
             busy: true,
+            lease,
         });
         inner.busy_tabs += 1;
     }
@@ -988,22 +1036,17 @@ impl BrowserPool {
         let vk_icd = crate::adapters::vrooom::browser_vk_icd_manifest(&launch);
         let mut child =
             crate::adapters::spawn_browser_daemon(binary, &args, &stage.path, vk_icd.as_deref())?;
-        let ready = match crate::adapters::wait_for_browser_ready(
-            &mut child,
-            &profile,
-            timeout_ms.min(15_000),
-        )
-        .await
-        {
-            Ok(ready) => ready,
-            Err(err) => {
-                crate::adapters::kill_process_tree(&mut child).await;
-                let _ = child.wait().await;
-                drop(stage);
-                drop(lease);
-                return Err(err);
-            }
-        };
+        let ready =
+            match crate::adapters::wait_for_browser_ready(&mut child, &profile, timeout_ms).await {
+                Ok(ready) => ready,
+                Err(err) => {
+                    crate::adapters::kill_process_tree(&mut child).await;
+                    let _ = child.wait().await;
+                    drop(stage);
+                    drop(lease);
+                    return Err(err);
+                }
+            };
         inner.child = Some(child);
         inner.stage = Some(stage);
         inner.profile_lease = Some(lease);
@@ -1087,6 +1130,7 @@ mod tests {
             url: String::new(),
             last_used: std::time::Instant::now(),
             busy: false,
+            lease: Duration::ZERO,
         });
         let checkout = TabCheckout {
             name: Some(name.into()),
@@ -1210,6 +1254,94 @@ mod tests {
             Some(recovered_page),
         )
         .await;
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn expired_checkout_is_removed_even_when_reconnect_fails() {
+        let pool = BrowserPool::new();
+        pool.test_checkout_busy_live_tab("probe", "old").await;
+        let mut inner = pool.inner.lock().await;
+        inner.live_tabs.get_mut("probe").unwrap().lease = Duration::ZERO;
+        let checkout = TabCheckout {
+            name: Some("probe".into()),
+            ..Default::default()
+        };
+        assert!(pool
+            .checkout_live_tab_locked(&mut inner, &checkout)
+            .await
+            .is_err());
+        assert!(inner.live_tabs.get("probe").is_none());
+        assert_eq!(inner.busy_tabs, 0);
+        drop(inner);
+        pool.test_checkout_busy_live_tab("probe", "replacement")
+            .await;
+        pool.discard_tab(Some("probe"), Some("old")).await;
+        assert_eq!(pool.test_live_tab_busy("probe").await, (Some(true), 1));
+    }
+
+    #[tokio::test]
+    async fn expired_and_closed_targets_can_be_reclaimed() {
+        let Some(chrome) = which_browser() else {
+            return;
+        };
+        let pool = BrowserPool::new();
+        pool.enable();
+        let checkout = TabCheckout {
+            name: Some("probe".into()),
+            ..Default::default()
+        };
+        let acquire = || {
+            pool.acquire_tab_for(
+                &chrome,
+                BrowserLaunchOpts::default(),
+                Viewport::default(),
+                90000,
+                checkout.clone(),
+            )
+        };
+        let first = acquire().await.unwrap();
+        assert!(acquire().await.is_err());
+        pool.inner
+            .lock()
+            .await
+            .live_tabs
+            .get_mut("probe")
+            .unwrap()
+            .lease = Duration::ZERO;
+        let second = acquire().await.unwrap();
+        assert_ne!(first.target_id, second.target_id);
+        pool.discard_tab(Some("probe"), Some(&first.target_id))
+            .await;
+        assert_eq!(pool.test_live_tab_busy("probe").await, (Some(true), 1));
+        pool.inner
+            .lock()
+            .await
+            .browser
+            .as_mut()
+            .unwrap()
+            .close_page_target(&second.target_id)
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            let still_present = pool
+                .inner
+                .lock()
+                .await
+                .browser
+                .as_mut()
+                .unwrap()
+                .page_targets()
+                .await
+                .unwrap()
+                .contains(&second.target_id);
+            if !still_present {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let third = acquire().await.unwrap();
+        assert_ne!(second.target_id, third.target_id);
         pool.shutdown().await;
     }
 

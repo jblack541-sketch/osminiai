@@ -631,6 +631,24 @@ Use these options with `adapters run headless_browser_interact`. The JSON names 
 
 A call that times out, hits `max_ms`, errors or is cancelled (for example the MCP client or daemon caller disconnects) never leaves its named tab busy. Timeouts and cancellations discard the tab because its CDP connection may be mid-command; other errors release it. Either way the next call with the same `--tab` runs immediately instead of failing with "already in use" until the 5-minute idle expiry.
 
+### Resumable browser QA
+
+```sh
+osminiai adapters run headless_browser_interact --preset fast-webgl \
+  --url-param skip=1 --hook-js 'window.startedAt = performance.now()' \
+  --track-events load,click --timeout-ms 90000 --max-ms 60000 \
+  --storage-out qa/state.json --screenshot qa/frame.png \
+  --steps '[{"action":"navigate","url":"https://example.com/"},{"action":"wait_enabled","text":"Start"},{"action":"click","selector":"button","wait_enabled":true}]'
+```
+
+Use `--storage-in qa/state.json` on the next segment. The JSON fields `state_in` and `state_out` read and write version 1 snapshots of localStorage and sessionStorage. Restore runs before page scripts on matching top-level origins. Use HTTP or HTTPS. A segment cap triggers a final export with up to two seconds of cleanup time if the page is responsive. A hard timeout still returns an error. Protect snapshots like credentials. For IndexedDB use the explicit storage steps below.
+
+`init_script` and `hook_js` accept inline JavaScript or a script path. The CLI accepts `--init-script` or `--hook-js`. An array such as `"track_events":["load","click"]` exposes counts on `window.__osminiai_qa` for each document. The `fast-webgl` preset enables GPU and WebGL, requests reduced motion and waits for DOMContentLoaded by default. The browser already disables background throttling. `url_param` appends one encoded key=value pair to navigation URLs, preserving fragments. The page decides what the parameter does.
+
+`wait_enabled` accepts a CSS selector or exact visible control text. It waits for a visible, enabled element that accepts pointer events. A click with `wait_enabled:true` uses the same check. A step timeout can shorten the call budget.
+
+`--screenshot`, `screenshot_path` and `out_path` save a host screenshot at the end of a run or on an individual screenshot step. These and the storage paths accept `vfs://` for explicit session files. Host paths follow the rules below.
+
 ### Host output paths
 
 `output` is always a path inside the session VFS. `output_host` is a host filesystem path. It must resolve inside one of these allowed folders:
@@ -653,6 +671,14 @@ In `headless_browser_interact`, set `output_host` on `screenshot`, `dump_dom` an
 
 ### Request overrides
 
+`routes`, `overrides` and `intercept` accept the same rules. Supply one of `path` or `body` per rule. Absolute paths and paths beginning with `./` read from allowed host folders. Use `--override` as another alias for `--route`. For inline responses use `--json` with an object like this.
+
+```json
+{"routes":[{"pattern":"*chunk*.js","body":"window.ready = true","content_type":"text/javascript","status":200,"headers":{"X-Probe":"1"}}]}
+```
+
+Use `prefix:`, `contains:` or `regex:` before a pattern for literal prefix, substring or regular expression matching. The first matching rule wins. Status defaults to 200 and inline bodies default to plain text.
+
 `override_urls` (alias `route`) works like Playwright's `page.route`: requests whose URL matches a pattern are answered from a local file, so you can test unpushed JavaScript or CSS against a live site. Each `path` is a session VFS path or `mounts/<alias>/...` for a mounted host file. Use either shape:
 
 ```json
@@ -662,7 +688,7 @@ In `headless_browser_interact`, set `output_host` on `screenshot`, `dump_dom` an
 
 On the CLI, repeat `--override-urls pattern=path` (or `--route pattern=path`). The value is split at the last `=`. Patterns use CDP wildcards: `*` matches any run of characters, `?` matches one character, and `\` escapes. Query strings are part of the URL, so end a pattern with `*` to match `app.js?v=123`.
 
-Interception uses CDP Fetch (`Fetch.enable`, `Fetch.requestPaused`, `Fetch.fulfillRequest`). It is installed before the first navigation, so the document and early scripts can be overridden. Matching requests get status 200, the file body, a content type from the file extension (`.js`, `.mjs`, `.css`, `.html`, `.json`, `.wasm`, `.svg`, images, fonts and media), `Cache-Control: no-store` and `Access-Control-Allow-Origin: *`. Other requests continue unchanged. `block_urls` still applies. Files are read again on every call and may be up to 32 MiB. The interact result includes `url_overrides` with the rules and the number of `hits`. Live tabs keep their interception between calls, so a matching request the page makes while no call is running waits until the next call answers it. A later call with different overrides updates it, and a call with none turns it off. Overrides also work with the screenshot, dump_dom, pdf, page_map and observe tools. Reading override files needs the `vfs_read` capability.
+Interception uses CDP Fetch (`Fetch.enable`, `Fetch.requestPaused`, `Fetch.fulfillRequest`). It is installed before the first navigation, so the document and early scripts can be overridden. By default matching requests get status 200, the file body, a content type from the file extension (`.js`, `.mjs`, `.css`, `.html`, `.json`, `.wasm`, `.svg`, images, fonts and media), `Cache-Control: no-store` and `Access-Control-Allow-Origin: *`. Other requests continue unchanged. `block_urls` still applies. Files are read again on every call and may be up to 32 MiB. The interact result includes `url_overrides` with the rules and the number of `hits`. Live tabs keep their interception between calls, so a matching request the page makes while no call is running waits until the next call answers it. A later call with different overrides updates it, and a call with none turns it off. Overrides also work with the screenshot, dump_dom, pdf, page_map and observe tools. Reading override files needs the `vfs_read` capability.
 
 Logging defaults to off. Live tabs retain each log since its last requested return, including activity between calls. Each queue holds up to 2,000 entries. Watch for `console_truncated` or `network_truncated`. One-shot logs cover only the current call.
 

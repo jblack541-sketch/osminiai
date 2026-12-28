@@ -135,6 +135,15 @@ fn covered_json() {
     assert_eq!(v["error"]["code"], "element_covered");
     assert_eq!(v["ok"], false);
 }
+pub(super) fn enabled_element(step: &BrowserStep, selector: &str) -> String {
+    format!(
+        "{}({},{})",
+        include_str!("enabled.js"),
+        json!(selector),
+        json!(step.text)
+    )
+}
+
 pub(super) async fn pointer(
     c: &mut CdpClient,
     step: &BrowserStep,
@@ -143,7 +152,7 @@ pub(super) async fn pointer(
     let point = if let Some(s) = selector {
         c.evaluate(&format!(
             r#"(()=>{{
-            const e=document.querySelector({}); if(!e)return 'selector_not_found';
+            const e={}; if(!e)return 'selector_not_found';
             e.scrollIntoView({{block:'center',inline:'nearest',behavior:'instant'}});
             for(const r of e.getClientRects()){{
                 const l=Math.max(0,r.left), t=Math.max(0,r.top);
@@ -156,7 +165,11 @@ pub(super) async fn pointer(
             }}
             return 'element_covered';
         }})()"#,
-            serde_json::to_string(s)?
+            if step.wait_enabled || step.text.is_some() {
+                enabled_element(step, s)
+            } else {
+                format!("document.querySelector({})", json!(s))
+            }
         ))
         .await?
     } else {
