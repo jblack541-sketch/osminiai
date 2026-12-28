@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## v1.9.10
+
+- Free AI Stack router auto-start: OSminiAI now starts the local Free AI Stack router (port 4000) silently in the background on launch when a configured stack is found, with no console window on Windows. Set `OSMINIAI_AUTOSTART_FREE_STACK=0` to turn this off. The Free AI Stack panel also gets a Start Router button (and `POST /api/free-stack/start`) for starting it by hand.
+- Agents model dropdown: the Agents form now uses a real Model dropdown listing the Free AI Stack lanes (`reason-fast`, `reason-smart`, `reason-deep`, `local-private`, `burst-llm`) and detected Ollama models, plus a Custom… option for typing any model name.
+- Agent key lookup: workspace agents find `LITELLM_MASTER_KEY` in `.env` files across several Free AI Stack locations (override folder, OSminiAI home, next to the program, and the default install folder), and a UTF-8 byte-order mark at the start of the file no longer hides the key.
+- Router failover tuning: `free-ai-stack/router/litellm_config.yaml` now uses latency-based routing with a 35-second timeout, 3 retries, and a 300-second cooldown, and NVIDIA NIM lanes time out after 8 seconds so slow replies fail over faster. `local-private` still never falls back to the cloud.
+- Mini Android stays at 1.9.9; there are no Mini changes in 1.9.10.
+
 ## v1.9.9
 
 - Free AI Stack kit, UI & workspace agents: added `free-ai-stack/` (local LiteLLM router on port 4000, agent setup playbook, installers, smoke tests, and optional Modal GPU burst), built-in `free-stack` and `setup-free-stack` skills, a Free AI Stack dashboard panel, and built-in free-model workspace agents that read workspace chat and files for context. No API keys or personal data are stored in the repository.

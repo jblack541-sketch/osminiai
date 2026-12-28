@@ -66,6 +66,14 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 **Download OSminiAI v1.8.9:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/osminiai-v1.8.9-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/osminiai-v1.8.9-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
+## What's new in v1.9.10
+
+- **Free AI Stack router starts by itself.** On launch, OSminiAI silently starts the local Free AI Stack router on port 4000 when a configured stack is found (no console window on Windows). Set `OSMINIAI_AUTOSTART_FREE_STACK=0` to opt out, or use the new **Start Router** button in the Free AI Stack panel.
+- **Real Model dropdown for Agents.** Pick from the Free AI Stack lanes (`reason-fast`, `reason-smart`, `reason-deep`, `local-private`, `burst-llm`) and your detected Ollama models, or choose Custom… to type a model name.
+- **More reliable agent keys.** Agents look for `LITELLM_MASTER_KEY` in `.env` files in several Free AI Stack locations and handle files saved with a UTF-8 byte-order mark.
+- **Faster router failover.** The bundled `litellm_config.yaml` uses latency-based routing, a 35-second timeout, 3 retries, a 300-second cooldown, and an 8-second timeout on NVIDIA NIM lanes. `local-private` still stays off the cloud.
+- Mini Android 1.9.9 remains the latest companion app.
+
 ## What's new in v1.9.9
 
 - **Free AI Stack & free-model workspace agents.** Includes the `free-ai-stack/` kit (local LiteLLM router on port 4000, Ollama/ComfyUI detection, free cloud reasoning lanes, optional Modal GPU burst), built-in `free-stack` / `setup-free-stack` skills, a Free AI Stack dashboard panel, and built-in workspace agents that run on your free models with workspace chat and file context.
