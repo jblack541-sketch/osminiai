@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v1.9.11
+
+- Agents PC tool-calling loop: workspace agents can now use tools during a turn. Each agent has a PC Access setting (`tool_mode`): `off`, `read-only` (the default), `ask` (each changing action shows an inline Approve/Deny card before it runs), or `auto` (up to 8 tool steps per turn, with a workspace snapshot taken before any tool that changes files).
+- Agent tools: full `workspace/files` access (`vfs_list`, `vfs_glob`, `vfs_search`, `vfs_read`, `vfs_write`, `vfs_append`, `vfs_delete`), Team chat read and post (`team_read`, `team_post`), plus `system_info`, `http_fetch` (turned off for `local-private`), `snapshot_create`, `native_run`, `skill_run`, and `adapter_run`.
+- Guided setup: four one-click agent presets (PC Setup & Ops, Workspace Director, Fast Helper, Local Private), a PC Access dropdown with short hints, collapsible tool-step pills in the agent chat, starter prompt chips, and clearer messages when the router or a model provider returns an error.
+- Mini Android stays at 1.9.9; there are no Mini changes in 1.9.11.
+
 ## v1.9.10
 
 - Free AI Stack router auto-start: OSminiAI now starts the local Free AI Stack router (port 4000) silently in the background on launch when a configured stack is found, with no console window on Windows. Set `OSMINIAI_AUTOSTART_FREE_STACK=0` to turn this off. The Free AI Stack panel also gets a Start Router button (and `POST /api/free-stack/start`) for starting it by hand.

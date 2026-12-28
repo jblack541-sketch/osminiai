@@ -66,6 +66,13 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 **Download OSminiAI v1.8.9:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/osminiai-v1.8.9-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/osminiai-v1.8.9-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
+## What's new in v1.9.11
+
+- **Agents can use tools on your PC.** Workspace agents get a tool-calling loop with a per-agent PC Access setting: Off, Read-only (the default), Ask (you approve or deny each change with an inline Approve/Deny card), or Auto (up to 8 tool steps per turn, with a workspace snapshot saved before anything is changed).
+- **Workspace, Team, and system tools.** Agents can list, search, read, write, append, and delete files in `workspace/files`, read and post to Team chat, check system info, fetch web pages (not for `local-private`), create snapshots, and run native commands, skills, and adapters within their access level.
+- **Easier agent setup.** Four one-click presets (PC Setup & Ops, Workspace Director, Fast Helper, Local Private), a PC Access dropdown with hints, collapsible tool-step pills, starter prompt chips, and clearer router and provider error messages.
+- Mini Android 1.9.9 remains the latest companion app.
+
 ## What's new in v1.9.10
 
 - **Free AI Stack router starts by itself.** On launch, OSminiAI silently starts the local Free AI Stack router on port 4000 when a configured stack is found (no console window on Windows). Set `OSMINIAI_AUTOSTART_FREE_STACK=0` to opt out, or use the new **Start Router** button in the Free AI Stack panel.
