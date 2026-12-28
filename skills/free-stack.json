@@ -1,0 +1,63 @@
+{
+  "name": "free-stack",
+  "description": "Check which free-stack lanes are reachable (router, local Ollama, local ComfyUI) and save a short routing note. Read-only checks; sends no prompts.",
+  "inputs": {
+    "router_url": {
+      "type": "string",
+      "description": "Router base address",
+      "required": false,
+      "default": "http://127.0.0.1:4000"
+    },
+    "ollama_url": {
+      "type": "string",
+      "description": "Local Ollama address",
+      "required": false,
+      "default": "http://127.0.0.1:11434"
+    },
+    "comfyui_url": {
+      "type": "string",
+      "description": "Local ComfyUI address",
+      "required": false,
+      "default": "http://127.0.0.1:8188"
+    },
+    "notes": {
+      "type": "string",
+      "description": "File name for the routing note",
+      "required": false,
+      "default": "free-stack-status.json"
+    }
+  },
+  "snapshot_before": true,
+  "rollback_on_error": true,
+  "steps": [
+    {
+      "id": "router",
+      "action": "http_fetch",
+      "args": {
+        "url": "{{router_url}}/health/liveliness"
+      }
+    },
+    {
+      "id": "ollama",
+      "action": "http_fetch",
+      "args": {
+        "url": "{{ollama_url}}/api/tags"
+      }
+    },
+    {
+      "id": "comfyui",
+      "action": "http_fetch",
+      "args": {
+        "url": "{{comfyui_url}}/system_stats"
+      }
+    },
+    {
+      "id": "save-note",
+      "action": "vfs_write",
+      "args": {
+        "path": "{{notes}}",
+        "content": "{\n  \"router_status\": \"{{steps.router.status}}\",\n  \"ollama_status\": \"{{steps.ollama.status}}\",\n  \"comfyui_status\": \"{{steps.comfyui.status}}\",\n  \"routing\": {\n    \"private_or_adult\": \"local-private (Ollama) and local ComfyUI only; never cloud\",\n    \"reasoning\": \"reasoning\",\n    \"short_tasks\": \"fast\",\n    \"image_to_3d\": \"Modal TRELLIS.2 endpoint (non-private images)\",\n    \"big_model_burst\": \"cloud-burst (Modal LLM, if deployed)\"\n  }\n}\n"
+      }
+    }
+  ]
+}

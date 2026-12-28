@@ -15,6 +15,20 @@ Open a new terminal and run `osminiai --version`, `osminiai guide` and `osminiai
 
 Daily CLI update checks are off by default. Use `osminiai update --auto on` to stage verified releases for the next launch and `osminiai update --rollback` to restore the previous version. To remove the installation, run the installer with `--uninstall` or `-Uninstall`. Workspaces are preserved.
 
+## Free AI Stack
+
+The [free-ai-stack](free-ai-stack/) kit sets up a local LiteLLM router on port 4000, detects local Ollama and ComfyUI, and can wire the four free cloud reasoning APIs (Google AI Studio, Groq, OpenRouter `:free`, NVIDIA Build) plus optional Modal GPU burst. The kit has no API keys and no personal data. Keys go only into a local `.env` file.
+
+Let your AI set it up for you. Paste this into any assistant, including a free one:
+
+```text
+Set up the OSminiAI Free AI Stack for me. Read free-ai-stack/AGENT-SETUP.md and follow it step by step.
+Run the installer, help me add my free API keys straight into .env without showing them, then start the router and run the smoke test.
+Tell me which lanes passed, and never print any key or token.
+```
+
+The built-in `setup-free-stack` and `free-stack` skills write that playbook and check which lanes are reachable. Private work stays on `local-private` (Ollama) and never falls back to the cloud. See [free-ai-stack/README.md](free-ai-stack/README.md).
+
 ## Team in v1.9.3
 
 - **Automatic Route rule.** When Route outputs to OSminiAI turns on for a bot, it receives one Team message with the rule: Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails. Repeating the toggle while on sends nothing. Wake bodies include `route_rule` while routing is on.
@@ -454,7 +468,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.8.9-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.8.9-win64.zip`. The Linux archive contains the `osminiai` binary. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains the built-in Tailscale helper (`osminiai-tailnet` or `osminiai-tailnet.exe`) next to the program, plus `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, and the example `skills/` recipes. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`. When the `OSMINIBROWSER_RUNTIME_DIR` environment variable points at an existing OSminiBrowser runtime folder, the packaging scripts copy its contents into `osminibrowser/` inside the Linux tarball and the Windows zip (the PowerShell script always does this for the Windows zip; the bash script does it for both the Linux tarball and the Windows zip). If the variable is unset, packaging behaves as before.
+The Linux script writes `dist/releases/osminiai-v1.8.9-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.8.9-win64.zip`. The Linux archive contains the `osminiai` binary. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains the built-in Tailscale helper (`osminiai-tailnet` or `osminiai-tailnet.exe`) next to the program, plus `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, the example `skills/` recipes, and the zero-secrets `free-ai-stack/` kit. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`. When the `OSMINIBROWSER_RUNTIME_DIR` environment variable points at an existing OSminiBrowser runtime folder, the packaging scripts copy its contents into `osminibrowser/` inside the Linux tarball and the Windows zip (the PowerShell script always does this for the Windows zip; the bash script does it for both the Linux tarball and the Windows zip). If the variable is unset, packaging behaves as before.
 
 The bash script can also bundle the VROOOM Vulkan CPU renderer into the **Linux tarball only**. Set `VROOOM_ICD_DIR` to a directory containing the prebuilt ICD `libvulkan_vrooom.stripped.so` (or `libvulkan_vrooom.so`) and optionally its `vrooom_icd.json` (its `api_version` is reused; the default is `1.4.369`). The script stages `vrooom/` next to the binary with `libvulkan_vrooom.so` (the stripped file, copied under that name), a freshly generated `vrooom_icd.json` whose `library_path` is the relative `"./libvulkan_vrooom.so"`, and `LICENSE-VROOOM.txt` (from `VROOOM_LICENSE_FILE`, or a `LICENSE` / `LICENSE.txt` / `LICENSE-VROOOM.txt` file found alongside the ICD; packaging fails if no license is found). VROOOM is Apache-2.0. Without `VROOOM_ICD_DIR`, the script prints a note and the tarball ships without VROOOM (SwiftShader stays the default). The Windows zip never includes VROOOM — it is a Linux-only component — and CI performs no network downloads for it; bundling requires the prebuilt ICD to be provided through `VROOOM_ICD_DIR`.
 
@@ -1038,10 +1052,12 @@ Steps call OSminiAI's own tools: `vfs_read`, `vfs_write`, `snapshot`, `http_fetc
 
 You can import one skill JSON file, a bundle (`{ "version": 1, "skills": [ ... ] }` or a top-level array), or a folder of JSON files. Existing skills are skipped unless you pass `--overwrite`. `--dry-run` previews the import without writing files.
 
-Two example recipes ship in `skills/`:
+Four example recipes ship in `skills/`:
 
 - `page-snapshot` captures a web page screenshot and writes a short metadata file
 - `blender-preview` runs a Blender Python script, then renders a preview image
+- `setup-free-stack` writes the Free AI Stack setup playbook into the workspace
+- `free-stack` checks whether the local router, Ollama, and ComfyUI are reachable
 
 ```bash
 osminiai skills list
