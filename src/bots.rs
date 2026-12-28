@@ -1,3 +1,4 @@
+pub(crate) mod stack;
 use crate::{dashboard::DashboardState, secrets::Store};
 use axum::{
     extract::{Path, State},
@@ -26,6 +27,7 @@ fn io(_: impl std::fmt::Debug) -> Error {
 pub(crate) fn routes() -> Router<DashboardState> {
     Router::new()
         .route("/api/free-stack/status", get(status))
+        .route("/api/free-stack/start", post(start_router))
         .route("/api/agents", get(list).post(create))
         .route(
             "/api/agents/{id}",
@@ -88,7 +90,13 @@ fn report(router: bool, tags: Option<Value>, comfy: bool) -> Value {
         }
     })
 }
-async fn status() -> Result<Json<Value>> {
+async fn start_router(State(s): State<DashboardState>) -> Result<Json<Value>> {
+    let home = s.kernel.config().home.clone();
+    tokio::task::spawn_blocking(move || Json(stack::start(&home)))
+        .await
+        .map_err(io)
+}
+async fn status(State(s): State<DashboardState>) -> Result<Json<Value>> {
     let c = client(1.8)?;
     let (router, tags, comfy) = tokio::join!(
         online(&c, "http://127.0.0.1:4000/health/liveliness"),
@@ -105,7 +113,9 @@ async fn status() -> Result<Json<Value>> {
         },
         online(&c, "http://127.0.0.1:8188/system_stats")
     );
-    Ok(Json(report(router, tags, comfy)))
+    let mut data = report(router, tags, comfy);
+    data["configured"] = json!(stack::launcher(&s.kernel.config().home).is_some());
+    Ok(Json(data))
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -167,7 +177,7 @@ impl Agent {
         }
         Ok(())
     }
-    fn key(&self) -> Option<String> {
+    fn key(&self, home: &Dir) -> Option<String> {
         if !self.api_key_env.is_empty() && self.api_key_env != "LITELLM_MASTER_KEY" {
             return std::env::var(&self.api_key_env).ok();
         }
@@ -175,11 +185,16 @@ impl Agent {
             return None;
         }
         std::env::var("LITELLM_MASTER_KEY").ok().or_else(|| {
-            fs::read_to_string("free-ai-stack/.env")
+            Self::stack_key(stack::directories(home).chain([Dir::new("free-ai-stack").to_owned()]))
+        })
+    }
+    fn stack_key(mut dirs: impl Iterator<Item = std::path::PathBuf>) -> Option<String> {
+        dirs.find_map(|dir| {
+            fs::read_to_string(dir.join(".env"))
                 .ok()?
                 .lines()
                 .find_map(|line| {
-                    let (name, val) = line.trim().split_once('=')?;
+                    let (name, val) = line.trim_start_matches('\u{feff}').trim().split_once('=')?;
                     (name.trim() == "LITELLM_MASTER_KEY")
                         .then(|| val.trim().trim_matches(['"', '\'']).to_owned())
                 })
@@ -468,7 +483,7 @@ async fn converse<F: std::future::Future<Output = Option<Value>>>(
     let r = db(&home, false, |rows| Ok(find(rows, &id)?.clone()))?;
     let a = &r.agent;
     a.validate()?;
-    let key = a.key();
+    let key = a.key(&home);
     if !a.api_key_env.is_empty() && key.is_none() {
         return Err(error(
             StatusCode::BAD_REQUEST,
@@ -560,6 +575,26 @@ async fn converse<F: std::future::Future<Output = Option<Value>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stack_key_handles_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".env"),
+            "\u{feff}LITELLM_MASTER_KEY=fixture\r\n",
+        )
+        .unwrap();
+        let key = Agent::stack_key(std::iter::once(dir.path().to_owned()));
+        assert!(key.as_deref() == Some("fixture"));
+    }
+    #[test]
+    fn key_from_stack_home_without_launcher() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("free-ai-stack");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(".env"), "LITELLM_MASTER_KEY='fixture'").unwrap();
+        let key = Agent::stack_key(stack::directories(home.path()).filter(|p| p == &dir));
+        assert!(key.as_deref() == Some("fixture"));
+    }
     #[test]
     fn status_exposes_only_health_and_model_names() {
         let v = report(

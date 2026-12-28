@@ -242,6 +242,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
     let app = router_with(kernel.clone(), hub.clone(), updater.clone());
     let (listener, addr) = bind_listener(&opts.bind, opts.fallback_ports).await?;
     hub.set_port(addr.port());
+    crate::bots::stack::autostart(kernel.config().home.clone());
     hub.remote().start(DashboardState {
         kernel: kernel.clone(),
         companion: hub.clone(),

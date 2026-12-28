@@ -79,9 +79,11 @@ model_list:
       api_key: os.environ/GROQ_API_KEY
 
 router_settings:
-  routing_strategy: simple-shuffle
-  num_retries: 1
-  timeout: 30
+  routing_strategy: latency-based-routing
+  num_retries: 2
+  timeout: 15
+  allowed_fails: 1
+  cooldown_time: 120
 
 litellm_settings:
   drop_params: true

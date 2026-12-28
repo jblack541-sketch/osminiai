@@ -188,7 +188,7 @@
           </div>
         </div>
       <section id="free-stack" class="panel">
-        <div class="row"><h1>Free AI Stack</h1><button class="ghost" id="stack-refresh">Refresh</button></div>
+        <div class="row"><h1>Free AI Stack</h1><button class="ghost" id="stack-refresh">Refresh</button><button id="stack-start" hidden>Start Router</button></div>
         <p id="stack-health" class="row" aria-live="polite"></p>
         <div class="card">
           <h2>Model lanes</h2>
@@ -224,7 +224,8 @@ Tell me which lanes passed, and never print any key or token.</p>
               <option value="">Custom</option>
             </select></label>
             <input id="bot-url" type="url" aria-label="Provider base URL" placeholder="https://example.org/v1" required>
-            <label>Model <input id="bot-model" list="bot-models" required></label><datalist id="bot-models"></datalist>
+            <label>Model <select id="bot-model"></select></label>
+            <input id="bot-custom-model" aria-label="Custom model" placeholder="Custom model name" hidden disabled required>
             <label>Key variable <input id="bot-env" placeholder="Optional · MY_API_KEY" autocomplete="off"></label>
           </div>
           <p class="muted">Use an installed model name with Ollama. Enter only the environment variable name. Your provider receives this agent’s recent conversation and enabled context.</p>
@@ -738,15 +739,25 @@ Tell me which lanes passed, and never print any key or token.</p>
         if (ok !== undefined) el.style.color = ok ? "var(--emerald)" : "var(--muted)";
         return el;
       }
-      function choices() {
-        const models = provider.selectedIndex === 1 ? installed : [...lanes,...installed];
-        $("bot-models").replaceChildren(...models.map(m => new Option(m,m)));
+      const model = $("bot-model"), customModel = $("bot-custom-model");
+      const selectedModel = () => model.value || customModel.value;
+      function toggleCustom() {
+        customModel.hidden = customModel.disabled = !!model.value;
+      }
+      model.onchange = toggleCustom;
+      function choices(value = selectedModel()) {
+        const models = new Set(provider.selectedIndex === 1 ? installed : [...lanes,...installed]);
+        model.replaceChildren(...Array.from(models, m => new Option(m,m)), new Option("Custom…",""));
+        model.value = models.has(value) ? value : "";
+        customModel.value = model.value ? "" : value;
+        toggleCustom();
       }
       async function refresh() {
         const health = $("stack-health");
         health.textContent = "Checking local services…";
         try {
           const s = await api("/api/free-stack/status");
+          $("stack-start").hidden = s.router || !s.configured;
           installed = s.models;
           choices();
           health.replaceChildren(...[["Router :4000",s.router],["Ollama :11434",s.ollama],["ComfyUI :8188",s.comfyui]].map(([name,on]) => pill("● "+name+(on?" · Online":" · Offline"),on)));
@@ -756,6 +767,16 @@ Tell me which lanes passed, and never print any key or token.</p>
       }
       $("stack-lanes").replaceChildren(...lanes.map(m => pill(m)));
       $("stack-refresh").onclick = refresh;
+      $("stack-start").onclick = async () => {
+        const button = $("stack-start");
+        button.disabled = true;
+        try {
+          const result = await request("/api/free-stack/start", "POST", {});
+          toast(result.message);
+          setTimeout(refresh, result.started ? 4000 : 0);
+        } catch (err) { toast(err.message); }
+        finally { button.disabled = false; }
+      };
       $("stack-copy").onclick = async () => {
         try { await navigator.clipboard.writeText($("stack-prompt").textContent); toast("Setup prompt copied"); }
         catch { toast("Select the prompt and copy it manually"); }
@@ -801,19 +822,17 @@ Tell me which lanes passed, and never print any key or token.</p>
         if (provider.selectedIndex < 0) provider.value = "";
         $("bot-url").value = a.base_url || "";
         $("bot-url").hidden = $("bot-url").disabled = !!provider.value;
-        $("bot-model").value = a.model || lanes[1];
+        choices(a.model || lanes[1]);
         $("bot-feed").checked = !!a.read_workspace_chat;
         $("bot-files").checked = !!a.read_workspace_files;
-        choices();
         form.hidden = false;
         $("bot-name").focus();
       }
       provider.onchange = () => {
         $("bot-url").hidden = $("bot-url").disabled = !!provider.value;
         $("bot-url").value = "";
-        $("bot-model").value = provider.selectedIndex===1 ? installed[0]||"" : provider.value ? lanes[1] : "";
+        choices(provider.selectedIndex === 1 ? installed[0] || "" : provider.value ? lanes[1] : "");
         $("bot-env").value = "";
-        choices();
       };
       pick.onchange = run(async () => { $("bot-input").value = ""; await thread(); });
       $("bot-add").onclick = () => edit();
@@ -825,7 +844,7 @@ Tell me which lanes passed, and never print any key or token.</p>
         const a = await request(editing ? root+"/"+editing : root,editing?"PUT":"POST",{
           name:$("bot-name").value.trim(),system_prompt:$("bot-role").value,
           base_url:provider.value || $("bot-url").value.trim().replace(/\/+$/,""),
-          model:$("bot-model").value.trim(),api_key_env:$("bot-env").value.trim(),
+          model:selectedModel().trim(),api_key_env:$("bot-env").value.trim(),
           read_workspace_chat:$("bot-feed").checked,read_workspace_files:$("bot-files").checked
         });
         await load(a.id);
