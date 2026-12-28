@@ -155,15 +155,11 @@ impl RemoteListener {
             .filter(|ip| !ip.is_unspecified())
         {
             Some(ip) => vec![ip],
-            None => [ts, lan]
-                .into_iter()
-                .flatten()
-                .map(Into::into)
-                .collect(),
+            None => [ts, lan].into_iter().flatten().map(Into::into).collect(),
         };
         Some(
             ips.into_iter()
-                .filter(|ip| !ip.is_loopback())
+                .filter(phone_address)
                 .map(|ip| format!("http://{}", std::net::SocketAddr::new(ip, port)))
                 .collect(),
         )
@@ -233,6 +229,72 @@ impl RemoteListener {
     }
 }
 
+fn phone_address(ip: &std::net::IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && match ip {
+            std::net::IpAddr::V4(v) => !v.is_link_local(),
+            std::net::IpAddr::V6(v) => !v.is_unicast_link_local(),
+        }
+}
+
+#[test]
+fn phone_invite_addresses() {
+    for ip in [
+        "127.0.0.2",
+        "0.0.0.0",
+        "169.254.1.2",
+        "::",
+        "::1",
+        "fe90::1",
+        "::ffff:127.0.0.1",
+    ] {
+        assert!(!phone_address(&ip.parse().unwrap()));
+    }
+    assert!(phone_address(&"192.168.1.20".parse().unwrap()));
+}
+
+struct Advertisement(mdns_sd::ServiceDaemon, String);
+
+impl Drop for Advertisement {
+    fn drop(&mut self) {
+        let _ = self.0.unregister(&self.1);
+        let _ = self.0.shutdown();
+    }
+}
+
+fn advertise(
+    state: &DashboardState,
+    bind: std::net::IpAddr,
+    port: u16,
+) -> std::io::Result<Advertisement> {
+    let id = state.companion.team().phone_id()?;
+    let mut info = mdns_sd::ServiceInfo::new(
+        "_osminiai._tcp.local.",
+        &format!("OSminiAI ({})", &id[..8]),
+        &format!("osminiai-{id}.local."),
+        if bind.is_unspecified() {
+            String::new()
+        } else {
+            bind.to_string()
+        }
+        .as_str(),
+        port,
+        &[("id", id.as_str()), ("v", "osmphone1")][..],
+    )
+    .map_err(std::io::Error::other)?;
+    if bind.is_unspecified() {
+        info = info.enable_addr_auto();
+    }
+    let ad = Advertisement(
+        mdns_sd::ServiceDaemon::new().map_err(std::io::Error::other)?,
+        info.get_fullname().to_owned(),
+    );
+    ad.0.register(info).map_err(std::io::Error::other)?;
+    Ok(ad)
+}
+
 async fn listen(state: DashboardState, port: u16) -> std::io::Result<Running> {
     let bind = std::env::var("OSMINIAI_FEED_BIND")
         .unwrap_or_else(|_| "0.0.0.0".into())
@@ -244,8 +306,16 @@ async fn listen(state: DashboardState, port: u16) -> std::io::Result<Running> {
     };
     let port = socket.local_addr()?.port();
     let (stop, mut rx) = watch::channel(false);
+    let advertisement = if bind.is_unspecified() || phone_address(&bind) {
+        advertise(&state, bind, port)
+            .inspect_err(|e| eprintln!("Phone mDNS unavailable: {e}"))
+            .ok()
+    } else {
+        None
+    };
     let app = router(state, rx.clone());
     let task = tokio::spawn(async move {
+        let _advertisement = advertisement;
         let _ = axum::serve(
             socket,
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),

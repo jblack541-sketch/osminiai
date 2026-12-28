@@ -1037,7 +1037,7 @@
       $("phone-host").textContent = tailscale || data.host || "—";
       const note = $("phone-note");
       note.hidden = !!tailscale;
-      note.textContent = tailscale ? "" : "No Tailscale IP detected. The phone can connect only on the same network. Install Tailscale on this PC and the phone to pair from anywhere.";
+      note.textContent = tailscale ? "" : "Your phone connects directly on the same Wi-Fi. Install Tailscale on both devices to connect when away.";
       try { $("phone-qr").replaceChildren(qrSvg(data.code)); }
       catch (err) { $("phone-qr").textContent = err.message; }
     }

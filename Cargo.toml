@@ -25,6 +25,7 @@ path = "src/bin/osminiai_desktop.rs"
 desktop-gui = ["dep:tao", "dep:wry"]
 
 [dependencies]
+mdns-sd = "0.13"
 loqui-g2p = "=0.4.0"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "std", "api-22"] }
 toml_edit = "0.20.2"

@@ -1,0 +1,89 @@
+import java.util.Properties
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val signingProps = Properties().apply {
+    System.getenv("OSMINIAI_MINI_SIGNING_PROPS")?.let {
+        val source = file(it).canonicalFile
+        require(!source.toPath().startsWith(rootDir.parentFile.canonicalFile.toPath())) {
+            "Keep Mini signing properties outside the repository"
+        }
+        source.inputStream().use { stream -> load(stream) }
+    }
+}
+fun signingValue(key: String) = (System.getenv(key) ?: signingProps.getProperty(key))?.takeIf { it.isNotBlank() }
+
+android {
+    namespace = "org.osminiai.mini"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "org.osminiai.mini"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 7
+        versionName = "1.9.7"
+    }
+
+    val releaseKey = signingConfigs.create("release") {
+        storeFile = signingValue("OSMINIAI_MINI_KEYSTORE")?.let { file(it) }
+        storePassword = signingValue("OSMINIAI_MINI_STORE_PASSWORD")
+        keyAlias = signingValue("OSMINIAI_MINI_KEY_ALIAS")
+        keyPassword = signingValue("OSMINIAI_MINI_KEY_PASSWORD")
+    }
+    val configured = releaseKey.run { listOf(storeFile, storePassword, keyAlias, keyPassword).all { it != null } }
+    tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+        doFirst {
+            check(configured) { "Missing Mini release signing credentials. Set OSMINIAI_MINI_KEYSTORE, OSMINIAI_MINI_STORE_PASSWORD, OSMINIAI_MINI_KEY_ALIAS and OSMINIAI_MINI_KEY_PASSWORD or OSMINIAI_MINI_SIGNING_PROPS." }
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig = releaseKey
+            isMinifyEnabled = false
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+    packaging {
+        resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+    }
+}
+
+dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2024.10.01")
+    implementation(composeBom)
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
+}

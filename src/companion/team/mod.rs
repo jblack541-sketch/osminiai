@@ -397,6 +397,22 @@ pub(crate) struct Team {
     changed: watch::Sender<()>,
 }
 impl Team {
+    pub(super) fn phone_id(&self) -> std::io::Result<String> {
+        let path = self.home.join("phone-id");
+        if !path.try_exists()? {
+            std::fs::create_dir_all(&self.home)?;
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            match std::fs::File::create_new(&path) {
+                Ok(mut file) => std::io::Write::write_all(&mut file, id.as_bytes())?,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e),
+            }
+        }
+        let id = std::fs::read_to_string(path)?;
+        uuid::Uuid::parse_str(&id).map_err(std::io::Error::other)?;
+        Ok(id)
+    }
+
     pub(super) fn new(home: PathBuf) -> Self {
         let path = home.join("team/history.json");
         let seen = stamp(&path);
@@ -1026,7 +1042,10 @@ pub(crate) async fn phone_invite(State(s): State<DashboardState>) -> Reply {
             log.phone_token.clone().ok_or(IO)
         })
         .await?;
-    let data = json!({"v":1,"urls":urls,"token":token});
+    let mut data = json!({"v":1,"urls":urls,"token":token});
+    if let Ok(id) = s.companion.team().phone_id() {
+        data["id"] = json!(id);
+    }
     let code = format!(
         "osmphone1.{}",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data.to_string())
@@ -1554,6 +1573,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(data["v"], 1);
+        assert!(uuid::Uuid::parse_str(data["id"].as_str().unwrap()).is_ok());
         assert_eq!(data["token"], token);
         assert_eq!(data["urls"], first["urls"]);
         assert!(data["urls"]

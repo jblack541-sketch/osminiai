@@ -1,0 +1,20 @@
+<resources>
+    <style name="Theme.Mini" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/mini_background</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:colorAccent">@color/mini_purple</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+
+    <style name="Theme.Mini.Chat">
+        <item name="android:windowAnimationStyle">@style/MiniChatAnimation</item>
+    </style>
+
+    <style name="MiniChatAnimation" parent="@android:style/Animation.Activity">
+        <item name="android:activityOpenEnterAnimation">@anim/chat_enter</item>
+        <item name="android:activityCloseExitAnimation">@anim/chat_exit</item>
+        <item name="android:taskOpenEnterAnimation">@anim/chat_enter</item>
+        <item name="android:taskCloseExitAnimation">@anim/chat_exit</item>
+    </style>
+</resources>

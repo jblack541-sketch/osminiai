@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- OSminiAI runs on the user's own PC, reached over their private Tailscale/LAN address
+     (http://100.x.x.x:7429), so cleartext must be allowed for user-provided hosts. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
