@@ -1,3 +1,4 @@
+pub(crate) mod backoff;
 pub mod blender;
 pub mod browser;
 pub mod cdp;
@@ -1934,7 +1935,15 @@ async fn spawn_adapter(
             let _ = child.wait().await;
             let _ = stdout_task.await;
             let _ = stderr_task.await;
-            Err(OsMiniError::Timeout(timeout_ms))
+            let stderr = stderr_buf.lock();
+            if stderr.is_empty() {
+                return Err(OsMiniError::Timeout(timeout_ms));
+            }
+            Err(OsMiniError::Other(format!(
+                "{}: {}",
+                OsMiniError::Timeout(timeout_ms),
+                String::from_utf8_lossy(&stderr)
+            )))
         }
     }
 }

@@ -874,7 +874,10 @@ pub async fn run() -> osminiai::Result<()> {
     let mut code = 0;
     let result = run_command(cli, &mut code).await;
     if let Some(timer) = timer {
-        timer.finish(if result.is_err() { 1 } else { code });
+        timer.finish_with_error(
+            if result.is_err() { 1 } else { code },
+            result.as_ref().err(),
+        );
     }
     if code != 0 {
         std::process::exit(code);
@@ -1554,7 +1557,9 @@ async fn handle_adapters(
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
                 let kernel = boot(home, memory_only, session, mount_ro).await?;
-                let result = kernel.adapter_run(session, &tool, args).await?;
+                let result = kernel
+                    .adapter_run_with_cli_timer(session, &tool, args)
+                    .await?;
                 println!("{}", serde_json::to_string_pretty(&result)?);
             }
         }

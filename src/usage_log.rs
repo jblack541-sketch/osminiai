@@ -1,4 +1,4 @@
-//! Opt-in local usage records. Never pass argv or command output to this module.
+//! Opt-in local usage records. Only adapter failures include bounded, redacted diagnostics.
 use chrono::{DateTime, FixedOffset, Local, NaiveDate};
 use clap::{Args, Subcommand};
 use regex_automata::meta::Regex;
@@ -66,6 +66,9 @@ pub struct Fields {
     idea: Option<String>,
     #[arg(long)]
     note: Option<String>,
+    #[arg(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -268,11 +271,18 @@ impl Timer {
         })
     }
     pub fn finish(self, code: i32) {
+        self.finish_with_error(code, None)
+    }
+    pub fn finish_with_error(self, code: i32, error: Option<&crate::OsMiniError>) {
+        let error = error
+            .filter(|_| self.task == "adapters run")
+            .map(|e| diagnostic(&e.to_string()));
         self.dest.append(
             Fields {
                 kind: "command".into(),
                 task: self.task,
                 status: Some(if code == 0 { "ok" } else { "fail" }.into()),
+                error,
                 exit_code: Some(code),
                 duration_ms: Some(self.start.elapsed().as_millis() as u64),
                 ..Default::default()
@@ -379,6 +389,17 @@ pub fn run(home: PathBuf, action: Action) -> crate::Result<()> {
         ),
     }
     Ok(())
+}
+
+pub(crate) fn diagnostic(text: &str) -> String {
+    redact(text)
+        .replace(char::is_control, " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(800)
+        .collect()
 }
 
 fn redact(text: &str) -> String {
@@ -719,4 +740,17 @@ mod tests {
         }
         assert_eq!(redact(&"界".repeat(2100)).chars().count(), 2000);
     }
+}
+
+#[test]
+fn old_adapter_entry_and_diagnostic() {
+    let old: Entry = serde_json::from_value(json!({
+        "ts":"2025-01-01T00:00:00Z","bot":"test","source":"auto","kind":"command",
+        "task":"adapters run","status":"fail","version":"1","os":"test"
+    }))
+    .unwrap();
+    assert!(old.fields.error.is_none());
+    let text = diagnostic(&format!("failed\r\nTOKEN=hidden {}", "界".repeat(900)));
+    assert_eq!(text.chars().count(), 800);
+    assert!(!text.contains("hidden") && !text.contains(char::is_control));
 }

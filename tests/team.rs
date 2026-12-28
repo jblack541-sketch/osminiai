@@ -659,3 +659,95 @@ async fn host_route_list_and_answers() {
         .all(|r| r["text"] == "Red" || r.get("reply_to").is_none()));
     server.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wake_argv_round_trip_and_errors() {
+    use axum::{http::StatusCode, routing::post, Json, Router};
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::fs::write(
+        home.join("desktop.json"),
+        json!({"url":format!("http://{}",socket.local_addr().unwrap())}).to_string(),
+    )
+    .unwrap();
+    let app = Router::new().route(
+        "/api/team/wake",
+        post(|Json(body): Json<Value>| async move {
+            if body["bot"] == "reject" {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"wake rejected by fixture"})),
+                )
+            } else {
+                (StatusCode::OK, Json(body["action"]["argv"].clone()))
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let run = |bot: &str, args: &[&str]| {
+        team_command()
+            .env("OSMINIAI_HOME", home)
+            .args(["team", "wake", "set", "--bot", bot])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let argv = json!([
+        "pwsh",
+        "-File",
+        r"C:\folder name\wake.ps1",
+        "--arg",
+        "a \"quoted\" value"
+    ]);
+    let object = json!({"command":"pwsh","args":&argv.as_array().unwrap()[1..]});
+    let path = home.join("args.txt");
+    for (flag, data) in [
+        ("--command-json", argv.to_string()),
+        ("--command-json", object.to_string()),
+        ("--args-file", object.to_string()),
+        ("--command-file", argv.to_string()),
+        (
+            "--args-file",
+            argv.as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s.as_str().unwrap())
+                .collect::<Vec<_>>()
+                .join("\r\n\r\n"),
+        ),
+    ] {
+        std::fs::write(&path, &data).unwrap();
+        let out = run(
+            "test",
+            &[
+                flag,
+                if flag == "--command-json" {
+                    &data
+                } else {
+                    path.to_str().unwrap()
+                },
+            ],
+        );
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), argv);
+    }
+    std::fs::write(&path, "  \n").unwrap();
+    for args in [
+        &["--command-json", "[]"][..],
+        &["--command-json", "[1]"],
+        &["--command-json", "{"],
+        &["--args-file", path.to_str().unwrap()],
+        &["--command-json", "[]", "--args-file", "missing"],
+        &["--command", "run", "--command-json", "[]"],
+    ] {
+        let out = run("test", args);
+        assert!(!out.status.success() && !out.stderr.is_empty(), "{out:?}");
+    }
+    let out = run("reject", &["--command-json", &argv.to_string()]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("wake rejected by fixture"),
+        "{out:?}"
+    );
+}

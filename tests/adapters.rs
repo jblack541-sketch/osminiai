@@ -1761,3 +1761,47 @@ async fn qa_adapter_schema_paths_and_budgets() {
     roots.write(shot.output_host.as_deref().unwrap(), b"image",None).unwrap();
     assert_eq!(fs::read(output.path().join("qa/shot.png")).unwrap(), b"image");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kernel_usage_captures_child_stderr_and_resets_streak() {
+    let (dir, kernel, _, _) = boot_with_stubs().await;
+    let home = dir.path().join("home");
+    fs::write(
+        home.join("usage-log.json"),
+        r#"{"enabled":true,"bot":"test"}"#,
+    )
+    .unwrap();
+    let stubs = dir.path().join("stubs");
+    write_stub(
+        &stubs,
+        "ffmpeg-stub",
+        "#!/bin/sh\necho broken >&2\necho TOKEN=hidden >&2\nexit 3\n",
+    );
+    let run = || {
+        kernel.adapter_run(
+            "default",
+            "headless_custom_run",
+            json!({"name":"ffmpeg","args":[]}),
+        )
+    };
+    let err = run().await.unwrap_err();
+    assert!(err.to_string().contains("broken"), "{err}");
+    let log = fs::read_dir(home.join("usage/test"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let row: serde_json::Value = serde_json::from_str(&fs::read_to_string(log).unwrap()).unwrap();
+    let text = row["error"].as_str().unwrap();
+    assert!(text.contains("broken") && !text.contains("hidden") && !text.contains('\n'));
+    write_stub(&stubs, "ffmpeg-stub", custom_stub());
+    run().await.unwrap();
+    if let Ok(state) = fs::read(home.join("adapter_backoff.json")) {
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&state).unwrap(),
+            json!({})
+        );
+    }
+}

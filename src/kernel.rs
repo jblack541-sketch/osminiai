@@ -42,6 +42,7 @@ struct KernelInner {
     http: HttpTool,
     native_policy: RwLock<NativePolicy>,
     http_policy: RwLock<HttpPolicy>,
+    backoff: crate::adapters::backoff::Backoff,
     adapters: RwLock<AdapterRegistry>,
     mounts: RwLock<MountTable>,
     boot_ms: RwLock<u64>,
@@ -83,6 +84,7 @@ impl Kernel {
                 sessions: RwLock::new(HashMap::new()),
                 native_policy: RwLock::new(config.native.clone()),
                 http_policy: RwLock::new(config.http.clone()),
+                backoff: Default::default(),
                 adapters: RwLock::new(AdapterRegistry::new(
                     config.home.clone(),
                     config.adapters.clone(),
@@ -368,6 +370,24 @@ impl Kernel {
         tool: &str,
         args: Value,
     ) -> Result<AdapterRunResult> {
+        let timer = crate::usage_log::Timer::start(
+            self.inner.config.home.clone(),
+            "adapters run".into(),
+        );
+        let result = self.adapter_run_with_cli_timer(session_id, tool, args).await;
+        if let Some(timer) = timer {
+            timer.finish_with_error(i32::from(result.is_err()), result.as_ref().err());
+        }
+        result
+    }
+
+    /// Dispatch when the caller already owns the command usage timer.
+    pub async fn adapter_run_with_cli_timer(
+        &self,
+        session_id: &str,
+        tool: &str,
+        args: Value,
+    ) -> Result<AdapterRunResult> {
         let session = self.session(session_id)?;
         Self::require(&session, session.caps.allow_adapters, "allow_adapters")?;
         Self::require(&session, session.caps.allow_exec, "allow_exec")?;
@@ -450,9 +470,21 @@ impl Kernel {
             }
         }
         let mounts = self.safe_mounts()?;
+        let key = if tool == "headless_custom_run" {
+            format!("{tool}:{}", args["name"].as_str().unwrap_or_default())
+        } else {
+            tool.to_owned()
+        };
+        let home = &self.inner.config.home;
+        self.inner.backoff.check(home, &key)?;
+        let start = std::time::Instant::now();
         let result = registry
             .run(&session.vfs, tool, &args, snapshot, &mounts)
-            .await?;
+            .await;
+        self.inner
+            .backoff
+            .finish(home, &key, start.elapsed(), result.as_ref().err());
+        let result = result?;
         self.record(
             "adapter",
             Some(session_id),

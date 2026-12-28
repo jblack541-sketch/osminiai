@@ -159,7 +159,7 @@ impl Action {
         secrets::Store::load(home)
             .is_ok_and(|s| trusted(home).get(bot) == Some(&self.fingerprint(&s, bot)))
     }
-    fn validate(&self, store: &secrets::Store, bot: &str) -> Result<()> {
+    fn validate(&self, store: &secrets::Store, bot: &str) -> std::result::Result<(), WakeError> {
         match self {
             Self::Command { argv } => {
                 if argv.is_empty()
@@ -167,7 +167,7 @@ impl Action {
                     || argv.len() > 64
                     || argv.iter().any(|s| s.contains('\0') || store.text(s) != *s)
                 {
-                    return Err(BAD);
+                    return Err(invalid("Expected 1–64 command strings with a nonempty executable, no NUL or stored secrets"));
                 }
                 if cfg!(windows)
                     && [".bat", ".cmd"].iter().any(|e| {
@@ -177,7 +177,9 @@ impl Action {
                             .ends_with(e)
                     })
                 {
-                    return Err(BAD);
+                    return Err(invalid(
+                        "Windows batch files are unsupported. Use an executable",
+                    ));
                 }
             }
             Self::Webhook {
@@ -194,10 +196,10 @@ impl Action {
                         .filter(|u| auth.as_deref() != Some("stripe") || secure(u))
                         .is_none()
                 {
-                    return Err(BAD);
+                    return Err(invalid("Invalid webhook method or URL secret. Use POST, PUT or PATCH and a valid endpoint"));
                 }
                 if auth.is_none() && (secret.is_some() || header.is_some()) {
-                    return Err(BAD);
+                    return Err(invalid("Set auth when supplying a secret or header"));
                 }
                 if let Some(mode) = auth {
                     if !matches!(mode.as_str(), "bearer" | "header" | "hmac" | "stripe")
@@ -206,14 +208,17 @@ impl Action {
                             .and_then(|n| store.wake(n, bot, "auth"))
                             .is_none()
                     {
-                        return Err(BAD);
+                        return Err(invalid(
+                            "Invalid authentication mode or missing bot authentication secret",
+                        ));
                     }
                     if mode == "header" && header.is_none() {
-                        return Err(BAD);
+                        return Err(invalid("Header authentication requires a header name"));
                     }
                 }
                 if let Some(h) = header {
-                    let name = header::HeaderName::from_bytes(h.as_bytes()).map_err(|_| BAD)?;
+                    let name = header::HeaderName::from_bytes(h.as_bytes())
+                        .map_err(|_| invalid("Invalid webhook header name"))?;
                     if matches!(
                         name.as_str(),
                         "host"
@@ -223,7 +228,7 @@ impl Action {
                             | "content-type"
                             | "idempotency-key"
                     ) {
-                        return Err(BAD);
+                        return Err(invalid("Reserved webhook header"));
                     }
                 }
             }
@@ -446,16 +451,53 @@ impl Drop for Active {
         self.0.active.lock().remove(&self.1);
     }
 }
-pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<Value>) -> Reply {
+#[derive(Debug)]
+pub(crate) struct WakeError(StatusCode, &'static str);
+fn invalid(reason: &'static str) -> WakeError {
+    WakeError(BAD, reason)
+}
+impl From<StatusCode> for WakeError {
+    fn from(status: StatusCode) -> Self {
+        Self(
+            status,
+            if status == BAD {
+                "Cannot register bot. Check the bot limit"
+            } else {
+                "Cannot access wake settings"
+            },
+        )
+    }
+}
+impl axum::response::IntoResponse for WakeError {
+    fn into_response(self) -> axum::response::Response {
+        (self.0, Json(json!({"error":self.1}))).into_response()
+    }
+}
+pub(crate) async fn control(
+    State(s): State<DashboardState>,
+    body: std::result::Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> std::result::Result<Json<Value>, WakeError> {
+    apply(
+        State(s),
+        body.map_err(|e| WakeError(e.status(), "Expected a valid JSON wake request"))?,
+    )
+    .await
+}
+async fn apply(
+    State(s): State<DashboardState>,
+    Json(mut v): Json<Value>,
+) -> std::result::Result<Json<Value>, WakeError> {
     let team = s.companion.team();
     let bot = v["bot"]
         .as_str()
         .filter(|b| valid_bot(b))
-        .ok_or(BAD)?
+        .ok_or_else(|| invalid("Invalid bot name. Use 1–80 bytes without surrounding whitespace or control characters"))?
         .to_string();
     let store = secrets::Store::load(&team.home).map_err(|_| IO)?;
     if store.text(&bot) != bot || v.to_string().len() > 16384 {
-        return Err(BAD);
+        return Err(invalid(
+            "Bot name contains a stored secret or request exceeds 16384 bytes",
+        ));
     }
     team.refresh();
     let old = team
@@ -487,7 +529,10 @@ pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<V
     match v["op"].as_str() {
         Some("show") => return Ok(Json(json!(config))),
         Some("test") => {
-            let action = config.action.as_ref().ok_or(BAD)?;
+            let action = config
+                .action
+                .as_ref()
+                .ok_or_else(|| invalid("No wake action configured for this bot"))?;
             let status = if !action.allowed(&team.home, &bot) {
                 "Blocked · set up this wake again on this computer"
             } else if action.fire(team, &bot, &id(), "Wake test").await {
@@ -521,13 +566,18 @@ pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<V
         }
         Some("set") => {
             let a = &mut v["action"];
-            let obj = a.as_object_mut().ok_or(BAD)?;
+            let obj = a
+                .as_object_mut()
+                .ok_or_else(|| invalid("Expected a wake action object"))?;
             for (field, key, reference) in [
                 ("url", "url", "url_secret"),
                 ("secret_value", "auth", "secret"),
             ] {
                 if let Some(value) = obj.remove(field) {
-                    let value = value.as_str().filter(|v| !v.is_empty()).ok_or(BAD)?;
+                    let value = value
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .ok_or_else(|| invalid("Wake URL or secret cannot be empty"))?;
                     let name = format!(
                         "team-{key}-{}-{}",
                         host::digest(bot.as_bytes()),
@@ -548,14 +598,16 @@ pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<V
                     obj.insert(reference.into(), json!(name));
                 }
             }
-            let action: Action = serde_json::from_value(a.take()).map_err(|_| BAD)?;
+            let action: Action = serde_json::from_value(a.take()).map_err(|_| {
+                invalid("Invalid wake action. Supply command argv or a webhook URL and method")
+            })?;
             action.validate(&secrets::Store::load(&team.home).map_err(|_| IO)?, &bot)?;
             config = Settings {
                 action: Some(action),
                 ..Default::default()
             };
         }
-        _ => return Err(BAD),
+        _ => return Err(invalid("Unknown wake operation")),
     }
     let (home, key, saved) = (team.home.clone(), bot.clone(), config.clone());
     let result = team
@@ -580,7 +632,7 @@ pub(crate) async fn control(State(s): State<DashboardState>, Json(mut v): Json<V
             config.action.as_ref(),
         );
     }
-    result
+    result.map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -648,11 +700,26 @@ mod tests {
             companion: crate::companion::CompanionHub::new(home.clone(), false).0,
             updater: crate::updater::UpdateHub::new(home.clone(), false),
         };
+        use axum::response::IntoResponse;
+        let rejected = control(
+            State(s.clone()),
+            Ok(Json(json!({
+                "op":"set","bot":"test","action":{"kind":"command","argv":[]}
+            }))),
+        )
+        .await
+        .into_response();
+        assert_eq!(rejected.status(), BAD);
+        let bytes = axum::body::to_bytes(rejected.into_body(), 1024)
+            .await
+            .unwrap();
+        let reason: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(reason["error"].as_str().unwrap().contains("executable"));
         let bot = id();
         let secret = id();
         let key = id();
         let url = format!("https://example.invalid/{secret}");
-        let Json(row) = control(
+        let Json(row) = apply(
             State(s.clone()),
             Json(
                 json!({"op":"set","bot":bot,"action":{"kind":"webhook","method":"POST","url":url,"auth":"stripe","secret_value":key}}),
@@ -741,14 +808,14 @@ mod tests {
             .as_deref()
             .unwrap()
             .starts_with("Blocked"));
-        let Json(row) = control(State(m.clone()), Json(json!({"op":"test","bot":bot})))
+        let Json(row) = apply(State(m.clone()), Json(json!({"op":"test","bot":bot})))
             .await
             .unwrap();
         assert!(row["last"].as_str().unwrap().starts_with("Blocked"));
         assert!(!marker.exists());
         // Saving it locally authorizes exactly that action.
         let action = saved.bots[&bot].action.clone().unwrap();
-        let _ = control(
+        let _ = apply(
             State(m.clone()),
             Json(json!({"op":"set","bot":bot,"action":action})),
         )
@@ -768,7 +835,7 @@ mod tests {
         let s = super::super::tests::state(&home).await;
         let bot = id();
         let set = |url: &str| {
-            control(
+            apply(
                 State(s.clone()),
                 Json(
                     json!({"op":"set","bot":bot,"action":{"kind":"webhook","method":"POST","url":url}}),
@@ -787,10 +854,10 @@ mod tests {
         );
         // A rejected replacement leaves the working URL and no stray secret.
         let bad = json!({"op":"set","bot":bot,"action":{"kind":"webhook","method":"GET","url":"https://three.example.invalid/"}});
-        assert!(control(State(s.clone()), Json(bad)).await.is_err());
+        assert!(apply(State(s.clone()), Json(bad)).await.is_err());
         let store = secrets::Store::load(&home).unwrap();
         assert_eq!(store.names().len(), 1);
-        let Json(row) = control(State(s.clone()), Json(json!({"op":"remove","bot":bot})))
+        let Json(row) = apply(State(s.clone()), Json(json!({"op":"remove","bot":bot})))
             .await
             .unwrap();
         assert_eq!(row["removed"], bot);

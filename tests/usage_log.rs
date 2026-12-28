@@ -192,3 +192,37 @@ fn verbatim_home_uses_plain_local_usage_folder() {
         serde_json::json!(plain)
     );
 }
+
+#[test]
+fn adapter_errors_survive_cli_processes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    usage_json(usage_cli(home, home).args(["on", "--bot", "test"]));
+    let status = usage_json(usage_cli(home, home).arg("status"));
+    for _ in 0..6 {
+        let out = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+            .current_dir(home)
+            .env("OSMINIAI_HOME", home)
+            .env_remove("OSMINIAI_USAGE_DIR")
+            .env_remove("OSMINIAI_BOT")
+            .env_remove("OSMINIAI_USAGE_LOG")
+            .args(["--memory-only", "adapters", "run", "missing_adapter"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    }
+    let data = fs::read_to_string(status["file"].as_str().unwrap()).unwrap();
+    let rows: Vec<Value> = data
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 6);
+    for row in &rows {
+        assert_eq!(row["status"], "fail");
+        assert!(
+            row["error"].as_str().unwrap().contains("missing_adapter"),
+            "{row}"
+        );
+    }
+    assert!(rows[5]["error"].as_str().unwrap().contains("cooldown"));
+}

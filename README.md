@@ -85,7 +85,7 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 ## What's new in v1.8.7
 
-- **Opt-in usage log.** `osminiai usage on` keeps a local record of what you ran, how long it took and whether it failed, plus your own workarounds and ideas, and `osminiai usage summary` totals it. It is off by default, never records command arguments or output, and nothing is uploaded. See [Usage log](#usage-log-opt-in).
+- **Opt-in usage log.** `osminiai usage on` keeps a local record of what you ran, how long it took and whether it failed, plus your own workarounds and ideas, and `osminiai usage summary` totals it. It is off by default, includes short diagnostics for failed adapters, and nothing is uploaded. See [Usage log](#usage-log-opt-in).
 
 ## What's new in v1.8.5
 
@@ -258,6 +258,8 @@ osminiai team wake test --bot "<name>"
 osminiai team wake clear --bot "<name>"
 ```
 
+For complex arguments, use `--command-json` with a string array such as `["pwsh","-File","wake script.ps1"]` or an object such as `{"command":"pwsh","args":["-File","wake script.ps1"]}`. To avoid shell quoting, save either form in a UTF-8 file and use `--args-file wake.json` (alias `--command-file`). A plain text file also works. Put the executable first and each argument on its own line. Blank lines are skipped and quotes are literal. Use JSON for empty arguments.
+
 The receiving app must be running. Saving never sends a test. **Test saved action** or `team wake test` fires the saved action once with test data. **Nothing** or `clear` disables it. Remove unused secrets separately with `osminiai host remove-secret <name>`.
 
 Wakes run inside the receiver without polling or model calls. **Woken** means the action succeeded. Delivery still depends on an inbox read or reply. Each attempt times out after eight seconds. Failures retry after four and sixteen seconds while pending. Scheduled retries survive restart. If interrupted mid-attempt, Mini reports uncertain delivery and skips replay. Deduplicate retries by `message_id`, also sent as the HTTP `Idempotency-Key`, since a timed-out request may already have reached the bot.
@@ -266,7 +268,9 @@ Wakes run inside the receiver without polling or model calls. **Woken** means th
 
 Logging starts disabled. Enable it to save local daily JSONL files under
 `<dir>/<bot>/YYYY-MM-DD.jsonl`. Team posts share daily totals only. Automatic entries include
-command names, time and exit status. Arguments and output are excluded.
+command names, time and exit status. Failed adapter calls also include a single-line error of up to 800 characters, which can include child stderr. Redaction is best effort. Keep secrets out of diagnostics.
+
+Five consecutive failures under 20 ms each within 30 seconds pause that adapter for two seconds. Further instant failures double the cooldown up to 30 seconds. Retry after the indicated wait. Success or a slower failure clears the streak. Even with usage logging off, the breaker stores recent streaks and redacted errors locally in `<home>/adapter_backoff.json`.
 Manual text is redacted and capped at 2,000 characters per field. Keep secrets
 out of notes and bot names.
 

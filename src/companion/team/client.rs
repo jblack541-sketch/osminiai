@@ -132,6 +132,12 @@ pub enum Wake {
         header: Option<String>,
         #[arg(long,num_args=1..,allow_hyphen_values=true)]
         command: Vec<String>,
+        /// JSON string array or object with command and args
+        #[arg(long, conflicts_with_all=["command","args_file","url","url_secret","method","auth","secret","secret_file","sign","header"])]
+        command_json: Option<String>,
+        /// UTF-8 command JSON or one argument per nonblank line, executable first
+        #[arg(long, visible_alias="command-file", conflicts_with_all=["command","url","url_secret","method","auth","secret","secret_file","sign","header"])]
+        args_file: Option<PathBuf>,
     },
     Clear {
         #[arg(long)]
@@ -145,6 +151,43 @@ pub enum Wake {
         #[arg(long)]
         bot: String,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum CommandInput {
+    Array(Vec<String>),
+    Object { command: String, args: Vec<String> },
+}
+fn wake_command(raw: &str, file: bool) -> Result<Vec<String>> {
+    let raw = raw.trim_start_matches('\u{feff}');
+    let argv = if file && !raw.trim_start().starts_with(['[', '{', '"']) {
+        raw.lines()
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .collect()
+    } else {
+        let input = serde_json::from_str(raw).map_err(|e| {
+            E::msg(format!(
+                "Invalid wake command JSON: expected a string array or object with command and args ({e})"
+            ))
+        })?;
+        match input {
+            CommandInput::Array(a) => a,
+            CommandInput::Object { command, args } => {
+                std::iter::once(command).chain(args).collect()
+            }
+        }
+    };
+    if argv.first().is_none_or(|v| v.trim().is_empty())
+        || argv.len() > 64
+        || argv.iter().any(|s| s.contains('\0'))
+    {
+        return Err(E::msg(
+            "Wake command requires a nonempty executable and at most 64 strings without NUL",
+        ));
+    }
+    Ok(argv)
 }
 impl Wake {
     fn body(self) -> Result<Value> {
@@ -163,7 +206,29 @@ impl Wake {
                 sign,
                 header,
                 command,
+                command_json,
+                args_file,
             } => {
+                let command = if let Some(raw) = command_json {
+                    wake_command(&raw, false)?
+                } else if let Some(path) = args_file {
+                    let raw = fs::read_to_string(&path).map_err(|e| {
+                        E::msg(format!("Cannot read --args-file {}: {e}", path.display()))
+                    })?;
+                    wake_command(&raw, true)?
+                } else {
+                    if command.iter().any(|arg| {
+                        matches!(
+                            arg.split('=').next(),
+                            Some("--args-file" | "--command-file" | "--command-json")
+                        )
+                    }) {
+                        return Err(E::msg(
+                            "Cannot combine --command with --args-file or --command-json",
+                        ));
+                    }
+                    command
+                };
                 let auth = sign.or(auth);
                 let mut a = json!({"kind":"webhook","url_secret":url_secret,"method":method,"auth":auth,"secret":secret,"header":header});
                 if let Some(path) = secret_file {
@@ -302,10 +367,34 @@ impl From<Failure> for E {
 
 async fn response(req: reqwest::RequestBuilder) -> std::result::Result<Value, Failure> {
     let res = req.send().await.map_err(Failure::network)?;
+    decode_response(res).await
+}
+
+async fn decode_response(res: reqwest::Response) -> std::result::Result<Value, Failure> {
     let status = res.status();
     if !status.is_success() {
         let code = status.as_u16();
-        let body = res.text().await.unwrap_or_default();
+        let mut res = res;
+        let mut bytes = Vec::new();
+        while let Ok(Some(chunk)) = res.chunk().await {
+            bytes.extend_from_slice(&chunk[..chunk.len().min(16384 - bytes.len())]);
+            if bytes.len() == 16384 {
+                break;
+            }
+        }
+        let raw = String::from_utf8_lossy(&bytes);
+        let parsed = serde_json::from_str::<Value>(&raw).ok();
+        let reason = parsed
+            .as_ref()
+            .and_then(|v| v["error"].as_str().or_else(|| v["message"].as_str()))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&raw);
+        let body: String = reason
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() || c.is_whitespace())
+            .take(1000)
+            .collect();
         return Err(Failure {
             status: code,
             transient: matches!(code, 408 | 429 | 500..=599),
@@ -1424,6 +1513,70 @@ mod tests {
         }
         socket.write_all(format!("HTTP/1.1 {status} Mock\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
         String::from_utf8(data).unwrap()
+    }
+    #[tokio::test]
+    async fn http_error_reasons() {
+        for (status, body, reason) in [
+            (400, r#"{"error":"invalid bot"}"#, "invalid bot"),
+            (403, " denied ", "denied"),
+            (503, "server busy", "server busy"),
+        ] {
+            let response = axum::http::Response::builder()
+                .status(status)
+                .body(body)
+                .unwrap();
+            let err = decode_response(response.into()).await.unwrap_err();
+            assert_eq!(err.status, status);
+            assert!(err.message.ends_with(reason), "{}", err.message);
+            assert_eq!(err.transient, status == 503);
+        }
+    }
+
+    #[test]
+    fn wake_command_sources() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Args {
+            #[command(subcommand)]
+            wake: Wake,
+        }
+        let parse = |args: &[&str]| {
+            Args::try_parse_from(
+                ["wake", "set", "--bot", "test"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+            .map_err(|e| E::msg(e.to_string()))?
+            .wake
+            .body()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("command.txt");
+        let path = file.to_str().unwrap();
+        let array = r#"["run","--flag","a b"]"#;
+        let object = r#"{"command":"run","args":["--flag","a b"]}"#;
+        for raw in [array, object] {
+            assert_eq!(
+                parse(&["--command-json", raw]).unwrap()["action"]["argv"],
+                json!(["run", "--flag", "a b"])
+            );
+        }
+        for raw in [array, object, "\u{feff}run\r\n\r\n--flag\na b"] {
+            fs::write(&file, raw).unwrap();
+            for flag in ["--args-file", "--command-file"] {
+                assert_eq!(
+                    parse(&[flag, path]).unwrap()["action"]["argv"],
+                    json!(["run", "--flag", "a b"])
+                );
+            }
+        }
+        for raw in ["", "[]", "[1]", "{", r#"{"command":"run","args":false}"#] {
+            fs::write(&file, raw).unwrap();
+            assert!(parse(&["--args-file", path]).is_err());
+            assert!(parse(&["--command-json", raw]).is_err());
+        }
+        assert!(parse(&["--command-json", array, "--url", "https://example.invalid"]).is_err());
+        assert!(parse(&["--command", "run", "--command-json", array]).is_err());
     }
     fn post() -> Post {
         Post {
