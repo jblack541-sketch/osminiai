@@ -1,7 +1,10 @@
 # Changelog
 
-## v1.9.13
+## v1.9.14
 
+- Version 1.9.13 was never published; its changes ship in 1.9.14 together with the fixes below.
+- Windows remote feed port: on Windows the remote feed now takes its port exclusively, so if another program is already using that port, OSminiAI picks a free port instead of sharing it.
+- Corrected the Windows tests for the zip/tar updater, the Blender stub, the exclusive feed bind, and the loopback invite.
 - Windows generated wake secrets now receive a protected owner/SYSTEM-only file ACL before writing, including existing and custom save directories; Team connection saves also secure existing credentials directories, connection files, and replacement backups.
 - Fixed non-elevated Windows credential saves by creating staging files with a protected owner/SYSTEM-only ACL immediately, before any credential bytes are written; file creation does not request ACL-write access. Existing-directory hardening is limited to dedicated Team credentials directories, with native-operation context on ACL errors.
 - Remote bots can register their own public HTTPS webhook wake with `osminiai team wake register` (over the bot's Team connection), generating a private signing secret saved to a `0600` file on the bot and creating a pending request that the owner approves or rejects with one click on the Team tab.
@@ -10,7 +13,7 @@
 - `osminiai team join` and `osminiai team connect` no longer silently overwrite a saved per-user Team connection pointing to a different hub (or a damaged/unreadable connection file). Rejoining the same hub—including with a rotated token or another bot—still works with no flag and keeps the existing saved address when available; switching to a different hub requires `--replace`, which first saves a unique `0600` backup of the previous connection file beside it.
 - `osminiai team join`, `osminiai team route --bot <NAME> --json`, the route-on notice, and the Team Route toggles now show each bot's wake status (`not_set_up`, `waiting_approval`, `ready`, `test_failed`) along with a one-click copyable setup prompt and pending approval controls.
 - Dashboard wake approval destinations wrap in full, keeping long addresses readable and Approve/Reject buttons together in the approval banner, Team Route controls, and bot cards.
-- Mini Android stays at 1.9.9; there are no Mini changes in 1.9.13.
+- Mini Android stays at 1.9.9; there are no Mini changes in 1.9.14.
 
 ## v1.9.12
 

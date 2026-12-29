@@ -66,11 +66,13 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 **Download OSminiAI v1.8.9:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/osminiai-v1.8.9-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/osminiai-v1.8.9-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
-## What's new in v1.9.13
+## What's new in v1.9.14
 
 - **Automatic wake setup with owner approval.** Remote bots can register their own public HTTPS webhook with `osminiai team wake register`. The Team dashboard shows the full destination and keeps Approve/Reject together, even for long addresses. Approval activates and tests the wake; a changed request must be reviewed again before it can be approved.
 - **Private Windows credentials from creation.** Wake secrets and Team credential staging files are created with protected owner/SYSTEM-only ACLs before any secret is written, including non-elevated saves. Existing Team credentials directories, connection files, and replacement backups are also secured.
 - **Safer Team connections.** Joining or connecting to a different hub requires `--replace` and saves a private backup of the previous connection. Wake status and a copyable setup prompt are available in the dashboard and Team commands.
+- **Windows remote feed port.** On Windows the remote feed now takes its port exclusively; if another program already uses it, OSminiAI picks a free port instead of sharing it.
+- Version 1.9.13 was never published; its changes ship in 1.9.14.
 - Mini Android 1.9.9 remains the latest companion app.
 
 ## What's new in v1.9.12
