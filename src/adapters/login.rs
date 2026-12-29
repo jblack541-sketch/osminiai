@@ -68,7 +68,7 @@ pub(crate) fn private(path: &Path) -> Result<()> {
 
 /// Replace the DACL on the already-open object, before writing any credentials.
 /// A protected DACL removes broad inherited access even in a shared directory.
-/// The caller must open the handle with WRITE_DAC; do not reopen it here.
+/// The caller must open with WRITE_DAC | READ_CONTROL; do not reopen it here.
 #[cfg(windows)]
 pub(crate) fn private_windows_handle(file: &std::fs::File, directory: bool) -> Result<()> {
     use std::os::windows::io::AsRawHandle;

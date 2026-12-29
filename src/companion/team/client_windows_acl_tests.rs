@@ -84,7 +84,9 @@ fn actual_dacl(path: &Path) -> String {
             LocalFree(sd);
             panic!("convert actual file ACL: {}", std::io::Error::last_os_error());
         }
-        let result = String::from_utf16_lossy(std::slice::from_raw_parts(text, len as usize - 1));
+        let units = std::slice::from_raw_parts(text, len as usize);
+        let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+        let result = String::from_utf16_lossy(&units[..end]);
         LocalFree(text.cast());
         LocalFree(sd);
         result
@@ -120,8 +122,7 @@ fn credential_staging_windows_acl_is_private_before_writing() {
     tmp.write_all(b"test-only-placeholder")
         .expect("write staging file");
     tmp.as_file().sync_all().expect("sync staging file");
-    tmp.seek(SeekFrom::Start(0))
-        .expect("rewind staging file");
+    tmp.seek(SeekFrom::Start(0)).expect("rewind staging file");
     let mut bytes = Vec::new();
     tmp.read_to_end(&mut bytes).expect("read staging file");
     assert_eq!(bytes, b"test-only-placeholder");
@@ -193,16 +194,58 @@ fn team_connection_windows_acls_secure_existing_directory_and_backups() {
         ..Default::default()
     };
     let hub = normalize_hub_url(&c.url).unwrap();
-    commit_connection(&path, &c, std::slice::from_ref(&hub), &hub, false)
-        .unwrap_or_else(|e| panic!("first Team connection commit in existing shared directory: {e}"));
+    assert!(
+        commit_connection(&path, &c, std::slice::from_ref(&hub), &hub, false)
+            .unwrap_or_else(|e| panic!("first Team connection commit in existing shared directory: {e}"))
+            .is_none()
+    );
     assert_private_file(&path);
     assert_private_acl(&dir, "(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)");
+    let rejoined = Connection {
+        token: "same-hub-rejoin-placeholder".into(),
+        ..c.clone()
+    };
+    assert!(commit_connection(
+        &path,
+        &rejoined,
+        std::slice::from_ref(&hub),
+        &hub,
+        false
+    )
+    .unwrap_or_else(|e| panic!("same-hub rejoin after first connection: {e}"))
+    .is_none());
+    assert_private_file(&path);
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        serde_json::to_vec_pretty(&rejoined).unwrap()
+    );
+    // Preserve custom formatting and trailing newline byte-for-byte in backup.
+    let mut exact_bytes = serde_json::to_vec(&rejoined).unwrap();
+    exact_bytes.push(b'\n');
+    fs::write(&path, &exact_bytes).unwrap();
     make_shared(&path);
-    let backup = commit_connection(&path, &c, std::slice::from_ref(&hub), &hub, true)
-        .unwrap_or_else(|e| panic!("replace Team connection and secure backup: {e}"))
-        .expect("replacement must return backup path");
+    let replacement = Connection {
+        url: "https://other-team.example.invalid".into(),
+        token: "replacement-placeholder".into(),
+        ..Default::default()
+    };
+    let replacement_hub = normalize_hub_url(&replacement.url).unwrap();
+    let backup = commit_connection(
+        &path,
+        &replacement,
+        std::slice::from_ref(&replacement_hub),
+        &replacement_hub,
+        true,
+    )
+    .unwrap_or_else(|e| panic!("replace Team connection and secure backup: {e}"))
+    .expect("replacement must return backup path");
     assert_private_file(&path);
     assert_private_file(&backup);
+    assert_eq!(fs::read(&backup).unwrap(), exact_bytes);
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        serde_json::to_vec_pretty(&replacement).unwrap()
+    );
     assert_eq!(actual_dacl(root.path()), before);
 }
 
@@ -216,7 +259,9 @@ fn wake_secret_windows_acl_failure_saves_nothing() {
     let path = root.path().join("wake-secret-test.txt");
     let error = save_private_secret(&path, "must-never-be-saved").unwrap_err();
     assert!(
-        error.to_string().contains("create credential staging file with WRITE_DAC"),
+        error
+            .to_string()
+            .contains("create private credential staging file"),
         "expected staging-file creation failure, got: {error}"
     );
     assert!(!path.exists());
@@ -226,7 +271,9 @@ fn wake_secret_windows_acl_failure_saves_nothing() {
     set_dacl(root.path(), no_create);
     let error = save_private_secret(&path, "must-never-replace").unwrap_err();
     assert!(
-        error.to_string().contains("create credential staging file with WRITE_DAC"),
+        error
+            .to_string()
+            .contains("create private credential staging file"),
         "expected replacement staging-file creation failure, got: {error}"
     );
     assert_eq!(fs::read(&path).unwrap(), b"existing-placeholder");
@@ -237,16 +284,25 @@ fn wake_secret_windows_acl_failure_saves_nothing() {
 #[test]
 fn saved_wake_secret_windows_acl_does_not_reopen_restrictively_inherited_file() {
     let root = tempfile::tempdir().unwrap();
-    // A newly created handle can receive the requested rights, while reopening
-    // the resulting file would be checked against this restrictive child DACL.
+    // Inherited child rights omit WRITE_DAC. Creation must supply a protected
+    // private descriptor instead of relying on a later DACL change.
     set_dacl(
         root.path(),
         "D:P(A;;FA;;;OW)(A;OICIIO;FRFWSD;;;OW)(A;OICI;FA;;;SY)",
     );
+    let before = actual_dacl(root.path());
+    let tmp = private_credential_tmp(root.path()).expect("stage with private creation ACL");
+    assert_eq!(tmp.as_file().metadata().unwrap().len(), 0);
+    assert_private_file(tmp.path());
+    let staging_path = tmp.path().to_path_buf();
+    drop(tmp);
+    assert!(!staging_path.exists(), "tempfile must clean up its open file");
     let path = root.path().join("wake-secret-test.txt");
     save_private_secret(&path, "test-only-placeholder")
         .unwrap_or_else(|e| panic!("save without reopening restrictively inherited file: {e}"));
     assert_private_file(&path);
+    assert_eq!(fs::read(&path).unwrap(), b"test-only-placeholder");
+    assert_eq!(actual_dacl(root.path()), before);
 }
 
 #[test]

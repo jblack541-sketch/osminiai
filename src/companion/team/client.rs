@@ -706,12 +706,12 @@ fn ensure_credentials_dir(dir: &Path) -> Result<()> {
             // Only this dedicated credential directory needs existing-directory
             // hardening; shared login::private callers retain their old behavior.
             let directory = fs::OpenOptions::new()
-                .access_mode(0x0004_0000) // WRITE_DAC
+                .access_mode(0x0006_0000) // WRITE_DAC | READ_CONTROL
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
                 .open(dir)
                 .map_err(|e| {
                     E::msg(format!(
-                        "Cannot open Team credentials directory for WRITE_DAC: {e}"
+                        "Cannot open Team credentials directory for WRITE_DAC | READ_CONTROL: {e}"
                     ))
                 })?;
             crate::adapters::login::private_windows_handle(&directory, true)?;
@@ -749,24 +749,71 @@ fn lock_credentials(dir: &Path) -> Result<fs::File> {
 fn private_credential_tmp(dir: &Path) -> Result<tempfile::NamedTempFile> {
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
-        // Obtain WRITE_DAC at creation, rather than trying to elevate the access
-        // of tempfile's read/write-only handle with ReOpenFile afterwards.
-        let tmp = tempfile::Builder::new()
-            .make_in(dir, |path| {
-                fs::OpenOptions::new()
-                    .create_new(true)
-                    .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | 0x0004_0000)
-                    .open(path)
+        use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+        use windows_sys::Win32::{
+            Foundation::{LocalFree, INVALID_HANDLE_VALUE},
+            Security::{
+                Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                SECURITY_ATTRIBUTES,
+            },
+            Storage::FileSystem::{
+                CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
+                FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            },
+        };
+        // Supply the protected DACL at creation: inherited child permissions may
+        // deny WRITE_DAC even on a newly created handle. No later ACL change or
+        // broad-access fallback is needed, and no bytes precede the private ACL.
+        let sddl: Vec<_> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)\0".encode_utf16().collect();
+        unsafe {
+            let mut sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: std::ptr::null_mut(),
+                bInheritHandle: 0,
+            };
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut sa.lpSecurityDescriptor,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(E::msg(format!(
+                    "Cannot build credential staging ACL: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            let result = tempfile::Builder::new().make_in(dir, |path| {
+                let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+                if name.contains(&0) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "credential staging path contains NUL",
+                    ));
+                }
+                name.push(0);
+                let handle = CreateFileW(
+                    name.as_ptr(),
+                    FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    &sa,
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                );
+                if handle == INVALID_HANDLE_VALUE {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    // Transfer sole handle ownership to File/tempfile. Sharing
+                    // permits tempfile's rename/delete cleanup while it is open.
+                    Ok(fs::File::from_raw_handle(handle))
+                }
+            });
+            LocalFree(sa.lpSecurityDescriptor);
+            result.map_err(|e| {
+                E::msg(format!("Cannot create private credential staging file: {e}"))
             })
-            .map_err(|e| {
-                E::msg(format!(
-                    "Cannot create credential staging file with WRITE_DAC: {e}"
-                ))
-            })?;
-        crate::adapters::login::private_windows_handle(tmp.as_file(), false)?;
-        Ok(tmp)
+        }
     }
     #[cfg(unix)]
     {
@@ -817,9 +864,13 @@ fn replace_with_backup(path: &Path, c: &Connection) -> Result<PathBuf> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         let existing = fs::OpenOptions::new()
-            .access_mode(0x0004_0000) // WRITE_DAC
+            .access_mode(0x0006_0000) // WRITE_DAC | READ_CONTROL
             .open(path)
-            .map_err(|e| E::msg(format!("Cannot open existing Team connection for WRITE_DAC: {e}")))?;
+            .map_err(|e| {
+                E::msg(format!(
+                    "Cannot open existing Team connection for WRITE_DAC | READ_CONTROL: {e}"
+                ))
+            })?;
         crate::adapters::login::private_windows_handle(&existing, false)?;
     }
     let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
@@ -2505,8 +2556,12 @@ mod tests {
             .split_once("fn prepare_private_connection_tmp(")
             .unwrap()
             .0;
-        assert!(helper.contains(".access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | 0x0004_0000)"));
-        assert!(helper.contains("private_windows_handle(tmp.as_file(), false)?;"));
+        assert!(helper.contains("D:P(A;;FA;;;OW)(A;;FA;;;SY)"));
+        assert!(helper.contains("ConvertStringSecurityDescriptorToSecurityDescriptorW("));
+        assert!(helper.contains("CreateFileW("));
+        assert!(helper.contains("CREATE_NEW,"));
+        assert!(helper.contains("&sa,"));
+        assert!(!helper.contains("private_windows_handle("));
     }
 
     #[test]
