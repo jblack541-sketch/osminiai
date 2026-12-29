@@ -293,42 +293,27 @@ async fn hostile_html_and_svg_are_forced_download_nosniff_octet_stream() {
 }
 
 #[tokio::test]
-async fn traversal_symlinks_mounts_secret_files_and_auth_header_are_blocked() {
+async fn traversal_symlinks_mounts_internal_files_and_auth_header_are_blocked() {
     let (dir, kernel, base) = boot_server().await;
     let ws = workspace_dir(&kernel);
     let client = reqwest::Client::new();
 
-    // Create secret files in workspace
-    let secret_paths = [
-        ".env",
-        ".env.local",
-        "server.key",
-        "cert.pem",
-        "id_rsa",
-        "id_ed25519",
-        "credentials.json",
-        "auth.json",
+    let internal_paths = [
         "connection.json",
-        "my_token.txt",
-        "nested/secret_notes.txt",
+        "connection.json.bak",
         "private-secrets/a.txt",
         "team-client/cfg.json",
+        "agents.json",
+        "share-offers.json",
     ];
-    for p in secret_paths {
+    for p in internal_paths {
         let full = ws.join(p);
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
-        std::fs::write(full, b"sensitive").unwrap();
+        std::fs::write(full, b"internal").unwrap();
     }
 
-    // Also create a normal file and a folder containing a secret file
-    std::fs::write(ws.join("ok.txt"), b"ok").unwrap();
-    std::fs::create_dir_all(ws.join("dirty_dir")).unwrap();
-    std::fs::write(ws.join("dirty_dir/ok.txt"), b"ok").unwrap();
-    std::fs::write(ws.join("dirty_dir/.env"), b"SECRET=1").unwrap();
-
-    // Outside file for symlink/hardlink tests
     let outside = dir.path().join("outside.txt");
     std::fs::write(&outside, b"outside secret").unwrap();
     #[cfg(unix)]
@@ -339,13 +324,12 @@ async fn traversal_symlinks_mounts_secret_files_and_auth_header_are_blocked() {
         std::fs::hard_link(&outside, ws.join("hardlink.txt")).unwrap();
     }
 
-    let mut blocked_paths: Vec<&str> = secret_paths.to_vec();
+    let mut blocked_paths: Vec<&str> = internal_paths.to_vec();
     blocked_paths.extend([
         "../outside.txt",
         "/etc/passwd",
         "mounts/assets/a.txt",
         "mounts",
-        "dirty_dir",
     ]);
     #[cfg(unix)]
     blocked_paths.extend(["escape-link.txt", "link_dir", "hardlink.txt"]);
@@ -353,7 +337,7 @@ async fn traversal_symlinks_mounts_secret_files_and_auth_header_are_blocked() {
     for p in blocked_paths {
         let src = encode_source(json!({"kind": "workspace", "paths": [p]}));
         let dl = client
-            .get(format!("{base}/api/share/download?source={src}"))
+            .get(format!("{base}/api/share/download?source={src}&allow_key_files=1"))
             .send()
             .await
             .unwrap();
@@ -370,7 +354,6 @@ async fn traversal_symlinks_mounts_secret_files_and_auth_header_are_blocked() {
         assert!(pv["blocked"].is_string(), "preview should report blocked for {p}: {pv}");
     }
 
-    // Requests carrying Authorization header are rejected by team::local_only (403)
     let auth_res = client
         .get(format!("{base}/api/share/targets"))
         .header("authorization", "Bearer any-token")
@@ -378,6 +361,197 @@ async fn traversal_symlinks_mounts_secret_files_and_auth_header_are_blocked() {
         .await
         .unwrap();
     assert_eq!(auth_res.status(), 403);
+}
+
+#[tokio::test]
+async fn key_like_files_need_confirmation_then_pass_through_exactly() {
+    let (_dir, kernel, base) = boot_server().await;
+    let ws = workspace_dir(&kernel);
+    let client = reqwest::Client::new();
+    let env_bytes = b"API_KEY=abc123\nPASSWORD=hunter2\n";
+    std::fs::write(ws.join(".env"), env_bytes).unwrap();
+    std::fs::create_dir_all(ws.join("dirty_dir")).unwrap();
+    std::fs::write(ws.join("dirty_dir/ok.txt"), b"ok").unwrap();
+    std::fs::write(ws.join("dirty_dir/.env"), b"SECRET=1").unwrap();
+    std::fs::write(ws.join("server.key"), b"-----KEY-----").unwrap();
+    std::fs::write(ws.join("adult-notes.txt"), b"18+ private notes the person chose").unwrap();
+
+    let src = encode_source(json!({"kind": "workspace", "paths": [".env"]}));
+    let pv: Value = client
+        .get(format!("{base}/api/share/preview?source={src}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(pv["blocked"].is_null(), "preview should not block .env: {pv}");
+    assert_eq!(pv["key_files"], json!([".env"]));
+    assert!(pv["key_warning"].as_str().unwrap().contains(".env"));
+    assert!(pv["key_warning"].as_str().unwrap().contains("passwords or keys"));
+
+    let refused = client
+        .get(format!("{base}/api/share/download?source={src}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 409);
+    let refused_body: Value = refused.json().await.unwrap();
+    assert_eq!(refused_body["needs_key_confirm"], true);
+
+    let allowed = client
+        .get(format!("{base}/api/share/download?source={src}&allow_key_files=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), 200);
+    assert_eq!(allowed.bytes().await.unwrap().as_ref(), env_bytes);
+
+    let save_refused = client
+        .post(format!("{base}/api/share/save"))
+        .json(&json!({"source": {"kind": "workspace", "paths": [".env"]}, "name": "copy.env"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_refused.status(), 409);
+    let saved: Value = client
+        .post(format!("{base}/api/share/save"))
+        .json(&json!({"source": {"kind": "workspace", "paths": [".env"]}, "name": "copy.env", "allow_key_files": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved["saved_as"], "saved/copy.env");
+    assert_eq!(std::fs::read(ws.join("saved/copy.env")).unwrap(), env_bytes);
+
+    let folder = encode_source(json!({"kind": "workspace", "paths": ["dirty_dir"]}));
+    let fp: Value = client
+        .get(format!("{base}/api/share/preview?source={folder}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed = fp["key_files"].as_array().unwrap();
+    assert!(listed.iter().any(|v| v.as_str() == Some("dirty_dir/.env")), "folder warning should list dirty_dir/.env: {fp}");
+    let folder_refused = client
+        .get(format!("{base}/api/share/download?source={folder}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(folder_refused.status(), 409);
+    let zip_bytes = client
+        .get(format!("{base}/api/share/download?source={folder}&allow_key_files=1"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+    let mut env_in_zip = Vec::new();
+    archive.by_name("dirty_dir/.env").unwrap().read_to_end(&mut env_in_zip).unwrap();
+    assert_eq!(env_in_zip, b"SECRET=1");
+
+    let bulk = encode_source(json!({"kind": "workspace", "paths": [".env", "server.key", "adult-notes.txt"]}));
+    let bp: Value = client
+        .get(format!("{base}/api/share/preview?source={bulk}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bulk_listed: Vec<&str> = bp["key_files"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(bulk_listed.contains(&".env"));
+    assert!(bulk_listed.contains(&"server.key"));
+    assert!(!bulk_listed.contains(&"adult-notes.txt"));
+    assert!(bp["key_warning"].as_str().unwrap().contains(".env"));
+    assert!(bp["key_warning"].as_str().unwrap().contains("server.key"));
+
+    let adult = encode_source(json!({"kind": "workspace", "paths": ["adult-notes.txt"]}));
+    let adult_dl = client
+        .get(format!("{base}/api/share/download?source={adult}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(adult_dl.status(), 200);
+    assert_eq!(adult_dl.bytes().await.unwrap().as_ref(), b"18+ private notes the person chose");
+
+    let targets: Value = client.get(format!("{base}/api/share/targets")).send().await.unwrap().json().await.unwrap();
+    let agent_id = targets["agents"][0]["id"].as_str().unwrap().to_owned();
+    let review: Value = client
+        .post(format!("{base}/api/share/send/preview"))
+        .json(&json!({"source": {"kind": "workspace", "paths": [".env"]}, "target": {"kind": "team"}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(review["key_files"], json!([".env"]));
+    let warnings = review["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().unwrap_or("").contains("could limit or ban your account")), "team review should mention outside rules: {review}");
+
+    let local_review: Value = client
+        .post(format!("{base}/api/share/send/preview"))
+        .json(&json!({"source": {"kind": "workspace", "paths": ["adult-notes.txt"]}, "target": {"kind": "agent", "id": agent_id}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let send_refused = client
+        .post(format!("{base}/api/share/send"))
+        .json(&json!({
+            "source": {"kind": "workspace", "paths": [".env"]},
+            "target": {"kind": "agent", "id": agent_id},
+            "request_id": "key-send-1",
+            "confirm": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_refused.status(), 409);
+
+    let sent: Value = client
+        .post(format!("{base}/api/share/send"))
+        .json(&json!({
+            "source": {"kind": "workspace", "paths": [".env"]},
+            "target": {"kind": "agent", "id": agent_id},
+            "request_id": "key-send-1",
+            "confirm": true,
+            "allow_key_files": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sent["state"], "sent");
+    let saved_as = sent["saved_as"].as_str().unwrap();
+    assert_eq!(std::fs::read(ws.join(saved_as)).unwrap(), env_bytes);
+
+    let unconfirmed = client
+        .post(format!("{base}/api/share/send"))
+        .json(&json!({
+            "source": {"kind": "workspace", "paths": [".env"]},
+            "target": {"kind": "agent", "id": agent_id},
+            "request_id": "key-send-2",
+            "confirm": false,
+            "allow_key_files": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unconfirmed.status(), 400);
+    let _ = local_review;
 }
 
 #[tokio::test]

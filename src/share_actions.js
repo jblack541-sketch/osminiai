@@ -23,9 +23,10 @@
     return "share-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
   }
 
-  function downloadUrl(source, format) {
+  function downloadUrl(source, format, allowKeyFiles) {
     let url = SHARE_API + "/download?source=" + encodeURIComponent(JSON.stringify(source));
     if (format && format !== "original") url += "&format=" + encodeURIComponent(format);
+    if (allowKeyFiles) url += "&allow_key_files=1";
     return url;
   }
 
@@ -42,9 +43,51 @@
       && (size == null || size <= MAX_WEB_SHARE);
   }
 
-  function startDownload(source, format, name) {
+  // Files that may hold passwords or keys are allowed, but only after the person sees a warning and clicks once more.
+  function confirmKeyFiles(warning) {
+    return new Promise((resolve) => {
+      const dlg = makeDialog("share-key-dialog");
+      dlg.innerHTML = "";
+      const title = document.createElement("h3");
+      title.textContent = "Check before continuing";
+      const warn = document.createElement("div");
+      warn.className = "share-warn-item";
+      warn.textContent = warning;
+      const row = document.createElement("div");
+      row.className = "row";
+      row.style.marginTop = "12px";
+      const go = document.createElement("button");
+      go.type = "button";
+      go.className = "primary";
+      go.textContent = "Continue";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "ghost";
+      cancel.textContent = "Cancel";
+      let done = false;
+      const finish = (ok) => { if (done) return; done = true; dlg.close(); resolve(ok); };
+      go.onclick = () => finish(true);
+      cancel.onclick = () => finish(false);
+      dlg.oncancel = () => finish(false);
+      row.append(go, cancel);
+      dlg.append(title, warn, row);
+      dlg.showModal();
+      go.focus();
+    });
+  }
+
+  async function downloadWithCheck(source, format, preview) {
+    let allow = false;
+    if (preview && preview.key_files && preview.key_files.length) {
+      if (!(await confirmKeyFiles(preview.key_warning))) return;
+      allow = true;
+    }
+    startDownload(source, format, preview && preview.name, allow);
+  }
+
+  function startDownload(source, format, name, allowKeyFiles) {
     const a = document.createElement("a");
-    a.href = downloadUrl(source, format);
+    a.href = downloadUrl(source, format, allowKeyFiles);
     a.download = name || "";
     a.style.display = "none";
     document.body.appendChild(a);
@@ -53,20 +96,20 @@
     toast("Download started: " + (name || "file") + ". Your browser or the OSminiAI window saves it in its Downloads folder.");
   }
 
-  async function runWebShare(source, format, name) {
+  async function runWebShare(source, format, name, allowKeyFiles) {
     try {
-      const res = await fetch(downloadUrl(source, format));
+      const res = await fetch(downloadUrl(source, format, allowKeyFiles));
       if (!res.ok) throw new Error("Could not fetch file.");
       const blob = await res.blob();
       const file = new File([blob], name || "download", { type: "application/octet-stream" });
       if (!navigator.canShare({ files: [file] })) {
-        startDownload(source, format, name);
+        startDownload(source, format, name, allowKeyFiles);
         return;
       }
       await navigator.share({ files: [file], title: name || "OSminiAI file" });
     } catch (err) {
       if (err && err.name === "AbortError") return;
-      startDownload(source, format, name);
+      startDownload(source, format, name, allowKeyFiles);
     }
   }
 
@@ -238,6 +281,10 @@
 
     const noteEl = document.createElement("p");
     noteEl.className = "muted";
+    const keyWarn = document.createElement("div");
+    keyWarn.className = "share-warn-item";
+    keyWarn.hidden = true;
+    let keyAccepted = false;
     const errEl = document.createElement("div");
     errEl.className = "share-err-item";
     errEl.hidden = true;
@@ -256,7 +303,7 @@
     cancelBtn.onclick = () => dlg.close();
     actions.append(saveBtn, cancelBtn);
 
-    form.append(fmtWrap, nameWrap, noteEl, errEl, actions);
+    form.append(fmtWrap, nameWrap, noteEl, keyWarn, errEl, actions);
     dlg.append(title, lead, form);
 
     function applyPreview(p) {
@@ -270,6 +317,14 @@
       const parts = [];
       if (p.size != null) parts.push("Size: " + formatBytes(p.size));
       if (p.hidden_count > 0) parts.push("Some private text was hidden.");
+      keyAccepted = false;
+      saveBtn.textContent = (p.key_files && p.key_files.length) ? "Save anyway" : "Save to workspace";
+      if (p.key_files && p.key_files.length) {
+        keyWarn.textContent = p.key_warning;
+        keyWarn.hidden = false;
+      } else {
+        keyWarn.hidden = true;
+      }
       parts.push("Single files up to 4 GiB · ZIP folders up to 1 GiB.");
       noteEl.textContent = parts.join(" · ");
       if (p.blocked) {
@@ -298,6 +353,7 @@
     form.onsubmit = async (e) => {
       e.preventDefault();
       errEl.hidden = true;
+      if (preview && preview.key_files && preview.key_files.length) keyAccepted = true;
       saveBtn.disabled = true;
       saveBtn.textContent = "Saving…";
       try {
@@ -306,6 +362,7 @@
           format: fmt && fmt !== "original" ? fmt : undefined,
           name: nameInput.value.trim(),
           session: (typeof state !== "undefined" && state.session) ? state.session : "default",
+          allow_key_files: keyAccepted,
         };
         const res = await api(SHARE_API + "/save", {
           method: "POST",
@@ -323,7 +380,7 @@
         errEl.hidden = false;
       } finally {
         saveBtn.disabled = false;
-        saveBtn.textContent = "Save to workspace";
+        saveBtn.textContent = (preview && preview.key_files && preview.key_files.length) ? "Save anyway" : "Save to workspace";
       }
     };
 
@@ -368,6 +425,7 @@
     const resultBox = document.createElement("div");
     resultBox.className = "share-result";
     resultBox.hidden = true;
+    let keyFilesPending = false;
 
     const actions = document.createElement("div");
     actions.className = "row";
@@ -401,6 +459,8 @@
     }
 
     async function refreshReview() {
+      keyFilesPending = false;
+      confirmBtn.textContent = "Confirm & Send";
       const target = currentTarget();
       requestId = newRequestId();
       resultBox.hidden = true;
@@ -437,6 +497,14 @@
           pre.textContent = data.what.preview;
           previewBox.append(pre);
         }
+        keyFilesPending = !!(data.key_files && data.key_files.length);
+        if (keyFilesPending) {
+          const div = document.createElement("div");
+          div.className = "share-warn-item";
+          div.textContent = data.key_warning;
+          warningsBox.append(div);
+        }
+        confirmBtn.textContent = keyFilesPending ? "Send anyway" : "Confirm & Send";
         for (const w of data.warnings || []) {
           const div = document.createElement("div");
           div.className = "share-warn-item";
@@ -472,6 +540,7 @@
             request_id: requestId,
             confirm: true,
             session: (typeof state !== "undefined" && state.session) ? state.session : "default",
+            allow_key_files: keyFilesPending,
           }),
         });
         resultBox.replaceChildren();
@@ -624,9 +693,16 @@
     }
 
     const firstBtn = addItem("Save to workspace…", () => openSaveDialog(source, selectedFormat, currentPreview));
-    addItem("Download", () => startDownload(source, selectedFormat, currentPreview.name));
+    addItem("Download", () => downloadWithCheck(source, selectedFormat, currentPreview));
     if (canWebShare(currentPreview.size)) {
-      addItem("Share…", () => runWebShare(source, selectedFormat, currentPreview.name));
+      addItem("Share…", async () => {
+        let allow = false;
+        if (currentPreview.key_files && currentPreview.key_files.length) {
+          if (!(await confirmKeyFiles(currentPreview.key_warning))) return;
+          allow = true;
+        }
+        runWebShare(source, selectedFormat, currentPreview.name, allow);
+      });
     }
     addItem("Send…", () => openSendDialog(source, selectedFormat, currentPreview));
 

@@ -3,6 +3,7 @@ use super::*;
 use crate::{companion::team, host, transfer, vfs::Vfs};
 use axum::{
     body::{Body, Bytes},
+    response::IntoResponse,
     extract::Query,
     http::{header, HeaderValue},
     response::Response as HttpResponse,
@@ -83,8 +84,10 @@ fn store(s: &DashboardState) -> Result<Store> {
 }
 fn check(path: &str) -> Result<()> {
     transfer::validate(path).map_err(unsafe_path)?;
-    if tools::sensitive(path) {
-        return Err(bad("Private files cannot be saved, downloaded or sent."));
+    if internal(path) {
+        return Err(bad(
+            "OSminiAI's own internal files, such as connection files, cannot be saved, downloaded or sent.",
+        ));
     }
     if path
         .split('/')
@@ -96,6 +99,45 @@ fn check(path: &str) -> Result<()> {
     }
     Ok(())
 }
+/// OSminiAI's own private files. These stay out of reach even if a copy sits in the workspace.
+fn internal(path: &str) -> bool {
+    path.to_ascii_lowercase().split(['/', '\\']).any(|name| {
+        matches!(
+            name,
+            "connection.json" | "team-client" | "private-secrets" | "agents.json" | "share-offers.json"
+        ) || name.starts_with("connection.json.")
+    })
+}
+
+/// Files whose names suggest they hold passwords or keys. These are allowed after one warning.
+fn key_like(path: &str) -> bool {
+    path.to_ascii_lowercase().split(['/', '\\']).any(|name| {
+        matches!(
+            name,
+            ".env" | "id_rsa" | "id_ed25519" | "credentials.json" | "auth.json"
+        ) || name.starts_with(".env.")
+            || name.ends_with(".key")
+            || name.ends_with(".pem")
+            || name.contains("token")
+            || name.contains("secret")
+            || name.contains("password")
+    })
+}
+
+fn key_warning(files: &[String]) -> String {
+    if files.len() == 1 {
+        format!(
+            "{} may contain passwords or keys. Continue only if you want to include it.",
+            files[0]
+        )
+    } else {
+        format!(
+            "These files may contain passwords or keys: {}. Continue only if you want to include them.",
+            files.join(", ")
+        )
+    }
+}
+
 fn filename(name: &str) -> Result<&str> {
     if name.contains('/') {
         return Err(bad("Use a file name without folders."));
@@ -181,6 +223,8 @@ struct Export {
     formats: Vec<&'static str>,
     hidden: usize,
     private: Option<String>,
+    /// Workspace files in this export whose names suggest passwords or keys.
+    key_files: Vec<String>,
 }
 impl Export {
     fn new(mut file: File, name: &str) -> Result<Self> {
@@ -196,6 +240,7 @@ impl Export {
             formats: vec!["original"],
             hidden: 0,
             private: None,
+            key_files: vec![],
         })
     }
     fn text_preview(&mut self) -> Result<Option<String>> {
@@ -221,7 +266,9 @@ impl Export {
             "formats": self.formats,
             "hidden_count": self.hidden,
             "text_preview": preview,
-            "limits": limits_json()
+            "limits": limits_json(),
+            "key_files": self.key_files,
+            "key_warning": (!self.key_files.is_empty()).then(|| key_warning(&self.key_files)),
         }))
     }
     fn copy(&mut self, out: &mut impl Write) -> Result<()> {
@@ -247,8 +294,13 @@ fn files(s: &DashboardState, session: Option<&str>, paths: &[String]) -> Result<
     })?;
     let base = first.rsplit('/').next().unwrap();
     if paths.len() == 1 && !meta.is_dir() {
-        return Export::new(regular(&root)?, base);
+        let mut out = Export::new(regular(&root)?, base)?;
+        if key_like(first) {
+            out.key_files.push(first.clone());
+        }
+        return Ok(out);
     }
+    let mut flagged = Vec::new();
     let mut zip = zip::ZipWriter::new(tempfile::tempfile_in(home).map_err(io)?);
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Stored);
@@ -292,6 +344,9 @@ fn files(s: &DashboardState, session: Option<&str>, paths: &[String]) -> Result<
                 continue;
             }
             let mut file = regular(&full)?;
+            if key_like(&rel) {
+                flagged.push(rel.clone());
+            }
             let len = file.metadata().map_err(io)?.len();
             remaining = remaining
                 .checked_sub(len)
@@ -307,7 +362,9 @@ fn files(s: &DashboardState, session: Option<&str>, paths: &[String]) -> Result<
     } else {
         "workspace.zip".into()
     };
-    Export::new(zip.finish().map_err(io)?, &name)
+    let mut out = Export::new(zip.finish().map_err(io)?, &name)?;
+    out.key_files = flagged;
+    Ok(out)
 }
 
 fn fenced(text: &str) -> Option<(&'static str, &str)> {
@@ -491,7 +548,12 @@ fn export(s: &DashboardState, src: &Value, format: Option<&str>) -> Result<Expor
                 &Dir::new("team").join(id),
             )
             .map_err(unsafe_path)?;
-            Export::new(regular(&path)?, field(&item, "name")?)
+            let name = field(&item, "name")?.to_owned();
+            let mut out = Export::new(regular(&path)?, &name)?;
+            if key_like(&name) {
+                out.key_files.push(name);
+            }
+            Ok(out)
         }
         "team_post" | "team_message" => {
             let item = s
@@ -691,6 +753,8 @@ fn stream_file(file: File, remaining: u64) -> Body {
 struct ShareQuery {
     source: String,
     format: Option<String>,
+    /// Set to 1 after the person accepts the passwords-or-keys warning.
+    allow_key_files: Option<String>,
 }
 
 async fn preview(
@@ -718,15 +782,33 @@ async fn preview(
     .map_err(io)?
 }
 
+
+fn needs_key_confirm_json(files: &[String]) -> Value {
+    json!({
+        "needs_key_confirm": true,
+        "key_files": files,
+        "warning": key_warning(files),
+        "error": key_warning(files),
+    })
+}
+
+fn needs_key_confirm(files: &[String]) -> HttpResponse {
+    (StatusCode::CONFLICT, Json(needs_key_confirm_json(files))).into_response()
+}
+
 async fn download(
     State(s): State<DashboardState>,
     Query(q): Query<ShareQuery>,
 ) -> Result<HttpResponse> {
     let src: Value = serde_json::from_str(&q.source).map_err(|_| bad("Invalid share source."))?;
     let format = q.format;
+    let allowed = matches!(q.allow_key_files.as_deref(), Some("1" | "true"));
     let exp = tokio::task::spawn_blocking(move || export(&s, &src, format.as_deref()))
         .await
         .map_err(io)??;
+    if !exp.key_files.is_empty() && !allowed {
+        return Ok(needs_key_confirm(&exp.key_files));
+    }
     let disp = disposition(&exp.name);
     let mut res = HttpResponse::new(stream_file(exp.file, exp.size));
     let headers = res.headers_mut();
@@ -760,14 +842,19 @@ struct SaveBody {
     format: Option<String>,
     name: Option<String>,
     session: Option<String>,
+    #[serde(default)]
+    allow_key_files: bool,
 }
 
 async fn save(
     State(s): State<DashboardState>,
     Json(body): Json<SaveBody>,
-) -> Result<Json<Value>> {
+) -> Result<HttpResponse> {
     tokio::task::spawn_blocking(move || {
         let mut exp = export(&s, &body.source, body.format.as_deref())?;
+        if !exp.key_files.is_empty() && !body.allow_key_files {
+            return Ok(needs_key_confirm(&exp.key_files));
+        }
         let desired = match body.name.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
             Some(raw) if raw.contains('/') => {
                 check(raw)?;
@@ -786,7 +873,7 @@ async fn save(
             "saved_as": saved_as,
             "renamed": renamed,
             "hidden_count": exp.hidden,
-        })))
+        })).into_response())
     })
     .await
     .map_err(io)?
@@ -934,7 +1021,19 @@ async fn review(
         if exp.hidden > 0 {
             warnings.push(format!("Some private text was hidden ({}).", exp.hidden));
         }
+        let outside = match &to {
+            t if t["kind"] == "team" || t["kind"] == "device" => true,
+            t => t["cloud"].as_bool().unwrap_or(false),
+        };
+        if outside {
+            warnings.push(
+                "That service's rules apply, and it could limit or ban your account."
+                    .to_owned(),
+            );
+        }
         Ok(Json(json!({
+            "key_files": exp.key_files,
+            "key_warning": (!exp.key_files.is_empty()).then(|| key_warning(&exp.key_files)),
             "what": {
                 "name": exp.name,
                 "size": exp.size,
@@ -958,6 +1057,8 @@ struct SendBody {
     request_id: Option<String>,
     #[serde(default)]
     confirm: bool,
+    #[serde(default)]
+    allow_key_files: bool,
     session: Option<String>,
 }
 
@@ -971,7 +1072,7 @@ fn send_fail(code: StatusCode, msg: &str) -> Error {
 async fn send(
     State(s): State<DashboardState>,
     Json(body): Json<SendBody>,
-) -> Result<Json<Value>> {
+) -> Result<HttpResponse> {
     tokio::task::spawn_blocking(move || {
         if !body.confirm {
             return Err(send_fail(
@@ -992,6 +1093,9 @@ async fn send(
         let mut exp = export(&s, &body.source, body.format.as_deref()).map_err(|(c, e)| {
             send_fail(c, e.0["error"].as_str().unwrap_or("Could not prepare item."))
         })?;
+        if !exp.key_files.is_empty() && !body.allow_key_files {
+            return Ok(needs_key_confirm(&exp.key_files));
+        }
         match target {
             TargetKind::Team | TargetKind::Device => {
                 let is_device = matches!(target, TargetKind::Device);
@@ -1033,7 +1137,7 @@ async fn send(
                     "message": message,
                     "duplicate": duplicate,
                     "message_id": res["message_id"],
-                })))
+                })).into_response())
             }
             TargetKind::Agent(target_id) => {
                 if exp.size > AGENT {
@@ -1054,7 +1158,7 @@ async fn send(
                         "message": format!("Already sent to {agent_name} ({saved_as})."),
                         "duplicate": true,
                         "saved_as": saved_as,
-                    })));
+                    })).into_response());
                 }
                 let agent_name = existing.0;
                 let preview = exp.text_preview()?;
@@ -1105,7 +1209,7 @@ async fn send(
                             "message": message,
                             "duplicate": duplicate,
                             "saved_as": final_path,
-                        })))
+                        })).into_response())
                     }
                     Err(err) => {
                         let _ = fs::remove_file(&full_path);
