@@ -1133,16 +1133,28 @@ Tell me which lanes passed, and never print any key or token.</p>
     function wakeSetupMessage(bot) {
       return `Please set up your OSminiAI wake so my messages here can wake you. 1) Create a webhook that receives POST requests (for a Grok Bot: a routine with a webhook trigger). 2) Run: osminiai team wake register --bot ${JSON.stringify(bot)} --url <your webhook URL> --sign stripe 3) Make the webhook check the OSminiAI-Wake-Signature header with the secret saved by that command. I'll approve it in OSminiAI.`;
     }
-    async function decideWake(bot, op, btn) {
+    async function refreshTeamNow() {
+      if (state.panel === "team") {
+        await loadTeam();
+      } else {
+        const fresh = await api(teamPath);
+        teamData = fresh;
+        routing(fresh);
+      }
+    }
+    async function decideWake(bot, op, id, btn) {
       if (btn) btn.disabled = true;
       try {
-        const res = await teamPost("/wake", { op, bot });
+        const res = await teamPost("/wake", { op, bot, id });
         if (op === "approve") toast("Wake approved · " + (res.last || res.wake_state || "done"));
         else toast("Pending wake rejected");
-        await loadTeam();
+        await refreshTeamNow();
       } catch (e) {
         toast(e.message);
         if (btn) btn.disabled = false;
+        if (String(e?.message || "").includes("This request changed, please check it again")) {
+          try { await refreshTeamNow(); } catch {}
+        }
       }
     }
     function renderWakeApprovals(data) {
@@ -1155,6 +1167,7 @@ Tell me which lanes passed, and never print any key or token.</p>
       box.replaceChildren();
       box.hidden = !pending.length;
       for (const [bot, ws] of pending) {
+        const pendingId = ws.pending_id;
         const card = part(box, "div", "", "needs-you");
         const row = part(card, "div", "", "row");
         part(row, "span", "Wake approval needed", "pill needs");
@@ -1162,10 +1175,10 @@ Tell me which lanes passed, and never print any key or token.</p>
         part(row, "span", "Destination: " + (ws.pending_destination || "(unknown)"), "muted");
         const approve = part(row, "button", "Approve", "primary");
         approve.type = "button";
-        approve.onclick = () => decideWake(bot, "approve", approve);
+        approve.onclick = () => decideWake(bot, "approve", pendingId, approve);
         const reject = part(row, "button", "Reject", "ghost");
         reject.type = "button";
-        reject.onclick = () => decideWake(bot, "reject", reject);
+        reject.onclick = () => decideWake(bot, "reject", pendingId, reject);
       }
     }
     function routing(data) {
@@ -1204,13 +1217,14 @@ Tell me which lanes passed, and never print any key or token.</p>
               copy.type="button";
               copy.onclick=()=>copyRemote(wakeSetupMessage(bot));
             } else if (ws.state==="waiting_approval") {
+              const pendingId=ws.pending_id;
               part(row,"span","Destination: "+(ws.pending_destination||"(unknown)"),"muted");
               const approve=part(row,"button","Approve","primary");
               approve.type="button";
-              approve.onclick=()=>decideWake(bot,"approve",approve);
+              approve.onclick=()=>decideWake(bot,"approve",pendingId,approve);
               const reject=part(row,"button","Reject","ghost");
               reject.type="button";
-              reject.onclick=()=>decideWake(bot,"reject",reject);
+              reject.onclick=()=>decideWake(bot,"reject",pendingId,reject);
             }
           }
         }
@@ -1925,16 +1939,17 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
         } else part(body,"p","Waiting for the first post.","muted");
         if (settings.action) part(body,"p",(settings.action.kind==="webhook"?"Webhook · "+(settings.action.auth||"none")+" · URL hidden":"Local command")+(settings.last?" · "+settings.last+" · "+teamTime(settings.at):""),"muted");
         if (ws?.state==="waiting_approval") {
+          const pendingId=ws.pending_id;
           const box=part(body,"div","","needs-you");
           part(box,"span","Wake approval needed","pill needs");
           part(box,"p","Destination: "+(ws.pending_destination||"(unknown)"));
           const row=part(box,"div","","row");
           const approve=part(row,"button","Approve","primary");
           approve.type="button";
-          approve.onclick=()=>decideWake(bot,"approve",approve);
+          approve.onclick=()=>decideWake(bot,"approve",pendingId,approve);
           const reject=part(row,"button","Reject","ghost");
           reject.type="button";
-          reject.onclick=()=>decideWake(bot,"reject",reject);
+          reject.onclick=()=>decideWake(bot,"reject",pendingId,reject);
         } else if (ws?.state==="not_set_up") {
           const row=part(body,"div","","row");
           part(row,"span","Wake: not set up","pill off");

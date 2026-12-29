@@ -953,7 +953,7 @@ pub(crate) async fn view(State(s): State<DashboardState>) -> Reply {
         for name in obj.keys() {
             wake_status.insert(
                 name.clone(),
-                wake::view_status(&store, name, log.bots.get(name)),
+                wake::view_status(&hub.team().home, &store, name, log.bots.get(name)),
             );
         }
     }

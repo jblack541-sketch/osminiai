@@ -27,6 +27,9 @@ pub enum Action {
         bot: Option<String>,
         #[arg(long)]
         proxy: Option<String>,
+        /// Replace an existing saved Team connection to another hub (creates a 0600 backup)
+        #[arg(long)]
+        replace: bool,
     },
     /// Enable the feed and print a private join command from the local dashboard
     Invite {
@@ -41,6 +44,9 @@ pub enum Action {
         token_stdin: bool,
         #[arg(long)]
         proxy: Option<String>,
+        /// Replace an existing saved Team connection to another hub (creates a 0600 backup)
+        #[arg(long)]
+        replace: bool,
     },
     Status {
         message_id: Option<String>,
@@ -629,16 +635,270 @@ struct Invite {
     token: String,
     bot: String,
 }
+struct ParsedInvite {
+    urls: Vec<String>,
+    hubs: Vec<String>,
+    display_hub: String,
+    token: String,
+    bot: String,
+    proxy: Option<String>,
+}
+enum SavedConnection {
+    Missing,
+    Valid { hub: String, proxy: Option<String> },
+    Invalid,
+}
+fn normalize_hub_url(raw: &str) -> Option<String> {
+    let u = web(raw.trim())?;
+    if u.path() != "/" || u.query().is_some() || u.fragment().is_some() {
+        return None;
+    }
+    Some(u.origin().ascii_serialization())
+}
+fn inspect_saved_connection(path: &Path) -> SavedConnection {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SavedConnection::Missing,
+        Err(_) => return SavedConnection::Invalid,
+        Ok(meta) if !meta.is_file() => return SavedConnection::Invalid,
+        Ok(_) => {}
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return SavedConnection::Invalid;
+    };
+    let Ok(saved) = serde_json::from_slice::<Connection>(&bytes) else {
+        return SavedConnection::Invalid;
+    };
+    if saved.token.trim().is_empty() {
+        return SavedConnection::Invalid;
+    }
+    match normalize_hub_url(&saved.url) {
+        Some(hub) => SavedConnection::Valid {
+            hub,
+            proxy: saved.proxy,
+        },
+        None => SavedConnection::Invalid,
+    }
+}
+fn refuse_hub_change(existing_hub: &str, requested_hub: &str) -> E {
+    E::msg(format!(
+        "this computer user already has a saved Team connection to {existing_hub}, shared by the bots on this computer; nothing was changed; to switch every bot to the new hub {requested_hub}, run the same command again with --replace"
+    ))
+}
+fn refuse_unreadable_connection(path: &Path, requested_hub: &str) -> E {
+    E::msg(format!(
+        "this computer user already has a saved Team connection at {} that is unreadable or damaged, shared by the bots on this computer; nothing was changed; to back it up and switch every bot to the new hub {requested_hub}, run the same command again with --replace",
+        path.display()
+    ))
+}
+fn ensure_credentials_dir(dir: &Path) -> Result<()> {
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !parent.try_exists()? {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    if !dir.try_exists()? {
+        crate::adapters::login::private(dir)?;
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir)?.permissions().mode();
+            if mode & 0o077 != 0 {
+                fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o700))?;
+            }
+        }
+    }
+    Ok(())
+}
+fn lock_credentials(dir: &Path) -> Result<fs::File> {
+    ensure_credentials_dir(dir)?;
+    let lock_path = dir.join("connection.lock");
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    file.lock()?;
+    Ok(file)
+}
+fn prepare_private_connection_tmp(dir: &Path, c: &Connection) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.write_all(&serde_json::to_vec_pretty(c)?)?;
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+fn save_private_connection(path: &Path, c: &Connection) -> Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let tmp = prepare_private_connection_tmp(dir, c)?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+fn unique_backup_candidate(path: &Path, ts: &str, pid: u32, seq: u32) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("connection.json");
+    let backup_name = if seq == 0 {
+        format!("{file_name}.bak-{ts}-{pid}")
+    } else {
+        format!("{file_name}.bak-{ts}-{pid}-{seq}")
+    };
+    path.with_file_name(backup_name)
+}
+fn replace_with_backup(path: &Path, c: &Connection) -> Result<PathBuf> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| E::msg(format!("Cannot inspect existing Team connection for backup: {e}")))?;
+    if !meta.is_file() {
+        return Err(E::msg(format!(
+            "Cannot back up {}: not a regular file",
+            path.display()
+        )));
+    }
+    let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let pid = std::process::id();
+    match fs::read(path) {
+        Ok(exact_bytes) => {
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)
+                .map_err(|e| E::msg(format!("Cannot create Team connection backup: {e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tmp.as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| E::msg(format!("Cannot secure Team connection backup: {e}")))?;
+            }
+            tmp.write_all(&exact_bytes)
+                .map_err(|e| E::msg(format!("Cannot write Team connection backup: {e}")))?;
+            tmp.as_file()
+                .sync_all()
+                .map_err(|e| E::msg(format!("Cannot sync Team connection backup: {e}")))?;
+            let mut backup_path = None;
+            let mut cur = tmp;
+            for seq in 0..10_000 {
+                let candidate = unique_backup_candidate(path, &ts, pid, seq);
+                match cur.persist_noclobber(&candidate) {
+                    Ok(_) => {
+                        backup_path = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        cur = e.file;
+                    }
+                    Err(e) => {
+                        return Err(E::msg(format!(
+                            "Cannot save Team connection backup: {}",
+                            e.error
+                        )))
+                    }
+                }
+            }
+            let backup_path = backup_path
+                .ok_or_else(|| E::msg("Cannot allocate a unique Team connection backup file"))?;
+            save_private_connection(path, c)?;
+            Ok(backup_path)
+        }
+        Err(read_err) => {
+            let new_tmp = prepare_private_connection_tmp(dir, c).map_err(|e| {
+                E::msg(format!(
+                    "Cannot stage new Team connection before backing up unreadable file ({read_err}): {e}"
+                ))
+            })?;
+            let mut backup_path = None;
+            for seq in 0..10_000 {
+                let candidate = unique_backup_candidate(path, &ts, pid, seq);
+                match fs::hard_link(path, &candidate) {
+                    Ok(()) => {
+                        backup_path = Some(candidate);
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        return Err(E::msg(format!(
+                            "Cannot back up unreadable Team connection ({read_err}): {e}"
+                        )))
+                    }
+                }
+            }
+            let backup_path = backup_path
+                .ok_or_else(|| E::msg("Cannot allocate a unique Team connection backup file"))?;
+            if let Err(e) = new_tmp.persist(path) {
+                let _ = fs::remove_file(&backup_path);
+                return Err(e.error.into());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(backup_path)
+        }
+    }
+}
+fn commit_connection(
+    path: &Path,
+    c: &Connection,
+    allowed_same_hubs: &[String],
+    requested_hub: &str,
+    replace: bool,
+) -> Result<Option<PathBuf>> {
+    let dir = path.parent().unwrap();
+    if !replace {
+        match inspect_saved_connection(path) {
+            SavedConnection::Missing => {}
+            SavedConnection::Invalid => return Err(refuse_unreadable_connection(path, requested_hub)),
+            SavedConnection::Valid { hub, .. } => {
+                if !allowed_same_hubs.iter().any(|h| h == &hub) {
+                    return Err(refuse_hub_change(&hub, requested_hub));
+                }
+            }
+        }
+    }
+    let _lock = lock_credentials(dir)?;
+    match inspect_saved_connection(path) {
+        SavedConnection::Missing => {
+            save_private_connection(path, c)?;
+            Ok(None)
+        }
+        SavedConnection::Invalid => {
+            if !replace {
+                return Err(refuse_unreadable_connection(path, requested_hub));
+            }
+            Ok(Some(replace_with_backup(path, c)?))
+        }
+        SavedConnection::Valid { hub, .. } => {
+            if replace {
+                Ok(Some(replace_with_backup(path, c)?))
+            } else if allowed_same_hubs.iter().any(|h| h == &hub) {
+                save_private_connection(path, c)?;
+                Ok(None)
+            } else {
+                Err(refuse_hub_change(&hub, requested_hub))
+            }
+        }
+    }
+}
 /// Windows PowerShell can prefix piped text with a byte order mark.
 fn clean(input: &str) -> &str {
     input.trim_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
 }
-async fn join(
-    home: &Path,
-    code: &str,
-    bot: Option<String>,
-    proxy: Option<String>,
-) -> Result<(Connection, Value)> {
+fn parse_invite(code: &str, bot: Option<String>, proxy: Option<String>) -> Result<ParsedInvite> {
     let bad = || E::msg("Invalid Team join code");
     if code.len() > 65536 {
         return Err(bad());
@@ -652,75 +912,183 @@ async fn join(
         return Err(bad());
     }
     let proxy = proxy.or_else(|| var("PROXY"));
-    let mut attempts = vec![];
-    let mut fallback = vec![];
-    for url in invite.urls {
+    let mut hubs = Vec::new();
+    for url in &invite.urls {
         let c = Connection {
-            home: home.to_owned(),
+            home: PathBuf::new(),
             dashboard: false,
             host: false,
-            url,
+            url: url.clone(),
             token: invite.token.clone(),
             bot: Some(name.clone()),
             proxy: proxy.clone(),
         };
         c.validate().map_err(|_| bad())?;
-        if proxy.is_none()
-            && web(&c.url)
-                .and_then(|u| u.host_str()?.parse().ok())
-                .is_some_and(super::super::remote::is_tailscale)
+        let norm = normalize_hub_url(url).ok_or_else(bad)?;
+        if !hubs.contains(&norm) {
+            hubs.push(norm);
+        }
+    }
+    let display_hub = hubs
+        .iter()
+        .find(|h| !h.ends_with(":0"))
+        .or_else(|| hubs.first())
+        .cloned()
+        .ok_or_else(bad)?;
+    Ok(ParsedInvite {
+        urls: invite.urls,
+        hubs,
+        display_hub,
+        token: invite.token,
+        bot: name,
+        proxy,
+    })
+}
+fn candidates_for_url(
+    home: &Path,
+    parsed: &ParsedInvite,
+    url: &str,
+    extra_proxy: Option<&str>,
+) -> (Connection, Vec<Connection>) {
+    let c = Connection {
+        home: home.to_owned(),
+        dashboard: false,
+        host: false,
+        url: url.to_owned(),
+        token: parsed.token.clone(),
+        bot: Some(parsed.bot.clone()),
+        proxy: parsed.proxy.clone(),
+    };
+    let mut fallback = Vec::new();
+    if parsed.proxy.is_none() {
+        let mut proxies = Vec::new();
+        if let Some(sp) = extra_proxy {
+            if sp.starts_with("http://") {
+                proxies.push(sp.to_owned());
+            }
+        }
+        if web(&c.url)
+            .and_then(|u| u.host_str()?.parse().ok())
+            .is_some_and(super::super::remote::is_tailscale)
         {
-            let mut proxies = vec![];
             for p in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]
                 .into_iter()
                 .filter_map(|k| env::var(k).ok())
                 .chain(["http://127.0.0.1:1055".into()])
             {
                 if p.starts_with("http://") && !proxies.contains(&p) {
-                    proxies.push(p)
+                    proxies.push(p);
                 }
             }
-            for p in proxies {
-                fallback.push(Connection {
-                    proxy: Some(p),
-                    ..c.clone()
-                });
+        }
+        for p in proxies {
+            fallback.push(Connection {
+                proxy: Some(p),
+                ..c.clone()
+            });
+        }
+    }
+    (c, fallback)
+}
+async fn join_connect(
+    home: &Path,
+    parsed: &ParsedInvite,
+    preferred: Option<(&str, Option<&str>)>,
+) -> Result<(Connection, Value, bool)> {
+    let mut pref_attempts = Vec::new();
+    let mut pref_fallback = Vec::new();
+    let mut other_attempts = Vec::new();
+    let mut other_fallback = Vec::new();
+
+    for url in &parsed.urls {
+        let norm = normalize_hub_url(url);
+        if let Some((pref_hub, saved_proxy)) = preferred {
+            if norm.as_deref() == Some(pref_hub) {
+                let (c, fb) = candidates_for_url(home, parsed, url, saved_proxy);
+                pref_attempts.push(c);
+                pref_fallback.extend(fb);
+                continue;
             }
         }
-        attempts.push(c);
+        let (c, fb) = candidates_for_url(home, parsed, url, None);
+        other_attempts.push(c);
+        other_fallback.extend(fb);
     }
-    // Try every advertised address before spending the retry window on one.
-    let mut retry = Vec::new();
+
+    let mut pref_retry = Vec::new();
+    let mut other_retry = Vec::new();
+    let mut pref_auth_rejected = false;
     let mut last = E::msg("Team code revoked");
-    for c in attempts.into_iter().chain(fallback) {
+
+    for c in pref_attempts.into_iter().chain(pref_fallback) {
         match c
-            .call("check", Some(json!({"bot": name})), 0, Duration::ZERO)
+            .call("check", Some(json!({"bot": parsed.bot})), 0, Duration::ZERO)
             .await
         {
-            Ok(v) if v["ok"] == true => return Ok((c, v)),
-            Ok(_) => last = E::msg("Team code revoked"),
+            Ok(v) if v["ok"] == true => return Ok((c, v, false)),
+            Ok(_) => {
+                pref_auth_rejected = true;
+                last = E::msg("Team code revoked");
+            }
             Err(f) => {
+                if matches!(f.status, 401 | 403) {
+                    pref_auth_rejected = true;
+                }
                 if f.transient {
-                    retry.push(c)
+                    pref_retry.push(c);
                 }
                 last = f.into();
             }
         }
     }
+
+    // Try every advertised address before spending the retry window on one.
+    for c in other_attempts.into_iter().chain(other_fallback) {
+        match c
+            .call("check", Some(json!({"bot": parsed.bot})), 0, Duration::ZERO)
+            .await
+        {
+            Ok(v) if v["ok"] == true => return Ok((c, v, pref_auth_rejected)),
+            Ok(_) => last = E::msg("Team code revoked"),
+            Err(f) => {
+                if f.transient {
+                    other_retry.push(c);
+                }
+                last = f.into();
+            }
+        }
+    }
+
     let limit = budget();
     let start = std::time::Instant::now();
-    for c in retry {
+    for (is_pref, c) in pref_retry
+        .into_iter()
+        .map(|c| (true, c))
+        .chain(other_retry.into_iter().map(|c| (false, c)))
+    {
         let remaining = limit.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             break;
         }
         match c
-            .call("check", Some(json!({"bot": name})), 0, remaining)
+            .call("check", Some(json!({"bot": parsed.bot})), 0, remaining)
             .await
         {
-            Ok(v) if v["ok"] == true => return Ok((c, v)),
-            Ok(_) => last = E::msg("Team code revoked"),
-            Err(f) => last = f.into(),
+            Ok(v) if v["ok"] == true => {
+                return Ok((c, v, if is_pref { false } else { pref_auth_rejected }))
+            }
+            Ok(_) => {
+                if is_pref {
+                    pref_auth_rejected = true;
+                }
+                last = E::msg("Team code revoked");
+            }
+            Err(f) => {
+                if is_pref && matches!(f.status, 401 | 403) {
+                    pref_auth_rejected = true;
+                }
+                last = f.into();
+            }
         }
     }
     Err(last)
@@ -1215,16 +1583,43 @@ pub async fn run(
             code_stdin,
             bot,
             proxy,
+            replace,
         } => {
             let mut code = code.unwrap_or_default();
             if code_stdin {
                 std::io::stdin().read_line(&mut code)?;
             }
-            let (c, check_v) = join(&home, clean(&code), bot, proxy).await?;
-            let dir = path.parent().unwrap();
-            fs::create_dir_all(dir.parent().unwrap())?;
-            crate::adapters::login::private(dir)?;
-            host::save(&path, &c)?;
+            let parsed = parse_invite(clean(&code), bot, proxy)?;
+            let preferred_existing = if replace {
+                None
+            } else {
+                match inspect_saved_connection(&path) {
+                    SavedConnection::Missing => None,
+                    SavedConnection::Invalid => {
+                        return Err(refuse_unreadable_connection(&path, &parsed.display_hub))
+                    }
+                    SavedConnection::Valid { hub, proxy } => {
+                        if !parsed.hubs.iter().any(|h| h == &hub) {
+                            return Err(refuse_hub_change(&hub, &parsed.display_hub));
+                        }
+                        Some((hub, proxy))
+                    }
+                }
+            };
+            let pref_ref = preferred_existing
+                .as_ref()
+                .map(|(h, p)| (h.as_str(), p.as_deref()));
+            let (c, check_v, pref_auth_rejected) =
+                join_connect(&home, &parsed, pref_ref).await?;
+            let winning_hub =
+                normalize_hub_url(&c.url).unwrap_or_else(|| parsed.display_hub.clone());
+            let allowed_same_hubs = if pref_auth_rejected {
+                vec![winning_hub.clone()]
+            } else {
+                parsed.hubs.clone()
+            };
+            let backup =
+                commit_connection(&path, &c, &allowed_same_hubs, &winning_hub, replace)?;
             let mut wake_state = check_v
                 .get("wake_state")
                 .and_then(|s| s.as_str())
@@ -1258,6 +1653,9 @@ pub async fn run(
             });
             if machine {
                 let mut out = json!({"ok":true,"bot":c.bot});
+                if let Some(bak) = &backup {
+                    out["backup"] = json!(bak);
+                }
                 if let Some(ws) = &wake_state {
                     out["wake_state"] = json!(ws);
                     if ws != "ready" {
@@ -1268,6 +1666,9 @@ pub async fn run(
                 }
                 println!("{out}");
                 return Ok(());
+            }
+            if let Some(bak) = &backup {
+                println!("Previous Team connection backed up to {}", bak.display());
             }
             println!("{}", super::INSTRUCTIONS);
             let name = serde_json::to_string(&c.bot)?;
@@ -1427,6 +1828,7 @@ pub async fn run(
             mut token,
             token_stdin,
             proxy,
+            replace,
         } => {
             if token_stdin {
                 let mut line = String::new();
@@ -1444,12 +1846,18 @@ pub async fn run(
             };
             c.validate()?;
             client(&c.url, c.proxy.as_deref(), 10)?;
-            let dir = path.parent().unwrap();
-            fs::create_dir_all(dir.parent().unwrap())?;
-            crate::adapters::login::private(dir)?;
-            host::save(&path, &c)?;
+            let requested_hub =
+                normalize_hub_url(&c.url).ok_or_else(|| E::msg("Invalid Team URL"))?;
+            let allowed = vec![requested_hub.clone()];
+            let backup = commit_connection(&path, &c, &allowed, &requested_hub, replace)?;
             if machine {
-                println!("{}", json!({"ok":true}))
+                let mut out = json!({"ok":true});
+                if let Some(bak) = &backup {
+                    out["backup"] = json!(bak);
+                }
+                println!("{out}");
+            } else if let Some(bak) = &backup {
+                println!("Previous Team connection backed up to {}", bak.display());
             }
         }
         action => {
@@ -1990,5 +2398,123 @@ mod tests {
         let mut p = post();
         p.bot = value;
         assert!(redact(&mut p, &store).is_err());
+    }
+
+    #[test]
+    fn hub_url_normalization_and_backup_guard() {
+        // Case-insensitive scheme/host, default ports, and trailing slashes normalize identically.
+        for (a, b) in [
+            ("http://Example.COM:80/", "HTTP://example.com"),
+            ("https://TEAM.Example.Org:443/", "HTTPS://team.example.org"),
+            ("http://127.0.0.1:7429/", "HTTP://127.0.0.1:7429"),
+            ("http://[2001:DB8::0:1]:7429/", "http://[2001:db8::1]:7429"),
+            ("http://[::1]:80/", "http://[::1]"),
+        ] {
+            assert_eq!(
+                normalize_hub_url(a),
+                normalize_hub_url(b),
+                "{a} vs {b}"
+            );
+            assert!(normalize_hub_url(a).is_some());
+        }
+        // Non-default ports and different schemes remain distinct.
+        assert_ne!(
+            normalize_hub_url("http://example.com:7429"),
+            normalize_hub_url("http://example.com:7430")
+        );
+        assert_ne!(
+            normalize_hub_url("http://example.com"),
+            normalize_hub_url("https://example.com")
+        );
+        // URLs with paths, queries, fragments, or userinfo are rejected.
+        for bad in [
+            "http://user:secret@example.com/",
+            "http://example.com/secret",
+            "http://example.com/?token=123",
+            "http://example.com/#frag",
+        ] {
+            assert!(normalize_hub_url(bad).is_none(), "{bad}");
+        }
+
+        // Direct check-and-save unit checks: exact byte preservation on refusal, unique 0600 backups on --replace,
+        // corrupt file refusal, and backup failure preventing replacement.
+        let dir = tempfile::tempdir().unwrap();
+        let client_dir = dir.path().join("team-client");
+        let path = client_dir.join("connection.json");
+        let c1 = Connection {
+            url: "http://hub-one.example:7429".into(),
+            token: "tok-secret-1".into(),
+            bot: Some("BotA".into()),
+            ..Default::default()
+        };
+        let hub1 = normalize_hub_url(&c1.url).unwrap();
+        assert!(commit_connection(&path, &c1, std::slice::from_ref(&hub1), &hub1, false)
+            .unwrap()
+            .is_none());
+
+        // Write custom-formatted bytes for hub-one to verify byte-for-byte preservation.
+        let exact_bytes = b"{\n  \"bot\": \"BotA\",\n  \"url\": \"http://hub-one.example:7429/\",\n  \"token\": \"tok-secret-1\",\n  \"proxy\": null\n}\n";
+        fs::write(&path, exact_bytes).unwrap();
+
+        let c2 = Connection {
+            url: "http://hub-two.example:7429".into(),
+            token: "tok-secret-1".into(), // Same token string must NOT make an unrelated hub count as same!
+            bot: Some("BotB".into()),
+            ..Default::default()
+        };
+        let hub2 = normalize_hub_url(&c2.url).unwrap();
+        let err = commit_connection(&path, &c2, std::slice::from_ref(&hub2), &hub2, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("http://hub-one.example:7429"));
+        assert!(err.contains("http://hub-two.example:7429"));
+        assert!(err.contains("--replace"));
+        assert!(!err.contains("tok-secret-1"));
+        assert_eq!(fs::read(&path).unwrap(), exact_bytes);
+
+        // Replacing twice creates two distinct 0600 backups without overwriting the first.
+        let bak1 = commit_connection(&path, &c2, std::slice::from_ref(&hub2), &hub2, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(&bak1).unwrap(), exact_bytes);
+        let after_first_replace = fs::read(&path).unwrap();
+        let bak2 = commit_connection(&path, &c1, std::slice::from_ref(&hub1), &hub1, true)
+            .unwrap()
+            .unwrap();
+        assert_ne!(bak1, bak2);
+        assert_eq!(fs::read(&bak1).unwrap(), exact_bytes, "earlier backup preserved");
+        assert_eq!(fs::read(&bak2).unwrap(), after_first_replace);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in [&path, &bak1, &bak2] {
+                assert_eq!(fs::metadata(f).unwrap().permissions().mode() & 0o077, 0);
+            }
+        }
+
+        // Corrupt file is refused without --replace and preserved byte-for-byte; --replace backs it up.
+        let corrupt_bytes = b"{not-valid-json secret-inside";
+        fs::write(&path, corrupt_bytes).unwrap();
+        let err = commit_connection(&path, &c2, std::slice::from_ref(&hub2), &hub2, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--replace") && !err.contains("secret-inside"));
+        assert_eq!(fs::read(&path).unwrap(), corrupt_bytes);
+        let bak_corrupt = commit_connection(&path, &c2, std::slice::from_ref(&hub2), &hub2, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(&bak_corrupt).unwrap(), corrupt_bytes);
+
+        // If backup fails (e.g. read-only directory on Unix), replacement fails without modifying connection.json.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let current_bytes = fs::read(&path).unwrap();
+            fs::set_permissions(&client_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let res = commit_connection(&path, &c1, std::slice::from_ref(&hub1), &hub1, true);
+            fs::set_permissions(&client_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(res.is_err(), "expected failure when backup cannot be created");
+            assert_eq!(fs::read(&path).unwrap(), current_bytes, "connection.json untouched");
+        }
     }
 }

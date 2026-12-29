@@ -865,17 +865,7 @@ async fn remote_wake_register_cli_lifecycle() {
     assert!(join_stdout.contains("not_set_up"));
     assert!(join_stdout.contains("osminiai team wake register --bot \"GrokHelper\" --url"));
 
-    // Overwrite connection.json to point directly to remote_url (in case invite advertised another local IP).
-    let mut conn: Value =
-        serde_json::from_slice(&std::fs::read(bot_home.path().join("team-client/connection.json")).unwrap())
-            .unwrap();
-    conn["url"] = json!(remote_url);
-    std::fs::write(
-        bot_home.path().join("team-client/connection.json"),
-        conn.to_string(),
-    )
-    .unwrap();
-
+    // Rejoining the same hub without --replace succeeds cleanly.
     let join_json = run_bot(&["join", &code, "--json"]);
     assert!(join_json.status.success(), "{join_json:?}");
     let jv: Value = serde_json::from_slice(&join_json.stdout).unwrap();
@@ -884,7 +874,10 @@ async fn remote_wake_register_cli_lifecycle() {
         .as_str()
         .unwrap()
         .contains("osminiai team wake register"));
-    // Restore connection url to local remote_url
+    // Point connection url directly to loopback remote_url for local test calls.
+    let mut conn: Value =
+        serde_json::from_slice(&std::fs::read(bot_home.path().join("team-client/connection.json")).unwrap())
+            .unwrap();
     conn["url"] = json!(remote_url);
     std::fs::write(
         bot_home.path().join("team-client/connection.json"),
@@ -939,10 +932,38 @@ async fn remote_wake_register_cli_lifecycle() {
     assert_eq!(wait_out.status.code(), Some(2));
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-    // 6. Owner approves in local dashboard -> activates + auto-tests with Stripe signature!
-    let app_res: Value = client
+    // 6. Owner approves in local dashboard using the captured pending_id -> activates + auto-tests with Stripe signature!
+    let before_view: Value = client
+        .get(format!("{local_url}/api/team"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pending_id = before_view["wake_status"]["GrokHelper"]["pending_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Missing or wrong id is refused with HTTP 409 Conflict and sends no webhook.
+    let missing_id_res = client
         .post(format!("{local_url}/api/team/wake"))
         .json(&json!({"op":"approve","bot":"GrokHelper"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_id_res.status(), 409);
+    let missing_err: Value = missing_id_res.json().await.unwrap();
+    assert_eq!(
+        missing_err["error"],
+        "This request changed, please check it again"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    let app_res: Value = client
+        .post(format!("{local_url}/api/team/wake"))
+        .json(&json!({"op":"approve","bot":"GrokHelper","id":pending_id}))
         .send()
         .await
         .unwrap()
@@ -1020,4 +1041,283 @@ async fn remote_wake_register_cli_lifecycle() {
         .json(&json!({"enabled": false}))
         .send()
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_and_connect_protect_existing_hub_and_support_replace() {
+    use axum::{http::HeaderMap, routing::post, Json, Router};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    async fn spawn_hub() -> (String, u16, Arc<Mutex<String>>, tokio::task::JoinHandle<()>) {
+        let token = Arc::new(Mutex::new(format!("tok_{}", uuid::Uuid::new_v4().simple())));
+        let tok_c = token.clone();
+        let app = Router::new().route(
+            "/api/team/check",
+            post(move |headers: HeaderMap| {
+                let expected = format!("Bearer {}", tok_c.lock().unwrap());
+                async move {
+                    let ok = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        == Some(expected.as_str());
+                    Json(json!({"ok": ok, "route_outputs": false, "wake_state": "ready"}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}");
+        let handle = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, port, token, handle)
+    }
+
+    fn make_code(urls: &[&str], token: &str, bot: &str) -> String {
+        let payload = json!({"urls": urls, "token": token, "bot": bot});
+        format!("osm1.{}", URL_SAFE_NO_PAD.encode(payload.to_string()))
+    }
+
+    let (hub1_url, hub1_port, hub1_tok, h1) = spawn_hub().await;
+    let (hub2_url, _hub2_port, hub2_tok, h2) = spawn_hub().await;
+
+    // --- Part A: `team connect` ---
+    let user_a = tempfile::tempdir().unwrap();
+    let home_a1 = tempfile::tempdir().unwrap();
+    let home_a2 = tempfile::tempdir().unwrap();
+    let conn_path_a = user_a.path().join("team-client/connection.json");
+
+    let run_in = |user: &std::path::Path, home: &std::path::Path, args: &[&str]| {
+        team_command()
+            .env("OSMINIAI_USER_DIR", user)
+            .env("OSMINIAI_HOME", home)
+            .env_remove("OSMINIAI_BOT")
+            .stdin(std::process::Stdio::null())
+            .arg("team")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. First-time `connect` saves private connection.
+    let tok1 = hub1_tok.lock().unwrap().clone();
+    let tok2 = hub2_tok.lock().unwrap().clone();
+    let c_first = run_in(
+        user_a.path(),
+        home_a1.path(),
+        &["connect", &hub1_url, "--token", &tok1, "--json"],
+    );
+    assert!(c_first.status.success(), "{c_first:?}");
+    let v_first: Value = serde_json::from_slice(&c_first.stdout).unwrap();
+    assert_eq!(v_first["ok"], true);
+    assert!(v_first.get("backup").is_none());
+
+    // 2. Same-hub `connect` with equivalent URL spelling (uppercase scheme, trailing slash) + rotated token works with no flag!
+    let alt_hub1 = format!("HTTP://127.0.0.1:{hub1_port}/");
+    let rotated_tok1 = format!("tok_rot_{}", uuid::Uuid::new_v4().simple());
+    let c_same = run_in(
+        user_a.path(),
+        home_a2.path(),
+        &["connect", &alt_hub1, "--token", &rotated_tok1],
+    );
+    assert!(c_same.status.success(), "{c_same:?}");
+    let saved_same: Value = serde_json::from_slice(&std::fs::read(&conn_path_a).unwrap()).unwrap();
+    assert_eq!(saved_same["token"], rotated_tok1);
+
+    // 3. Different-hub `connect` without --replace (even with --yes, and even if env override is set!) refuses immediately,
+    // preserves exact bytes, exits nonzero without prompting, and prints no tokens.
+    let exact_before = std::fs::read(&conn_path_a).unwrap();
+    for extra in [&[][..], &["--yes"][..], &["--yes", "--json"][..]] {
+        let mut args = vec!["connect", &hub2_url, "--token", &tok2];
+        args.extend_from_slice(extra);
+        let refused = team_command()
+            .env("OSMINIAI_USER_DIR", user_a.path())
+            .env("OSMINIAI_HOME", home_a2.path())
+            .env("OSMINIAI_TEAM_URL", &hub2_url) // env override must NOT fool the saved-file check!
+            .stdin(std::process::Stdio::null())
+            .arg("team")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!refused.status.success(), "{args:?} should fail");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(combined.contains(&hub1_url));
+        assert!(combined.contains(&hub2_url));
+        assert!(combined.contains("shared by the bots on this computer"));
+        assert!(combined.contains("--replace"));
+        assert!(!combined.contains(&rotated_tok1) && !combined.contains(&tok2));
+        if extra.contains(&"--json") {
+            let err_json: Value = serde_json::from_slice(&refused.stdout).unwrap();
+            assert_eq!(err_json["ok"], false);
+        }
+        assert_eq!(std::fs::read(&conn_path_a).unwrap(), exact_before);
+    }
+
+    // 4. `connect --replace` backs up the exact previous file to a unique 0600 file and keeps --json stdout valid JSON.
+    let c_rep = run_in(
+        user_a.path(),
+        home_a2.path(),
+        &["connect", &hub2_url, "--token", &tok2, "--replace", "--json"],
+    );
+    assert!(c_rep.status.success(), "{c_rep:?}");
+    let rep_json: Value = serde_json::from_slice(&c_rep.stdout).unwrap();
+    assert_eq!(rep_json["ok"], true);
+    let bak_a1 = std::path::PathBuf::from(rep_json["backup"].as_str().unwrap());
+    assert_eq!(bak_a1.parent().unwrap(), conn_path_a.parent().unwrap());
+    assert_eq!(std::fs::read(&bak_a1).unwrap(), exact_before);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&bak_a1).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+
+    // Plain-text `connect --replace` also tells the user where the backup is and does not overwrite bak_a1.
+    let after_hub2_bytes = std::fs::read(&conn_path_a).unwrap();
+    let c_rep2 = run_in(
+        user_a.path(),
+        home_a1.path(),
+        &["connect", &hub1_url, "--token", &tok1, "--replace"],
+    );
+    assert!(c_rep2.status.success(), "{c_rep2:?}");
+    let rep2_out = String::from_utf8(c_rep2.stdout).unwrap();
+    assert!(rep2_out.contains("connection.json.bak-"));
+    assert_eq!(std::fs::read(&bak_a1).unwrap(), exact_before);
+    let backups: Vec<_> = std::fs::read_dir(conn_path_a.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("connection.json.bak-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 2);
+    assert!(backups.iter().any(|e| std::fs::read(e.path()).unwrap() == after_hub2_bytes));
+
+    // --- Part B: `team join` ---
+    let user_b = tempfile::tempdir().unwrap();
+    let home_b1 = tempfile::tempdir().unwrap();
+    let home_b2 = tempfile::tempdir().unwrap();
+    let conn_path_b = user_b.path().join("team-client/connection.json");
+
+    // 1. First-time `join` saves connection.
+    let code1 = make_code(&[&hub1_url], &tok1, "BotOne");
+    let j1 = run_in(user_b.path(), home_b1.path(), &["join", &code1, "--json"]);
+    assert!(j1.status.success(), "{j1:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&j1.stdout).unwrap()["bot"],
+        "BotOne"
+    );
+
+    // 2. Rotate hub1's token, use equivalent URL spelling, and join a DIFFERENT bot on the same hub without --replace!
+    let new_hub1_tok = format!("tok_new_{}", uuid::Uuid::new_v4().simple());
+    *hub1_tok.lock().unwrap() = new_hub1_tok.clone();
+    let code1_rot = make_code(&[&alt_hub1], &new_hub1_tok, "BotTwo");
+    let j_same = run_in(
+        user_b.path(),
+        home_b2.path(),
+        &["join", &code1_rot, "--json"],
+    );
+    assert!(j_same.status.success(), "{j_same:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&j_same.stdout).unwrap()["bot"],
+        "BotTwo"
+    );
+    let saved_b: Value = serde_json::from_slice(&std::fs::read(&conn_path_b).unwrap()).unwrap();
+    assert_eq!(saved_b["token"], new_hub1_tok);
+
+    // 3. Multi-URL invitation for the same hub prefers keeping the existing saved address when it works!
+    // Suppose hub2 is ALSO listed first in a multi-URL invite alongside hub1, and hub1 is currently saved:
+    // rejoining prefers saving hub1 (`127.0.0.1:<hub1_port>`) when hub1 works, rather than switching to the first URL!
+    let multi_same = make_code(&[&hub2_url, &hub1_url], &new_hub1_tok, "BotThree");
+    let j_pref = run_in(
+        user_b.path(),
+        home_b1.path(),
+        &["join", &multi_same, "--json"],
+    );
+    assert!(j_pref.status.success(), "{j_pref:?}");
+    let saved_pref: Value = serde_json::from_slice(&std::fs::read(&conn_path_b).unwrap()).unwrap();
+    assert_eq!(saved_pref["url"], hub1_url);
+
+    // 4. Different-hub `join` without --replace (even when hub2 has the EXACT SAME token string as hub1, and even with --yes!)
+    // is refused, preserves exact bytes, and prints neither token nor invite code.
+    *hub2_tok.lock().unwrap() = new_hub1_tok.clone();
+    let code2 = make_code(&[&hub2_url], &new_hub1_tok, "OtherHubBot");
+    let bytes_b_before = std::fs::read(&conn_path_b).unwrap();
+    for extra in [&[][..], &["--yes"][..], &["--yes", "--json"][..]] {
+        let mut args = vec!["join", &code2];
+        args.extend_from_slice(extra);
+        let refused = run_in(user_b.path(), home_b2.path(), &args);
+        assert!(!refused.status.success(), "{args:?} should fail");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(combined.contains(&hub1_url));
+        assert!(combined.contains(&hub2_url));
+        assert!(combined.contains("--replace"));
+        assert!(!combined.contains(&new_hub1_tok) && !combined.contains(&code2));
+        assert_eq!(std::fs::read(&conn_path_b).unwrap(), bytes_b_before);
+    }
+
+    // 5. `join --replace` backs up exact bytes with 0600 permissions and switches to hub2!
+    let j_rep = run_in(
+        user_b.path(),
+        home_b2.path(),
+        &["join", &code2, "--replace", "--json"],
+    );
+    assert!(j_rep.status.success(), "{j_rep:?}");
+    let j_rep_v: Value = serde_json::from_slice(&j_rep.stdout).unwrap();
+    assert_eq!(j_rep_v["ok"], true);
+    let bak_b = std::path::PathBuf::from(j_rep_v["backup"].as_str().unwrap());
+    assert_eq!(std::fs::read(&bak_b).unwrap(), bytes_b_before);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&bak_b).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+    let saved_after_rep: Value =
+        serde_json::from_slice(&std::fs::read(&conn_path_b).unwrap()).unwrap();
+    assert_eq!(saved_after_rep["url"], hub2_url);
+
+    // 6. Unreadable (chmod 0000 on Unix) or corrupt saved file is refused without --replace and backed up with --replace.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked_bytes = std::fs::read(&conn_path_b).unwrap();
+        std::fs::set_permissions(&conn_path_b, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let refused_unread = run_in(user_b.path(), home_b1.path(), &["join", &code1_rot]);
+        assert!(!refused_unread.status.success());
+        assert_eq!(
+            std::fs::metadata(&conn_path_b).unwrap().permissions().mode() & 0o777,
+            0
+        );
+        let replaced_unread = run_in(
+            user_b.path(),
+            home_b1.path(),
+            &["join", &code1_rot, "--replace", "--json"],
+        );
+        assert!(replaced_unread.status.success(), "{replaced_unread:?}");
+        let ru_v: Value = serde_json::from_slice(&replaced_unread.stdout).unwrap();
+        let bak_u = std::path::PathBuf::from(ru_v["backup"].as_str().unwrap());
+        assert_eq!(
+            std::fs::metadata(&bak_u).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        assert_eq!(std::fs::read(&bak_u).unwrap(), locked_bytes);
+    }
+
+    h1.abort();
+    h2.abort();
 }

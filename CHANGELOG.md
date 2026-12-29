@@ -3,7 +3,9 @@
 ## Unreleased
 
 - Remote bots can register their own public HTTPS webhook wake with `osminiai team wake register` (over the bot's Team connection), generating a private signing secret saved to a `0600` file on the bot and creating a pending request that the owner approves or rejects with one click on the Team tab.
-- Approving a pending wake in the dashboard activates it, trusts it locally, and runs an automatic webhook test; remote registration enforces public-HTTPS-only SSRF rules (DNS rebinding check at registration and each send, no redirects, no commands).
+- Approving or rejecting a pending wake is now bound to a cryptographically unguessable request ID covering the bot, destination, and signing configuration shown on the dashboard; if the request changes before the owner clicks, the host refuses with HTTP 409 (`This request changed, please check it again`) with no side effects and the dashboard refreshes immediately.
+- Approving a pending wake in the dashboard activates the checked request atomically, trusts it locally, and runs an automatic webhook test; remote registration enforces public-HTTPS-only SSRF rules (DNS rebinding check at registration and each send, no redirects, no commands).
+- `osminiai team join` and `osminiai team connect` no longer silently overwrite a saved per-user Team connection pointing to a different hub (or a damaged/unreadable connection file). Rejoining the same hub—including with a rotated token or another bot—still works with no flag and keeps the existing saved address when available; switching to a different hub requires `--replace`, which first saves a unique `0600` backup of the previous connection file beside it.
 - `osminiai team join`, `osminiai team route --bot <NAME> --json`, the route-on notice, and the Team Route toggles now show each bot's wake status (`not_set_up`, `waiting_approval`, `ready`, `test_failed`) along with a one-click copyable setup prompt and pending approval controls.
 
 ## v1.9.12

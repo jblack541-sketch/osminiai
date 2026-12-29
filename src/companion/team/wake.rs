@@ -3,7 +3,7 @@ use ring::hmac;
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum Action {
     Command {
@@ -21,6 +21,8 @@ pub(super) enum Action {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct PendingWake {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nonce: String,
     pub action: Action,
     pub requested_at: u64,
 }
@@ -304,7 +306,91 @@ fn destination_label(url: &str) -> String {
     }
     out
 }
+pub(crate) const STALE_WAKE_ERROR: &str = "This request changed, please check it again";
+
+fn new_pending_nonce() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| IO)?;
+    Ok(hex::encode(bytes))
+}
+
+fn parse_key_hex(s: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(s.trim()).ok()?;
+    bytes.try_into().ok()
+}
+
+fn wake_id_key(home: &std::path::Path) -> Option<[u8; 32]> {
+    let team_dir = home.join("team");
+    let key_path = team_dir.join("wake-id.key");
+    if let Ok(existing) = fs::read_to_string(&key_path) {
+        if let Some(k) = parse_key_hex(&existing) {
+            return Some(k);
+        }
+    }
+    fs::create_dir_all(home).ok()?;
+    crate::adapters::login::private(&team_dir).ok()?;
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).ok()?;
+    let encoded = hex::encode(random);
+    let mut tmp = tempfile::NamedTempFile::new_in(&team_dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .ok()?;
+    }
+    std::io::Write::write_all(&mut tmp, encoded.as_bytes()).ok()?;
+    tmp.as_file().sync_all().ok()?;
+    match tmp.persist_noclobber(&key_path) {
+        Ok(_) => Some(random),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if let Ok(existing) = fs::read_to_string(&key_path) {
+                if let Some(k) = parse_key_hex(&existing) {
+                    return Some(k);
+                }
+            }
+            e.file.persist(&key_path).ok()?;
+            Some(random)
+        }
+        Err(_) => None,
+    }
+}
+
+impl PendingWake {
+    pub(super) fn request_id(
+        &self,
+        home: &std::path::Path,
+        store: &secrets::Store,
+        bot: &str,
+    ) -> Option<String> {
+        let secret_key = wake_id_key(home)?;
+        let (resolved_url, resolved_secret) = match &self.action {
+            Action::Webhook {
+                url_secret, secret, ..
+            } => (
+                store.wake(url_secret, bot, "url"),
+                secret.as_deref().and_then(|n| store.wake(n, bot, "auth")),
+            ),
+            Action::Command { .. } => (None, None),
+        };
+        let payload = serde_json::to_vec(&json!([
+            "pending-wake-v1",
+            &self.nonce,
+            self.requested_at,
+            bot,
+            &self.action,
+            resolved_url,
+            resolved_secret,
+        ]))
+        .ok()?;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &secret_key);
+        Some(hex::encode(hmac::sign(&key, &payload)))
+    }
+}
+
 pub(super) fn view_status(
+    home: &std::path::Path,
     store: &secrets::Store,
     bot: &str,
     settings: Option<&Settings>,
@@ -312,13 +398,16 @@ pub(super) fn view_status(
     let state = state_of(settings);
     let mut row = json!({"state": state});
     if let Some(pending) = settings.and_then(|s| s.pending.as_ref()) {
+        if let Some(pid) = pending.request_id(home, store, bot) {
+            row["pending_id"] = json!(pid);
+        }
         row["pending_at"] = json!(pending.requested_at);
         if let Action::Webhook {
             url_secret, auth, ..
         } = &pending.action
         {
             if let Some(url) = store.wake(url_secret, bot, "url") {
-                row["pending_destination"] = json!(destination_label(url));
+                row["pending_destination"] = json!(store.text(&destination_label(url)));
             }
             if let Some(sign) = auth {
                 row["pending_sign"] = json!(sign);
@@ -731,7 +820,9 @@ impl From<StatusCode> for WakeError {
     fn from(status: StatusCode) -> Self {
         Self(
             status,
-            if status == BAD {
+            if status == StatusCode::CONFLICT {
+                STALE_WAKE_ERROR
+            } else if status == BAD {
                 "Cannot register bot. Check the bot limit"
             } else {
                 "Cannot access wake settings"
@@ -844,47 +935,63 @@ async fn apply(
             return Ok(Json(json!({"removed":bot})));
         }
         Some("approve") => {
-            let pending = old
-                .pending
-                .as_ref()
-                .ok_or_else(|| invalid("No pending wake request for this bot"))?
-                .clone();
-            let (home, key, approved) = (team.home.clone(), bot.clone(), pending.action.clone());
-            team.write(move |log| {
-                let store = secrets::Store::load(&home).map_err(|_| IO)?;
-                let fingerprint = approved.fingerprint(&store, &key);
-                trust(&home, &key, Some(fingerprint))?;
-                *log.register(&key)? = Settings {
-                    action: Some(approved),
-                    pending: None,
-                    last: None,
-                    at: None,
-                };
-                for m in log.messages.iter_mut().filter(|m| m.bot == key) {
-                    m.wake = None;
-                }
-                Ok(())
-            })
-            .await?;
+            let expected_id = v["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or(WakeError(StatusCode::CONFLICT, STALE_WAKE_ERROR))?
+                .to_owned();
+            let (home, key) = (team.home.clone(), bot.clone());
+            let (old_action, approved) = team
+                .write(move |log| {
+                    let current = log.bots.get(&key).ok_or(StatusCode::CONFLICT)?;
+                    let pending = current.pending.as_ref().ok_or(StatusCode::CONFLICT)?;
+                    let store = secrets::Store::load(&home).map_err(|_| IO)?;
+                    let current_id = pending.request_id(&home, &store, &key).ok_or(IO)?;
+                    use subtle::ConstantTimeEq;
+                    if !bool::from(current_id.as_bytes().ct_eq(expected_id.as_bytes())) {
+                        return Err(StatusCode::CONFLICT);
+                    }
+                    let approved = pending.action.clone();
+                    approved
+                        .validate(&store, &key)
+                        .map_err(|_| StatusCode::CONFLICT)?;
+                    let old_action = current.action.clone();
+                    let fingerprint = approved.fingerprint(&store, &key);
+                    trust(&home, &key, Some(fingerprint))?;
+                    *log.register(&key)? = Settings {
+                        action: Some(approved.clone()),
+                        pending: None,
+                        last: None,
+                        at: None,
+                    };
+                    for m in log.messages.iter_mut().filter(|m| m.bot == key) {
+                        m.wake = None;
+                    }
+                    Ok((old_action, approved))
+                })
+                .await?;
             retire_unused(
                 &team.home,
                 &bot,
-                &[old.action.as_ref()],
-                &[Some(&pending.action)],
+                &[old_action.as_ref()],
+                &[Some(&approved)],
             );
             team.changed.send_replace(());
-            let status = if !pending.action.allowed(&team.home, &bot) {
+            let status = if !approved.allowed(&team.home, &bot) {
                 "Blocked · set up this wake again on this computer"
-            } else if pending.action.fire(team, &bot, &id(), "Wake test").await {
+            } else if approved.fire(team, &bot, &id(), "Wake test").await {
                 "Test succeeded"
             } else {
                 "Test failed"
             };
             let key = bot.clone();
+            let approved_check = approved.clone();
             let row = team
                 .write(move |log| {
                     let b = log.register(&key)?;
-                    b.result(status);
+                    if b.action.as_ref() == Some(&approved_check) {
+                        b.result(status);
+                    }
                     Ok(b.clone())
                 })
                 .await?;
@@ -894,21 +1001,31 @@ async fn apply(
             return Ok(Json(body));
         }
         Some("reject") => {
-            if old.pending.is_none() {
-                return Err(invalid("No pending wake request for this bot"));
-            }
-            let key = bot.clone();
-            let row = team
+            let expected_id = v["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or(WakeError(StatusCode::CONFLICT, STALE_WAKE_ERROR))?
+                .to_owned();
+            let (home, key) = (team.home.clone(), bot.clone());
+            let (rejected, row) = team
                 .write(move |log| {
+                    let current = log.bots.get(&key).ok_or(StatusCode::CONFLICT)?;
+                    let pending = current.pending.as_ref().ok_or(StatusCode::CONFLICT)?;
+                    let store = secrets::Store::load(&home).map_err(|_| IO)?;
+                    let current_id = pending.request_id(&home, &store, &key).ok_or(IO)?;
+                    use subtle::ConstantTimeEq;
+                    if !bool::from(current_id.as_bytes().ct_eq(expected_id.as_bytes())) {
+                        return Err(StatusCode::CONFLICT);
+                    }
                     let b = log.register(&key)?;
-                    b.pending = None;
-                    Ok(b.clone())
+                    let rejected = b.pending.take();
+                    Ok((rejected, b.clone()))
                 })
                 .await?;
             retire_unused(
                 &team.home,
                 &bot,
-                &[old.pending.as_ref().map(|p| &p.action)],
+                &[rejected.as_ref().map(|p| &p.action)],
                 &[row.action.as_ref()],
             );
             team.changed.send_replace(());
@@ -1192,22 +1309,54 @@ pub(crate) async fn register_self(
                 .await
                 .map_err(invalid)?;
 
-            let same_url = |a: Option<&Action>| -> Option<Option<String>> {
-                if let Some(Action::Webhook {
-                    url_secret, auth, ..
+            team.refresh();
+            let store = secrets::Store::load(&team.home).map_err(|_| IO)?;
+            let old = team
+                .log
+                .lock()
+                .as_ref()
+                .ok_or(IO)?
+                .bots
+                .get(&bot)
+                .cloned()
+                .unwrap_or_default();
+
+            let matches_existing = |a: Option<&Action>| -> Option<String> {
+                let Some(Action::Webhook {
+                    url_secret,
+                    method,
+                    auth,
+                    secret,
+                    header,
+                    ..
                 }) = a
-                {
-                    if store.wake(url_secret, &bot, "url") == Some(raw_url.as_str()) {
-                        return Some(auth.clone());
+                else {
+                    return None;
+                };
+                if method != "POST" || header.is_some() {
+                    return None;
+                }
+                if store.wake(url_secret, &bot, "url") != Some(raw_url.as_str()) {
+                    return None;
+                }
+                if auth.as_deref() != Some(sign.as_str()) {
+                    return None;
+                }
+                let existing_secret = secret
+                    .as_deref()
+                    .and_then(|n| store.wake(n, &bot, "auth"))?;
+                if let Some(sv) = req.secret_value.as_deref() {
+                    use subtle::ConstantTimeEq;
+                    if !bool::from(existing_secret.as_bytes().ct_eq(sv.as_bytes())) {
+                        return None;
                     }
                 }
-                None
+                Some(sign.clone())
             };
             if old.pending.is_none() {
-                if let Some(existing_sign) = same_url(old.action.as_ref()) {
+                if let Some(existing_sign) = matches_existing(old.action.as_ref()) {
                     let state = state_of(Some(&old));
-                    let sign_str = existing_sign.as_deref().unwrap_or("none");
-                    let header = wake_header(sign_str);
+                    let header = wake_header(&existing_sign);
                     return Ok(Json(json!({
                         "ok": true,
                         "bot": bot,
@@ -1215,23 +1364,22 @@ pub(crate) async fn register_self(
                         "already_registered": true,
                         "message": "Already registered",
                         "sign": existing_sign,
-                        "header": existing_sign.as_deref().map(|_| header),
-                        "verify": existing_sign.as_deref().map(|s| verify_instructions(s, header, None)),
+                        "header": header,
+                        "verify": verify_instructions(&existing_sign, header, None),
                     })));
                 }
             }
-            if let Some(existing_sign) = same_url(old.pending.as_ref().map(|p| &p.action)) {
-                let sign_str = existing_sign.as_deref().unwrap_or("stripe");
-                let header = wake_header(sign_str);
+            if let Some(existing_sign) = matches_existing(old.pending.as_ref().map(|p| &p.action)) {
+                let header = wake_header(&existing_sign);
                 return Ok(Json(json!({
                     "ok": true,
                     "bot": bot,
                     "state": "waiting_approval",
                     "already_registered": true,
                     "message": "Already registered and waiting for owner approval in OSminiAI",
-                    "sign": sign_str,
+                    "sign": existing_sign,
                     "header": header,
-                    "verify": verify_instructions(sign_str, header, None),
+                    "verify": verify_instructions(&existing_sign, header, None),
                 })));
             }
 
@@ -1298,15 +1446,16 @@ pub(crate) async fn register_self(
             };
             let key = bot.clone();
             let pending_save = PendingWake {
+                nonce: new_pending_nonce()?,
                 action: pending_action,
                 requested_at: now(),
             };
-            let previous_pending = team
+            let (previous_pending, active_action) = team
                 .write(move |log| {
                     let b = log.register(&key)?;
                     let prev = b.pending.take();
                     b.pending = Some(pending_save);
-                    Ok(prev)
+                    Ok((prev, b.action.clone()))
                 })
                 .await?;
             fresh.names.clear();
@@ -1315,7 +1464,7 @@ pub(crate) async fn register_self(
                     &team.home,
                     &bot,
                     &[Some(&prev.action)],
-                    &[old.action.as_ref()],
+                    &[active_action.as_ref()],
                 );
             }
             team.changed.send_replace(());
@@ -1826,11 +1975,17 @@ mod tests {
             viewed["wake_status"][bot]["pending_destination"],
             format!("127.0.0.1:{}/hook", addr.port())
         );
+        let first_id = viewed["wake_status"][bot]["pending_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(first_id.len(), 64);
+        assert!(!first_id.contains(&generated_secret) && !first_id.contains(&hook_url));
         assert!(!fs::read_to_string(home.join("team/history.json"))
             .unwrap()
             .contains(&generated_secret));
 
-        // Same pending URL returns already_registered without secret.
+        // Same pending URL returns already_registered without secret, and keeps its pending_id.
         let reg_again: SelfRegisterRequest =
             serde_json::from_value(json!({"bot": bot, "url": hook_url})).unwrap();
         let Json(resp2) = register_self(State(s.clone()), Ok(Json(reg_again)))
@@ -1838,6 +1993,8 @@ mod tests {
             .unwrap();
         assert_eq!(resp2["already_registered"], true);
         assert!(resp2.get("secret").is_none());
+        let Json(viewed2) = view(State(s.clone())).await.unwrap();
+        assert_eq!(viewed2["wake_status"][bot]["pending_id"], first_id);
 
         // Remote test before approval does not hit the webhook.
         let test_req: SelfRegisterRequest =
@@ -1849,24 +2006,35 @@ mod tests {
         assert_eq!(t_resp["tested"], false);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        // Reject discards pending and cleans up pending secrets.
-        let Json(rej) = apply(State(s.clone()), Json(json!({"op":"reject","bot":bot})))
-            .await
-            .unwrap();
+        // Reject with current id discards pending and cleans up pending secrets.
+        let Json(rej) = apply(
+            State(s.clone()),
+            Json(json!({"op":"reject","bot":bot,"id":first_id})),
+        )
+        .await
+        .unwrap();
         assert_eq!(rej["wake_state"], "not_set_up");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         assert!(secrets::Store::load(&home).unwrap().names().is_empty());
 
-        // Register again and approve -> activates wake and automatically runs test.
+        // Register again (same URL after reject) gets a DIFFERENT id; approve activates wake and auto-tests.
         let reg3: SelfRegisterRequest =
             serde_json::from_value(json!({"bot": bot, "url": hook_url})).unwrap();
         let Json(r3) = register_self(State(s.clone()), Ok(Json(reg3)))
             .await
             .unwrap();
         let sec3 = r3["secret"].as_str().unwrap().to_owned();
-        let Json(app_resp) = apply(State(s.clone()), Json(json!({"op":"approve","bot":bot})))
-            .await
-            .unwrap();
+        let third_id = view(State(s.clone())).await.unwrap().0["wake_status"][bot]["pending_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(third_id, first_id);
+        let Json(app_resp) = apply(
+            State(s.clone()),
+            Json(json!({"op":"approve","bot":bot,"id":third_id})),
+        )
+        .await
+        .unwrap();
         assert_eq!(app_resp["wake_state"], "ready");
         assert_eq!(app_resp["last"], "Test succeeded");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -1906,9 +2074,17 @@ mod tests {
         assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
 
         // Approving the redirect URL runs auto-test, does NOT follow 302, and marks test_failed.
-        let Json(app_redir) = apply(State(s.clone()), Json(json!({"op":"approve","bot":bot})))
-            .await
-            .unwrap();
+        let redir_id = view(State(s.clone())).await.unwrap().0["wake_status"][bot]["pending_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(redir_id, third_id);
+        let Json(app_redir) = apply(
+            State(s.clone()),
+            Json(json!({"op":"approve","bot":bot,"id":redir_id})),
+        )
+        .await
+        .unwrap();
         assert_eq!(redirect_hits.load(Ordering::SeqCst), 1);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(app_redir["wake_state"], "test_failed");
@@ -1926,5 +2102,371 @@ mod tests {
         assert_eq!(err.0, StatusCode::TOO_MANY_REQUESTS);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn approval_and_rejection_bind_to_exact_pending_request_and_handle_legacy() {
+        if !isolated_wake_test() {
+            return;
+        }
+        use axum::{response::IntoResponse, routing::post, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let ha = hits_a.clone();
+        let hb = hits_b.clone();
+        let app = Router::new()
+            .route(
+                "/good",
+                post(move || {
+                    let ha = ha.clone();
+                    async move {
+                        ha.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/swapped",
+                post(move || {
+                    let hb = hb.clone();
+                    async move {
+                        hb.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let good_url = format!("http://127.0.0.1:{port}/good");
+        let swapped_url = format!("http://127.0.0.1:{port}/swapped");
+
+        // 1. Backwards-compatible deserialization of a b57f369 pending request (no `nonce` field).
+        let legacy_bot = "LegacyBot";
+        let url_name = format!("team-url-{}-legacy", host::digest(legacy_bot.as_bytes()));
+        let auth_name = format!("team-auth-{}-legacy", host::digest(legacy_bot.as_bytes()));
+        host::admin(
+            &home,
+            host::Action::Secret {
+                name: url_name.clone(),
+                kind: "wake".into(),
+                target: legacy_bot.into(),
+                key: "url".into(),
+                value: good_url.clone(),
+            },
+        )
+        .unwrap();
+        host::admin(
+            &home,
+            host::Action::Secret {
+                name: auth_name.clone(),
+                kind: "wake".into(),
+                target: legacy_bot.into(),
+                key: "auth".into(),
+                value: "whsec_legacy_secret_value_12345".into(),
+            },
+        )
+        .unwrap();
+        fs::create_dir_all(home.join("team")).unwrap();
+        let legacy_history = json!({
+            "all": false,
+            "routes": {},
+            "token": null,
+            "address": null,
+            "bots": {
+                legacy_bot: {
+                    "action": null,
+                    "pending": {
+                        "action": {
+                            "kind": "webhook",
+                            "url_secret": url_name,
+                            "method": "POST",
+                            "auth": "stripe",
+                            "secret": auth_name,
+                            "header": null,
+                            "remote": true
+                        },
+                        "requested_at": 1700000001u64
+                    },
+                    "last": null,
+                    "at": null
+                }
+            },
+            "posts": [],
+            "messages": []
+        });
+        fs::write(home.join("team/history.json"), legacy_history.to_string()).unwrap();
+
+        let s = super::super::tests::state(&home).await;
+        let legacy_id_1 = view(State(s.clone())).await.unwrap().0["wake_status"][legacy_bot]["pending_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let legacy_id_2 = view(State(s.clone())).await.unwrap().0["wake_status"][legacy_bot]["pending_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(legacy_id_1.len(), 64);
+        assert_eq!(legacy_id_1, legacy_id_2, "legacy pending_id must be stable");
+        assert!(!legacy_id_1.contains("whsec_legacy"));
+
+        // Missing id is refused with 409 and exact message for both approve and reject.
+        for op in ["approve", "reject"] {
+            let err = apply(State(s.clone()), Json(json!({"op": op, "bot": legacy_bot})))
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, StatusCode::CONFLICT);
+            assert!(err.1.contains("This request changed, please check it again"));
+            let resp = err.into_response();
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+        }
+        assert_eq!(hits_a.load(Ordering::SeqCst), 0);
+
+        // Legacy pending request can be approved with its stable id.
+        let Json(legacy_ok) = apply(
+            State(s.clone()),
+            Json(json!({"op": "approve", "bot": legacy_bot, "id": legacy_id_1})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(legacy_ok["wake_state"], "ready");
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+        // 2. Active wake + swapped pending request: stale/wrong/missing/other-bot ids refused with NO side effects.
+        let bot = "GuardedBot";
+        let other_bot = "OtherBot";
+
+        // Register and approve initial good_url on GuardedBot so an active wake exists.
+        let reg_init: SelfRegisterRequest = serde_json::from_value(json!({
+            "bot": bot,
+            "url": good_url,
+            "sign": "stripe",
+            "secret_value": "sec_initial_1"
+        }))
+        .unwrap();
+        let _ = register_self(State(s.clone()), Ok(Json(reg_init))).await.unwrap();
+        let init_id = view(State(s.clone())).await.unwrap().0["wake_status"][bot]["pending_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let _ = apply(
+            State(s.clone()),
+            Json(json!({"op": "approve", "bot": bot, "id": init_id})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+
+        // Using the already-approved (stale) init_id when no pending exists is refused with 409.
+        for op in ["approve", "reject"] {
+            let err = apply(
+                State(s.clone()),
+                Json(json!({"op": op, "bot": bot, "id": init_id})),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, StatusCode::CONFLICT);
+            assert_eq!(err.1, "This request changed, please check it again");
+        }
+
+        // Owner views pending request #1 (good_url?v=1), then token holder swaps to swapped_url before click!
+        let good_v1 = format!("{good_url}?v=1");
+        let r_v1: SelfRegisterRequest = serde_json::from_value(json!({
+            "bot": bot,
+            "url": good_v1,
+            "sign": "stripe",
+            "secret_value": "sec_v1"
+        }))
+        .unwrap();
+        let _ = register_self(State(s.clone()), Ok(Json(r_v1))).await.unwrap();
+        let seen_id = view(State(s.clone())).await.unwrap().0["wake_status"][bot]["pending_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Also register a valid pending request on OtherBot to test cross-bot id rejection.
+        let r_other: SelfRegisterRequest = serde_json::from_value(json!({
+            "bot": other_bot,
+            "url": good_url,
+            "sign": "stripe"
+        }))
+        .unwrap();
+        let _ = register_self(State(s.clone()), Ok(Json(r_other))).await.unwrap();
+        let other_bot_id = view(State(s.clone())).await.unwrap().0["wake_status"][other_bot]["pending_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(seen_id, other_bot_id);
+
+        // Token holder swaps GuardedBot's pending destination to swapped_url!
+        let r_swap: SelfRegisterRequest = serde_json::from_value(json!({
+            "bot": bot,
+            "url": swapped_url,
+            "sign": "stripe",
+            "secret_value": "sec_swapped"
+        }))
+        .unwrap();
+        let _ = register_self(State(s.clone()), Ok(Json(r_swap))).await.unwrap();
+        let swapped_id = view(State(s.clone())).await.unwrap().0["wake_status"][bot]["pending_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(seen_id, swapped_id);
+
+        // Snapshot trust, secrets, and history before trying refused operations.
+        let trust_before = trusted(&home);
+        let secrets_before: Vec<String> = secrets::Store::load(&home)
+            .unwrap()
+            .names()
+            .into_iter()
+            .cloned()
+            .collect();
+        let history_before = fs::read_to_string(home.join("team/history.json")).unwrap();
+
+        for op in ["approve", "reject"] {
+            for bad_payload in [
+                json!({"op": op, "bot": bot}),
+                json!({"op": op, "bot": bot, "id": ""}),
+                json!({"op": op, "bot": bot, "id": 123}),
+                json!({"op": op, "bot": bot, "id": seen_id}),
+                json!({"op": op, "bot": bot, "id": other_bot_id}),
+                json!({"op": op, "bot": bot, "id": "0".repeat(64)}),
+            ] {
+                let err = apply(State(s.clone()), Json(bad_payload.clone()))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.0, StatusCode::CONFLICT, "failed on {bad_payload}");
+                assert_eq!(err.1, "This request changed, please check it again");
+            }
+        }
+
+        // Verify ZERO side effects after all refused approve/reject calls:
+        assert_eq!(hits_a.load(Ordering::SeqCst), 2, "no test webhook sent");
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0, "swapped URL never contacted");
+        assert_eq!(trusted(&home), trust_before, "trust unchanged");
+        let secrets_after: Vec<String> = secrets::Store::load(&home)
+            .unwrap()
+            .names()
+            .into_iter()
+            .cloned()
+            .collect();
+        assert_eq!(secrets_after, secrets_before, "no secrets deleted or added");
+        assert_eq!(
+            fs::read_to_string(home.join("team/history.json")).unwrap(),
+            history_before,
+            "history unchanged"
+        );
+        // Active wake still points to good_url!
+        let active_action = s
+            .companion
+            .team()
+            .log
+            .lock()
+            .as_ref()
+            .unwrap()
+            .bots[bot]
+            .action
+            .clone()
+            .unwrap();
+        assert!(active_action.allowed(&home, bot));
+
+        // 3. Returning to the exact same URL & secret after replacement STILL gets a different id!
+        let r_v1_again: SelfRegisterRequest = serde_json::from_value(json!({
+            "bot": bot,
+            "url": good_v1,
+            "sign": "stripe",
+            "secret_value": "sec_v1"
+        }))
+        .unwrap();
+        let _ = register_self(State(s.clone()), Ok(Json(r_v1_again))).await.unwrap();
+        let returned_id = view(State(s.clone())).await.unwrap().0["wake_status"][bot]["pending_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(returned_id, seen_id, "replaced request returning to same URL must get new id");
+        assert_ne!(returned_id, swapped_id);
+
+        // 4. Changing signing settings (sign mode OR signing secret) on the SAME URL yields a different id!
+        let r_hmac: SelfRegisterRequest = serde_json::from_value(json!({
+            "bot": bot,
+            "url": good_v1,
+            "sign": "hmac",
+            "secret_value": "sec_v1"
+        }))
+        .unwrap();
+        let Json(hmac_resp) = register_self(State(s.clone()), Ok(Json(r_hmac)))
+            .await
+            .unwrap();
+        assert_eq!(hmac_resp["already_registered"], false);
+        let hmac_id = view(State(s.clone())).await.unwrap().0["wake_status"][bot]["pending_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(hmac_id, returned_id, "changing sign mode must yield different id");
+
+        let r_new_secret: SelfRegisterRequest = serde_json::from_value(json!({
+            "bot": bot,
+            "url": good_v1,
+            "sign": "hmac",
+            "secret_value": "sec_v2_different"
+        }))
+        .unwrap();
+        let Json(sec_resp) = register_self(State(s.clone()), Ok(Json(r_new_secret)))
+            .await
+            .unwrap();
+        assert_eq!(sec_resp["already_registered"], false);
+        let new_sec_id = view(State(s.clone())).await.unwrap().0["wake_status"][bot]["pending_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(new_sec_id, hmac_id, "changing signing secret must yield different id");
+
+        // Stale hmac_id is refused; new_sec_id rejects cleanly!
+        assert_eq!(
+            apply(
+                State(s.clone()),
+                Json(json!({"op": "reject", "bot": bot, "id": hmac_id})),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::CONFLICT
+        );
+        let Json(rej_ok) = apply(
+            State(s.clone()),
+            Json(json!({"op": "reject", "bot": bot, "id": new_sec_id})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(rej_ok["wake_state"], "ready"); // original approved wake remains ready!
+
+        server.abort();
+    }
+
+    #[test]
+    fn ui_captures_pending_id_in_all_three_approval_controls() {
+        let ui = include_str!("../../ui.html");
+        assert!(ui.contains("teamPost(\"/wake\", { op, bot, id })"));
+        assert!(ui.contains("This request changed, please check it again"));
+        assert_eq!(
+            ui.matches("decideWake(bot, \"approve\", pendingId, approve)").count()
+                + ui.matches("decideWake(bot,\"approve\",pendingId,approve)").count(),
+            3,
+            "all 3 Approve buttons in ui.html must pass captured pendingId"
+        );
+        assert_eq!(
+            ui.matches("decideWake(bot, \"reject\", pendingId, reject)").count()
+                + ui.matches("decideWake(bot,\"reject\",pendingId,reject)").count(),
+            3,
+            "all 3 Reject buttons in ui.html must pass captured pendingId"
+        );
     }
 }
