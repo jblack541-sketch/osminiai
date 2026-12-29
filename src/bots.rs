@@ -1,5 +1,6 @@
 pub(crate) mod stack;
 pub(crate) mod proposals;
+pub(crate) mod model_match;
 mod tools;
 mod share;
 use crate::{dashboard::DashboardState, secrets::Store};
@@ -33,6 +34,11 @@ pub(crate) fn routes() -> Router<DashboardState> {
         .route("/api/free-stack/status", get(status))
         .route("/api/free-stack/start", post(start_router))
         .route("/api/agents", get(list).post(create))
+        .route("/api/agents/recommend", post(model_match::recommend_route))
+        .route(
+            "/api/agents/recommend/test",
+            get(model_match::test_plan_route).post(model_match::test_route),
+        )
         .route(
             "/api/agents/{id}",
             axum::routing::put(update).delete(remove),

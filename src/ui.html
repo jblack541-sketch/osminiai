@@ -395,6 +395,11 @@
               <option value="auto">Make changes without asking</option>
             </select><small class="muted" id="bot-mode-help"></small></label>
             <input id="bot-custom-model" aria-label="Custom model" aria-describedby="bot-lane-help" placeholder="Custom model name" hidden disabled required>
+            <div id="bot-model-match" class="card" style="flex-basis:100%;margin-top:6px">
+              <div class="row"><button type="button" class="ghost" id="bot-recommend">Recommend a model</button><button type="button" class="ghost" id="bot-test-models">Test these models on my job</button><button type="button" class="ghost" id="bot-test-modal" hidden>Also test rented cloud AI (Modal, uses paid credit)</button></div>
+              <div id="bot-recommend-out" aria-live="polite"></div>
+              <div id="bot-test-out" aria-live="polite"></div>
+            </div>
             <label>Secret key setting (optional) <input id="bot-env" aria-describedby="bot-key-help" placeholder="MY_API_KEY" autocomplete="off"><small class="muted" id="bot-key-help">Leave this empty for Free AI Stack. For a custom service, enter only the name of the computer setting that stores its API key, not the key itself.</small></label>
           </div>
           <p class="muted">Each message also sends your recent conversation to this AI. The two checkboxes add parts of your shared files or Team chat. Unless you choose “Chat only”, the agent can also look up files and Team chat itself. For private work, choose private chat on this PC and “Chat only”.</p>
@@ -982,8 +987,8 @@
         ["Local Private",3,"read-only","Work offline with local Ollama. Use only local workspace and system information. Never send information externally. Cite relevant files and explain any missing evidence."]
       ]) {
         for (const target of ["bot-from","bot-presets"]) {
-          button($(target),name,()=>edit({id:target==="bot-presets"?editing:"",name,model:lanes[lane],tool_mode:access,
-            system_prompt:prompt,read_workspace_chat:true,read_workspace_files:true}));
+          button($(target),name,()=>{edit({id:target==="bot-presets"?editing:"",name,model:lanes[lane],tool_mode:access,
+            system_prompt:prompt,read_workspace_chat:true,read_workspace_files:true}); if (target==="bot-from") { mmReset(); mmRecommend().catch(e => { mmOut.textContent = e.message; }); } });
         }
       }
       function actions(row, steps) {
@@ -1254,8 +1259,80 @@
         $("bot-env").value = "";
       };
       pick.onchange = run(async () => { $("bot-input").value = ""; await thread(); });
-      $("bot-add").onclick = () => edit();
-      $("bot-edit").onclick = () => edit(active());
+      // Recommend a model: rules run on this PC, no AI call. Never saves by itself.
+      const mmOut = $("bot-recommend-out"), mmTest = $("bot-test-out");
+      let mmPrivacy = "", mmLast = null;
+      const mmPlain = {"reason-fast":"Free cloud · Quick answers","reason-smart":"Free cloud · Reasoning","reason-deep":"Free cloud · Same reasoning AI","local-private":"Private local AI · Ollama","burst-llm":"Rented cloud AI · Modal"};
+      const mmJob = () => ({name:$("bot-name").value.trim(),instructions:$("bot-role").value,privacy:mmPrivacy,read_workspace_chat:$("bot-feed").checked,read_workspace_files:$("bot-files").checked,tool_mode:mode.value});
+      function mmLine(parent, text, cls) { const p = document.createElement("p"); if (cls) p.className = cls; p.textContent = text; parent.append(p); return p; }
+      function mmUse(value) {
+        if (provider.selectedIndex !== 0) { provider.selectedIndex = 0; provider.onchange(); }
+        choices(value);
+        toast("Model set in this form to " + (mmPlain[value] || value) + ". Press Save agent to keep it.");
+      }
+      async function mmRecommend() {
+        mmOut.textContent = "Checking what is set up on this PC…";
+        const r = await request(root + "/recommend", "POST", mmJob());
+        mmLast = r;
+        const rec = r.recommendation;
+        mmOut.replaceChildren();
+        mmLine(mmOut, "Suggested: " + rec.label + " (" + rec.model + ")" + (rec.ready ? "" : " · not ready right now"));
+        mmLine(mmOut, "Why: " + rec.reason, "muted");
+        mmLine(mmOut, "Privacy: " + rec.privacy_note, "muted");
+        if (rec.setup_note) mmLine(mmOut, "Setup: " + rec.setup_note);
+        if (rec.runner_up) {
+          const ru = rec.runner_up, row = document.createElement("div"); row.className = "row";
+          mmLine(row, "Runner-up: " + ru.label + " · " + ru.where_it_goes + (ru.ready ? "" : " · not ready right now"), "muted");
+          if (rec.privacy === "unclear") mmLine(row, "Only pick this if the job is not private.", "muted");
+          button(row, "Use runner-up", () => mmUse(ru.model));
+          mmOut.append(row);
+        }
+        if (rec.question) {
+          mmLine(mmOut, rec.question);
+          const row = document.createElement("div"); row.className = "row";
+          button(row, "Yes, it could be private or adult", () => { mmPrivacy = "private"; mmRecommend().catch(e => toast(e.message)); });
+          button(row, "No, nothing private or adult", () => { mmPrivacy = "not-private"; mmRecommend().catch(e => toast(e.message)); });
+          mmOut.append(row);
+        }
+        const use = document.createElement("div"); use.className = "row";
+        button(use, "Use suggested model", () => mmUse(rec.model), "primary");
+        mmLine(use, "You can always pick a different model above. Nothing is saved until you press Save agent.", "muted");
+        mmOut.append(use);
+        for (const n of rec.notes || []) mmLine(mmOut, n, "muted");
+        const plan = r.test_plan;
+        $("bot-test-models").textContent = "Test these models on my job (" + plan.requests + " request" + (plan.requests === 1 ? "" : "s") + ")";
+        $("bot-test-models").dataset.summary = plan.summary;
+        $("bot-test-modal").hidden = !(plan.privacy === "not-private" && r.setup.router);
+      }
+      async function mmRunTest(allowModal) {
+        if (!mmLast) await mmRecommend();
+        const plan = mmLast.test_plan;
+        const modalText = allowModal ? " This also sends 1 request to Rented cloud AI (Modal), which uses paid credit." : "";
+        if (!confirm(plan.summary + modalText + " Use a made-up sample, not private text. Start the test?")) return;
+        const sample = prompt("Short sample message to send to each model:", "In two sentences, say how you would start this job.");
+        if (!sample || !sample.trim()) return;
+        mmTest.textContent = "Testing… this can take a minute.";
+        const r = await request(root + "/recommend/test", "POST", {...mmJob(), sample, allow_modal: allowModal, confirm: true});
+        mmTest.replaceChildren();
+        mmLine(mmTest, r.plan.summary, "muted");
+        const grid = document.createElement("div"); grid.className = "row"; grid.style.alignItems = "stretch";
+        for (const x of r.results) {
+          const card = document.createElement("div"); card.className = "card"; card.style.flex = "1 1 220px"; card.style.minWidth = "0";
+          mmLine(card, x.label + " · " + x.seconds + " s");
+          mmLine(card, x.where_it_goes, "muted");
+          const pre = document.createElement("p"); pre.style.whiteSpace = "pre-wrap"; pre.style.overflowWrap = "anywhere";
+          pre.textContent = x.error ? "Problem: " + x.error : x.answer;
+          card.append(pre); grid.append(card);
+        }
+        mmTest.append(grid);
+        mmLine(mmTest, "Pick the answer you like best in the Model list above, then press Save agent.", "muted");
+      }
+      $("bot-recommend").onclick = () => mmRecommend().catch(e => { mmOut.textContent = e.message; });
+      $("bot-test-models").onclick = () => mmRunTest(false).catch(e => { mmTest.textContent = e.message; });
+      $("bot-test-modal").onclick = () => mmRunTest(true).catch(e => { mmTest.textContent = e.message; });
+      function mmReset() { mmPrivacy = ""; mmLast = null; mmOut.replaceChildren(); mmTest.replaceChildren(); $("bot-test-modal").hidden = true; }
+      $("bot-add").onclick = () => { edit(); mmReset(); mmRecommend().catch(e => { mmOut.textContent = e.message; }); };
+      $("bot-edit").onclick = () => { edit(active()); mmReset(); };
       $("bot-cancel").onclick = () => form.hidden = true;
       form.onsubmit = run(async () => {
         if (editing && active().base_url !== (provider.value || $("bot-url").value.trim()) &&

@@ -46,7 +46,7 @@ fn discover(mut dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
     })
 }
 
-pub(super) fn directories(home: &Path) -> impl Iterator<Item = PathBuf> {
+pub(crate) fn directories(home: &Path) -> impl Iterator<Item = PathBuf> {
     #[cfg(windows)]
     let fallback = Some(PathBuf::from(r"C:\AI\osminiai-free-stack"));
     #[cfg(not(windows))]
