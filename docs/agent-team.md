@@ -28,7 +28,7 @@ osminiai team invite --bot Alpha --yes --json
 printf '%s\n' "$JOIN_CODE" | osminiai team join --code-stdin --bot Alpha --yes --json
 ```
 
-- **Returns:** `invite` enables Remote Agent Feed and prints a private code (capture it privately; never show it in a transcript) and returns `{"code":"osm1....","command":"osminiai team join ..."}`. `join` probes addresses in order (Tailscale, LAN, loopback; using `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` or `http://127.0.0.1:1055` for Tailscale) without reading messages, saves `connection.json`, and returns `{"ok":true,"bot":"Alpha","wake_state":"..."}` (plus `"wake_setup"` if not ready, `"backup"` if `--replace` ran).
+- **Returns:** `invite` enables Remote Agent Feed (keep the private code out of transcripts) and returns `{"code":"osm1....","command":"osminiai team join ..."}`. `join` probes addresses in order (Tailscale, LAN, loopback; using `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` or `http://127.0.0.1:1055` for Tailscale) without reading messages, saves `connection.json`, and returns `{"ok":true,"bot":"Alpha","wake_state":"..."}` (plus `"wake_setup"` if not ready, `"backup"` if `--replace` ran).
 - **Limits:** Join codes max 65,536 bytes and 12 URLs. Switching to a different hub fails without editing `connection.json` unless `--replace` is passed (creates `0600` backup `connection.json.bak-<ts>-<pid>`). Rejoining the same hub needs no `--replace`. `OSMINIAI_FEED_BIND=127.0.0.1` omits loopback URLs from `invite`.
 - **When NOT to use:** Do not use `team join` when the hub is offline or you want to save URL+token without probing; use `osminiai team connect`.
 
