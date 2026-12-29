@@ -156,7 +156,7 @@ osminiai usage off --yes --json
 
 **When to use:**
 - `osminiai ui` (or bare `osminiai`): start the visual dashboard (default `127.0.0.1:7777`, falls back across next 100 ports if busy) and warm browser pool. For headless background use: `osminiai ui --no-open --no-mini --no-update-check`.
-- `osminiai mcp`: run the stdio JSON-RPC 2.0 MCP server (80 tools, workspace resources `osminiai://workspace/...`, and prompts).
+- `osminiai mcp`: run the stdio JSON-RPC 2.0 MCP server (plus workspace resources osminiai://workspace/... and prompts).
 - `osminiai serve`: run the headless REST/JSON-RPC + HTTP MCP daemon (`--bind 127.0.0.1:7420`, optional `--open`, `--idle-timeout-secs`).
 - `osminiai guide`: print the full versioned Markdown (`--format md`) or JSON (`--format json`) command, MCP tool, and adapter reference, or read MCP resource `osminiai://guide` / prompt `osminiai_guide`.
 

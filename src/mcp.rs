@@ -84,7 +84,7 @@ impl McpServer {
                     "prompts": {"listChanged": false}
                 },
                 "serverInfo": { "name": "osminiai", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "OSminiAI micro-kernel: VFS, snapshots, Wasm/native execution, HTTP, tasks, shared memory, headless host adapters, reusable multi-step skills, compact page maps, visual checks, session recording, optional approvals, and optional local AI."
+                "instructions": "OSminiAI micro-kernel: VFS, snapshots, Wasm/native execution, HTTP, tasks, shared memory, headless host adapters, reusable multi-step skills, compact page maps, visual checks, session recording, optional approvals, and optional local AI. Start with kernel_info and vfs_list. Read https://osminiai.org/agents.md for when and how to use each capability."
             })),
             "notifications/initialized" | "initialized" => {
                 return None;

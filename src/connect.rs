@@ -984,7 +984,7 @@ fn block(text: &str, remove: bool) -> Result<String> {
 OSminiAI is a local MCP server giving AI agents private workspace folders (VFS), undo snapshots, reusable skills, and headless browser, Blender, and CLI adapters. Use it to keep edits isolated, reversible, and reproducible.\n\
 \n\
 ### Full Guide\n\
-- Read MCP resource `osminiai://guide`, invoke MCP prompt `osminiai_guide`, or run `osminiai guide` (add `--format json` for JSON).\n\
+- Read MCP resource `osminiai://guide`, invoke MCP prompt `osminiai_guide`, or run `osminiai guide` (add `--format json` for JSON). For when and how to use each capability, read https://osminiai.org/agents.md.\n\
 \n\
 ### Team\n{team}\n\n### Typical Workflow (MCP Tools)\n\
 - **Inspect:** call `kernel_info` and `vfs_list`, then read or locate files with `vfs_read` and `vfs_search`.\n\
