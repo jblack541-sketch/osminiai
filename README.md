@@ -97,14 +97,14 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 ## What's new in v1.9.10
 
 - **Free AI Stack router starts by itself.** On launch, OSminiAI silently starts the local Free AI Stack router on port 4000 when a configured stack is found (no console window on Windows). Set `OSMINIAI_AUTOSTART_FREE_STACK=0` to opt out, or use the new **Start Router** button in the Free AI Stack panel.
-- **Real Model dropdown for Agents.** Pick from the Free AI Stack lanes (`reason-fast`, `reason-smart`, `reason-deep`, `local-private`, `burst-llm`) and your detected Ollama models, or choose Custom… to type a model name.
+- **Model dropdown for Agents.** Pick a Free AI Stack model (`reason-fast`, `reason-smart`, `reason-deep`, `local-private`) or a detected Ollama model, or enter a custom name. Agents saved with the retired rental choice still load; choose a different model before chatting.
 - **More reliable agent keys.** Agents look for `LITELLM_MASTER_KEY` in `.env` files in several Free AI Stack locations and handle files saved with a UTF-8 byte-order mark.
 - **Faster router failover.** The bundled `litellm_config.yaml` uses latency-based routing, a 35-second timeout, 3 retries, a 300-second cooldown, and an 8-second timeout on NVIDIA NIM lanes. `local-private` still stays off the cloud.
 - Mini Android 1.9.9 remains the latest companion app.
 
 ## What's new in v1.9.9
 
-- **Free AI Stack & free-model workspace agents.** Includes the `free-ai-stack/` kit (local LiteLLM router on port 4000, Ollama/ComfyUI detection, free cloud reasoning lanes, optional Modal GPU burst), built-in `free-stack` / `setup-free-stack` skills, a Free AI Stack dashboard panel, and built-in workspace agents that run on your free models with workspace chat and file context.
+- **Free AI Stack & free-model workspace agents.** The `free-ai-stack/` kit includes a local switchboard on port 4000, Ollama/ComfyUI detection, free cloud AI, setup skills and workspace chat with file context. The switchboard has no Modal route. For rented chat or picture to 3D, the owner approves one job at a time in **OSminiAI > Free AI Stack > Cloud GPU jobs**.
 - **Headless browser & WebGL QA upgrades.** `headless_browser_interact` adds CDP Fetch network overrides, `--timeout-ms` >30 s propagation, stale named-tab recovery, `wait_enabled` clicks, host screenshot paths, and generic resumable `localStorage` / `--init-script` / `fast-webgl` QA helpers.
 - **Reliability & diagnostics.** `adapters run` logs redacted errors and backs off on instant-failure bursts; `team wake set` supports `--command-json` / `--args-file` / `--command-file` and surfaces HTTP 4xx/5xx error details; `osminiai doctor` and Pair Phone warn on Windows Public Wi-Fi firewall blocks for port 7429; and Mini Android 1.9.9 fixes header title contrast on dark backgrounds.
 

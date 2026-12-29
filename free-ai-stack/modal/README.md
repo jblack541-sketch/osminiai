@@ -7,7 +7,6 @@ The rented cloud GPUs stay **off**. One starts only when you approve a single jo
 | `modal_3d_pixal3d.py` | Picture to 3D: one picture in, a textured `.glb` model out, using ComfyUI's built-in Pixal3D workflow | L40S (48 GB) |
 | `modal_llm_job.py` | Big-model chat: one chat request answered by gpt-oss-20b | L40S (48 GB) |
 | `modal_3d_triposg_fallback.py` | Fallback picture to 3D with TripoSG. Shape only, no texture. Not used unless the default cannot be used | L40S (48 GB) |
-| `modal_3d_trellis.py`, `modal_llm_burst.py` | **Old always-on endpoints. Do not deploy them.** See below | |
 
 ## How a job works
 
@@ -31,9 +30,7 @@ The first 3D job builds the ComfyUI container and downloads about 9.3 GB of publ
 
 ## Old always-on endpoints: warning
 
-`modal_3d_trellis.py` and `modal_llm_burst.py` were deployed as public web addresses that stayed available. Any request to such an address wakes a GPU, including automatic checks. For example, the local router asks its cloud-burst address for its model list in the background, and that woke the chat GPU. The old 3D endpoint also crashed on startup: it tried to download the gated facebook DINOv3 model without access, and Modal kept restarting it.
-
-Do not run `modal deploy` for these files. If an old app is still deployed, stop it with `modal app stop <app-name>`.
+The switchboard has no Modal route. Only the owner approves single jobs in **OSminiAI > Free AI Stack > Cloud GPU jobs**. Old always-on apps can still incur charges. If startup lists one, stop it with `modal app stop <app-name>`.
 
 The earlier notes said the TRELLIS.2 path was all MIT. That was wrong: it depended on DINOv3 (DINOv3 License, not MIT) and on RMBG-2.0 (non-commercial).
 
@@ -48,4 +45,4 @@ See `LICENSES-3D.md`. Short version: Pixal3D, the TRELLIS.2 decoders and BiRefNe
 
 ## Privacy
 
-Everything sent to Modal runs in Modal's cloud. Use it for non-private work only.
+Everything sent to Modal leaves this PC. Keep private work local by default.

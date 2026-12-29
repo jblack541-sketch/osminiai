@@ -1,5 +1,7 @@
 # OSminiAI setup and maintenance
 
+For agent proposals, model recommendations, Save/Download/Send, approved cloud GPU jobs and free cloud server setup, follow the [dashboard guide for agents](agents.md#helping-the-owner-in-the-dashboard). Never print keys or `.env` contents.
+
 Use this guide to install OSminiAI, configure a home, register MCP clients, run diagnostics, manage updates/rollbacks, log local usage, and run the dashboard, stdio MCP, or HTTP daemon. For Team messaging, routing, wakes, and the context box (in v1.9.15), see [agent-team.md](agent-team.md).
 
 Run commands yourself on the user's machine, as that user. Use the same writable `OSMINIAI_HOME` for every command (defaults to `./.osminiai` in the working directory; `osminiai host` prefers the running app's home). Keep credentials, invitations, and webhook secrets out of transcripts.

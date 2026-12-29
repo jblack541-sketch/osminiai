@@ -1,5 +1,15 @@
 # OSminiAI guide for AI agents
 
+## Helping the owner in the dashboard
+
+Never ask for keys in chat, print keys or display `.env`. Follow [Free AI Stack setup](../free-ai-stack/AGENT-SETUP.md) for installation and verification.
+
+- **Suggest an agent:** In-app agents can call `agent_propose` with `name`, `description`, `instructions` and an optional configured `model`. Report it as pending. Only the owner can approve or deny it in Agents. A new agent starts read-only without schedules.
+- **Choose AI:** Describe the task in Agents, click **Recommend a model** and answer the privacy question. Keep uncertain or private work local. Recommendations do not save. For an optional comparison, review the instructions, destinations and number of requests before confirming a made-up sample. Select a model and save the agent.
+- **Hand over results:** Use `offer_file` with `path` or `text`, or point to **Save / send** on a chat, workspace file or run output. The owner can save a workspace copy, download to the browser or desktop app's Downloads folder, or review and confirm Send. Paired devices share Team chat visibility. Only outside-model agents get the service-rules warning. Warn once; content alone never blocks Send. See [file sharing](agent-workspaces.md#save-download-and-send-offer_file).
+- **Rent a graphics card:** The switchboard has no Modal route. In **OSminiAI > Free AI Stack > Cloud GPU jobs**, the owner chooses chat or picture to 3D, checks **Show cost and time**, reviews privacy, credit and limits, and approves one job. Never approve for them. Check the result and shutdown report. A successful local test does not verify live Modal billing or GPU execution.
+- **Run while the PC is off:** Use **Copy cloud server setup message** and follow [the free cloud server guide](../free-ai-stack/cpu-box/CLOUD-SERVER-GUIDE.md). The owner checks free limits, creates the server and selects agents. Ask separately before copying cloud keys. Verify test and status on that server before reporting success.
+
 This guide tells an AI agent when and how to use OSminiAI. Run commands on the user's machine, as that user.
 
 This guide covers v1.9.15. **The context box is included in v1.9.15.**

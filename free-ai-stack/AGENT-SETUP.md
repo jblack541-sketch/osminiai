@@ -8,8 +8,8 @@ Running this guide again is safe. Check what already exists first and keep exist
 | --- | --- |
 | Your PC | OSminiAI runs agents. Ollama provides private chat and ComfyUI makes pictures. |
 | Free cloud AI | Everyday chat and writing online, within free limits. |
-| Cloud graphics card (Modal GPU) | Optional rented power for heavy jobs. Chat is available; making 3D objects from pictures for agents is planned and not available yet. |
-| Cloud server (Oracle) | Optional free online computer for work while the PC is off. Guided setup is planned and not available yet. |
+| Cloud graphics card (Modal GPU) | Optional paid chat or picture to 3D. The owner approves each job separately. |
+| Cloud server (Oracle) | Optional free online computer for selected agents while the PC is off. See the [setup guide](cpu-box/CLOUD-SERVER-GUIDE.md). |
 
 ## Steps only the person can do
 
@@ -264,7 +264,7 @@ Free cloud AI (Groq): working. Messages go to Groq.
 Private chat on this PC: not set up. Optional unless you want private chat.
 Images on this PC (ComfyUI): not set up. Optional.
 Cloud graphics card (Modal): not set up. Optional and can cost money.
-Cloud server for when this PC is off: not set up. Optional; guided setup is planned.
+Cloud server for when this PC is off: not set up. Optional; setup guide available.
 ```
 
 ## Step 7. Make a first agent and get a reply
@@ -312,7 +312,7 @@ Cloud server for when this PC is off: not set up. Optional; guided setup is plan
    - Save progress before moving on.
 5. **Cloud server for when the PC is off:** only if the person wants it.
    <!-- workstation-slot: cloud-server -->
-   - Guided setup for a free Oracle cloud server is **planned and not available yet**. Tell the person and save this part as not set up.
+   - Use **Copy cloud server setup message** and follow [cpu-box/CLOUD-SERVER-GUIDE.md](cpu-box/CLOUD-SERVER-GUIDE.md). The owner creates the account and server after checking free limits. Move only selected agents and ask separately before copying cloud keys. Never print keys. Verify with the guide's test and status commands before marking it working.
    - There is a separate [manual guide](cpu-box/README.md) for experienced users. Do not start it automatically. The person must create any account and approve any possible cost themselves. Never put private work on this server.
 6. **Cloud graphics card (Modal GPU):** only if the person chose it and clearly agrees.
    - **Before any Modal step**, tell them: Modal requires a [payment method](https://modal.com/docs/guide/gpu) to use its graphics cards. The Starter plan costs $0 per month and includes $30 of credit each month. Anything above that is billed by the second, including time to start up and about one or two minutes after the last request. They can [check current prices](https://modal.com/pricing).
@@ -321,8 +321,12 @@ Cloud server for when this PC is off: not set up. Optional; guided setup is plan
      - macOS/Linux: `.venv/bin/python -m pip install modal`
      - If pip is missing because uv created the folder, use `uv pip install --python .venv/Scripts/python.exe modal` on Windows or `uv pip install --python .venv/bin/python modal` on macOS/Linux.
    - Expect the install to report success. If it fails, check the internet connection and retry with the person's agreement.
-   - For Modal chat only, follow [modal/README.md](modal/README.md). Never send private work to Modal.
-   - Restart the switchboard after connecting Modal. Ask again before running a Modal test, because it uses credits.
-   <!-- workstation-slot: modal-jobs -->
-   - **Picture to 3D (planned):** the planned tool uses ComfyUI Pixal3D on Modal, needs no Hugging Face account, and will ask the person to approve each job. It is not available in this version. Do not install or deploy an older 3D tool as a substitute unless the person separately asks for that older manual tool.
+   - Follow [modal/README.md](modal/README.md) for sign-in. The switchboard has no Modal route. Never deploy an always-on app, run a paid test or approve a job yourself. Keep private work local.
+   - In **OSminiAI > Free AI Stack > Cloud GPU jobs**, the owner picks chat or a picture for Pixal3D, selects **Show cost and time**, reviews what leaves the PC, credit and monthly limit, then approves just that job or declines. Check the result and shutdown status. Treat live chat and 3D as untested until individually verified; setup alone proves neither.
 7. After each added part, save progress. In the final summary, list every workstation part, including parts that are planned or skipped.
+
+### Help the owner use Agents
+
+- Describe the job in Agents and choose **Recommend a model**. Answer the privacy question; use local AI when unsure. A recommendation does not save changes. Before optional comparisons, review instructions, destinations and request count with the owner and use a made-up sample. Select the model and save.
+- An in-app agent can use `agent_propose` with a name, description, instructions and optional configured model. The owner reviews it in Agents and approves or denies it. Approval creates a read-only agent without schedules.
+- Use **Save / send** on a message, file or output, or `offer_file` to offer a workspace path or text. The owner can save to the workspace, download to the browser or desktop app's Downloads folder, or review and confirm Send to an agent, Team chat or a paired device. Devices use Team chat. Warn once about sensitive files; never print keys or confirm for the owner.

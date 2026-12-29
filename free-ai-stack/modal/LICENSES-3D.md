@@ -32,7 +32,7 @@ Not used, on purpose:
 - **MoGe** (`moge_2_vitl_normal_fp16.safetensors`). Comfy-Org/MoGe labels it MIT, but Microsoft's own pages (github.com/microsoft/MoGe and huggingface.co/microsoft/moge-2-vitl-normal) say the MoGe **weights** are **CC BY-NC-SA 4.0, non-commercial only**. The template uses MoGe only to estimate the camera's field of view. This job leaves MoGe out and uses Pixal3D's own default field of view, 49.13 degrees, which the Pixal3D Conditioning node offers when no MoGe value is connected.
 - The TRELLIS.2 main model (`trellis_2_int8_convrot.safetensors`). The template switch stays on Pixal3D, so it is not needed or downloaded.
 - Microsoft's own TRELLIS code and Step1X-3D, because they use nvdiffrast, which has a non-commercial license. ComfyUI v0.50.0's requirements and its built-in 3D nodes do not use nvdiffrast, nvdiffrec, flexicubes or diso.
-- The old TRELLIS.2 endpoint (`modal_3d_trellis.py`), which crashed because it tried to download the gated facebook DINOv3 model and used briaai/RMBG-2.0 (gated, non-commercial).
+- The retired always-on TRELLIS.2 app used restricted DINOv3 files and non-commercial RMBG-2.0. If still deployed, stop it with `modal app stop <app-name>`.
 
 Pixal3D NOTICE (TencentARC/Pixal3D): Pixal3D itself is MIT. Its NOTICE lists dinov2 (Apache-2.0) and TRELLIS.2, Direct3D-S2 and MoGe (MIT, for those projects' code). It does not mention DINOv3; the DINOv3 part is in Comfy-Org's merged `dino_v3_L_naf_fp32.safetensors`, described above.
 

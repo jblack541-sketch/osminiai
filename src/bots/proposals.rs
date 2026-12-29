@@ -235,12 +235,12 @@ pub(super) fn propose(home: &Dir, proposer: &Agent, args: &Value) -> std::result
             } else if matches.is_empty() {
                 let names: Vec<_> = lanes.iter().map(|l| l.1.clone()).collect();
                 return Ok(Err(format!(
-                    "Proposal rejected: model lane '{model}' is not configured. Use one of: {}.",
+                    "Proposal rejected: AI model '{model}' is not set up. Use one of: {}.",
                     names.join(", ")
                 )));
             } else {
                 return Ok(Err(format!(
-                    "Proposal rejected: model lane '{model}' is ambiguous. Leave model empty to use your own lane."
+                    "Proposal rejected: several services offer '{model}'. Leave model empty to use your own AI."
                 )));
             }
         };
@@ -262,7 +262,7 @@ pub(super) fn propose(home: &Dir, proposer: &Agent, args: &Value) -> std::result
         waiting.push(proposal);
         save(home, &waiting).map_err(|_| io(()))?;
         Ok(Ok(format!(
-            "Proposal {id} for agent '{name}' (lane {}, {}) is waiting for the owner's approval in the Agents tab. NOT CREATED YET: no agent exists until the owner approves this proposal. You cannot approve it yourself.",
+            "Proposal {id} for agent '{name}' (AI model {}, {}) is waiting for the owner's approval in the Agents tab. NOT CREATED YET: no agent exists until the owner approves this proposal. You cannot approve it yourself.",
             lane.1,
             provider_label(&lane.0)
         )))
@@ -388,7 +388,7 @@ pub(super) async fn decide_proposal(
         {
             return Err(error(
                 StatusCode::CONFLICT,
-                "The proposed model lane is no longer configured. Deny this proposal.",
+                "The proposed AI model is no longer set up. Deny this proposal.",
             ));
         }
         let agent = Agent {

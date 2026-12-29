@@ -210,6 +210,7 @@
           #free-stack h3 { font-size:15px; margin:0 0 6px }
           #free-stack small, #bot-form small.tech { color:var(--muted); font-size:.82em; font-weight:400 }
           #free-stack a, #bot-chat .card a { color:var(--emerald); text-decoration:underline }
+          #modal-jobs a:any-link { color:var(--emerald, #10B981); text-decoration:underline }
           :is(#free-stack,#bot-chat) .pill { white-space:normal; border-radius:10px }
           #free-stack .flow { display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1.3fr) auto minmax(0,1.7fr); align-items:stretch; gap:8px; margin:10px 0 0; padding:0; list-style:none }
           #free-stack .flow li { padding:8px 10px; border:1px solid var(--line); border-radius:10px; text-align:center; background:var(--surface-2) }
@@ -269,7 +270,7 @@
             <li><h3>Your PC</h3><p>OSminiAI runs your agents, private chat (Ollama) and pictures (ComfyUI).</p></li>
             <li><h3>Free cloud AI</h3><p>Online services that answer everyday questions, within free limits.</p></li>
             <li><h3>Cloud graphics card</h3><p>Optional rented computing power (Modal GPU) for heavy jobs. Can cost money.</p></li>
-            <li><h3>Cloud server</h3><p>Optional computer online for work while your PC is off. Guided setup is planned.</p></li>
+            <li><h3>Cloud server</h3><p>Optional computer online for work while your PC is off. See Free cloud server below for setup.</p></li>
           </ul>
           <p class="muted">How an agent's chat message travels:</p>
           <ol class="flow" role="list">
@@ -298,10 +299,9 @@
             </li>
             <li>
               <h3>Cloud graphics card <small>Modal GPU</small></h3>
-              <span id="stack-rental"></span>
-              <p>Optional. Chat on a rented graphics card is available here. <span id="stack-modal-jobs">Turning pictures into 3D objects for agents is planned and not available yet.</span></p>
+              <p>Rented cloud GPU · only for jobs you approve. Choose chat or picture to 3D under Cloud GPU jobs below.</p>
               <dl><dt>Where</dt><dd>Leaves this PC</dd><dt>Cost</dt><dd>Monthly credit, then charged by the second. Needs a payment method.</dd></dl>
-              <p class="next">If it fails or isn't set up, the message goes to free cloud AI instead.</p>
+              <p class="next">Separate from agent chat. A failed job never switches to another service.</p>
               <details><summary>Modal costs</summary>
                 <p>Modal requires a <a href="https://modal.com/docs/guide/gpu" target="_blank" rel="noopener">payment method</a> to use its graphics cards. The Starter plan includes $30 of credit each month. Charges include time spent starting up and a minute or two after the last request. <a href="https://modal.com/pricing" target="_blank" rel="noopener">Check Modal's current prices</a>.</p>
               </details>
@@ -326,8 +326,8 @@
               <p class="next" id="stack-image-next"></p>
             </div>
             <div class="extra">
-              <h3>Picture to 3D online <small>Modal · ComfyUI Pixal3D</small> <span class="pill off">Planned · not available yet</span> <span id="stack-3d"></span></h3>
-              <p>The planned tool will turn a picture into a 3D object without a Hugging Face account. You will approve each job before it runs.</p>
+              <h3>Picture to 3D online <small>Modal · ComfyUI Pixal3D</small></h3>
+              <p>Choose a picture under Cloud GPU jobs and review the cost before approving. No Hugging Face account needed.</p>
               <dl><dt>Where</dt><dd>Leaves this PC</dd><dt>Cost</dt><dd>Same Modal credit and charges as rented cloud AI</dd></dl>
             </div>
             <div class="extra">
@@ -337,8 +337,8 @@
             </div>
             <!-- Slot for the separate cloud-server setup. -->
             <div class="extra" id="stack-cloud-server">
-              <h3>Cloud server <small>Oracle · CPU box</small> <span class="pill off">Guided setup planned</span></h3>
-              <p>A separate computer on the internet that can run another switchboard while your PC is off. Guided setup is not available yet.</p>
+              <h3>Cloud server <small>Oracle</small></h3>
+              <p>Run selected agents online while your PC is off. Copy the setup message under Free cloud server.</p>
               <dl><dt>Where</dt><dd>Online only. Never for private work.</dd><dt>Cost</dt><dd>Hosting plans have free allowances; check the host's prices</dd></dl>
             </div>
           </details>
@@ -369,7 +369,7 @@
         <!-- free cloud server card (wip/cloud-server): self-contained -->
         <div class="card" id="cloud-server-card" style="margin-top:14px">
           <h2>Free cloud server <small class="muted">(Oracle Cloud Always Free)</small></h2>
-          <p>Keeps your agents and the switchboard <small class="muted">(router)</small> running on a small free Linux computer in the cloud, so they keep working while this PC is off.</p>
+          <p>A small online computer runs the agents you choose while this PC is off.</p>
           <ul style="margin:6px 0 6px 18px">
             <li><b>Cost:</b> $0 on Oracle's Always Free Arm server (2 processor cores, 12 GB memory, 200 GB storage). Oracle asks for a card only to check who you are.</li>
             <li><b>Your choice:</b> no agent moves unless you pick it. Private and 18+ agents are not picked by default; if you pick one, you get one short warning first.</li>
@@ -411,7 +411,7 @@
             </select><small class="muted" id="bot-mode-help"></small></label>
             <input id="bot-custom-model" aria-label="Custom model" aria-describedby="bot-lane-help" placeholder="Custom model name" hidden disabled required>
             <div id="bot-model-match" class="card" style="flex-basis:100%;margin-top:6px">
-              <div class="row"><button type="button" class="ghost" id="bot-recommend">Recommend a model</button><button type="button" class="ghost" id="bot-test-models">Test these models on my job</button><button type="button" class="ghost" id="bot-test-modal" hidden>Also test rented cloud AI (Modal, uses paid credit)</button></div>
+              <div class="row"><button type="button" class="ghost" id="bot-recommend">Recommend a model</button><button type="button" class="ghost" id="bot-test-models">Test these models on my job</button></div>
               <div id="bot-recommend-out" aria-live="polite"></div>
               <div id="bot-test-out" aria-live="polite"></div>
             </div>
@@ -937,9 +937,10 @@
     }
 
     const bots = (() => {
-      const lanes = ["reason-fast","reason-smart","reason-deep","local-private","burst-llm"];
-      const labels = ["Free cloud AI for quick answers","Free cloud AI for writing and planning","Free cloud AI for writing and planning (same choice)","Private chat on this PC","Rented cloud AI"];
-      const hints = ["Free online AI for short questions; the service may save your messages.","Free online AI for longer tasks; the service may save your messages.","Uses the same free online AI as the previous choice, kept for existing agents.","Runs only on this PC with Ollama; if Ollama is off, the message fails and is never sent online.","Optional rented AI on Modal that can cost money; if it fails, the message goes to free cloud AI."];
+      const lanes = ["reason-fast","reason-smart","reason-deep","local-private"];
+      const labels = ["Free cloud AI for quick answers","Free cloud AI for writing and planning","Free cloud AI for writing and planning (same choice)","Private chat on this PC"];
+      const hints = ["Free online AI for short questions; the service may save your messages.","Free online AI for longer tasks; the service may save your messages.","Uses the same free online AI as the previous choice, kept for existing agents.","Runs only on this PC with Ollama; if Ollama is off, the message fails and is never sent online."];
+      const retiredModel = "Rented cloud GPU · only for jobs you approve. Choose another AI for this agent.";
       $("agent-words").append(document.querySelector("#free-stack .stack-words").cloneNode(true));
       document.querySelector("#bot-info-note").after($("bot-info"));
       lanes.forEach((id,i) => {
@@ -1029,6 +1030,7 @@
         if (i === 0) help = lane >= 0 ? hints[lane] : id && installed.includes(id) ? "A model downloaded to this PC. It works here only if the switchboard has been set up for this exact model." : "Type the exact name of a model that your switchboard uses.";
         else if (i === 1) help = "Choose a chat model downloaded to Ollama. It runs only on this PC.";
         else help = "Type the exact model name given by that service. Messages go to the address above.";
+        if (id === "burst-llm") help = retiredModel;
         const el=$("bot-lane-help");
         el.replaceChildren(help);
         if(id) el.append(" ",tech(id));
@@ -1101,8 +1103,6 @@
           count ? "An API key is the secret access code for an online service. Saved keys haven't been tested." :
           "Needs an API key, a secret access code from a free account. Use the setup message to add one.";
         $("stack-keys").replaceChildren(...services.map(name=>badge(name+": "+saved(name))));
-        $("stack-rental").replaceChildren(badge(saved("Modal")));
-        $("stack-3d").replaceChildren(badge(saved("3D")));
         installed = s.models || [];
         $("stack-models").replaceChildren(...(installed.length ? installed : [s.ollama ? "No models found" : "Can't list models while Ollama is off or unknown"]).map(m=>badge(m)));
         choices();
@@ -1132,7 +1132,7 @@
         const a = active(), box = $("bot-thread");
         const connection = Array.from(provider.options).findIndex(o=>o.value===a?.base_url);
         const lane = connection === 0 ? lanes.indexOf(a.model) : -1;
-        $("agent-choice").textContent = !a ? "" : lane >= 0 ? labels[lane]+" · "+hints[lane] : connection === 1 ? "Ollama directly on this PC" : connection === 0 ? "Free AI Stack · Custom model" : "Custom service · Check its privacy and prices";
+        $("agent-choice").textContent = !a ? "" : a.model === "burst-llm" ? retiredModel : lane >= 0 ? labels[lane]+" · "+hints[lane] : connection === 1 ? "Ollama directly on this PC" : connection === 0 ? "Free AI Stack · Custom model" : "Custom service · Check its privacy and prices";
         form.hidden = true;
         box.replaceChildren();
         $("bot-status").textContent = "";
@@ -1212,7 +1212,7 @@
           const row = (k, v) => { text(dl, "dt", k); const dd = text(dl, "dd", v); dd.style.whiteSpace = "pre-wrap"; dd.style.overflowWrap = "anywhere"; };
           row("Description", p.description || "(none)");
           row("Instructions", p.instructions);
-          row("Model lane", p.model + " · " + p.provider + (p.uses_key_variable ? " · uses that lane's saved key variable" : ""));
+          row("AI model", (mmPlain[p.model] || p.model) + " · " + p.provider + (p.uses_key_variable ? " · uses the saved service key" : ""));
           row("PC access", "Read-only (inspect files & workspace)");
           row("Shared context", [p.read_workspace_chat && "Team & feed", p.read_workspace_files && "workspace files"].filter(Boolean).join(", ") || "off");
           row("Schedules", "None");
@@ -1277,7 +1277,7 @@
       // Recommend a model: rules run on this PC, no AI call. Never saves by itself.
       const mmOut = $("bot-recommend-out"), mmTest = $("bot-test-out");
       let mmPrivacy = "", mmLast = null;
-      const mmPlain = {"reason-fast":"Free cloud · Quick answers","reason-smart":"Free cloud · Reasoning","reason-deep":"Free cloud · Same reasoning AI","local-private":"Private local AI · Ollama","burst-llm":"Rented cloud AI · Modal"};
+      const mmPlain = Object.fromEntries(lanes.map((id,i) => [id, labels[i]]));
       const mmJob = () => ({name:$("bot-name").value.trim(),instructions:$("bot-role").value,privacy:mmPrivacy,read_workspace_chat:$("bot-feed").checked,read_workspace_files:$("bot-files").checked,tool_mode:mode.value});
       function mmLine(parent, text, cls) { const p = document.createElement("p"); if (cls) p.className = cls; p.textContent = text; parent.append(p); return p; }
       function mmUse(value) {
@@ -1317,17 +1317,15 @@
         const plan = r.test_plan;
         $("bot-test-models").textContent = "Test these models on my job (" + plan.requests + " request" + (plan.requests === 1 ? "" : "s") + ")";
         $("bot-test-models").dataset.summary = plan.summary;
-        $("bot-test-modal").hidden = !(plan.privacy === "not-private" && r.setup.router);
       }
-      async function mmRunTest(allowModal) {
+      async function mmRunTest() {
         if (!mmLast) await mmRecommend();
         const plan = mmLast.test_plan;
-        const modalText = allowModal ? " This also sends 1 request to Rented cloud AI (Modal), which uses paid credit." : "";
-        if (!confirm(plan.summary + modalText + " Use a made-up sample, not private text. Start the test?")) return;
+        if (!confirm(plan.summary + " Use a made-up sample, not private text. Start the test?")) return;
         const sample = prompt("Short sample message to send to each model:", "In two sentences, say how you would start this job.");
         if (!sample || !sample.trim()) return;
         mmTest.textContent = "Testing… this can take a minute.";
-        const r = await request(root + "/recommend/test", "POST", {...mmJob(), sample, allow_modal: allowModal, confirm: true});
+        const r = await request(root + "/recommend/test", "POST", {...mmJob(), sample, confirm: true});
         mmTest.replaceChildren();
         mmLine(mmTest, r.plan.summary, "muted");
         const grid = document.createElement("div"); grid.className = "row"; grid.style.alignItems = "stretch";
@@ -1343,9 +1341,8 @@
         mmLine(mmTest, "Pick the answer you like best in the Model list above, then press Save agent.", "muted");
       }
       $("bot-recommend").onclick = () => mmRecommend().catch(e => { mmOut.textContent = e.message; });
-      $("bot-test-models").onclick = () => mmRunTest(false).catch(e => { mmTest.textContent = e.message; });
-      $("bot-test-modal").onclick = () => mmRunTest(true).catch(e => { mmTest.textContent = e.message; });
-      function mmReset() { mmPrivacy = ""; mmLast = null; mmOut.replaceChildren(); mmTest.replaceChildren(); $("bot-test-modal").hidden = true; }
+      $("bot-test-models").onclick = () => mmRunTest().catch(e => { mmTest.textContent = e.message; });
+      function mmReset() { mmPrivacy = ""; mmLast = null; mmOut.replaceChildren(); mmTest.replaceChildren(); }
       $("bot-add").onclick = () => { edit(); mmReset(); mmRecommend().catch(e => { mmOut.textContent = e.message; }); };
       $("bot-edit").onclick = () => { edit(active()); mmReset(); };
       $("bot-cancel").onclick = () => form.hidden = true;

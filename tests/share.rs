@@ -483,18 +483,21 @@ async fn key_like_files_need_confirmation_then_pass_through_exactly() {
 
     let targets: Value = client.get(format!("{base}/api/share/targets")).send().await.unwrap().json().await.unwrap();
     let agent_id = targets["agents"][0]["id"].as_str().unwrap().to_owned();
-    let review: Value = client
-        .post(format!("{base}/api/share/send/preview"))
-        .json(&json!({"source": {"kind": "workspace", "paths": [".env"]}, "target": {"kind": "team"}}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(review["key_files"], json!([".env"]));
-    let warnings = review["warnings"].as_array().unwrap();
-    assert!(warnings.iter().any(|w| w.as_str().unwrap_or("").contains("could limit or ban your account")), "team review should mention outside rules: {review}");
+    for kind in ["team", "device"] {
+        let review: Value = client
+            .post(format!("{base}/api/share/send/preview"))
+            .json(&json!({"source": {"kind": "workspace", "paths": [".env"]}, "target": {"kind": kind}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(review["key_files"], json!([".env"]));
+        let warnings = review["warnings"].as_array().unwrap();
+        assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("Everyone paired")));
+        assert!(warnings.iter().all(|w| !w.as_str().unwrap().contains("ban your account")));
+    }
 
     let local_review: Value = client
         .post(format!("{base}/api/share/send/preview"))

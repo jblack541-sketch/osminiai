@@ -245,7 +245,6 @@ impl Agent {
         match self.model.as_str() {
             "reason-fast" => "fast",
             "reason-smart" | "reason-deep" => "reasoning",
-            "burst-llm" => "cloud-burst",
             m => m,
         }
     }
@@ -677,7 +676,7 @@ fn upstream(a: &Agent, code: u16, detail: &str) -> Error {
             _ => "Check the provider URL, model and key variable.",
         }.into(),
         408 | 504 => format!("{provider} timed out waiting for the model—retry in a moment or switch lanes."),
-        429 => "Provider rate limit (429)—retry in a moment or switch model lanes.".into(),
+        429 => "Too many requests: rate limit reached (429). Try again in a moment or choose another AI model.".into(),
         500 | 502 | 503 => format!("{provider} hit a temporary provider error (HTTP {code})—retry in a moment."),
         _ => format!("{provider} HTTP {code} {}",clip(detail,240)),
     };
@@ -833,7 +832,7 @@ async fn drive<F: std::future::Future<Output = Response>>(
         }
         if a.model == "burst-llm" {
             // The rented cloud GPU is off unless the owner approves one job in Cloud GPU jobs.
-            // Never forward burst-llm to the router, which would wake Modal or fall back to another cloud.
+            // Old saved agents must never forward this model to any provider.
             return Err(error(
                 StatusCode::CONFLICT,
                 "The rented cloud GPU (burst-llm) is off. It only runs a job you approve yourself in Free AI Stack > Cloud GPU jobs, and it never switches to another cloud on its own. Pick another model for this agent.",

@@ -8,7 +8,7 @@ Choose one way to start. **Private local AI** runs a downloaded chat model in Ol
 
 You → your agent (assistant) → the switchboard on this PC (router) → your chosen AI.
 
-Keep private, personal and adult work only on local Ollama or local ComfyUI for pictures. Open ComfyUI separately. Online notebooks and an always-on computer are optional. Picture-to-3D for agents on Modal and guided setup of a free Oracle cloud server are planned and not available yet.
+Keep private, personal and adult work only on local Ollama or local ComfyUI for pictures. Open ComfyUI separately. Online notebooks and an always-on computer are optional. Picture-to-3D on Modal runs only as a single job the owner approves in OSminiAI > Free AI Stack > Cloud GPU jobs. The free Oracle cloud server has a guided setup in free-ai-stack/cpu-box/CLOUD-SERVER-GUIDE.md.
 
 Optional rented chat on Modal tries free cloud AI if unavailable. Modal requires a [valid payment method for a graphics card](https://modal.com/docs/guide/gpu). Starter costs $0 with $30 in monthly computing credits. Extra time is billed per second, including loading and about 120 seconds after chat or 60 seconds after 3D work. [Check current prices](https://modal.com/pricing).
 

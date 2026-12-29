@@ -40,11 +40,6 @@ def local_ok(env):
             and not re.search('cloud|embed|your-local-chat-model', model, re.I))
 
 
-def modal_ok(env):
-    return (env.get('MODAL_LLM_BASE_URL', '').startswith('https://')
-            and env.get('MODAL_LLM_API_KEY'))
-
-
 def choose_local(path, env, model):
     if env.get('LOCAL_OLLAMA_MODEL') not in ('', None, 'your-local-chat-model', model):
         sys.exit('Kept your existing private model. Check it in .env before changing it.')
@@ -82,19 +77,12 @@ def filter_config(config, env):
             if not local_ok(env):
                 continue
             params['model'] = 'ollama_chat/' + env['LOCAL_OLLAMA_MODEL']
-        elif group == 'cloud-burst':
-            if not modal_ok(env):
-                continue
         if all(env.get(v.removeprefix('os.environ/')) for v in params.values()
                if isinstance(v, str) and v.startswith('os.environ/')):
             rows.append(row)
     groups = {row['model_name'] for row in rows}
-    if not groups.intersection({'fast', 'reasoning', 'local-private', 'cloud-burst'}):
+    if not groups.intersection({'fast', 'reasoning', 'local-private'}):
         sys.exit('Chat not set up. Add one free key or an installed Ollama chat model in .env.')
-    # LiteLLM rejects an unknown group before it can follow a fallback.
-    if 'cloud-burst' not in groups:
-        rows.extend(dict(row, model_name='cloud-burst') for row in rows.copy()
-                    if row['model_name'] == 'reasoning')
     config['model_list'] = rows
     options = config['litellm_settings']
     options['fallbacks'] = [
@@ -114,8 +102,7 @@ def start(env, port, docker):
     for name, value in env.items():
         if name not in ('PATH', 'HOME', 'PYTHONPATH', 'OLLAMA_API_BASE'):
             os.environ[name] = value
-    for name in ['LITELLM_MASTER_KEY', 'MODAL_LLM_BASE_URL', 'MODAL_LLM_API_KEY',
-                 *(key for _, key, _ in SERVICES)]:
+    for name in ['LITELLM_MASTER_KEY', *(key for _, key, _ in SERVICES)]:
         os.environ[name] = env.get(name, '')
     os.environ['OLLAMA_API_BASE'] = 'http://host.docker.internal:11434' if docker else LOCAL
     exe = 'litellm' if docker else str(Path(sys.executable).with_name(
@@ -154,7 +141,7 @@ def check(env, port, args):
     base = f'http://127.0.0.1:{port}'
     key = env['LITELLM_MASTER_KEY']
     online = request(base + '/health/liveliness')
-    configured = (local_ok(env) or modal_ok(env)
+    configured = (local_ok(env)
                   or env.get('LOCAL_OLLAMA_MODEL') not in (None, '', 'your-local-chat-model')
                   or any(env.get(name) for _, name, _ in SERVICES))
     print('Switchboard:', 'working' if online else
@@ -172,23 +159,18 @@ def check(env, port, args):
 
     working = failed = 0
 
-    def probe(label, model, configured, fix, ready=True, direct=False):
+    def probe(label, model, configured, fix, ready=True):
         nonlocal working, failed
         if not configured:
             print(label + ': not set up.')
             return
-        if direct:
-            # Never count a router fallback as a Modal reply.
-            answer = request(env['MODAL_LLM_BASE_URL'].rstrip('/') + '/chat/completions',
-                             env['MODAL_LLM_API_KEY'], model, 240)
-        else:
-            answer = ready and online and request(base + '/v1/chat/completions', key, model, 90)
+        answer = ready and online and request(base + '/v1/chat/completions', key, model, 90)
         if answer:
             print(label + ': working.')
-            if model in ('reasoning', 'fast', 'local-private') and not direct:
+            if model in ('reasoning', 'fast', 'local-private'):
                 working += 1
         else:
-            print(label + ': failed.', fix if online or direct else 'Start the switchboard and retry.')
+            print(label + ': failed.', fix if online else 'Start the switchboard and retry.')
             failed += 1
 
     local = env.get('LOCAL_OLLAMA_MODEL') not in (None, '', 'your-local-chat-model')
@@ -201,19 +183,6 @@ def check(env, port, args):
     cloud = any(env.get(name) for _, name, _ in SERVICES)
     probe('Free cloud reasoning', 'reasoning', cloud, fix)
     probe('Free cloud quick answers', 'fast', cloud, fix)
-    if not modal_ok(env):
-        print('Modal chat: not set up.')
-    elif args.test_modal:
-        print('Modal GPUs require a valid payment method: https://modal.com/docs/guide/gpu')
-        print('Starter includes $30/month compute credits. Extra usage is billed per second,')
-        print('including loading and about 120 seconds after chat. https://modal.com/pricing')
-        if input('Spend credits or incur charges for one direct chat test? Type YES: ') == 'YES':
-            probe('Modal directly', 'burst-model', True,
-                  'Check your Modal address and key.', direct=True)
-        else:
-            print('Modal chat: not tested.')
-    else:
-        print('Modal chat: saved, not tested. Testing requires permission.')
     if not working:
         sys.exit('No free or private chat choice verified. Set up one free key or local Ollama and retry.')
     if failed:
@@ -267,7 +236,6 @@ def main():
     parser.add_argument('action', choices=['start', 'docker', 'cloud', 'check', 'inspect', 'choose', 'agent'])
     parser.add_argument('--model', required=False)
     parser.add_argument('--reply', choices=['fast', 'reasoning', 'local-private'])
-    parser.add_argument('--test-modal', action='store_true')
     parser.add_argument('--private', action='store_true')
     parser.add_argument('--app-port', type=int, default=7777)
     args = parser.parse_args()

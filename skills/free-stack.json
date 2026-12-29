@@ -56,7 +56,7 @@
       "action": "vfs_write",
       "args": {
         "path": "{{notes}}",
-        "content": "{\n  \"router_status\": \"{{steps.router.status}}\",\n  \"ollama_status\": \"{{steps.ollama.status}}\",\n  \"comfyui_status\": \"{{steps.comfyui.status}}\",\n  \"routing\": {\n    \"private_or_adult\": \"local-private (Ollama) and local ComfyUI only; never cloud\",\n    \"reasoning\": \"reasoning\",\n    \"short_tasks\": \"fast\",\n    \"image_to_3d\": \"Modal TRELLIS.2 endpoint (non-private images)\",\n    \"big_model_burst\": \"cloud-burst (Modal LLM, if deployed)\"\n  }\n}\n"
+        "content": "{\n  \"router_status\": \"{{steps.router.status}}\",\n  \"ollama_status\": \"{{steps.ollama.status}}\",\n  \"comfyui_status\": \"{{steps.comfyui.status}}\",\n  \"routing\": {\n    \"private_or_adult\": \"local-private (Ollama) and local ComfyUI only; never cloud\",\n    \"reasoning\": \"reasoning\",\n    \"short_tasks\": \"fast\"\n  },\n  \"cloud_gpu_jobs\": \"No Modal route on the switchboard. The owner approves one chat or picture-to-3D job at a time in OSminiAI > Free AI Stack > Cloud GPU jobs.\"\n}\n"
       }
     }
   ]

@@ -86,8 +86,6 @@ pub(super) fn saved(dirs: impl Iterator<Item = PathBuf>) -> Option<Value> {
     Some(json!({
         "Gemini": has("GEMINI_API_KEY"), "Groq": has("GROQ_API_KEY"),
         "NVIDIA NIM": has("NVIDIA_NIM_API_KEY"), "OpenRouter": has("OPENROUTER_API_KEY"),
-        "Modal": has("MODAL_LLM_BASE_URL") && has("MODAL_LLM_API_KEY"),
-        "3D": has("MODAL_3D_URL")
     }))
 }
 
@@ -239,7 +237,7 @@ mod tests {
         std::fs::write(tmp.path().join(".env"), "\u{feff}export GEMINI_API_KEY=test\n# GROQ_API_KEY=test\nNVIDIA_NIM_API_KEY='' # empty\nOPENROUTER_API_KEY=\"\"\nMODAL_LLM_BASE_URL=test\nMODAL_3D_URL=test").unwrap();
         let expected = json!({
             "Gemini": true, "Groq": false, "NVIDIA NIM": false,
-            "OpenRouter": false, "Modal": false, "3D": true
+            "OpenRouter": false
         });
         assert_eq!(check(), Some(expected));
     }

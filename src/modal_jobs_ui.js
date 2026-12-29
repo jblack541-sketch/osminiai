@@ -12,17 +12,18 @@
     box.style.cssText = "margin-top:16px;padding:12px;border:1px solid #8884;border-radius:8px";
     box.innerHTML =
       '<h3>Cloud GPU jobs (rented, paid from Modal credit)</h3>' +
-      '<p>The rented cloud GPUs stay <b>off</b>. One starts only after you click <b>Approve</b> for a single job, and it is shut down and checked as soon as that job ends. Nothing outside this computer can wake it.</p>' +
+      '<p>A rented graphics card (L40S GPU) runs only for a job you approve. OSminiAI checks that it stops afterward. Estimates use $0.000553 per second (about $1.99 per hour).</p>' +
       '<p>Jobs you mark private or 18+ can still run. They leave this PC and go to Modal, so the approval shows a warning first.</p>' +
       '<p id="mj-startup"></p>' +
       '<label>Job: <select id="mj-kind"><option value="chat">Big-model chat (gpt-oss-20b)</option><option value="3d">Picture to 3D model (Pixal3D)</option></select></label> ' +
       '<div id="mj-chat"><label>Message<br><textarea id="mj-prompt" rows="3" style="width:100%"></textarea></label></div>' +
       '<div id="mj-3d" hidden><label>Picture (PNG or JPG; transparent PNG is fine)<br><input id="mj-image" type="file" accept="image/png,image/jpeg,image/webp"></label></div>' +
-      '<p><label><input type="checkbox" id="mj-private"> This is private</label> <label><input type="checkbox" id="mj-adult"> This is 18+ content</label> <label><input type="checkbox" id="mj-minor"> This is sexual content involving a minor</label></p>' +
+      '<p><label><input type="checkbox" id="mj-private"> This is private</label> <label><input type="checkbox" id="mj-adult"> This is 18+ content</label></p>' +
+      '<p>Sexual content involving minors is not allowed and will not be run.</p>' +
       '<p>3D model files: Pixal3D (MIT), TRELLIS.2 shape and texture decoders (MIT), BiRefNet (MIT), and a DINOv3 image encoder under the <a href="https://ai.meta.com/resources/models-and-libraries/dinov3-license/" target="_blank" rel="noopener">DINOv3 License</a>. The DINOv3 License is not MIT: if you share the DINOv3 files you must pass on that license and show "Built with DINOv3", and military, weapons, nuclear and espionage uses are not allowed. ComfyUI (GPL-3.0) runs as a separate program. No Hugging Face account is needed.</p>' +
-      '<button id="mj-preview" type="button">Show cost and time</button>' +
+      '<button class="primary" id="mj-preview" type="button">Show cost and time</button>' +
       '<div id="mj-quote" hidden style="margin-top:8px;padding:8px;border:1px dashed #8888"></div>' +
-      '<p><button id="mj-approve" type="button" hidden>Approve and start this job</button> <button id="mj-no" type="button" hidden>Do not start</button></p>' +
+      '<p><button class="primary" id="mj-approve" type="button" hidden>Approve and start this job</button> <button class="ghost" id="mj-no" type="button" hidden>Do not start</button></p>' +
       '<div id="mj-jobs"></div>' +
       '<p id="mj-msg" role="status"></p>';
     host.appendChild(box);
@@ -73,7 +74,6 @@
           image_base64: kind === "3d" ? await readImage() : "",
           private: $("mj-private").checked,
           adult: $("mj-adult").checked,
-          minor_sexual: $("mj-minor").checked,
         };
         var q = await call("/api/modal-jobs/preview", "POST", body);
         approval = q.approval_id;
@@ -132,7 +132,7 @@
             "<br>" + (j.cleanup_note || "");
           if (j.result_text) html += "<pre style='white-space:pre-wrap'>" + String(j.result_text).replace(/[<&]/g, function (c) { return c === "<" ? "&lt;" : "&amp;"; }) + "</pre>";
           if (j.result_path) html += "<br>Saved: <code>" + j.result_path + "</code>";
-          if (j.status === "running" || j.status === "starting") html += ' <button type="button" data-cancel="' + j.id + '">Cancel</button>';
+          if (j.status === "running" || j.status === "starting") html += ' <button class="ghost" type="button" data-cancel="' + j.id + '">Cancel</button>';
           html += "</div>";
         });
         $("mj-jobs").innerHTML = html;

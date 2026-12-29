@@ -1,5 +1,5 @@
 # LiteLLM router for the OSminiAI Free AI Stack.
-# Clients call the group names: reasoning, fast, local-private, cloud-burst.
+# Clients call the group names: reasoning, fast, local-private.
 # Several entries with the same model_name are load-balanced; fallbacks are listed below.
 # Keys are read from environment variables (os.environ/NAME). No secrets in this file.
 #
@@ -55,13 +55,6 @@ model_list:
     model_info:
       lane: local-private
 
-  # ---------------- cloud burst (optional Modal LLM endpoint) ----------------
-  - model_name: cloud-burst
-    litellm_params:
-      model: openai/burst-model
-      api_base: os.environ/MODAL_LLM_BASE_URL
-      api_key: os.environ/MODAL_LLM_API_KEY
-
   # ---------------- direct provider names (optional, handy for testing) ------
   - model_name: gemini-hydrogen
     litellm_params:
@@ -94,11 +87,8 @@ litellm_settings:
   fallbacks:
     - reasoning: ["fast"]
     - fast: ["reasoning"]
-    - cloud-burst: ["reasoning"]
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
-  # Do not ask upstreams for their model list in the background. For cloud-burst that
-  # background check (GET /v1/models) reaches the Modal address and can wake a rented GPU
-  # even when nobody sent a chat request.
+  # Do not ask providers for their model lists in the background.
   disable_model_info_refresh: true

@@ -52,6 +52,7 @@ The script is safe to run again. It installs background services (`osminiai-clou
 - Services listen on `127.0.0.1` only. Do not open any port except SSH (22) in the cloud firewall.
 - The server's `.env` is private (mode 600). Keys are never printed.
 - The private lane (`local-private`) is removed from the cloud switchboard.
+- Neither switchboard has a Modal route. The owner approves each rented job separately in **OSminiAI > Free AI Stack > Cloud GPU jobs**.
 - Use a fresh copy of `free-ai-stack` from the public download. Never upload your local settings, keys or private files.
 - An agent on the server keeps its permissions (read-only stays read-only). It is paused on the PC until you bring it back.
 - Team: the Team hub is the dashboard on your PC, so Team messages to the PC are not delivered while it is off. Queued jobs still run on the server.

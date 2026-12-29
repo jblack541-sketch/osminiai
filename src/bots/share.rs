@@ -1021,11 +1021,7 @@ async fn review(
         if exp.hidden > 0 {
             warnings.push(format!("Some private text was hidden ({}).", exp.hidden));
         }
-        let outside = match &to {
-            t if t["kind"] == "team" || t["kind"] == "device" => true,
-            t => t["cloud"].as_bool().unwrap_or(false),
-        };
-        if outside {
+        if to["cloud"] == true {
             warnings.push(
                 "That service's rules apply, and it could limit or ban your account."
                     .to_owned(),

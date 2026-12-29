@@ -54,10 +54,13 @@ def cloud_config(env):
     cfg = yaml.safe_load((KIT / "router" / "litellm_config.yaml").read_text(encoding="utf-8"))
     rows = []
     for row in cfg.get("model_list", []):
-        if row.get("model_name") == "local-private":
+        if row.get("model_name") in ("local-private", "cloud-burst"):
             continue
         params = row.get("litellm_params", {})
+        # Older templates may still reference a rented GPU under another name.
         base = str(params.get("api_base", ""))
+        if "modal" in base.lower() or "modal" in env.get(base.removeprefix("os.environ/"), "").lower():
+            continue
         if "ollama" in str(params.get("model", "")) or "11434" in base:
             continue
         needed = [v.split("/", 1)[1] for v in params.values() if isinstance(v, str) and v.startswith("os.environ/")]
@@ -65,6 +68,7 @@ def cloud_config(env):
             rows.append(row)
     groups = {r["model_name"] for r in rows}
     cfg["model_list"] = rows
+    cfg.setdefault("general_settings", {})["disable_model_info_refresh"] = True
     settings = cfg.setdefault("litellm_settings", {})
     kept = []
     for rule in settings.get("fallbacks", []) or []:

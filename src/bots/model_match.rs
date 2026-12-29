@@ -19,7 +19,6 @@ pub fn label(model: &str) -> &'static str {
         "reason-smart" => "Free cloud · Reasoning",
         "reason-deep" => "Free cloud · Same reasoning AI",
         "local-private" => "Private local AI · Ollama",
-        "burst-llm" => "Rented cloud AI · Modal",
         _ => "Custom model",
     }
 }
@@ -95,7 +94,6 @@ fn choice(model: &str, setup: &Setup) -> Choice {
     };
     let where_it_goes = match model {
         "local-private" => "Stays on this PC (Ollama). Nothing is sent to the cloud.",
-        "burst-llm" => "Goes to a rented Modal GPU and may cost credit.",
         _ => "Goes to free online AI services.",
     };
     Choice {
@@ -400,7 +398,7 @@ pub async fn probe() -> Setup {
 }
 
 /// Choices the optional comparison may call, and where each request goes.
-pub fn test_plan(job: &Job, setup: &Setup, allow_modal: bool) -> Value {
+pub fn test_plan(job: &Job, setup: &Setup, _legacy_allow_modal: bool) -> Value {
     let privacy = privacy_of(job);
     let mut models = vec![];
     if privacy == "not-private" && setup.router {
@@ -409,9 +407,6 @@ pub fn test_plan(job: &Job, setup: &Setup, allow_modal: bool) -> Value {
     }
     if setup.ollama && !setup.models.is_empty() {
         models.push("local-private");
-    }
-    if allow_modal && privacy == "not-private" && setup.router {
-        models.push("burst-llm");
     }
     let choices: Vec<Choice> = models.iter().map(|m| choice(m, setup)).collect();
     let cloud = choices.iter().filter(|c| c.model != "local-private").count();
@@ -427,7 +422,6 @@ pub fn test_plan(job: &Job, setup: &Setup, allow_modal: bool) -> Value {
             choices.len() - cloud,
             if privacy != "not-private" { " Cloud choices are left out because the job may be private or adult, or that is not clear yet." } else { "" }
         ),
-        "modal_note": "Rented cloud AI · Modal uses paid credit and is only included after a separate click.",
     })
 }
 
@@ -546,11 +540,13 @@ mod tests {
     }
 
     #[test]
-    fn modal_only_with_separate_permission_and_never_private() {
+    fn comparisons_never_use_modal_even_for_legacy_requests() {
         let mut j = job("Plan public release notes");
         j.privacy = "not-private".into();
         assert_eq!(test_plan(&j, &setup_all(), false)["requests"], 3);
-        assert_eq!(test_plan(&j, &setup_all(), true)["requests"], 4);
+        let plan = test_plan(&j, &setup_all(), true);
+        assert_eq!(plan, test_plan(&j, &setup_all(), false));
+        assert!(!plan.to_string().contains("burst-llm"));
         let p = job("Private notes");
         assert_eq!(test_plan(&p, &setup_all(), true)["requests"], 1);
     }
@@ -592,7 +588,7 @@ pub struct TestAsk {
     pub job: Job,
     /// Short made-up sample message to send to each choice.
     pub sample: String,
-    /// Only true after the person clicks the separate Modal button.
+    /// Ignored for compatibility with older dashboards.
     pub allow_modal: bool,
     /// Must be true: the person confirmed the request count and destinations.
     pub confirm: bool,
@@ -608,7 +604,6 @@ fn lane(model: &str) -> &str {
     match model {
         "reason-fast" => "fast",
         "reason-smart" | "reason-deep" => "reasoning",
-        "burst-llm" => "cloud-burst",
         m => m,
     }
 }
@@ -643,7 +638,7 @@ pub(crate) async fn test_route(
         if privacy != "not-private" && model != "local-private" {
             continue;
         }
-        if model == "burst-llm" && !q.allow_modal {
+        if model == "burst-llm" {
             continue;
         }
         let mut messages = vec![];

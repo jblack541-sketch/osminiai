@@ -10,11 +10,10 @@ Pick **one** way to chat: a free online service for everyday questions, or a dow
 Your OSminiAI workstation
 You → your agent → switchboard on this PC (router)
                      ├─ Private chat on this PC (Ollama)
-                     ├─ Free cloud AI (Gemini, Groq, NVIDIA NIM, OpenRouter)
-                     └─ Optional rented graphics card for chat (Modal)
+                     └─ Free cloud AI (Gemini, Groq, NVIDIA NIM, OpenRouter)
 
 Also on your PC: pictures (ComfyUI)
-Planned: picture to 3D for agents | guided cloud server setup
+Separate options: rented chat or picture to 3D | guided cloud server setup
 Manual option: online notebooks
 ```
 
@@ -22,15 +21,15 @@ Manual option: online notebooks
 | --- | --- |
 | Private local AI · Ollama | Chat on this PC for free. Needs an installed chat model. If Ollama stops, the request fails. It never switches to the cloud. |
 | Free cloud AI | Quick replies or planning on other companies’ computers. Free within usage limits. Each service needs its own API key. Others you set up can take over when one fails or hits a limit. They may save messages or train AI on them. |
-| Rent a graphics card · Modal | Extra computing power for chat online. Can cost money. Tries free cloud AI if missing or unavailable. |
+| Rent a graphics card · Modal | One approved chat request. Can cost money. No automatic retry on another service. |
 | Images · ComfyUI | Make pictures for free on this PC. Open ComfyUI yourself. |
-| Picture to 3D · planned ComfyUI Pixal3D | Planned and not available yet. Will turn a picture into a 3D object on Modal without a Hugging Face account; you approve each paid job. |
+| Picture to 3D · ComfyUI Pixal3D | Choose a picture for one [Modal job](modal/README.md) to produce a `.glb` file. No Hugging Face account needed. |
 | Notebooks · Kaggle and Colab | Upload a notebook to an online page and run several jobs yourself. Free within limits. |
-| Cloud server · Oracle | Optional free online computer for work while your PC is off. Guided setup is planned and not available yet. Check the host's limits and prices. Never for private work. |
+| Cloud server · Oracle | [Guided setup](cpu-box/CLOUD-SERVER-GUIDE.md) for selected agents to work while your PC is off. Check free limits and prices. Keep private work local. |
 
 **Private, personal or adult work:** use only local Ollama or local ComfyUI. Keep keys in `.env`, your private settings file. Never share it or paste keys in chat.
 
-**Modal is optional.** A [valid payment method is required for graphics cards](https://modal.com/docs/guide/gpu). Starter is $0 with $30/month computing credits. Usage beyond credits is billed per second, including loading and about 120 seconds after the last chat request or 60 seconds for 3D. [Check current pricing](https://modal.com/pricing).
+**The switchboard has no Modal route.** The owner approves each job separately in **OSminiAI > Free AI Stack > Cloud GPU jobs**. Modal [requires a payment method](https://modal.com/docs/guide/gpu). Usage beyond credits is billed per second, including loading. [Check current pricing](https://modal.com/pricing).
 
 ### Set up with any assistant
 
@@ -50,7 +49,6 @@ Open **Agents → + New Agent**, name it, choose **Free AI Stack switchboard** a
 | Free cloud AI for writing and planning | `reason-smart` | `reasoning` |
 | Free cloud AI for writing and planning (same choice) | `reason-deep` | `reasoning` (same services) |
 | Private chat on this PC | `local-private` | `local-private` |
-| Rented cloud AI | `burst-llm` | `cloud-burst` |
 
 ### What do these words mean?
 
@@ -67,7 +65,7 @@ Open **Agents → + New Agent**, name it, choose **Free AI Stack switchboard** a
 
 ### Files and connections
 
-- `install.ps1` / `install.sh` prepare the software and settings. `smoke-test.ps1` / `smoke-test.sh` report working, not set up or failed with a next step. Modal checks require separate consent.
+- `install.ps1` / `install.sh` prepare the software and settings. `smoke-test.ps1` / `smoke-test.sh` report working, not set up or failed with a next step. They never test Modal.
 - `router/` holds the LiteLLM template and start scripts. Restart after editing `.env`. Startup selects configured models only, preferring the installed Python environment over Docker. OpenAI-compatible apps use `http://127.0.0.1:4000/v1`, the group names above and the password stored as `LITELLM_MASTER_KEY`.
 - `skills/` and `osminiai-skill/` contain reusable instructions. `setup-free-stack` writes the [setup message](AI-INSTALL-PROMPT.md). `free-stack` checks local programs.
 - [Notebooks](notebooks/) are for jobs inside the notebook, never public servers or tunnels. See [CPU box](cpu-box/) for separate online hosting.
