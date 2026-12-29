@@ -89,10 +89,16 @@ pub struct SkillExportQuery {
 }
 
 pub async fn ui_page() -> Response {
-    let mut response = Html(DASHBOARD_HTML.replace(
-        "/* picture picker */",
-        include_str!("chat_pictures.js"),
-    ))
+    let mut response = Html(
+        DASHBOARD_HTML
+            .replace("/* picture picker */", include_str!("chat_pictures.js"))
+            .replace(
+                "/* owner token */",
+                &crate::bots::proposals::owner_page_token()
+                    .map(|t| format!("window.__osminiaiOwnerToken={};", serde_json::to_string(t).unwrap_or_default()))
+                    .unwrap_or_default(),
+            ),
+    )
     .into_response();
     let headers = response.headers_mut();
     headers.insert(

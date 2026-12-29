@@ -228,3 +228,14 @@ The dashboard's built-in Agents panel can also chat with models through this rou
 **Do not use** local AI when you only need a deterministic check, and do not enable it without the owner's request.
 
 Back to [the agent guide](agents.md).
+
+## In-app agents (Agents tab)
+
+The dashboard's Agents tab runs chat agents on the Free AI Stack, local Ollama or a configured provider. These notes are for the owner and for those in-app agents.
+
+- An in-app agent whose PC Access is not Off can call `agent_propose` with `name`, `instructions`, and optionally `description` and `model`. `model` must be a lane an existing agent already uses; leave it empty to use the proposing agent's own lane. Other fields, such as providers, keys, `tool_mode` or schedules, are rejected.
+- A proposal creates nothing. It appears in the Agents tab with its full details. The owner approves or denies each proposal there. Approval creates the agent as read-only, with no schedules, and with no more file or chat access than the proposing agent. The owner can change it afterwards in the Agents tab.
+- Only the owner's dashboard can approve or deny a proposal. Agents, remote bots and MCP clients cannot, whatever the agent's PC Access mode. Duplicate names, oversized text and more than six waiting proposals are rejected.
+- Agents are told to use `agent_propose` when asked to make agents, not to write scripts instead, and not to claim something is done unless a tool result shows it.
+- Each turn allows eight tool calls. After that the agent gets one final reply without tools to say what is done and what is left. If that reply is empty, the chat says the limit was reached, lists the tool calls that ran, and suggests sending "continue".
+- Each agent has an optional description (up to 200 characters), shown in the Agents tab.

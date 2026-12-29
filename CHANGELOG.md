@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- In-app agents can propose a new agent with the `agent_propose` tool (name, one-line description, instructions, and a model lane already used by an existing agent). The proposal waits in the Agents tab, showing the name, description, instructions, lane, access and proposer. The agent is created, read-only and with no schedules, only when the owner approves that proposal; denying it creates nothing. Proposals cannot set providers, keys or access, and a new agent gets no more file or chat access than the agent that proposed it. Approving or denying needs the dashboard's owner token, which the Windows desktop app injects into its own window; requests without it, from other origins, from the network, or marked as coming from an agent are refused.
+- In-app agents are told what they can and cannot do: use `agent_propose` when asked to make agents, not write scripts instead, and not claim something is done unless a tool result shows it.
+- When an in-app agent reaches the limit of eight tool calls in a turn, it now gets one last reply without tools to say what is done and what is left. If that reply is empty, the chat shows the limit, the tool calls that ran, and says to send "continue".
+- Agents have an optional description, shown in the Agents tab. Existing agents.json files load unchanged.
+
 ## v1.9.15
 
 - Owners can preview and share a Team context box with bots, including a pinned note, Team updates and recent file changes. Bots can search selected folders for snippets. Sharing is off by default.

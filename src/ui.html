@@ -231,6 +231,7 @@ Tell me which lanes passed, and never print any key or token.</p>
           <div class="row" id="bot-presets">Quick Presets</div>
           <div class="row">
             <label>Name <input id="bot-name" required maxlength="80"></label>
+            <label>Description <input id="bot-description" maxlength="200" placeholder="Optional one-line description"></label>
             <label>Provider <select id="bot-provider">
               <option value="http://127.0.0.1:4000/v1">Free AI Stack · :4000/v1</option>
               <option value="http://127.0.0.1:11434/v1">Local Ollama · :11434/v1</option>
@@ -256,6 +257,11 @@ Tell me which lanes passed, and never print any key or token.</p>
           </div>
         </form>
         <p class="muted" id="bot-info"></p>
+        <div class="card" id="agent-proposals" hidden>
+          <h2>Agent proposals waiting for your approval</h2>
+          <p class="muted">An agent suggested these. Nothing is created until you approve a proposal. Each new agent starts read-only, with no schedules.</p>
+          <div id="agent-proposal-list"></div>
+        </div>
         <div class="card">
           <div class="row"><h2>Conversation</h2><button class="ghost" id="bot-clear">Clear Chat</button></div>
           <div id="bot-thread" role="log"></div>
@@ -722,6 +728,7 @@ Tell me which lanes passed, and never print any key or token.</p>
   </div>
   <div class="toast" id="toast"></div>
   <script>
+/* owner token */
 /* picture picker */
     const state = {
       session: "default",
@@ -863,7 +870,7 @@ Tell me which lanes passed, and never print any key or token.</p>
         box.replaceChildren();
         $("bot-status").textContent = "";
         if (!a) return;
-        $("bot-info").textContent = [a.model,a.base_url,"Shared context: "+([a.read_workspace_chat && "Team & feed",a.read_workspace_files && "workspace files"].filter(Boolean).join(", ") || "off")].join(" · ");
+        $("bot-info").textContent = (a.description ? a.description + " · " : "") + [a.model,a.base_url,"Shared context: "+([a.read_workspace_chat && "Team & feed",a.read_workspace_files && "workspace files"].filter(Boolean).join(", ") || "off")].join(" · ");
         $("bot-info").append(" ",pill("PC: "+modes[a.tool_mode]));
         const url = current();
         const [history,{pending_approval:pending}] = await Promise.all([api(url+"/messages"),api(url+"/pending")]);
@@ -914,6 +921,58 @@ Tell me which lanes passed, and never print any key or token.</p>
         }
         box.scrollTop = box.scrollHeight;
       }
+      async function proposals() {
+        const box = $("agent-proposals"), list = $("agent-proposal-list");
+        let data;
+        try { data = await api("/api/agent-proposals"); } catch { return; }
+        const rows = data.proposals || [];
+        box.hidden = !rows.length;
+        list.replaceChildren();
+        const text = (parent, tag, value, cls) => {
+          const el = document.createElement(tag);
+          if (cls) el.className = cls;
+          el.textContent = value;
+          parent.append(el);
+          return el;
+        };
+        for (const p of rows) {
+          const card = document.createElement("article");
+          card.className = "card";
+          card.dataset.proposal = p.id;
+          text(card, "strong", "Proposed agent: " + p.name);
+          text(card, "p", "Proposed by " + p.proposer, "muted");
+          const dl = document.createElement("dl");
+          const row = (k, v) => { text(dl, "dt", k); const dd = text(dl, "dd", v); dd.style.whiteSpace = "pre-wrap"; dd.style.overflowWrap = "anywhere"; };
+          row("Description", p.description || "(none)");
+          row("Instructions", p.instructions);
+          row("Model lane", p.model + " · " + p.provider + (p.uses_key_variable ? " · uses that lane's saved key variable" : ""));
+          row("PC access", "Read-only (inspect files & workspace)");
+          row("Shared context", [p.read_workspace_chat && "Team & feed", p.read_workspace_files && "workspace files"].filter(Boolean).join(", ") || "off");
+          row("Schedules", "None");
+          card.append(dl);
+          const status = text(card, "p", "", "muted");
+          status.setAttribute("role", "status");
+          const token = window.__osminiaiOwnerToken;
+          if (!token) {
+            status.textContent = "Approve or deny this in the OSminiAI desktop window.";
+          }
+          const decide = async approve => {
+            yes.disabled = no.disabled = true;
+            try {
+              const res = await fetch("/api/agent-proposals/decide", {method:"POST",headers:{"Content-Type":"application/json","X-OSminiAI-Owner":token || ""},body:JSON.stringify({proposal_id:p.id,approve})});
+              const body = await res.json().catch(() => ({}));
+              if (!res.ok) throw new Error(body.error || "Request failed: " + res.status);
+              toast(approve ? "Created agent " + p.name : "Denied proposal for " + p.name);
+              await load(approve && body.created ? body.created.id : pick.value);
+            } catch (err) { status.textContent = err.message; yes.disabled = no.disabled = false; }
+            await proposals();
+          };
+          const yes = button(card, "Approve & create agent", () => decide(true), "primary");
+          const no = button(card, "Deny", () => decide(false));
+          if (!token) yes.disabled = no.disabled = true;
+          list.append(card);
+        }
+      }
       async function load(id=pick.value) {
         const previous = pick.value;
         agents = await api(root);
@@ -921,6 +980,7 @@ Tell me which lanes passed, and never print any key or token.</p>
         if (agents.some(a => a.id === id)) pick.value = id;
         if (previous !== pick.value) $("bot-input").value = "";
         await thread();
+        await proposals();
       }
       function edit(a={}) {
         editing = a.id || "";
@@ -928,6 +988,7 @@ Tell me which lanes passed, and never print any key or token.</p>
         mode.onchange();
         $("bot-name").value = a.name || "";
         $("bot-role").value = a.system_prompt || "";
+        $("bot-description").value = a.description || "";
         $("bot-env").value = a.api_key_env || "";
         provider.value = a.base_url || provider.options[0].value;
         if (provider.selectedIndex < 0) provider.value = "";
@@ -954,6 +1015,7 @@ Tell me which lanes passed, and never print any key or token.</p>
             !confirm("Changing providers shares recent history with the new provider on your next message. Continue?")) return;
         const a = await request(editing ? root+"/"+editing : root,editing?"PUT":"POST",{
           tool_mode:mode.value,name:$("bot-name").value.trim(),system_prompt:$("bot-role").value,
+          description:$("bot-description").value.trim(),
           base_url:provider.value || $("bot-url").value.trim().replace(/\/+$/,""),
           model:selectedModel().trim(),api_key_env:$("bot-env").value.trim(),
           read_workspace_chat:$("bot-feed").checked,read_workspace_files:$("bot-files").checked
@@ -973,9 +1035,11 @@ Tell me which lanes passed, and never print any key or token.</p>
         try {
           await request(url+"/chat","POST",{message:input.value,session:state.session});
           if (url===current()) { input.value = ""; await thread(); }
+          await proposals();
         } finally { $("bot-submit").disabled = input.disabled = false; }
       });
-      return {refresh,load};
+      setInterval(() => { if (state.panel === "bot-chat" && !document.hidden) proposals(); }, 5000);
+      return {refresh,load,proposals};
     })();
 
     function sessionParam() {

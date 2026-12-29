@@ -29,6 +29,11 @@ const READ: &[(&str, &str, &str)] = &[
         "",
     ),
     ("http_fetch", "GET a web page", "url extract_text?"),
+    (
+        "agent_propose",
+        "Propose a new agent for the owner to approve. Nothing is created until the owner approves it in the Agents tab. Use this when the user asks you to make or set up agents; do not write scripts instead.",
+        "name instructions description? model?",
+    ),
 ];
 const WRITE: &[(&str, &str, &str)] = &[
     (
@@ -124,6 +129,7 @@ pub(super) async fn execute(
     bot: &str,
     name: &str,
     v: &Value,
+    agent: &Agent,
 ) -> std::result::Result<String, String> {
     let k = &s.kernel;
     let get = |key: &str| v[key].as_str().ok_or_else(|| format!("Missing {key}"));
@@ -200,6 +206,7 @@ pub(super) async fn execute(
             ));
             run!(crate::companion::team::post(State(s.clone()), Json(p)).await).0
         }
+        "agent_propose" => return proposals::propose(&s.kernel.config().home, agent, v),
         "system_info" => {
             json!({"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"session":id,"workspace":run!(k.session(id)).vfs.workspace(),"adapters":k.adapters_list(),"skills":k.skills_list().unwrap_or_default(),"snapshots":k.snapshot_list(id).unwrap_or_default()})
         }
