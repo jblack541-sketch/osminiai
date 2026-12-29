@@ -88,6 +88,8 @@
     .card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px; box-shadow: var(--shadow); min-width: 0; }
     .stat { font-size: 26px; font-weight: 700; color: var(--emerald); }
     .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .wake-destination { flex: 1 1 24ch; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+    .wake-actions { display: inline-flex; flex-wrap: nowrap; flex-shrink: 0; gap: 10px; white-space: nowrap; }
     button.primary, button.ghost, button.warn, button.danger, .agent-help summary {
       border-radius: 10px; padding: 9px 13px; cursor: pointer; border: 1px solid transparent; font-weight: 600;
     }
@@ -1172,11 +1174,12 @@ Tell me which lanes passed, and never print any key or token.</p>
         const row = part(card, "div", "", "row");
         part(row, "span", "Wake approval needed", "pill needs");
         part(row, "strong", bot);
-        part(row, "span", "Destination: " + (ws.pending_destination || "(unknown)"), "muted");
-        const approve = part(row, "button", "Approve", "primary");
+        part(row, "span", "Destination: " + (ws.pending_destination || "(unknown)"), "muted wake-destination");
+        const actions = part(row, "div", "", "wake-actions");
+        const approve = part(actions, "button", "Approve", "primary");
         approve.type = "button";
         approve.onclick = () => decideWake(bot, "approve", pendingId, approve);
-        const reject = part(row, "button", "Reject", "ghost");
+        const reject = part(actions, "button", "Reject", "ghost");
         reject.type = "button";
         reject.onclick = () => decideWake(bot, "reject", pendingId, reject);
       }
@@ -1218,11 +1221,12 @@ Tell me which lanes passed, and never print any key or token.</p>
               copy.onclick=()=>copyRemote(wakeSetupMessage(bot));
             } else if (ws.state==="waiting_approval") {
               const pendingId=ws.pending_id;
-              part(row,"span","Destination: "+(ws.pending_destination||"(unknown)"),"muted");
-              const approve=part(row,"button","Approve","primary");
+              part(row,"span","Destination: "+(ws.pending_destination||"(unknown)"),"muted wake-destination");
+              const actions=part(row,"div","","wake-actions");
+              const approve=part(actions,"button","Approve","primary");
               approve.type="button";
               approve.onclick=()=>decideWake(bot,"approve",pendingId,approve);
-              const reject=part(row,"button","Reject","ghost");
+              const reject=part(actions,"button","Reject","ghost");
               reject.type="button";
               reject.onclick=()=>decideWake(bot,"reject",pendingId,reject);
             }
@@ -1942,8 +1946,8 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
           const pendingId=ws.pending_id;
           const box=part(body,"div","","needs-you");
           part(box,"span","Wake approval needed","pill needs");
-          part(box,"p","Destination: "+(ws.pending_destination||"(unknown)"));
-          const row=part(box,"div","","row");
+          part(box,"p","Destination: "+(ws.pending_destination||"(unknown)"),"wake-destination");
+          const row=part(box,"div","","wake-actions");
           const approve=part(row,"button","Approve","primary");
           approve.type="button";
           approve.onclick=()=>decideWake(bot,"approve",pendingId,approve);
