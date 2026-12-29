@@ -98,6 +98,10 @@ pub async fn ui_page() -> Response {
                 &crate::bots::proposals::owner_page_token()
                     .map(|t| format!("window.__osminiaiOwnerToken={};", serde_json::to_string(t).unwrap_or_default()))
                     .unwrap_or_default(),
+            )
+            .replace(
+                "</body>",
+                concat!("<script>\n", include_str!("modal_jobs_ui.js"), "\n</script></body>"),
             ),
     )
     .into_response();

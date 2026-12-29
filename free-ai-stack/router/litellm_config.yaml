@@ -98,3 +98,7 @@ litellm_settings:
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
+  # Do not ask upstreams for their model list in the background. For cloud-burst that
+  # background check (GET /v1/models) reaches the Modal address and can wake a rented GPU
+  # even when nobody sent a chat request.
+  disable_model_info_refresh: true

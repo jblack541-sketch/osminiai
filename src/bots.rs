@@ -820,6 +820,13 @@ async fn drive<F: std::future::Future<Output = Response>>(
                 .push(json!({"role":"tool","tool_call_id":call["id"],"content":output}));
             continue;
         }
+        if a.model == "burst-llm" {
+            // The rented cloud GPU is off unless the owner approves one job in Cloud GPU jobs.
+            // Never forward burst-llm to the router, which would wake Modal or fall back to another cloud.
+            return Err(error(
+                StatusCode::CONFLICT,
+                "The rented cloud GPU (burst-llm) is off. It only runs a job you approve yourself in Free AI Stack > Cloud GPU jobs, and it never switches to another cloud on its own. Pick another model for this agent.",
+            ));
         if a.tool_mode != "off" && t.steps.len() >= TOOL_LIMIT && !finalizing {
             finalizing = true;
             t.turns.push(json!({"role":"user","content":format!(

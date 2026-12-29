@@ -31,6 +31,7 @@ pub mod native;
 pub mod scheduler;
 mod bots;
 pub use bots::proposals::desktop_owner_setup;
+pub mod modal_jobs;
 pub mod server;
 pub mod skills;
 pub mod tools;
