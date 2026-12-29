@@ -1,61 +1,57 @@
-# Always-on free CPU box
+# Free cloud server (always-on free CPU box)
 
-A small free Linux machine can keep the LiteLLM router and background tools running when your PC is off. It only handles **cloud** routes (`reasoning`, `fast`, `cloud-burst`). The `local-private` route is removed on the cloud box, so private work always stays on your PC.
+A small free Linux machine can keep OSminiAI agents and the switchboard (LiteLLM router) running when your PC is off. Only **cloud** AI lanes run there. No agent moves unless you pick it. Private, 18+ and local-only agents are never picked by default; if you pick one, you get one short warning that the agent and its data will leave this PC and that the provider's rules apply. Cloud AI keys are copied only if you add `--copy-keys` after saying yes.
+
+The easiest way is to let your AI do it: open **Free AI Stack** in OSminiAI and press **Copy cloud server setup message**. The full guide for any AI is [CLOUD-SERVER-GUIDE.md](CLOUD-SERVER-GUIDE.md).
 
 | Option | Free allowance | Notes |
 | --- | --- | --- |
-| Oracle Cloud Always Free | Ampere A1 Arm: 2 OCPUs and 12 GB RAM total, 200 GB storage, generous monthly outbound traffic | Sign-up asks for a card for identity checks. Arm capacity can be unavailable in busy regions. Oracle may reclaim instances that stay idle for 7 days. |
-| Lightning AI | One free CPU Studio (about 4 CPUs, 16 GB), runs 24/7 but must be restarted every 4 hours | Sleeps after about 10 idle minutes. Needs a real phone number. Free GPU credits are no longer included. |
+| Oracle Cloud Always Free | Ampere A1 Arm: 2 OCPUs and 12 GB RAM total, 200 GB storage, 10 TB outbound traffic a month, home region only | Sign-up asks for a card for identity checks. "Out of host capacity" can happen in busy regions. Oracle may reclaim instances that stay idle for 7 days (CPU, network and memory all under 20%). No graphics card. |
+| Lightning AI | One free CPU Studio, 16 GB, "runs 24/7 but requires restart every 4 hours" | Restarts every 4 hours, so agents would stop until it is started again. Use it only for experiments. |
 
-## Setup
+Two small AMD micro instances (1 GB each) also exist on Oracle, but 1 GB is too little for the switchboard plus agents.
 
-1. Create the machine (Ubuntu on Oracle Arm, or a Lightning CPU Studio) and open its terminal.
-2. Use a fresh copy of `free-ai-stack` from the public download. Never upload your local settings, keys or private files.
-3. Run:
+## Everyday use (from your PC, in `free-ai-stack/`)
+
+| What | Command |
+| --- | --- |
+| Make the sign-in key | `python3 cpu-box/cloud-server.py prepare` |
+| Install or repair | `python3 cpu-box/cloud-server.py install --address <ip> --yes` |
+| Check | `python3 cpu-box/cloud-server.py test` |
+| Which agents can move | `python3 cpu-box/cloud-server.py agents` |
+| Move an agent (asks for approval) | `python3 cpu-box/cloud-server.py move --agent "<name>" --yes` |
+| Give it a job | `python3 cpu-box/cloud-server.py queue --agent "<name>" --message "<job>"` |
+| Read results | `python3 cpu-box/cloud-server.py jobs` |
+| Open the cloud dashboard | `python3 cpu-box/cloud-server.py open` then http://127.0.0.1:7431 |
+| Bring an agent back | `python3 cpu-box/cloud-server.py bring-back --agent "<name>" --yes` |
+| Stop / start | `python3 cpu-box/cloud-server.py stop` / `start` |
+| Remove from the server | `python3 cpu-box/cloud-server.py remove --yes` |
+
+To reach the cloud switchboard directly, use a tunnel on port 4001 so it does not clash with the switchboard on this PC:
+
+```bash
+ssh -L 4001:127.0.0.1:4000 <user>@<your-box-address>
+```
+
+Then use `http://127.0.0.1:4001/v1` for non-private work.
+
+## Manual setup on the server (optional)
+
+If you prefer to work on the server yourself, copy a fresh kit from the public download (never upload your local settings, keys or private files) and run:
 
 ```bash
 cd free-ai-stack
 bash cpu-box/setup-ubuntu-arm.sh
 ```
 
-4. The first run creates `.env`. Edit it (`nano .env`) and add only your cloud API keys plus a `LITELLM_MASTER_KEY`. Run the script again.
-5. Connect from your PC through an SSH tunnel, so the router is never open to the internet:
+The script is safe to run again. It installs background services (`osminiai-cloud-router`, `osminiai-cloud-agents`, `osminiai-cloud-worker`) that restart after a failure or reboot. `bash cpu-box/setup-ubuntu-arm.sh --foreground` runs only the switchboard in the terminal, as older versions did.
 
-```bash
-ssh -L 4001:127.0.0.1:4000 <user>@<your-box-address>
-```
+## Safety and privacy
 
-Then use `http://127.0.0.1:4001/v1` for non-private work. Keep the local switchboard address separate.
-
-## Keep it running (Oracle, systemd)
-
-Create `/etc/systemd/system/free-stack-router.service` (adjust the user and path):
-
-```ini
-[Unit]
-Description=OSminiAI free-stack router
-After=network-online.target
-
-[Service]
-User=ubuntu
-WorkingDirectory=/home/ubuntu/free-ai-stack
-ExecStart=/bin/bash /home/ubuntu/free-ai-stack/cpu-box/setup-ubuntu-arm.sh
-Restart=on-failure
-
-[Install]
-WantedBy=multi-user.target
-```
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now free-stack-router
-```
-
-## Lightning AI
-
-Lightning restarts free Studios every 4 hours and sleeps when idle, so start the router again after a restart, or add the start command to the Studio's startup settings if available. Use it for experiments and background jobs rather than anything that must never stop.
-
-## Privacy
-
-- Put only cloud provider keys on the cloud box. Never copy private files, private prompts or local model data there.
-- Keep the router bound to `127.0.0.1` and reach it through SSH. Do not open port 4000 in the cloud firewall.
+- Sign-in uses a key, never a password. The private key stays on your PC.
+- Services listen on `127.0.0.1` only. Do not open any port except SSH (22) in the cloud firewall.
+- The server's `.env` is private (mode 600). Keys are never printed.
+- The private lane (`local-private`) is removed from the cloud switchboard.
+- Use a fresh copy of `free-ai-stack` from the public download. Never upload your local settings, keys or private files.
+- An agent on the server keeps its permissions (read-only stays read-only). It is paused on the PC until you bring it back.
+- Team: the Team hub is the dashboard on your PC, so Team messages to the PC are not delivered while it is off. Queued jobs still run on the server.

@@ -2,7 +2,11 @@ pub(crate) mod stack;
 pub(crate) mod proposals;
 pub(crate) mod model_match;
 mod tools;
+
 mod share;
+
+mod cloud;
+
 use crate::{dashboard::DashboardState, secrets::Store};
 use axum::{
     extract::{Path, State},
@@ -521,6 +525,9 @@ async fn converse<F: std::future::Future<Output = Response>>(
     let home = s.kernel.config().home.clone();
     let _busy = Busy::enter(&id)?;
     let r = db(&home, false, |rows| Ok(find(rows, &id)?.clone()))?;
+    if let Err(msg) = cloud::check(&home, &r.agent) {
+        return Err(error(StatusCode::CONFLICT, msg));
+    }
     if r.pending_approval.is_some() {
         return Err(conflict());
     }
@@ -749,6 +756,10 @@ async fn resume<F: std::future::Future<Output = Response>>(
 ) -> Result<Json<Value>> {
     let _busy = Busy::enter(&id)?;
     let home = &s.kernel.config().home;
+    let placed = db(home, false, |rows| Ok(find(rows, &id)?.agent.clone()))?;
+    if let Err(msg) = cloud::check(home, &placed) {
+        return Err(error(StatusCode::CONFLICT, msg));
+    }
     let (r, t) = db(home, true, |rows| {
         let r = find(rows, &id)?;
         let p = r.pending_approval.take().ok_or_else(conflict)?;
