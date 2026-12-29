@@ -13,6 +13,8 @@ fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(format!("{name}.cmd"));
     #[cfg(not(windows))]
     let path = dir.join(name);
+    #[cfg(windows)]
+    let body = body.replace("\r\n", "\n").replace('\n', "\r\n");
     fs::write(&path, body).unwrap();
     #[cfg(unix)]
     {
@@ -27,17 +29,27 @@ fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
 fn blender_stub() -> &'static str {
     if cfg!(windows) {
         r#"@echo off
-set OUT=
+setlocal EnableExtensions DisableDelayedExpansion
+set "OUT="
+set "PREV="
+set "AFTER="
+set "LAST="
 :loop
 if "%~1"=="" goto done
-if "%~1"=="-o" (
-  shift
-  set OUT=%~1
-)
+if "%PREV%"=="-o" set "OUT=%~1"
+if "%PREV%"=="--" set "AFTER=1"
+if defined AFTER set "LAST=%~1"
+set "PREV=%~1"
 shift
 goto loop
 :done
-if defined OUT echo blender-bytes> "%OUT%"
+if defined OUT (
+<nul set /p "RENDER=blender-bytes"> "%OUT%"
+)
+if defined LAST (
+<nul set /p "PYTHON=blender-python"> "%LAST%"
+)
+endlocal
 exit /b 0
 "#
     } else {

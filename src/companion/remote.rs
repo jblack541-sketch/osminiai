@@ -302,13 +302,41 @@ fn advertise(
     Ok(ad)
 }
 
+/// Windows lets a second socket bind a specific address on a port a wildcard listener already
+/// holds (and lets other processes share ours) unless SO_EXCLUSIVEADDRUSE is set before bind.
+#[cfg(windows)]
+fn bind_exclusive(ip: std::net::IpAddr, port: u16) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Socket, Type};
+    let addr = std::net::SocketAddr::new(ip, port);
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
+    socket.set_exclusive_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    TcpListener::from_std(socket.into())
+}
+
+#[cfg(not(windows))]
+fn bind_exclusive(ip: std::net::IpAddr, port: u16) -> std::io::Result<TcpListener> {
+    let addr = std::net::SocketAddr::new(ip, port);
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(1024)
+}
+
 async fn listen(state: DashboardState, port: u16) -> std::io::Result<Running> {
     let bind = std::env::var("OSMINIAI_FEED_BIND")
         .unwrap_or_else(|_| "0.0.0.0".into())
         .parse::<std::net::IpAddr>()
         .map_err(std::io::Error::other)?;
-    let socket = match TcpListener::bind((bind, port)).await {
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => TcpListener::bind((bind, 0)).await?,
+    let socket = match bind_exclusive(bind, port) {
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => bind_exclusive(bind, 0)?,
         result => result?,
     };
     let port = socket.local_addr()?.port();

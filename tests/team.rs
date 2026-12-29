@@ -807,7 +807,27 @@ async fn remote_wake_register_cli_lifecycle() {
         .json()
         .await
         .unwrap();
-    let code = invite["code"].as_str().unwrap().to_owned();
+    let mut code = invite["code"].as_str().unwrap().to_owned();
+    {
+        // Production never advertises loopback addresses, so with a loopback-only feed
+        // (OSMINIAI_FEED_BIND=127.0.0.1) the invitation carries no addresses and join rightly
+        // refuses it. Give such an invitation the loopback hub, as an operator on a single
+        // machine would, and keep the rest of the lifecycle identical.
+        use base64::Engine as _;
+        let engine = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut data: Value =
+            serde_json::from_slice(&engine.decode(code.strip_prefix("osm1.").unwrap()).unwrap())
+                .unwrap();
+        if data["urls"].as_array().unwrap().is_empty() {
+            let loopback_only = std::env::var("OSMINIAI_FEED_BIND")
+                .ok()
+                .and_then(|v| v.parse::<std::net::IpAddr>().ok())
+                .is_some_and(|ip| ip.is_loopback());
+            assert!(loopback_only, "invitation has no addresses on a normal binding");
+            data["urls"] = json!([remote_url]);
+            code = format!("osm1.{}", engine.encode(data.to_string()));
+        }
+    }
 
     // Start a mock webhook receiver on loopback (allowed in debug tests with OSMINIAI_TEST_ALLOW_LOCAL_WAKE=1).
     let hits = Arc::new(AtomicUsize::new(0));

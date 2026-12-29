@@ -90,6 +90,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+socket2 = { version = "0.6", features = ["all"] }
 tao = { version = "0.34", optional = true }
 wry = { version = "0.53", optional = true }
 

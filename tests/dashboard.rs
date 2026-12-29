@@ -824,7 +824,9 @@ fn remote_defaults_and_legacy_prefs() {
 #[tokio::test]
 async fn remote_agent_feed() {
     let (dir, kernel) = boot().await;
-    let busy = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    // Occupy the interface the product will bind (honours OSMINIAI_FEED_BIND).
+    let bind = std::env::var("OSMINIAI_FEED_BIND").unwrap_or_else(|_| "0.0.0.0".into());
+    let busy = TcpListener::bind((bind.as_str(), 0)).await.unwrap();
     let occupied = busy.local_addr().unwrap().port();
     osminiai::companion::CompanionPrefs {
         remote_port: Some(occupied),

@@ -1202,35 +1202,79 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *osminiai-v1.4.
     #[test]
     fn extracts_binary_from_zip_and_tar_gz() {
         let dir = tempdir().unwrap();
-        let zip_path = dir.path().join("osminiai-v9.9.9-win64.zip");
-        write_zip_with_binary(&zip_path, "osminiai.exe", b"windows-binary").unwrap();
-        let zip_out = dir.path().join("zip-out");
-        let extracted = extract_osminiai_binary(&zip_path, &zip_out).unwrap();
-        assert_eq!(fs::read(extracted).unwrap(), b"windows-binary");
-        let desktop_zip = dir.path().join("desktop-win64.zip");
+        let native = if cfg!(windows) {
+            "osminiai.exe"
+        } else {
+            "osminiai"
+        };
+        let foreign = if cfg!(windows) {
+            "osminiai"
+        } else {
+            "osminiai.exe"
+        };
+
+        let compress_archive_zip = dir.path().join("osminiai-v9.9.13-win64.zip");
         {
-            let file = File::create(&desktop_zip).unwrap();
+            let file = File::create(&compress_archive_zip).unwrap();
             let mut zip = zip::ZipWriter::new(file);
             let options = zip::write::SimpleFileOptions::default();
-            zip.start_file("osminiai-pack/osminiai.exe", options).unwrap();
-            zip.write_all(b"cli-bytes").unwrap();
-            zip.start_file("osminiai-pack/OSminiAI-Desktop.exe", options)
-                .unwrap();
+            zip.add_directory("osminiai-v9.9.13-win64\\", options).unwrap();
+            zip.start_file("osminiai-v9.9.13-win64\\osminiai.exe", options).unwrap();
+            zip.write_all(b"windows-binary").unwrap();
+            zip.start_file("osminiai-v9.9.13-win64\\OSminiAI-Desktop.exe", options).unwrap();
             zip.write_all(b"desktop-bytes").unwrap();
             zip.finish().unwrap();
         }
-        let desktop_out = dir.path().join("desktop-out");
-        extract_osminiai_binary(&desktop_zip, &desktop_out).unwrap();
+        let windows_out = dir.path().join("windows-out");
+        let extracted = extract_osminiai_binary(&compress_archive_zip, &windows_out).unwrap();
         assert_eq!(
-            fs::read(desktop_out.join("osminiai-pack").join("OSminiAI-Desktop.exe")).unwrap(),
+            extracted,
+            windows_out.join("osminiai-v9.9.13-win64").join("osminiai.exe")
+        );
+        assert_eq!(fs::read(&extracted).unwrap(), b"windows-binary");
+        assert_eq!(
+            fs::read(windows_out.join("osminiai-v9.9.13-win64").join("OSminiAI-Desktop.exe"))
+                .unwrap(),
             b"desktop-bytes"
         );
 
-        let tar_path = dir.path().join("osminiai-v9.9.9-linux-x86_64.tar.gz");
-        write_tar_gz_with_binary(&tar_path, "osminiai", b"linux-binary").unwrap();
-        let tar_out = dir.path().join("tar-out");
-        let extracted = extract_osminiai_binary(&tar_path, &tar_out).unwrap();
-        assert_eq!(fs::read(extracted).unwrap(), b"linux-binary");
+        for (name, is_zip) in [
+            ("osminiai-v9.9.9-win64.zip", true),
+            ("osminiai-v9.9.9-linux-x86_64.tar.gz", false),
+        ] {
+            let archive = dir.path().join(name);
+            if is_zip {
+                write_zip_with_binary(&archive, native, b"native-bytes").unwrap();
+            } else {
+                write_tar_gz_with_binary(&archive, native, b"native-bytes").unwrap();
+            }
+            let out = dir.path().join(format!("{name}.out"));
+            let extracted = extract_osminiai_binary(&archive, &out).unwrap();
+            assert_eq!(extracted, out.join("osminiai-pack").join(native));
+            assert_eq!(fs::read(&extracted).unwrap(), b"native-bytes");
+        }
+
+        let desktop_only = dir.path().join("osminiai-v9.9.9-win64.zip");
+        write_zip_with_binary(&desktop_only, "OSminiAI-Desktop.exe", b"desktop-only").unwrap();
+        let err = extract_osminiai_binary(&desktop_only, &dir.path().join("desktop-only-out"))
+            .unwrap_err();
+        assert!(matches!(err, OsMiniError::NotFound(_)), "{err:?}");
+        assert!(err.to_string().contains(native), "{err}");
+
+        let foreign_zip = dir.path().join("foreign.zip");
+        write_zip_with_binary(&foreign_zip, foreign, b"foreign-bytes").unwrap();
+        let foreign_tar = dir.path().join("foreign.tar.gz");
+        write_tar_gz_with_binary(&foreign_tar, foreign, b"foreign-bytes").unwrap();
+        for archive in [&foreign_zip, &foreign_tar] {
+            let result = extract_osminiai_binary(archive, &dir.path().join("foreign-out"));
+            if cfg!(windows) {
+                let err = result.unwrap_err();
+                assert!(matches!(err, OsMiniError::NotFound(_)), "{err:?}");
+                assert!(err.to_string().contains("osminiai.exe"), "{err}");
+            } else {
+                assert_eq!(fs::read(result.unwrap()).unwrap(), b"foreign-bytes");
+            }
+        }
     }
 
     #[test]
