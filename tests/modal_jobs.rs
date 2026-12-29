@@ -10,6 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The fake Modal command: a shell script on Linux/macOS, a .cmd wrapper on Windows
+/// (Windows cannot start an extensionless shell script directly).
+fn fake_modal_cli() -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    if cfg!(windows) { dir.join("fake_modal.cmd") } else { dir.join("fake_modal") }
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
@@ -42,7 +49,7 @@ fn start_with_limit(mode: &str, billing: Option<Value>, limit: Option<&str>) -> 
     if let Some(b) = billing {
         fs::write(state.join("billing.json"), b.to_string()).unwrap();
     }
-    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_modal");
+    let fake = fake_modal_cli();
     let port = free_port();
     let child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
         .args(["ui", "--no-open", "--no-mini", "--no-update-check", "--port", &port.to_string()])
@@ -224,7 +231,7 @@ fn closing_the_app_stops_the_job() {
     let _ = s.child.wait();
     thread::sleep(Duration::from_secs(2));
     // Next start checks leftovers and stops them.
-    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake_modal");
+    let fake = fake_modal_cli();
     let port = free_port();
     let mut child = Command::new(env!("CARGO_BIN_EXE_osminiai"))
         .args(["ui", "--no-open", "--no-mini", "--no-update-check", "--port", &port.to_string()])
