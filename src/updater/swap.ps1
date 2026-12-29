@@ -113,13 +113,39 @@ try {
     foreach ($file in $backups) { RemoveItemExact $file $file.old }
     LogMessage "swap complete after $attempt attempts"
     if ($job.restart) {
-        $start = New-Object System.Diagnostics.ProcessStartInfo
-        $start.UseShellExecute = $false
-        $start.CreateNoWindow = $true
-        $start.FileName = $job.exe
-        $start.Arguments = $job.arguments
-        $process = [Diagnostics.Process]::Start($start)
-        LogMessage "restarted $([IO.Path]::GetFileName($job.exe)) pid=$($process.Id)"
+        $deadline = [DateTime]::UtcNow.AddSeconds(45)
+        $attempt = 0
+        $ok = $false
+        while ([DateTime]::UtcNow -lt $deadline) {
+            $attempt++
+            try {
+                $start = New-Object System.Diagnostics.ProcessStartInfo
+                $start.UseShellExecute = $false
+                $start.FileName = $job.exe
+                $start.Arguments = $job.arguments
+                if ($job.cwd) { $start.WorkingDirectory = $job.cwd } else { $start.WorkingDirectory = [IO.Path]::GetDirectoryName($job.exe) }
+                $process = [Diagnostics.Process]::Start($start)
+                Start-Sleep -Milliseconds 1500
+                if ($process -and -not $process.HasExited) {
+                    LogMessage "restarted $([IO.Path]::GetFileName($job.exe)) pid=$($process.Id) attempt=$attempt"
+                    $ok = $true
+                    break
+                }
+                $code = if ($process) { $process.ExitCode } else { 'none' }
+                LogMessage "restart attempt $attempt exited early code=$code"
+            } catch {
+                LogMessage "restart attempt $attempt failed: $($_.Exception.Message)"
+            }
+            Start-Sleep -Milliseconds 750
+        }
+        if (-not $ok) {
+            $message = 'OSminiAI installed the update but could not reopen the app. Start OSminiAI again.'
+            LogMessage $message
+            try {
+                Add-Type -AssemblyName System.Windows.Forms
+                [System.Windows.Forms.MessageBox]::Show($message, 'OSminiAI') | Out-Null
+            } catch {}
+        }
     }
 } catch {
     LogMessage "failed: $($_.Exception.Message)"

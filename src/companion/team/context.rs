@@ -31,6 +31,15 @@ pub(crate) struct Settings {
     pub note: String,
 }
 
+fn program_folder_warning(folder: &Path) -> Option<String> {
+    let own = folder.join(".osminiai").is_dir()
+        || folder.join("OSminiAI-Desktop.exe").is_file()
+        || folder.join("osminiai.exe").is_file()
+        || folder.join("osminiai").is_file()
+        || folder.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(".osminiai"));
+    own.then(|| "This folder is OSminiAI's own program folder. Its program files, settings and browser data are not shared.".to_string())
+}
+
 impl Settings {
     pub fn load(home: &Path) -> Result<Self> {
         let mut settings: Self = read_or_default(&home.join("team/context.json"))?;
@@ -108,7 +117,7 @@ fn redact(store: &secrets::Store, input: &str) -> String {
         Regex::new(concat!(
         r#"(?i:[\w-]*(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|credentials?)[\w-]*["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?|\bbearer\s+)"#,
         r#"(?:"(?:\\.|[^"\\])*(?:"|\z)|'(?:\\.|[^'\\])*(?:'|\z)|[^\s,;"']+)"#,
-        r"|(?:sk-|sk_live_|sk_test_|ghp_|gho_|github_pat_|xoxb-|xoxp-)[a-zA-Z0-9_./+=-]+",
+        r"|(?:^|[^A-Za-z0-9_])(?:sk-|sk_live_|sk_test_|ghp_|gho_|github_pat_|xoxb-|xoxp-)[a-zA-Z0-9_./+=-]+",
         r"|AKIA[A-Z0-9]{16}|eyJ[\w-]*\.[\w-]+\.[\w-]+"
     )).unwrap()
     });
@@ -119,7 +128,43 @@ fn redact(store: &secrets::Store, input: &str) -> String {
         let mut output = String::new();
         let mut start = 0;
         for m in pattern.find_iter(&text) {
-            output.push_str(&text[start..m.start()]);
+            let mut begin = m.start();
+            let matched = &text[begin..m.end()];
+            if std::ptr::eq(pattern, &*CREDENTIAL) {
+                if let Some(prefix) = matched.chars().next() {
+                    let key = matched.starts_with("sk-")
+                        || matched.starts_with("sk_live_")
+                        || matched.starts_with("sk_test_")
+                        || matched.starts_with("ghp_")
+                        || matched.starts_with("gho_")
+                        || matched.starts_with("github_pat_")
+                        || matched.starts_with("xoxb-")
+                        || matched.starts_with("xoxp-")
+                        || matched.starts_with("AKIA")
+                        || matched.starts_with("eyJ");
+                    if !key && !prefix.is_ascii_alphanumeric() && prefix != '_' && prefix != '-' {
+                        // The match included a boundary character before a key prefix.
+                    }
+                    if matched.starts_with(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        && matched.chars().nth(1).is_some()
+                        && !matched.starts_with("-----")
+                    {
+                        let rest = &matched[prefix.len_utf8()..];
+                        if rest.starts_with("sk-")
+                            || rest.starts_with("sk_live_")
+                            || rest.starts_with("sk_test_")
+                            || rest.starts_with("ghp_")
+                            || rest.starts_with("gho_")
+                            || rest.starts_with("github_pat_")
+                            || rest.starts_with("xoxb-")
+                            || rest.starts_with("xoxp-")
+                        {
+                            begin += prefix.len_utf8();
+                        }
+                    }
+                }
+            }
+            output.push_str(&text[start..begin]);
             output.push_str("[redacted]");
             start = m.end();
         }
@@ -346,7 +391,8 @@ pub(super) fn preview(home: &Path) -> Result<Value> {
     let share = std::mem::replace(&mut settings.share, true);
     let ContextBox { hash, text } = build(home, &settings)?;
     settings.share = share;
-    Ok(json!({"preview":true,"settings":settings,"hash":hash,"text":text}))
+    let warning = settings.folders.iter().find_map(|folder| program_folder_warning(folder));
+    Ok(json!({"preview":true,"settings":settings,"hash":hash,"text":text,"warning":warning}))
 }
 
 #[derive(Deserialize)]
@@ -883,6 +929,43 @@ mod tests {
         let b = build(home, &s)?;
         assert!(!b.text.contains("opaque-value"));
         assert_eq!(b.text.matches("[REDACTED]").count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn disk_full_is_not_treated_as_an_sk_key() {
+        let store = secrets::Store::default();
+        let text = "so builds stop hitting disk-full";
+        assert_eq!(redact(&store, text), text);
+        assert_eq!(redact(&store, "task-list"), "task-list");
+        assert_eq!(redact(&store, "key sk-abc123"), "key [redacted]");
+        assert_eq!(redact(&store, "sk-abc123"), "[redacted]");
+    }
+
+    #[test]
+    fn context_skips_osminiai_program_and_browser_profiles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("home");
+        let shared = dir.path().join("OSminiAI");
+        fs::create_dir_all(home.join("team"))?;
+        fs::create_dir_all(shared.join(".osminiai/sessions"))?;
+        fs::create_dir_all(shared.join("OSminiAI-Desktop.exe.WebView2/EBWebView"))?;
+        fs::create_dir_all(shared.join("notes"))?;
+        fs::write(shared.join(".osminiai/sessions/blob.txt"), "secret-session-marker")?;
+        fs::write(shared.join("OSminiAI-Desktop.exe.WebView2/EBWebView/log.txt"), "webview-profile-marker")?;
+        fs::write(shared.join("OSminiAI-Desktop.exe"), "program-bytes")?;
+        fs::write(shared.join("notes/plan.txt"), "visible-plan-marker")?;
+        let mut settings = Settings::default();
+        settings.share = true;
+        settings.add_folder(&shared)?;
+        settings.save(&home)?;
+        let found = search(&home, "marker")?;
+        let blob = found.to_string();
+        assert!(blob.contains("plan.txt"), "{blob}");
+        assert!(!blob.contains("secret-session-marker"), "{blob}");
+        assert!(!blob.contains("webview-profile-marker"), "{blob}");
+        let preview = preview(&home)?;
+        assert!(preview["warning"].as_str().unwrap_or("").contains("OSminiAI"));
         Ok(())
     }
 }

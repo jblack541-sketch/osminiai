@@ -41,6 +41,7 @@ fn run() -> osminiai::Result<()> {
 
 #[cfg(all(windows, feature = "desktop-gui"))]
 mod windows_desktop {
+    static BOOT_ATTEMPTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     use osminiai::companion::hub::Focus;
     use osminiai::config::{default_home, Capabilities, KernelConfig};
     use osminiai::desktop::{DESKTOP_WINDOW_HEIGHT, DESKTOP_WINDOW_TITLE, DESKTOP_WINDOW_WIDTH};
@@ -100,7 +101,23 @@ mod windows_desktop {
                 runtime.block_on(async move {
                     let mut cfg = KernelConfig::new(home_for_server);
                     cfg.default_session = "default".into();
-                    let kernel = Kernel::boot(cfg).await.expect("boot kernel");
+                    let kernel = loop {
+                        match Kernel::boot(cfg.clone()).await {
+                            Ok(kernel) => break kernel,
+                            Err(err) => {
+                                let text = err.to_string();
+                                let retryable = text.contains("Access is denied")
+                                    || text.contains("already open")
+                                    || text.contains("being used by another process");
+                                let attempts = BOOT_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if retryable && attempts < 20 {
+                                    std::thread::sleep(Duration::from_millis(500));
+                                    continue;
+                                }
+                                panic!("boot kernel: {err}");
+                            }
+                        }
+                    };
                     kernel
                         .ensure_session("default", Capabilities::all())
                         .expect("session");

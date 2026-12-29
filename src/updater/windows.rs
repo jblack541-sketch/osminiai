@@ -369,7 +369,9 @@ impl Batch {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        let job = json!({"files":files,"parent":std::process::id(),"exe":std::env::current_exe()?,"restart":relaunch,"arguments":arguments});
+        let exe = std::env::current_exe()?;
+        let cwd = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+        let job = json!({"files":files,"parent":std::process::id(),"exe":exe,"restart":relaunch,"arguments":arguments,"cwd":cwd});
         let shell =
             PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
                 .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
@@ -594,6 +596,26 @@ pub(crate) fn bundle(cli: &Path, current: &Path, relaunch: bool) -> Result<bool>
     }
     for (source, target) in files {
         batch.replace(&target, &fs::read(source)?)?;
+    }
+    for (source, dest) in super::release_updates(cli, current)? {
+        let rel = dest
+            .strip_prefix(dir)
+            .unwrap_or(&dest)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "osminiai.exe" | "osminiai-desktop.exe" | "osminiai-tailnet.exe"
+        ) || rel.starts_with("osminibrowser/")
+        {
+            continue;
+        }
+        batch.replace(&dest, &fs::read(source)?)?;
     }
     batch.finish(relaunch)
 }

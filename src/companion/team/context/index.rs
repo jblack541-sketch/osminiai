@@ -19,7 +19,34 @@ pub(super) struct Snapshot {
     pub results: Vec<Hit>,
 }
 
+fn skipped_component(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == ".osminiai"
+        || name.ends_with(".webview2")
+        || name == "osminibrowser"
+        || matches!(
+            name.as_str(),
+            "ebwebview" | "osminiai.exe" | "osminiai-desktop.exe" | "osminiai-tailnet" | "osminiai-tailnet.exe"
+        )
+}
+
+fn inside_skipped(path: &Path) -> bool {
+    path.components().any(|part| {
+        part.as_os_str()
+            .to_str()
+            .is_some_and(skipped_component)
+    })
+}
+
 fn allowed(entry: &DirEntry) -> bool {
+    if let Some(name) = entry.file_name().to_str() {
+        if skipped_component(name) {
+            return false;
+        }
+        if entry.file_type().is_file() && name.eq_ignore_ascii_case("osminiai") {
+            return false;
+        }
+    }
     if entry.path_is_symlink() {
         return false;
     }
@@ -199,12 +226,18 @@ fn refresh(
         if dunce::canonicalize(folder).as_ref().ok() != Some(folder) || folder.starts_with(team) {
             continue;
         }
+        if inside_skipped(folder) {
+            continue;
+        }
         let entries = WalkDir::new(folder)
             .follow_links(false)
             .follow_root_links(false)
             .into_iter()
             .filter_entry(|e| e.path() != team && allowed(e));
         for entry in entries.flatten().filter(|e| e.file_type().is_file()) {
+            if inside_skipped(entry.path()) {
+                continue;
+            }
             visit(&tx, store, folder, &entry)?;
         }
     }

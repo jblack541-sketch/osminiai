@@ -371,7 +371,7 @@ impl UpdateHub {
         let deferred = windows::bundle(&new_binary, &target, relaunch)?;
         #[cfg(not(windows))]
         let deferred = {
-            replace_binary(&target, &fs::read(&new_binary)?)?;
+            install_unix_release(&new_binary, &target)?;
             false
         };
         // Deferred files are staged beside their installed targets, outside work.
@@ -907,6 +907,7 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+mod shipped_hashes;
 #[cfg(any(windows, test))]
 mod windows;
 #[cfg(windows)]
@@ -986,6 +987,168 @@ fn work_dir(exe: &Path) -> Result<PathBuf> {
     let fallback = std::env::temp_dir().join("osminiai-update");
     fs::create_dir_all(&fallback)?;
     Ok(fallback)
+}
+
+
+fn normalize_newlines(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn is_program_rel(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "osminiai" | "osminiai.exe" | "osminiai-desktop.exe" | "osminiai-tailnet" | "osminiai-tailnet.exe"
+    ) || rel == "osminibrowser"
+        || rel.starts_with("osminibrowser/")
+}
+
+fn protected_user_path(rel: &str) -> bool {
+    rel.split('/').any(|part| {
+        let name = part.to_ascii_lowercase();
+        name == ".osminiai" || name == ".env" || name.starts_with(".env.")
+    })
+}
+
+fn should_replace_release_file(rel: &str, source: &Path, dest: &Path) -> Result<bool> {
+    if protected_user_path(rel) {
+        return Ok(false);
+    }
+    if !dest.exists() {
+        return Ok(true);
+    }
+    if !dest.is_file() {
+        return Ok(false);
+    }
+    let incoming = fs::read(source)?;
+    let installed = fs::read(dest)?;
+    if incoming == installed || normalize_newlines(&incoming) == normalize_newlines(&installed) {
+        return Ok(false);
+    }
+    if is_program_rel(rel) {
+        return Ok(true);
+    }
+    let hash = sha256_hex(&installed);
+    let lf = sha256_hex(&normalize_newlines(&installed));
+    let crlf = {
+        let lf_bytes = normalize_newlines(&installed);
+        let mut crlf_bytes = Vec::with_capacity(lf_bytes.len() * 2);
+        for b in lf_bytes {
+            if b == b'\n' {
+                crlf_bytes.push(b'\r');
+            }
+            crlf_bytes.push(b);
+        }
+        sha256_hex(&crlf_bytes)
+    };
+    Ok(shipped_hashes::shipped_text_hash(rel, &hash)
+        || shipped_hashes::shipped_text_hash(rel, &lf)
+        || shipped_hashes::shipped_text_hash(rel, &crlf))
+}
+
+pub(crate) fn release_updates(new_binary: &Path, target: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let root = new_binary
+        .parent()
+        .ok_or_else(|| OsMiniError::Invalid("update archive has no release folder".into()))?;
+    let dir = target
+        .parent()
+        .ok_or_else(|| OsMiniError::Invalid("installed program has no folder".into()))?;
+    let mut updates = Vec::new();
+    for entry in walkdir::WalkDir::new(root).follow_links(false) {
+        let entry = entry.map_err(|e| OsMiniError::Other(e.to_string()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(root)
+            .map_err(|e| OsMiniError::Other(e.to_string()))?;
+        let rel_text = rel.to_string_lossy().replace('\\', "/");
+        if rel_text.starts_with('.') && !rel_text.starts_with(".osminiai") {
+            // installer markers such as .osminiai-version are not program files
+            if rel_text == ".osminiai-version" || rel_text == ".osminiai-archive-sha256" {
+                continue;
+            }
+        }
+        if protected_user_path(&rel_text) {
+            continue;
+        }
+        let dest = if entry.path() == new_binary {
+            target.to_path_buf()
+        } else {
+            dir.join(rel)
+        };
+        if should_replace_release_file(&rel_text, entry.path(), &dest)? {
+            updates.push((entry.path().to_path_buf(), dest));
+        }
+    }
+    Ok(updates)
+}
+
+#[cfg(not(windows))]
+fn install_unix_release(new_binary: &Path, target: &Path) -> Result<()> {
+    let updates = release_updates(new_binary, target)?;
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let mut staged = Vec::new();
+    for (source, dest) in &updates {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let stage = staged_path(dest);
+        fs::copy(source, &stage).map_err(|e| permission_or_io(&stage, e))?;
+        if let Ok(meta) = fs::metadata(source) {
+            let _ = fs::set_permissions(&stage, meta.permissions());
+        }
+        staged.push((stage, dest.clone()));
+    }
+    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut installed: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let result = (|| -> Result<()> {
+        for (stage, dest) in &staged {
+            if dest.exists() {
+                let backup = {
+                    let mut raw = dest.as_os_str().to_os_string();
+                    raw.push(format!(".old-{}", std::process::id()));
+                    PathBuf::from(raw)
+                };
+                let _ = backup;
+                fs::rename(dest, &backup).map_err(|e| permission_or_io(dest, e))?;
+                backups.push((backup, dest.clone()));
+            }
+            fs::rename(stage, dest).map_err(|e| permission_or_io(dest, e))?;
+            installed.push((stage.clone(), dest.clone()));
+        }
+        Ok(())
+    })();
+    if let Err(err) = result {
+        for (_, dest) in installed.iter().rev() {
+            let _ = fs::remove_file(dest);
+        }
+        for (backup, dest) in backups.iter().rev() {
+            let _ = fs::rename(backup, dest);
+        }
+        for (stage, _) in &staged {
+            let _ = fs::remove_file(stage);
+        }
+        return Err(err);
+    }
+    for (backup, _) in backups {
+        let _ = fs::remove_file(backup);
+    }
+    Ok(())
 }
 
 pub fn replace_binary(target: &Path, new_bytes: &[u8]) -> Result<()> {
@@ -1069,8 +1232,80 @@ fn permission_or_io(path: &Path, err: std::io::Error) -> OsMiniError {
 
 pub fn spawn_relaunch(args: &[OsString]) -> Result<()> {
     let exe = std::env::current_exe()?;
-    std::process::Command::new(exe)
-        .args(args)
+    #[cfg(windows)]
+    {
+        return spawn_relaunch_windows(&exe, args);
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new(&exe)
+            .args(args)
+            .current_dir(exe.parent().unwrap_or_else(|| Path::new(".")))
+            .spawn()
+            .map_err(|err| {
+                OsMiniError::Other(format!(
+                    "OSminiAI installed the update but could not restart automatically ({err}). Start OSminiAI again."
+                ))
+            })?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn spawn_relaunch_windows(exe: &Path, args: &[OsString]) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let arguments = args
+        .iter()
+        .map(|arg| format!("\"{}\"", arg.to_string_lossy().replace('"', "\\\"")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cwd = exe.parent().unwrap_or_else(|| Path::new("."));
+    let job = serde_json::json!({
+        "parent": std::process::id(),
+        "exe": exe,
+        "arguments": arguments,
+        "cwd": cwd,
+    });
+    let path = std::env::temp_dir().join(format!("osminiai-relaunch-{}.json", std::process::id()));
+    fs::write(&path, job.to_string())?;
+    let script = format!(
+        "$path = '{}'\n{}",
+        path.display().to_string().replace('\'', "''"),
+        include_str!("updater/relaunch.ps1")
+    );
+    let encoded = {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        STANDARD.encode(
+            script
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
+        .join("System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    // Start the waiter through WMI so it is not tied to this process job
+    // and stays in the signed-in user's session after this process exits.
+    let launcher = {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        STANDARD.encode(
+            include_str!("updater/launch.ps1")
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+    };
+    std::process::Command::new(shell)
+        .creation_flags(0x08000000)
+        .env("OSMINIAI_WORKER", &encoded)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-EncodedCommand",
+            &launcher,
+        ])
         .spawn()
         .map_err(|err| {
             OsMiniError::Other(format!(
@@ -1341,5 +1576,39 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *osminiai-v1.4.
         assert!(info.newer);
         assert_eq!(info.asset_name, asset);
         assert_eq!(info.checksums_url, "https://example.test/SHA256SUMS.txt");
+    }
+
+    #[test]
+    fn release_update_replaces_old_docs_and_keeps_edited_skills() {
+        let temp = tempfile::tempdir().unwrap();
+        let release = temp.path().join("release");
+        let install = temp.path().join("install");
+        fs::create_dir_all(release.join("skills")).unwrap();
+        fs::create_dir_all(install.join("skills")).unwrap();
+        fs::create_dir_all(install.join(".osminiai")).unwrap();
+        fs::write(release.join("osminiai"), b"new-bin").unwrap();
+        fs::write(release.join("osminiai-tailnet"), b"new-tailnet").unwrap();
+        fs::write(release.join("README.md"), b"new readme\n").unwrap();
+        fs::write(release.join("skills/page-snapshot.json"), b"{\"name\":\"new\"}\n").unwrap();
+        fs::write(release.join("skills/blender-preview.json"), b"new blender skill\n").unwrap();
+        fs::write(install.join("osminiai"), b"old-bin").unwrap();
+        fs::write(install.join("osminiai-tailnet"), b"old-tailnet").unwrap();
+        // Current README.md is itself a previously shipped README, so it stands in for an older install.
+        fs::write(install.join("README.md"), include_bytes!("../README.md")).unwrap();
+        fs::write(install.join("skills/page-snapshot.json"), b"{\"name\":\"user edit\"}\n").unwrap();
+        fs::write(install.join("skills/blender-preview.json"), include_bytes!("../skills/blender-preview.json")).unwrap();
+        fs::write(install.join(".osminiai/memory.redb"), b"user-data").unwrap();
+        let updates = release_updates(&release.join("osminiai"), &install.join("osminiai")).unwrap();
+        let names: Vec<String> = updates
+            .iter()
+            .map(|(_, dest)| dest.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().any(|n| n == "osminiai-tailnet"), "{names:?}");
+        assert!(names.iter().any(|n| n == "README.md"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "page-snapshot.json"), "{names:?}");
+        assert!(names.iter().any(|n| n == "blender-preview.json"), "{names:?}");
+        assert!(!updates.iter().any(|(_, dest)| dest
+            .components()
+            .any(|c| c.as_os_str() == ".osminiai")));
     }
 }
