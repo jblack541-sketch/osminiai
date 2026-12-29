@@ -12,6 +12,7 @@ fn allowed(name: &str) -> bool {
     matches!(
         name,
         "session_list"
+            | "team_context"
             | "vfs_read"
             | "vfs_write"
             | "vfs_append"
@@ -96,6 +97,40 @@ pub(crate) async fn handle(State(state): State<DashboardState>, req: Request) ->
         }
     }
     Json(reply).into_response()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn team_context_is_listed_and_reads_kernel_home() {
+    use crate::companion::team::{context, tests::state};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let server = McpServer::new(state(home).await.kernel);
+    let list = server
+        .handle_value(json!({"id":1,"method":"tools/list"}))
+        .await
+        .unwrap();
+    assert!(allowed("team_context"));
+    assert!(list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "team_context"));
+    let mut settings = context::Settings::default();
+    settings.share = true;
+    settings.note = "context test".into();
+    settings.add_folder(home).unwrap();
+    settings.save(home).unwrap();
+    let reply = server
+        .handle_value(json!({"id":2,"method":"tools/call","params":{"name":"team_context"}}))
+        .await
+        .unwrap();
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(text).unwrap(),
+        context::reply(home, None).unwrap()
+    );
 }
 
 #[cfg(test)]

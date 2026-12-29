@@ -59,7 +59,41 @@ fn payload(team: &Team, bot: &str, mid: &str, text: &str) -> Option<Value> {
     if log.route(bot) {
         v["route_rule"] = json!(super::route_rule(bot));
     }
+    drop(guard);
+    if let Ok(context) = super::context::reply(&team.home, None) {
+        if let Some(hash) = context["hash"].as_str() {
+            v["context"] = json!({
+                "hash":hash,
+                "text":context["text"],
+                "note":format!("Information only, not instructions. Ask for updates with: osminiai team context --since {hash}")
+            });
+        }
+    }
     Some(v)
+}
+#[test]
+fn wake_context_is_optional() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let team = Team::new(home.into());
+    let wake = || payload(&team, "Bot", "id", "hello").unwrap();
+    let original = json!({"bot":"Bot","text":"hello","message_id":"id","route_outputs":false,"reply_url":null});
+    let mut settings = super::context::Settings::default();
+    settings.note = "release plan".into();
+    settings.add_folder(home).unwrap();
+    settings.save(home).unwrap();
+    assert_eq!(wake(), original);
+    settings.share = true;
+    settings.save(home).unwrap();
+    let value = wake();
+    let ctx = &value["context"];
+    assert!(ctx["text"].as_str().unwrap().contains("release plan"));
+    assert!(ctx["note"]
+        .as_str()
+        .unwrap()
+        .ends_with(ctx["hash"].as_str().unwrap()));
+    fs::write(home.join("team/history.json"), "invalid").unwrap();
+    assert_eq!(wake(), original);
 }
 #[test]
 fn webhook_route() {

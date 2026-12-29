@@ -371,7 +371,14 @@ fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
             axum::routing::get(super::team::archive::list).post(super::team::archive::action),
         )
         .route("/api/team/check", post(super::team::check))
-        .route("/api/team/wake-self", post(super::team::wake::register_self))
+        .route(
+            "/api/team/context",
+            get(super::team::context::bot).head(|| async { StatusCode::NOT_FOUND }),
+        )
+        .route(
+            "/api/team/wake-self",
+            post(super::team::wake::register_self),
+        )
         // Read-only route list for bots; changing routes stays dashboard-only.
         .route("/api/team/routes", get(super::team::routes))
         // Mini phone app, authorized by the scoped phone token.
@@ -424,6 +431,7 @@ impl Scope {
                 "/api/team/post"
                     | "/api/team/inbox"
                     | "/api/team/check"
+                    | "/api/team/context"
                     | "/api/team/routes"
                     | "/api/team/wake-self"
             )
@@ -995,6 +1003,106 @@ fn token_scopes() {
     ] {
         assert_eq!(Scope::of(path), Scope::Remote, "{path}");
     }
+}
+
+#[tokio::test]
+async fn context_is_read_only_and_bot_scoped() {
+    use super::team::{context, settings};
+    use axum::body::{to_bytes, Body};
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let state = super::team::tests::state(home).await;
+    let (_stop, rx) = watch::channel(false);
+    let remote = router(state.clone(), rx);
+    for action in ["rotate", "rotate_phone"] {
+        let _ = settings(State(state.clone()), Json(json!({"action":action})))
+            .await
+            .unwrap();
+    }
+    let bot = state.companion.team().token().unwrap();
+    let phone = state.companion.team().phone_token().unwrap();
+    let call = |method: Method, path: &str, token: &str| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "100.64.1.2:7429")
+            .header(header::CONTENT_TYPE, "application/json");
+        if !token.is_empty() {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let req = req.body(Body::from(r#"{"share":true}"#)).unwrap();
+        let remote = remote.clone();
+        async move {
+            let res = remote.oneshot(req).await.unwrap();
+            let status = res.status().as_u16();
+            let body = to_bytes(res.into_body(), 1 << 20).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&body).unwrap_or_default(),
+            )
+        }
+    };
+    let path = "/api/team/context";
+    for token in ["", "wrong", &phone] {
+        assert_eq!(call(Method::GET, path, token).await.0, 401);
+    }
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("plan.txt"), "sunrise").unwrap();
+    for input in [
+        json!({"add_folder":folder.path()}),
+        json!({"note":"private plan"}),
+    ] {
+        let _ = context::configure(
+            State(state.clone()),
+            Json(serde_json::from_value(input).unwrap()),
+        )
+        .await
+        .unwrap();
+    }
+    let Json(preview) = context::owner(State(state.clone())).await.unwrap();
+    assert_eq!(preview["preview"], true);
+    assert_eq!(preview["settings"]["share"], false);
+    assert!(preview["text"].as_str().unwrap().contains("private plan"));
+    let file = home.join("team/context.json");
+    let original = std::fs::read(&file).unwrap();
+    for method in [Method::POST, Method::PUT, Method::HEAD] {
+        assert_eq!(call(method, path, &bot).await.0, 404);
+    }
+    assert!(
+        call(Method::POST, "/api/team/context-settings", &bot)
+            .await
+            .0
+            >= 400
+    );
+    for query in ["?share=true&note=x&add_folder=x", "?q=sunrise"] {
+        assert_eq!(
+            call(Method::GET, &format!("{path}{query}"), &bot).await,
+            (
+                200,
+                json!({"shared":false,"text":"Context sharing is off."})
+            )
+        );
+    }
+    assert_eq!(std::fs::read(file).unwrap(), original);
+    let _ = context::configure(State(state), Json(context::Change::Share(true)))
+        .await
+        .unwrap();
+    let (status, v) = call(Method::GET, path, &bot).await;
+    assert_eq!(status, 200);
+    assert_eq!(v["text"], preview["text"]);
+    assert!(v.get("settings").is_none());
+    let hash = v["hash"].as_str().unwrap();
+    let url = format!("{path}?since={hash}&q=");
+    assert_eq!(
+        call(Method::GET, &url, &bot).await.1,
+        json!({"hash":hash,"unchanged":true})
+    );
+    assert_eq!(
+        call(Method::GET, &format!("{url}sunrise"), &bot).await.1["results"][0]["snippet"],
+        "[sunrise]"
+    );
 }
 
 #[tokio::test]

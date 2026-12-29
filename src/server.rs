@@ -76,6 +76,8 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         .merge(crate::bots::routes())
         .route("/api/team",get(team::view).post(team::settings))
         .route("/api/team/check",post(team::check))
+        .route("/api/team/context",get(team::context::owner))
+        .route("/api/team/context-settings",post(team::context::configure))
         .route("/api/team/inbox",get(team::archive::active).post(team::local_inbox))
         .route("/api/team/inbox/{op}",get(team::archive::list).post(team::archive::action))
         .route("/api/team/message",post(team::send).layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024)))

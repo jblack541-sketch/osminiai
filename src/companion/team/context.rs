@@ -1,9 +1,13 @@
 //! Owner-configured, read-only context for Team bots.
-#![cfg_attr(not(test), allow(dead_code))] // Until the context clients are wired in.
 
 mod index;
 
+use super::{DashboardState, Reply, BAD, IO};
 use crate::{secrets, OsMiniError as E, Result};
+use axum::{
+    extract::{Query, State},
+    Json,
+};
 use regex_automata::meta::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -313,6 +317,78 @@ pub(crate) fn search(home: &Path, words: &str) -> Result<Value> {
     }
     let (context, results) = build_with_search(home, &settings, Some(words))?;
     Ok(json!({"hash":context.hash,"results":results}))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Change {
+    Share(bool),
+    AddFolder(PathBuf),
+    RemoveFolder(PathBuf),
+    Note(String),
+}
+
+pub(super) fn update(home: &Path, change: Change) -> Result<Settings> {
+    let mut settings = Settings::load(home)?;
+    match change {
+        Change::Share(on) => settings.share = on,
+        Change::AddFolder(path) => settings.add_folder(&path)?,
+        Change::RemoveFolder(path) => settings.remove_folder(&path)?,
+        Change::Note(note) => settings.note = note,
+    }
+    settings.save(home)?;
+    Ok(settings)
+}
+
+pub(super) fn preview(home: &Path) -> Result<Value> {
+    let mut settings = Settings::load(home)?;
+    // Include the selected folders in the preview without enabling bot access.
+    let share = std::mem::replace(&mut settings.share, true);
+    let ContextBox { hash, text } = build(home, &settings)?;
+    settings.share = share;
+    Ok(json!({"preview":true,"settings":settings,"hash":hash,"text":text}))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ReadQuery {
+    since: Option<String>,
+    q: Option<String>,
+}
+
+pub(crate) async fn read(
+    home: PathBuf,
+    since: Option<String>,
+    words: Option<String>,
+) -> Result<Value> {
+    tokio::task::spawn_blocking(move || match words.filter(|s| !s.is_empty()) {
+        Some(words) => search(&home, &words),
+        None => reply(&home, since.as_deref()),
+    })
+    .await
+    .map_err(|_| E::msg("context worker failed"))?
+}
+
+pub(crate) async fn bot(State(s): State<DashboardState>, Query(query): Query<ReadQuery>) -> Reply {
+    read(s.companion.team().home.clone(), query.since, query.q)
+        .await
+        .map(Json)
+        .map_err(|_| IO)
+}
+
+pub(crate) async fn owner(State(s): State<DashboardState>) -> Reply {
+    tokio::task::spawn_blocking(move || preview(&s.companion.team().home))
+        .await
+        .map_err(|_| IO)?
+        .map(Json)
+        .map_err(|_| IO)
+}
+
+pub(crate) async fn configure(
+    State(s): State<DashboardState>,
+    Json(change): Json<Change>,
+) -> Reply {
+    let settings = update(&s.companion.team().home, change).map_err(|_| BAD)?;
+    Ok(Json(json!({"settings":settings})))
 }
 
 #[cfg(test)]

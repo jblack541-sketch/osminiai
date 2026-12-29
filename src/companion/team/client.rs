@@ -1,4 +1,4 @@
-use super::{web, Post, Upload, MAX};
+use super::{context, web, Post, Upload, MAX};
 use crate::{companion::discovery, host, transfer, usage_log, OsMiniError as E, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::Subcommand;
@@ -12,7 +12,37 @@ use std::{
 };
 
 #[derive(Debug, Subcommand)]
+pub enum ContextAction {
+    Share {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    Folder {
+        #[arg(value_parser = ["add", "remove"])]
+        operation: String,
+        path: PathBuf,
+    },
+    Note {
+        #[arg(required_unless_present = "clear")]
+        text: Option<String>,
+        #[arg(long, conflicts_with = "text")]
+        clear: bool,
+    },
+    Show,
+}
+
+#[derive(Debug, Subcommand)]
 pub enum Action {
+    /// Read shared Team context or configure this home's context locally
+    #[command(args_conflicts_with_subcommands = true)]
+    Context {
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        search: Option<String>,
+        #[command(subcommand)]
+        action: Option<ContextAction>,
+    },
     Outbox {
         #[command(subcommand)]
         action: OutboxAction,
@@ -480,6 +510,16 @@ impl Connection {
         wait: u64,
         limit: Duration,
     ) -> std::result::Result<Value, Failure> {
+        self.call_with_query(route, body, wait, limit, &[]).await
+    }
+    async fn call_with_query(
+        &self,
+        route: &str,
+        body: Option<Value>,
+        wait: u64,
+        limit: Duration,
+        query: &[(&str, Option<String>)],
+    ) -> std::result::Result<Value, Failure> {
         let start = std::time::Instant::now();
         let http = self
             .validate()
@@ -496,7 +536,8 @@ impl Connection {
             attempt += 1;
             let mut req = match &body {
                 Some(b) => http.post(&url).json(b),
-                None => http.get(&url),
+                None if query.is_empty() => http.get(&url),
+                None => http.get(&url).query(query),
             };
             if !self.dashboard {
                 req = req.bearer_auth(&self.token)
@@ -561,10 +602,15 @@ fn attach(p: &mut Post, links: Vec<String>) -> Result<()> {
     }
     Ok(())
 }
-async fn local(home: PathBuf, body: Value) -> Result<Value> {
+fn require_owner() -> Result<()> {
     if env::var_os(crate::native::AGENT_MARKER).is_some() {
         return Err(E::msg("Local dashboard access required"));
     }
+    Ok(())
+}
+
+async fn local(home: PathBuf, body: Value) -> Result<Value> {
+    require_owner()?;
     let (url, _) = discovery::discover(home.clone())?;
     let route = match body["op"].as_str() {
         Some("route") => "route",
@@ -1646,6 +1692,52 @@ fn wake_state_exit(state: &str) -> i32 {
         _ => 1,
     }
 }
+fn local_context(home: &Path, action: ContextAction) -> Result<Value> {
+    require_owner()?;
+    use context::Change;
+    let change = match action {
+        ContextAction::Show => return context::preview(home),
+        ContextAction::Share { state } => Change::Share(state == "on"),
+        ContextAction::Folder { operation, path } => {
+            if operation == "add" {
+                Change::AddFolder(path)
+            } else {
+                Change::RemoveFolder(path)
+            }
+        }
+        ContextAction::Note { text, .. } => Change::Note(text.unwrap_or_default()),
+    };
+    Ok(json!({"settings":context::update(home, change)?}))
+}
+
+fn print_context(v: Value, machine: bool) {
+    if machine {
+        println!("{v}");
+        return;
+    }
+    if let Some(settings) = v.get("settings") {
+        println!("{settings:#}");
+    }
+    if let Some(text) = v["text"].as_str() {
+        println!("{text}");
+    } else if let Some(results) = v["results"].as_array() {
+        println!(
+            "{} results ({})",
+            results.len(),
+            v["hash"].as_str().unwrap_or_default()
+        );
+        for hit in results {
+            println!(
+                "{}: {}",
+                hit["path"].as_str().unwrap_or_default(),
+                hit["snippet"].as_str().unwrap_or_default()
+            );
+        }
+    } else if v["unchanged"] == true {
+        println!("no change {}", v["hash"].as_str().unwrap_or_default());
+    }
+}
+
 pub async fn run(
     home: PathBuf,
     explicit_home: bool,
@@ -1660,6 +1752,30 @@ pub async fn run(
     }
     .join("connection.json");
     match action {
+        Action::Context {
+            action: Some(action),
+            ..
+        } => {
+            print_context(local_context(&home, action)?, machine);
+        }
+        Action::Context {
+            since,
+            search,
+            action: None,
+        } => {
+            let c = connection(&home, &path);
+            if c.dashboard {
+                return Err(E::msg("Team context requires a bot connection"));
+            }
+            let query = [("since", since), ("q", search)];
+            let v = c
+                .call_with_query("context", None, 0, budget(), &query)
+                .await?;
+            if v.get("preview").is_some() {
+                return Err(E::msg("Expected a Team bot connection"));
+            }
+            print_context(v, machine);
+        }
         Action::Invite { bot } => {
             let v = local(home, json!({"op":"invite","bot":bot})).await?;
             if machine {
@@ -2224,6 +2340,41 @@ pub async fn run(
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn context_config_refuses_agent_commands() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Team {
+            #[command(subcommand)]
+            action: Action,
+        }
+        if !isolated() {
+            return;
+        }
+        env::set_var(crate::native::AGENT_MARKER, "1");
+        let dir = tempfile::tempdir().unwrap();
+        for command in [
+            "show",
+            "share on",
+            "share off",
+            "folder add .",
+            "folder remove .",
+            "note hello",
+            "note --clear",
+        ] {
+            let args = ["team", "context"]
+                .into_iter()
+                .chain(command.split_whitespace());
+            let action = Team::try_parse_from(args).unwrap().action;
+            assert!(run(dir.path().into(), true, action, false, false)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("Local dashboard access required"));
+        }
+        assert!(!dir.path().join("team/context.json").exists());
+    }
 
     // Run each case in its own process so proxy variables never race other tests.
     fn isolated() -> bool {
