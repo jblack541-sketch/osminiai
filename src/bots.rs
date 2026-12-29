@@ -1,5 +1,6 @@
 pub(crate) mod stack;
 mod tools;
+mod share;
 use crate::{dashboard::DashboardState, secrets::Store};
 use axum::{
     extract::{Path, State},
@@ -27,6 +28,7 @@ fn io(_: impl std::fmt::Debug) -> Error {
 }
 pub(crate) fn routes() -> Router<DashboardState> {
     Router::new()
+        .merge(share::routes())
         .route("/api/free-stack/status", get(status))
         .route("/api/free-stack/start", post(start_router))
         .route("/api/agents", get(list).post(create))
@@ -228,6 +230,8 @@ impl Agent {
 #[derive(Serialize, Deserialize, Clone)]
 struct Record {
     #[serde(default)]
+    received: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     pending_approval: Option<PendingApproval>,
     agent: Agent,
     messages: Vec<Value>,
@@ -235,6 +239,7 @@ struct Record {
 fn record(mut agent: Agent) -> Record {
     agent.id = uuid::Uuid::new_v4().to_string();
     Record {
+        received: Default::default(),
         agent,
         messages: vec![],
         pending_approval: None,

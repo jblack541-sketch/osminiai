@@ -718,6 +718,32 @@ pub(crate) async fn list(State(s): State<DashboardState>) -> Reply {
     Ok(Json(json!({"runs":*s.companion.runs().lock()})))
 }
 const MISSING: (StatusCode, &str) = (StatusCode::NOT_FOUND, "Run not found");
+pub(crate) fn export_log(hub: &CompanionHub, id: &str) -> Option<std::fs::File> {
+    if !hub.runs().lock().iter().any(|r| r.id == id) {
+        return None;
+    }
+    let root = hub.logs().canonicalize().ok()?;
+    let path = crate::host::checked(&root, std::path::Path::new(&format!("{id}.log"))).ok()?;
+    crate::transfer::reject_hardlinks(&path).ok()?;
+    std::fs::File::open(path).ok()
+}
+#[cfg(test)]
+pub(crate) fn record_test_run(hub: &CompanionHub, id: &str, content: &str) {
+    let logs = hub.logs();
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join(format!("{id}.log")), content).unwrap();
+    hub.runs().lock().push(Run {
+        unavailable: None,
+        plan: None,
+        queue: Default::default(),
+        id: id.into(),
+        pid: 0,
+        agent: "codex".into(),
+        task: "test".into(),
+        started: 1,
+        status: "done",
+    });
+}
 pub(crate) async fn stop(State(s): State<DashboardState>, Path(id): Path<String>) -> Reply {
     s.companion
         .runs()

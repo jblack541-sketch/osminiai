@@ -2,6 +2,7 @@ use super::*;
 use crate::mounts::MountTable;
 
 const READ: &[(&str, &str, &str)] = &[
+    ("offer_file", "Offer a workspace file or text for owner review. Supply exactly one of path or text. Does not save or send.", "path? text? name? note?"),
     (
         "vfs_list",
         "List workspace directory (default root)",
@@ -106,13 +107,14 @@ pub(super) fn schemas(a: &Agent) -> Vec<Value> {
     schemas
 }
 
-fn sensitive(path: &str) -> bool {
+pub(super) fn sensitive(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.split(['/', '\\']).any(|name| {
         matches!(
             name,
             ".env" | "id_rsa" | "id_ed25519" | "credentials.json" | "auth.json"
-        ) || name.starts_with(".env.")
+                | "connection.json" | "team-client" | "private-secrets"
+        ) || name.contains("token") || name.contains("secret") || name.starts_with(".env.")
             || name.ends_with(".key")
             || name.ends_with(".pem")
     })
@@ -137,6 +139,7 @@ pub(super) async fn execute(
         };
     }
     let data = match name {
+        "offer_file" => share::offer(s, id, bot, v).map_err(|(_, e)| e.0["error"].as_str().unwrap_or("Offer failed").to_owned())?,
         "vfs_list" => json!(run!(k.vfs_list(id, path))),
         "vfs_glob" => json!(run!(k.vfs_glob(id, get("pattern")?))
             .into_iter()

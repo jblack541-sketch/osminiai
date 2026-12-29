@@ -85,7 +85,7 @@ fn web(raw: &str) -> Option<reqwest::Url> {
         && u.password().is_none())
     .then_some(u)
 }
-fn safe_name(raw: &str) -> String {
+pub(crate) fn safe_name(raw: &str) -> String {
     let name: String = raw
         .rsplit(['/', '\\'])
         .next()
@@ -279,6 +279,8 @@ struct Log {
     route_notified: BTreeSet<String>,
     #[serde(default)]
     receipts: BTreeMap<String, (String, String, u64)>,
+    #[serde(default)]
+    share_receipts: BTreeMap<String, String>,
     token: Option<String>,
     /// Scoped credential for the Mini phone app: chat, message, tts and files only.
     #[serde(default)]
@@ -606,6 +608,33 @@ impl Team {
         }
     }
     fn add(&self, p: Post) -> Result<Value> {
+        self.add_post(p, false)
+    }
+    pub(crate) fn share_item(&self, kind: &str, id: &str) -> Option<Value> {
+        self.refresh();
+        let guard = self.log.lock();
+        let log = guard.as_ref()?;
+        match kind {
+            "team_file" => log.attachments().find(|f| f.id == id).map(|f| json!(f)),
+            "team_message" => log.messages.iter().find(|m| m.id == id).map(|m| json!(m.text)),
+            "team_post" => log.posts.iter().find(|p| p.id == id).map(|p| {
+                let mut text = p.doing.clone();
+                for extra in p.question.iter().chain(&p.options).chain(&p.links) {
+                    if extra != &p.doing { text.push('\n'); text.push_str(extra); }
+                }
+                json!(text)
+            }),
+            _ => None,
+        }
+    }
+    pub(crate) fn share(&self, name: String, data: &[u8], key: String) -> Result<Value> {
+        self.add_post(Post {
+            bot: "You".into(), doing: format!("Shared {name}"),
+            files: vec![Upload {name, data: STANDARD.encode(data)}],
+            dedupe_key: Some(key), ..Default::default()
+        }, true)
+    }
+    fn add_post(&self, p: Post, owner_share: bool) -> Result<Value> {
         if !valid_bot(&p.bot)
             || p.doing.trim().is_empty()
             || p.doing.len() > 8192
@@ -651,10 +680,16 @@ impl Team {
                     return Err(BAD);
                 }
                 let hash = format!("{:x}", Sha256::digest(json!([p.bot, key]).to_string()));
-                if let Some((_, original, time)) = log.receipts.get(&hash) {
+                if owner_share {
+                    if let Some(original) = log.share_receipts.get(&hash) {
+                        return Ok(receipt(original, at, true));
+                    }
+                    log.share_receipts.insert(hash, mid.clone());
+                } else if let Some((_, original, time)) = log.receipts.get(&hash) {
                     return Ok(receipt(original, *time, true));
+                } else {
+                    log.receipts.insert(hash, (p.bot.clone(), mid.clone(), at));
                 }
-                log.receipts.insert(hash, (p.bot.clone(), mid.clone(), at));
             }
             log.register(&p.bot)?;
             if let Some(id) = &p.reply_to {

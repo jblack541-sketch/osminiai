@@ -723,6 +723,7 @@ Tell me which lanes passed, and never print any key or token.</p>
   <div class="toast" id="toast"></div>
   <script>
 /* picture picker */
+/* share actions */
     const state = {
       session: "default",
       file: null,
@@ -2121,6 +2122,7 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
       const ticket = ++viewer;
       const box = $("run-output");
       $("output-title").textContent = run.agent + " · Output";
+      $("output-dialog").dataset.runId = run.id;
       box.textContent = "";
       $("output-dialog").showModal();
       async function read(offset) {

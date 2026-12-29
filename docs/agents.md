@@ -52,13 +52,14 @@ In MCP, start with `kernel_info` and `vfs_list`. The default session is `default
 | Tell the user about progress | Team or Desktop Mini | `osminiai team post --bot NAME --doing "Working" --json` / `companion_say` |
 | Ask the user a question | Team | `osminiai team post --bot NAME --question "Which one?" --option A --option B --json` |
 | Read the user's messages | Team inbox | `osminiai team inbox --bot NAME --wait 30 --json` |
+| Offer a workspace file or text for the owner to save, download or send | In-app agent tool | `offer_file` (dashboard **Save / send**) |
 | Catch up on shared work (in v1.9.15) | Context box | `osminiai team context --json` / `team_context` |
 
 ## Details
 
 Read only the page you need:
 
-- [Workspaces and jobs](agent-workspaces.md): files, sessions, locks, snapshots, mounts, processes, Wasm, HTTP, tasks, memory, MCP resources and prompts.
+- [Workspaces and jobs](agent-workspaces.md): files, sessions, locks, snapshots, mounts, Save/Download/Send (`offer_file`), processes, Wasm, HTTP, tasks, memory, MCP resources and prompts.
 - [Browser, adapters and automation](agent-automation.md): browser, Blender, custom adapters, skills, recording, portable tools, host permissions, secrets, desktop control, Mini and local AI.
 - [Team](agent-team.md): pairing, posts, inbox, routing, outbox, wake, remote access, context box (in v1.9.15) and phone.
 - [Install and maintain](agent-setup.md): installation, connecting clients, servers, updates, rollback, uninstall and usage logging.

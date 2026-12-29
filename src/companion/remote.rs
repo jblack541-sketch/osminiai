@@ -134,7 +134,7 @@ impl RemoteListener {
     pub(super) async fn tailnet(&self, action: &str) -> Value {
         self.state.lock().await.helper.update(self.port(), action)
     }
-    pub(super) fn port(&self) -> u16 {
+    pub(crate) fn port(&self) -> u16 {
         self.port.load(std::sync::atomic::Ordering::Relaxed)
     }
     pub(super) async fn invite(&self, state: DashboardState) -> Option<Vec<String>> {
@@ -1155,6 +1155,21 @@ async fn phone_token_is_scoped() {
             (status, headers, body)
         }
     };
+    // Share routes are dashboard-only: remote feed token gets 404; scoped phone/bot tokens get 401.
+    for (method, route) in [
+        (Method::GET, "/api/share/preview"),
+        (Method::GET, "/api/share/download"),
+        (Method::POST, "/api/share/save"),
+        (Method::GET, "/api/share/targets"),
+        (Method::POST, "/api/share/send/preview"),
+        (Method::POST, "/api/share/send"),
+        (Method::GET, "/api/share/offers"),
+        (Method::POST, "/api/share/offers/x/dismiss"),
+    ] {
+        assert_eq!(call(method.clone(), route, &feed, json!({})).await.0, 404);
+        assert_eq!(call(method.clone(), route, &phone, json!({})).await.0, 401);
+        assert_eq!(call(method, route, &bot, json!({})).await.0, 401);
+    }
     // A bot posts a file the phone can then download.
     let (status, _, body) = call(
         Method::POST,

@@ -208,6 +208,26 @@ Tools: `memory_get(key, namespace, session)`, `memory_delete(key, namespace, ses
 
 **When NOT to use:** Do not load `osminiai://guide` or `osminiai_guide` routinely; it dumps over `33 KB` into context.
 
+## Save, Download and Send (`offer_file`)
+
+**When to use:** Save a copy of a workspace file, folder, agent message, whole agent chat, Team post/message, attachment, or saved run output into the workspace; download it to the computer or phone in use; or send it to another in-app agent, Team chat, or a paired device.
+
+**Actions in the dashboard:**
+
+- **Save to workspace:** Saves a copy inside `<home>/sessions/<id>/workspace` (default folder `saved/`). Existing files are never overwritten; if a name is already taken, OSminiAI picks the next free name such as `name (2).md` and reports the final path.
+- **Download:** Starts a normal file download to your browser's or the OSminiAI desktop window's Downloads folder (`Content-Disposition: attachment` with `application/octet-stream` and `nosniff`, so saved HTML or SVG never runs in the dashboard). There is no "Open folder" button because the web page cannot open your OS file manager directly. On phones and browsers that support file sharing (`navigator.canShare`), an optional **Share…** action is offered for files up to `25 MiB`.
+- **Send:** Lets you choose another in-app agent, Team chat, or a connected device (paired phones and paired bots reach files through Team chat; the Mini phone app displays pictures and tells you to open other files on the PC). The dialog shows what will be sent, the recipient, and warnings (including online/cloud model warnings and a stronger warning when sending from a `local-private` agent to an online agent), and requires a manual **Confirm** click. Retrying reuses the same request ID so a send is never duplicated.
+
+**Formats and limits:**
+
+- Single replies and Team messages export as `.md` or `.txt` (and as a code file when the reply is a single fenced code block). Whole agent chats export as `.md` or `.json`. Workspace files export byte-for-byte; folders or multiple selected files export as a streamed `.zip` (symlinks inside folders are refused).
+- Limits: Team chat and connected devices accept up to `8 MiB` of files in total; sending to an in-app agent copies the file to `received/<agent name>/` and adds a note to that agent's chat, up to `64 MiB`; ZIP exports accept up to `1 GiB` of input; single-file downloads and saves stream up to `4 GiB`.
+- Security: Path traversal, symlinks, hardlinks, `mounts/*`, and private/secret files (`.env`, `.env.*`, `*.key`, `*.pem`, `id_rsa`, `id_ed25519`, `credentials.json`, `auth.json`, `connection.json`, `private-secrets`, `team-client`, or names containing `token` or `secret`) are refused. Chat, Team text, and run-output exports run through secret redaction and report how many pieces were hidden. Share routes exist only on the local dashboard router and are not exposed on the remote listener.
+
+**Agent tool (`offer_file`):**
+
+In-app agents with PC Access set to `read-only`, `ask`, or `auto` (not `off`) can call `offer_file` with `path` (a workspace file) or `text` (content to offer), plus optional `name` and `note`. `offer_file` is read-only: it only records an offer in `<home>/share-offers.json` for the **Offered by your agents** list on the Agents panel. It never writes workspace files or sends anything on its own; the owner chooses Save, Download, Send (with confirmation), or Dismiss.
+
 ## Demo and benchmark (`osminiai demo`, `osminiai bench`)
 
 **When to use:** Run a self-check and micro-benchmark (`osminiai demo`), or run head-to-head benchmarks against directory copy, Git, native scripts, and Docker (`osminiai bench`).
