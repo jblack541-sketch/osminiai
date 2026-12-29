@@ -199,23 +199,172 @@
           </div>
         </div>
       <section id="free-stack" class="panel">
-        <div class="row"><h1>Free AI Stack</h1><button class="ghost" id="stack-refresh">Refresh</button><button id="stack-start" hidden>Start Router</button></div>
-        <p id="stack-health" class="row" aria-live="polite"></p>
-        <div class="card">
-          <h2>Model lanes</h2>
-          <div class="row" id="stack-lanes"></div>
-          <p class="muted">The bundled router sends reason-smart and reason-deep to the same reasoning group. Only local-private stays on Ollama.</p>
-          <h2>Installed Ollama models</h2>
-          <div id="stack-models" class="row"></div>
-        </div>
-        <div class="card" style="margin-top:14px">
-          <h2>Let your AI set it up for you</h2>
+        <style>
+          :is(#free-stack,#bot-chat) { overflow-wrap:anywhere; min-width:0 }
+          :is(#free-stack,#bot-chat) :is(.row > *,input,select,.pill,.flow *) { max-width:100% }
+          :is(#free-stack,#bot-chat) :focus-visible { outline:2px solid var(--emerald); outline-offset:3px }
+          :is(#free-stack,#bot-chat) details { margin-top:8px }
+          :is(#free-stack,#bot-chat) summary { cursor:pointer; padding:5px 0; width:fit-content; max-width:100% }
+          #free-stack .card { margin:12px 0; line-height:1.45 }
+          #free-stack :is(p,h2,ul,ol,dl) { margin:6px 0 }
+          #free-stack h3 { font-size:15px; margin:0 0 6px }
+          #free-stack small, #bot-form small.tech { color:var(--muted); font-size:.82em; font-weight:400 }
+          #free-stack a, #bot-chat .card a { color:var(--emerald); text-decoration:underline }
+          :is(#free-stack,#bot-chat) .pill { white-space:normal; border-radius:10px }
+          #free-stack .flow { display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1.3fr) auto minmax(0,1.7fr); align-items:stretch; gap:8px; margin:10px 0 0; padding:0; list-style:none }
+          #free-stack .flow li { padding:8px 10px; border:1px solid var(--line); border-radius:10px; text-align:center; background:var(--surface-2) }
+          #free-stack .flow li.arrow { border:0; padding:0; background:none; align-self:center; color:var(--emerald); font-size:20px }
+          #free-stack .flow-down { text-align:center; color:var(--muted); margin:6px 0 !important }
+          #free-stack .places { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; list-style:none; padding:0 }
+          #free-stack .places > li { min-width:0; background:var(--surface-2); padding:10px; border-radius:10px; border:1px solid var(--line) }
+          #free-stack .places > li.stays { border-top:3px solid var(--emerald) }
+          #free-stack .places dl, #free-stack .extra dl { display:grid; grid-template-columns:auto minmax(0,1fr); gap:2px 8px; font-size:14px }
+          #free-stack dt { color:var(--muted) }
+          #free-stack dd { margin:0 }
+          #free-stack .next { color:var(--text); border-top:1px solid var(--line); padding-top:6px; font-size:14px }
+          #free-stack .next:empty { display:none }
+          #free-stack ul:not(.places,.flow), .stack-words ul { padding-left:1.3em }
+          #free-stack .places > li { margin:0 }
+          #free-stack .extra { padding:8px 0; border-top:1px solid var(--line) }
+          #free-stack .choices { display:grid; gap:8px; }
+          #free-stack .choices div { padding:6px 0; border-top:1px solid var(--line) }
+          #free-stack .setup-message { white-space:pre-wrap }
+          @media (max-width:1000px) {
+            #free-stack .places { grid-template-columns:minmax(0,1fr) }
+          }
+          @media (max-width:600px) {
+            #free-stack .flow { grid-template-columns:minmax(0,1fr); gap:2px }
+            #free-stack .flow li.arrow { transform:rotate(90deg); line-height:1 }
+          }
+          #bot-form > .row:nth-of-type(2) { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; gap:12px 16px; margin:12px 0 }
+          #bot-form > .row:nth-of-type(2) > label { display:flex; flex-direction:column; align-items:stretch; gap:4px; min-width:0 }
+          #bot-form > .row:nth-of-type(2) :is(input,select) { width:100%; box-sizing:border-box }
+          @media(max-width:700px) { #bot-form > .row:nth-of-type(2) { grid-template-columns:minmax(0,1fr) } }
+          #free-stack .workstation { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; list-style:none; padding:0; margin:10px 0 !important }
+          #free-stack .workstation li { background:var(--surface-2); border:1px dashed var(--line); border-radius:10px; padding:8px 10px }
+          #free-stack .workstation p { font-size:14px; color:var(--muted) }
+          @media(max-width:1000px) { #free-stack .workstation { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+        </style>
+        <div class="row"><h1>Free AI Stack</h1><button class="ghost" id="stack-refresh">Refresh</button><button class="primary" id="stack-start" hidden>Start switchboard</button></div>
+
+        <p class="muted" id="stack-intro">This is your AI workstation. OSminiAI brings your PC, online AI and optional extra computers together. Set up only the parts you need, and use the same setup message to add more later.</p>
+
+        <div id="stack-setup" class="card">
+          <div class="row"><h2>Set up your workstation with any AI assistant</h2><button class="primary" id="stack-copy">Copy setup message</button></div>
+          <p id="stack-setup-text">Copy this message and paste it into any AI assistant. Start with either one free online AI account or a private AI on this PC. The assistant does the setup or guides you step by step.</p>
+          <details><summary>Read the setup message</summary>
+            <p id="stack-prompt" class="setup-message">Set up my OSminiAI workstation and resume any earlier setup. Use the guide AGENT-SETUP.md in my existing free-ai-stack folder. If you can't find that folder, read https://raw.githubusercontent.com/jblack541-sketch/osminiai/main/free-ai-stack/AGENT-SETUP.md and get the files from https://github.com/jblack541-sketch/osminiai/archive/refs/heads/main.zip. Ask me in everyday words what I want to do, check what my computer can run, and recommend only what I need from these parts: my PC for agents, private chat and pictures; free cloud AI; a cloud graphics card for heavy jobs; and an optional free cloud server for when my PC is off. Set up and test one part at a time. If you can run commands on my computer, do the work yourself; if you can only chat, guide me one step at a time and wait for me. Keep my existing settings. Tell me plainly which steps only I can do: making accounts, entering keys or a payment card, and approving costs. I will enter keys myself into the private .env file; never ask for them in chat or show them. Keep private, personal and adult work on my computer. Ask me before large downloads or anything that can cost money. Finish with a plain summary of what is working, what is not set up and what failed, then help me create my first agent and get one real reply.</p>
+          </details>
+          <p class="muted"><strong>Steps only you can do:</strong> make accounts, enter keys or a payment card, and approve costs. The assistant sets up the rest one part at a time and tests each part, or guides you through it.</p>
           <p id="stack-kit" class="muted"></p>
-          <p id="stack-prompt" style="white-space:pre-wrap">Set up the OSminiAI Free AI Stack for me. Read free-ai-stack/AGENT-SETUP.md and follow it step by step.
-Run the installer, help me add my free API keys straight into .env without showing them, then start the router and run the smoke test.
-Tell me which lanes passed, and never print any key or token.</p>
-          <button class="primary" id="stack-copy">Copy setup prompt</button>
-          <p>Ask your assistant to run the <code>setup-free-stack</code> skill. Already configured? In <code>free-ai-stack/</code>, run <code>start-router.bat</code> on Windows or <code>bash start-router.sh</code> on macOS/Linux.</p>
+        </div>
+
+        <div class="card" id="stack-map">
+          <h2 id="stack-map-title">Where your AI can run</h2>
+          <p id="stack-health" class="row" aria-live="polite"></p>
+          <p id="stack-next"></p>
+
+          <h2 style="margin-top:14px">How it connects</h2>
+          <ul class="workstation" role="list" aria-label="Parts of your AI workstation">
+            <li><h3>Your PC</h3><p>OSminiAI runs your agents, private chat (Ollama) and pictures (ComfyUI).</p></li>
+            <li><h3>Free cloud AI</h3><p>Online services that answer everyday questions, within free limits.</p></li>
+            <li><h3>Cloud graphics card</h3><p>Optional rented computing power (Modal GPU) for heavy jobs. Can cost money.</p></li>
+            <li><h3>Cloud server</h3><p>Optional computer online for work while your PC is off. Guided setup is planned.</p></li>
+          </ul>
+          <p class="muted">How an agent's chat message travels:</p>
+          <ol class="flow" role="list">
+            <li><strong>You</strong><br><small>Write a message</small></li>
+            <li class="arrow" aria-hidden="true">→</li>
+            <li><strong>Your agent</strong><br><small>The assistant you choose in Agents</small></li>
+            <li class="arrow" aria-hidden="true">→</li>
+            <li><strong>Switchboard on this PC</strong> <small>router</small><br><small>Sends the message to the AI that agent uses</small></li>
+          </ol>
+          <p class="flow-down"><span aria-hidden="true">↓</span> The agent uses one of these, depending on its settings</p>
+          <ul class="places" role="list">
+            <li class="stays">
+              <h3>Private chat on this PC <small>Ollama</small></h3>
+              <span id="stack-local"></span>
+              <p>Ollama runs chat AI without internet.</p>
+              <dl><dt>Where</dt><dd>Stays on this PC</dd><dt>Cost</dt><dd>Free</dd></dl>
+              <p class="next" id="stack-local-next"></p>
+            </li>
+            <li>
+              <h3>Free cloud AI <small>online services</small></h3>
+              <span id="stack-cloud"></span>
+              <p>Gemini, Groq, NVIDIA or OpenRouter. Another service you set up takes over if one fails.</p>
+              <dl><dt>Where</dt><dd>Leaves this PC. These companies may save your messages or use them to train AI.</dd><dt>Cost</dt><dd>Free, with limits on how much you can use</dd></dl>
+              <p class="next" id="stack-cloud-next"></p>
+              <details><summary>Show each online service</summary><div class="row" id="stack-keys"></div></details>
+            </li>
+            <li>
+              <h3>Cloud graphics card <small>Modal GPU</small></h3>
+              <span id="stack-rental"></span>
+              <p>Optional. Chat on a rented graphics card is available here. <span id="stack-modal-jobs">Turning pictures into 3D objects for agents is planned and not available yet.</span></p>
+              <dl><dt>Where</dt><dd>Leaves this PC</dd><dt>Cost</dt><dd>Monthly credit, then charged by the second. Needs a payment method.</dd></dl>
+              <p class="next">If it fails or isn't set up, the message goes to free cloud AI instead.</p>
+              <details><summary>Modal costs</summary>
+                <p>Modal requires a <a href="https://modal.com/docs/guide/gpu" target="_blank" rel="noopener">payment method</a> to use its graphics cards. The Starter plan includes $30 of credit each month. Charges include time spent starting up and a minute or two after the last request. <a href="https://modal.com/pricing" target="_blank" rel="noopener">Check Modal's current prices</a>.</p>
+              </details>
+            </li>
+          </ul>
+          <p style="margin-top:10px"><strong>Private, personal or adult work:</strong> use only private chat on this PC (Ollama) or images on this PC (ComfyUI).</p>
+
+          <details id="stack-lane-details"><summary>Which AI to choose for an agent</summary>
+            <p class="muted">Choose one of these in the Agents tab. The small text is the saved name you may see in other guides.</p>
+            <div class="choices" id="stack-lanes"></div>
+          </details>
+          <details id="stack-models-details"><summary>AI models downloaded to this PC</summary>
+            <p class="muted">A model is the AI that writes replies. These are downloaded to Ollama, the app for private chat on this PC.</p>
+            <div id="stack-models" class="row"></div>
+          </details>
+          <details id="stack-extra"><summary>Other tools you use separately</summary>
+            <p class="muted">The switchboard does not send agent messages to these tools.</p>
+            <div class="extra">
+              <h3>Images on this PC <small>ComfyUI</small> <span id="stack-images"></span></h3>
+              <p>ComfyUI makes pictures on your own computer. Open the ComfyUI app to use it.</p>
+              <dl><dt>Where</dt><dd>Stays on this PC when you use ComfyUI's local models</dd><dt>Cost</dt><dd>Free</dd></dl>
+              <p class="next" id="stack-image-next"></p>
+            </div>
+            <div class="extra">
+              <h3>Picture to 3D online <small>Modal · ComfyUI Pixal3D</small> <span class="pill off">Planned · not available yet</span> <span id="stack-3d"></span></h3>
+              <p>The planned tool will turn a picture into a 3D object without a Hugging Face account. You will approve each job before it runs.</p>
+              <dl><dt>Where</dt><dd>Leaves this PC</dd><dt>Cost</dt><dd>Same Modal credit and charges as rented cloud AI</dd></dl>
+            </div>
+            <div class="extra">
+              <h3>Online notebooks <small>Kaggle and Colab</small> <span class="pill off">You open these yourself</span></h3>
+              <p>Web pages where you run several AI jobs at once. Upload a notebook from <code>free-ai-stack/notebooks</code> and run it there.</p>
+              <dl><dt>Where</dt><dd>Leaves this PC</dd><dt>Cost</dt><dd>Free within each service's limits</dd></dl>
+            </div>
+            <!-- Slot for the separate cloud-server setup. -->
+            <div class="extra" id="stack-cloud-server">
+              <h3>Cloud server <small>Oracle · CPU box</small> <span class="pill off">Guided setup planned</span></h3>
+              <p>A separate computer on the internet that can run another switchboard while your PC is off. Guided setup is not available yet.</p>
+              <dl><dt>Where</dt><dd>Online only. Never for private work.</dd><dt>Cost</dt><dd>Hosting plans have free allowances; check the host's prices</dd></dl>
+            </div>
+          </details>
+          <details><summary>Start the switchboard by hand</summary>
+            <p>Use the <strong>Start switchboard</strong> button at the top of this page if you see it. If you don't, you can start it yourself after setup:</p>
+            <ul>
+              <li>Windows: open the <code>free-ai-stack</code> folder and double-click <code>start-router.bat</code>.</li>
+              <li>macOS or Linux: open a terminal (a window for typing commands) in that folder and run <code>bash start-router.sh</code>.</li>
+            </ul>
+            <p>Leave that window open and click Refresh.</p>
+          </details>
+          <details class="stack-words"><summary>What do these words mean?</summary>
+            <ul>
+              <li><b>Agent:</b> an AI assistant in OSminiAI that follows the instructions and permissions you give it.</li>
+              <li><b>Model:</b> the AI that writes a reply.</li>
+              <li><b>Router:</b> the switchboard program on this PC. It sends each message to the AI your agent uses.</li>
+              <li><b>API key:</b> a secret code from an online AI service that lets OSminiAI use your account. Keep it private like a password.</li>
+              <li><b>Local:</b> runs on this PC.</li>
+              <li><b>Cloud:</b> runs on another company's computers, over the internet.</li>
+              <li><b>GPU:</b> a graphics card, also called a graphics chip. It helps run AI faster.</li>
+              <li><b>Ollama:</b> a free app that runs AI chat models on this PC.</li>
+              <li><b>ComfyUI:</b> a free app that makes images on this PC.</li>
+              <li><b>Modal:</b> an online service where you can rent graphics cards.</li>
+              <li><b>Fallback:</b> another AI that is tried automatically when the first one fails.</li>
+            </ul>
+          </details>
         </div>
       </section>
       <section id="bot-chat" class="panel">
@@ -231,31 +380,33 @@ Tell me which lanes passed, and never print any key or token.</p>
           <div class="row" id="bot-presets">Quick Presets</div>
           <div class="row">
             <label>Name <input id="bot-name" required maxlength="80"></label>
-            <label>Provider <select id="bot-provider">
-              <option value="http://127.0.0.1:4000/v1">Free AI Stack · :4000/v1</option>
-              <option value="http://127.0.0.1:11434/v1">Local Ollama · :11434/v1</option>
-              <option value="">Custom</option>
-            </select></label>
-            <input id="bot-url" type="url" aria-label="Provider base URL" placeholder="https://example.org/v1" required>
-            <label>Model <select id="bot-model"></select><small class="muted" id="bot-lane-help"></small></label>
-            <label>PC Access <select id="bot-tool-mode">
-              <option value="off">Off (chat only)</option>
-              <option value="read-only" selected>Read-only (inspect files &amp; workspace)</option>
-              <option value="ask">Ask before running (confirm shell/file changes)</option>
-              <option value="auto">Auto-run (full PC &amp; workspace control)</option>
+            <label>Connect through <select id="bot-provider" aria-describedby="bot-provider-help">
+              <option value="http://127.0.0.1:4000/v1">Free AI Stack switchboard</option>
+              <option value="http://127.0.0.1:11434/v1">This PC directly (Ollama)</option>
+              <option value="">Custom service</option>
+            </select><small class="muted" id="bot-provider-help"></small></label>
+            <input id="bot-url" type="url" aria-label="Service address" aria-describedby="bot-provider-help" placeholder="https://example.org/v1" required>
+            <label>AI model <select id="bot-model" aria-describedby="bot-lane-help"></select><small class="muted" id="bot-lane-help"></small></label>
+            <label>What this agent can do <select id="bot-tool-mode" aria-describedby="bot-mode-help">
+              <option value="off">Chat only</option>
+              <option value="read-only" selected>Can only read</option>
+              <option value="ask">Ask me before changes</option>
+              <option value="auto">Make changes without asking</option>
             </select><small class="muted" id="bot-mode-help"></small></label>
-            <input id="bot-custom-model" aria-label="Custom model" placeholder="Custom model name" hidden disabled required>
-            <label>Key variable <input id="bot-env" placeholder="Optional · MY_API_KEY" autocomplete="off"></label>
+            <input id="bot-custom-model" aria-label="Custom model" aria-describedby="bot-lane-help" placeholder="Custom model name" hidden disabled required>
+            <label>Secret key setting (optional) <input id="bot-env" aria-describedby="bot-key-help" placeholder="MY_API_KEY" autocomplete="off"><small class="muted" id="bot-key-help">Leave this empty for Free AI Stack. For a custom service, enter only the name of the computer setting that stores its API key, not the key itself.</small></label>
           </div>
-          <p class="muted">Use an installed model name with Ollama. Enter only the environment variable name. Your provider receives this agent’s recent conversation and enabled context. Shared context adds initial snippets. Tools can independently read files and Team chat unless PC Access is off.</p>
-          <label>System prompt<textarea id="bot-role" style="min-height:90px"></textarea></label>
+          <p class="muted">Each message also sends your recent conversation to this AI. The two checkboxes add parts of your shared files or Team chat. Unless you choose “Chat only”, the agent can also look up files and Team chat itself. For private work, choose private chat on this PC and “Chat only”.</p>
+          <label>Instructions for this agent<textarea id="bot-role" style="min-height:90px"></textarea></label>
           <div class="row">
-            <label><input type="checkbox" id="bot-feed"> Read workspace chat/feed</label>
-            <label><input type="checkbox" id="bot-files"> Read workspace files</label>
+            <label><input type="checkbox" id="bot-feed"> Share Team chat with this agent</label>
+            <label><input type="checkbox" id="bot-files"> Share workspace files with this agent</label>
             <button class="primary">Save agent</button><button type="button" class="ghost" id="bot-cancel">Cancel</button>
           </div>
         </form>
         <p class="muted" id="bot-info"></p>
+        <p id="agent-choice" style="margin:6px 0"></p>
+        <details id="agent-words-wrap"><summary>Agent connection details and word list</summary><p class="muted" id="bot-info-note">This line shows the saved name of this agent's AI and the address it connects to. Shared information is sent along with your messages.</p><div id="agent-words"></div></details>
         <div class="card">
           <div class="row"><h2>Conversation</h2><button class="ghost" id="bot-clear">Clear Chat</button></div>
           <div id="bot-thread" role="log"></div>
@@ -758,6 +909,19 @@ Tell me which lanes passed, and never print any key or token.</p>
 
     const bots = (() => {
       const lanes = ["reason-fast","reason-smart","reason-deep","local-private","burst-llm"];
+      const labels = ["Free cloud AI for quick answers","Free cloud AI for writing and planning","Free cloud AI for writing and planning (same choice)","Private chat on this PC","Rented cloud AI"];
+      const hints = ["Free online AI for short questions; the service may save your messages.","Free online AI for longer tasks; the service may save your messages.","Uses the same free online AI as the previous choice, kept for existing agents.","Runs only on this PC with Ollama; if Ollama is off, the message fails and is never sent online.","Optional rented AI on Modal that can cost money; if it fails, the message goes to free cloud AI."];
+      $("agent-words").append(document.querySelector("#free-stack .stack-words").cloneNode(true));
+      document.querySelector("#bot-info-note").after($("bot-info"));
+      lanes.forEach((id,i) => {
+        const item = document.createElement("div"), name = document.createElement("strong"), code = document.createElement("small"), help = document.createElement("div");
+        name.textContent = labels[i];
+        code.textContent = id;
+        help.className = "muted";
+        help.textContent = hints[i];
+        item.append(name," ",code,help);
+        $("stack-lanes").append(item);
+      });
       const pick = $("bot-select"), provider = $("bot-provider"), form = $("bot-form");
       const root = "/api/agents", current = () => root + "/" + pick.value;
       let agents = [], installed = [], editing = "";
@@ -777,15 +941,22 @@ Tell me which lanes passed, and never print any key or token.</p>
       const model = $("bot-model"), customModel = $("bot-custom-model");
       const selectedModel = () => model.value || customModel.value;
       const mode = $("bot-tool-mode");
-      const modes = {off:"Off", "read-only":"Read-only", ask:"Ask before running", auto:"Auto-run"};
+      const modes = {off:"Chat only", "read-only":"Can only read", ask:"Asks before changes", auto:"Makes changes without asking"};
       mode.onchange = () => {
-        $("bot-mode-help").textContent = ({
-          off:"Chat with shared context only.",
-          "read-only":"Inspect files, Team and system without making changes.",
-          ask:"Reads run freely. Confirm each command, edit or post.",
-          auto:"Commands, edits and posts run without confirmation."
+        const help = ({
+          off:"Can only chat, using the messages and information you share with it.",
+          "read-only":"Can read files, Team chat and details about this PC, but can't change anything.",
+          ask:"Can read freely, and asks you before running a command, changing a file or posting.",
+          auto:"Can run commands, change files and post without asking you first."
         })[mode.value];
+        $("bot-mode-help").replaceChildren(help+" ",tech(mode.value));
       };
+      function tech(value) {
+        const el=document.createElement("small");
+        el.className="tech muted";
+        el.textContent="("+value+")";
+        return el;
+      }
       function button(parent, label, action, style="ghost") {
         const b = document.createElement("button");
         b.type = "button";
@@ -817,31 +988,102 @@ Tell me which lanes passed, and never print any key or token.</p>
         }
       }
       function toggleCustom() {
-        $("bot-lane-help").textContent = (["Quick replies","Balanced reasoning","Complex planning","Offline Ollama without cloud fallback","Cloud capacity for busy periods"])[lanes.indexOf(model.value)] || "Use the provider’s exact model name.";
+        const i = provider.selectedIndex;
+        $("bot-provider-help").textContent = [
+          "Sends messages through the switchboard on this PC. Leave this selected unless you need something else.",
+          "Sends messages straight to Ollama, the AI app on this PC.",
+          "Enter the web address of another AI service. Check its privacy and prices first."
+        ][i];
+        const id = selectedModel().trim();
+        const lane = lanes.indexOf(id);
+        let help;
+        if (i === 0) help = lane >= 0 ? hints[lane] : id && installed.includes(id) ? "A model downloaded to this PC. It works here only if the switchboard has been set up for this exact model." : "Type the exact name of a model that your switchboard uses.";
+        else if (i === 1) help = "Choose a chat model downloaded to Ollama. It runs only on this PC.";
+        else help = "Type the exact model name given by that service. Messages go to the address above.";
+        const el=$("bot-lane-help");
+        el.replaceChildren(help);
+        if(id) el.append(" ",tech(id));
         customModel.hidden = customModel.disabled = !!model.value;
       }
       model.onchange = toggleCustom;
+      customModel.oninput = toggleCustom;
       function choices(value = selectedModel()) {
         const models = new Set(provider.selectedIndex === 1 ? installed : [...lanes,...installed]);
-        model.replaceChildren(...Array.from(models, m => new Option(m,m)), new Option("Custom…",""));
+        model.replaceChildren(...Array.from(models, m => {
+          const lane=lanes.indexOf(m);
+          let label=m;
+          if(provider.selectedIndex===0) label=lane>=0 ? labels[lane] : "Downloaded to this PC: "+m;
+          return new Option(label,m);
+        }), new Option("Enter another model name…",""));
         model.value = models.has(value) ? value : "";
         customModel.value = model.value ? "" : value;
         toggleCustom();
       }
+      let refreshId = 0;
       async function refresh() {
-        const health = $("stack-health");
-        health.textContent = "Checking local services…";
-        try {
-          const s = await api("/api/free-stack/status");
-          $("stack-start").hidden = s.router || !s.configured;
-          installed = s.models;
-          choices();
-          health.replaceChildren(...[["Router :4000",s.router],["Ollama :11434",s.ollama],["ComfyUI :8188",s.comfyui]].map(([name,on]) => pill("● "+name+(on?" · Online":" · Offline"),on)));
-          $("stack-models").replaceChildren(...(installed.length ? installed : [s.ollama?"No models installed":"Ollama offline"]).map(m => pill(m)));
-          $("stack-kit").textContent = Object.entries({Kit:s.kit,...s.skills}).map(([k,v]) => k+(v?" present":" missing")).join(" · ");
-        } catch(err) { health.textContent = err.message; }
+        const id = ++refreshId, health = $("stack-health");
+        health.textContent = "Checking this PC…";
+        const s = await api("/api/free-stack/status").catch(()=>({}));
+        if (id !== refreshId) return;
+        const badge = (text,kind) => {
+          const el=document.createElement("span");
+          el.className="pill"+(kind==="on"?"":kind==="warn"?" warn":" off");
+          el.textContent=text;
+          return el;
+        };
+        const state = on => on==null ? badge("Unknown") : on ? badge("Running","on") : badge("Off","warn");
+        const saved = key => s.saved == null ? "Unknown" : s.saved[key] ? "Set up · not tested" : "Not set up";
+        $("stack-start").hidden = s.router !== false || !s.configured;
+        const setup = $("stack-setup"), map = $("stack-map");
+        if (s.router) map.after(setup); else map.before(setup);
+        $("stack-map-title").textContent=s.router ? "What's ready on this PC" : "Where your AI can run";
+        $("stack-copy").className="primary";
+        $("stack-setup-text").textContent=s.router
+          ? "To add a part, continue later or repair this setup, copy the same message into any AI assistant."
+          : s.configured
+          ? "If setup is already finished, click Start switchboard above. To set it up again, copy this message into any AI assistant."
+          : "Copy this message into any AI assistant and tell it what you want to do. Start with one free online AI account or private AI on this PC, then add other parts later.";
+        const chips=[["Switchboard",s.router],["Private chat",s.ollama],["Images on this PC",s.comfyui]];
+        health.replaceChildren(...chips.map(([name,on])=>stateNode(name,on)));
+        $("stack-next").textContent =
+          s.router == null ? "OSminiAI couldn't check this PC. Click Refresh to try again." :
+          s.router ? "The switchboard is running. This page doesn't test replies from AI. To check one, open Agents and send a short message." :
+          s.configured ? "The switchboard is off, so agents using Free AI Stack can't reply. Click Start switchboard above, wait a few seconds, then click Refresh." :
+          "The switchboard is off, and OSminiAI didn't find a finished setup it can start. Copy the setup message above to begin.";
+        const missing=s.kit===false;
+        $("stack-kit").textContent = s.configured==null ? "Setup status unknown." :
+          s.configured ? "OSminiAI found the setup files on this PC." :
+          missing && !s.router ? "The setup files weren't found in the folder OSminiAI was opened from. Your assistant can find or download them using the message above." :
+          "OSminiAI didn't find a finished setup that it can start.";
+
+        $("stack-local").replaceChildren(state(s.ollama));
+        $("stack-images").replaceChildren(state(s.comfyui));
+        $("stack-local-next").textContent =
+          s.ollama === false ? "Ollama didn't answer, so private chat can't reply. Open the Ollama app and click Refresh. If you haven't installed it, use the setup message." :
+          s.ollama && !s.models?.length ? "Ollama is running, but no chat models were found. Use the setup message to add one." :
+          s.ollama == null ? "Couldn't check Ollama. Click Refresh." : "";
+        $("stack-image-next").textContent =
+          s.comfyui === false ? "ComfyUI didn't answer, so it can't make images now. Open ComfyUI, or start it the way you installed it, then click Refresh. You can skip it if you don't need images." :
+          s.comfyui == null ? "Couldn't check ComfyUI. Click Refresh." : "";
+        const services=["Gemini","Groq","NVIDIA NIM","OpenRouter"];
+        const count=s.saved ? services.filter(name=>s.saved[name]).length : 0;
+        $("stack-cloud").replaceChildren(badge(s.saved==null ? "Unknown" : count ? count+(count===1?" key saved":" keys saved")+" · not tested" : "Not set up",count?"on":""));
+        $("stack-cloud-next").textContent=s.saved==null ? "OSminiAI couldn't find the setup settings for online AI." :
+          count ? "An API key is the secret access code for an online service. Saved keys haven't been tested." :
+          "Needs an API key, a secret access code from a free account. Use the setup message to add one.";
+        $("stack-keys").replaceChildren(...services.map(name=>badge(name+": "+saved(name))));
+        $("stack-rental").replaceChildren(badge(saved("Modal")));
+        $("stack-3d").replaceChildren(badge(saved("3D")));
+        installed = s.models || [];
+        $("stack-models").replaceChildren(...(installed.length ? installed : [s.ollama ? "No models found" : "Can't list models while Ollama is off or unknown"]).map(m=>badge(m)));
+        choices();
       }
-      $("stack-lanes").replaceChildren(...lanes.map(m => pill(m)));
+      function stateNode(name,on) {
+        const el=document.createElement("span");
+        el.className="pill"+(on?"":on===false?" off":" warn");
+        el.textContent=name+" · "+(on==null?"Unknown":on?"Running":"Off");
+        return el;
+      }
       $("stack-refresh").onclick = refresh;
       $("stack-start").onclick = async () => {
         const button = $("stack-start");
@@ -854,11 +1096,14 @@ Tell me which lanes passed, and never print any key or token.</p>
         finally { button.disabled = false; }
       };
       $("stack-copy").onclick = async () => {
-        try { await navigator.clipboard.writeText($("stack-prompt").textContent); toast("Setup prompt copied"); }
-        catch { toast("Select the prompt and copy it manually"); }
+        try { await navigator.clipboard.writeText($("stack-prompt").textContent); toast("Setup message copied"); }
+        catch { $("stack-prompt").parentElement.open = true; toast("Select the setup message and copy it manually"); }
       };
       async function thread() {
         const a = active(), box = $("bot-thread");
+        const connection = Array.from(provider.options).findIndex(o=>o.value===a?.base_url);
+        const lane = connection === 0 ? lanes.indexOf(a.model) : -1;
+        $("agent-choice").textContent = !a ? "" : lane >= 0 ? labels[lane]+" · "+hints[lane] : connection === 1 ? "Ollama directly on this PC" : connection === 0 ? "Free AI Stack · Custom model" : "Custom service · Check its privacy and prices";
         form.hidden = true;
         box.replaceChildren();
         $("bot-status").textContent = "";
@@ -942,7 +1187,7 @@ Tell me which lanes passed, and never print any key or token.</p>
       provider.onchange = () => {
         $("bot-url").hidden = $("bot-url").disabled = !!provider.value;
         $("bot-url").value = "";
-        choices(provider.selectedIndex === 1 ? installed[0] || "" : provider.value ? lanes[1] : "");
+        choices(provider.selectedIndex === 0 ? lanes[1] : "");
         $("bot-env").value = "";
       };
       pick.onchange = run(async () => { $("bot-input").value = ""; await thread(); });
@@ -951,7 +1196,7 @@ Tell me which lanes passed, and never print any key or token.</p>
       $("bot-cancel").onclick = () => form.hidden = true;
       form.onsubmit = run(async () => {
         if (editing && active().base_url !== (provider.value || $("bot-url").value.trim()) &&
-            !confirm("Changing providers shares recent history with the new provider on your next message. Continue?")) return;
+            !confirm("Changing this connection sends your recent conversation to the new service with your next message. Continue?")) return;
         const a = await request(editing ? root+"/"+editing : root,editing?"PUT":"POST",{
           tool_mode:mode.value,name:$("bot-name").value.trim(),system_prompt:$("bot-role").value,
           base_url:provider.value || $("bot-url").value.trim().replace(/\/+$/,""),

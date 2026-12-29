@@ -1,239 +1,328 @@
-# Agent setup playbook: OSminiAI Free AI Stack
+# Set up your OSminiAI workstation
 
-This file is written for an AI agent. Follow it from top to bottom on the user's own computer. It works for a small or free model, and for a browser agent, as long as you can run shell commands. A browser is optional.
+This guide helps an AI assistant set up one AI workstation through OSminiAI. A person can also follow it. Follow the steps in order. **One free cloud key or one private AI model on this computer is enough to finish.** You do not need both. Add other parts only if the person needs them.
 
-The kit folder is the folder that contains this file. In the OSminiAI repository and release archives that folder is `free-ai-stack/`. Call it the kit root. Run every command from the kit root.
+Running this guide again is safe. Check what already exists first and keep existing settings.
 
-The result is a local router at http://127.0.0.1:4000/v1. Apps ask it for these model names:
-
-| Model name | Where it goes |
+| Workstation part | What it is for |
 | --- | --- |
-| reasoning | Free cloud reasoning models, with fallback |
-| fast | Free cloud models for short answers |
-| local-private | The user's local Ollama model only. Never the cloud. |
-| cloud-burst | The optional Modal LLM endpoint |
-| gemini-hydrogen, groq-gpt-oss-120b, nim-kimi, openrouter-intellect | One provider each, useful for testing |
+| Your PC | OSminiAI runs agents. Ollama provides private chat and ComfyUI makes pictures. |
+| Free cloud AI | Everyday chat and writing online, within free limits. |
+| Cloud graphics card (Modal GPU) | Optional rented power for heavy jobs. Chat is available; making 3D objects from pictures for agents is planned and not available yet. |
+| Cloud server (Oracle) | Optional free online computer for work while the PC is off. Guided setup is planned and not available yet. |
 
-## Never do
+## Steps only the person can do
 
-- Never print, echo, repeat, log, screenshot, upload, or paste an API key, token, or the contents of .env into chat or into any file that may be shared.
-- Never run a command that prints .env, such as type .env, Get-Content .env, cat .env, or echo of a key variable.
-- Never commit .env. It is already listed in .gitignore. Do not remove that line.
-- Never ask the user to paste a key into the chat. Ask them to put it directly into .env, or, only with their approval and only if you can write the file yourself, save it without displaying it.
-- Never send private, personal, or adult work to a cloud provider, Modal, Kaggle, or Colab. That work stays on this computer: Ollama at http://127.0.0.1:11434 and ComfyUI at http://127.0.0.1:8188.
-- Never add a cloud model as a fallback for local-private.
-- Never delete the user's files. Never change Ollama, ComfyUI, Open WebUI, or OSminiAI settings unless the user says yes.
-- Never install system-wide software without asking first. The installer only writes inside the kit folder and copies two skill files.
-- Never open tunnels or public servers.
+Before starting, tell the person: **You make your own accounts, enter your own keys or payment card, and approve any cost.** Never create an account, enter a secret or card, or accept a cost for them. Do the other technical steps yourself, or give a chat-only user one instruction at a time. A key goes only into the private settings file, `.env`.
 
-Before each step, tell the user in one sentence what you are about to do.
+## Continue or add to a setup later
 
-## Step 0. See which computer this is
+1. The person can paste the same setup message into the same or a different AI assistant.
+2. Look for `workstation-progress.md` in the `free-ai-stack` folder. Read it if it exists, then check the actual computer with Steps 1 and 2. The actual checks take priority over saved notes.
+3. Keep every working part. Ask whether to finish the remaining parts, add something, or repair something.
+4. Save progress when the person agrees to a list, and after each part, in `workstation-progress.md`. Include only the general type of task (for example, private chat or making pictures), the chosen parts, each part's status (working, not set up, failed, or remaining), and the next step.
+5. Never save keys, account details, personal information or private work in this file. If you can only chat, ask the person to keep your short summary.
+6. The person may stop at any time. Give them the summary from Step 6 and tell them to paste the same setup message to continue.
 
-- If the shell is PowerShell or Command Prompt, use the Windows commands.
-- If the shell is bash or zsh, use the Linux / macOS commands.
-- Confirm the kit root contains install.ps1, install.sh, .env.example, and the router folder.
+## Explain it in plain words
 
-## Step 1. Run the installer
+Use these words when talking to the person:
 
-Windows:
+- **You → your agent → the switchboard on this PC (router) → the AI you chose.** The switchboard sends each message to the AI the agent uses. An AI **model** is what writes the reply.
+- **Free cloud AI:** online AI from Gemini, Groq, NVIDIA or OpenRouter. It is free within limits. These companies receive the messages and may save them or use them to train AI.
+- **Private chat on this PC (Ollama):** Ollama runs AI on the person's own computer.
+- **Images on this PC (ComfyUI):** ComfyUI makes images on the person's own computer.
+- **API key:** a secret access code that lets the app use an online AI account.
+- The file named `.env` in the `free-ai-stack` folder is the person's private settings file.
 
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+## Rules for every step
 
-Linux or macOS:
+1. If you can run commands on the person's computer, do the work yourself. If you can only chat, first ask whether they use Windows, macOS or Linux. Then give one instruction at a time and wait until they say it is done.
+2. Stop and let the person act only when they must create an account, create a key, enter a key, or agree to something that can cost money or to a large download.
+3. Only the person makes accounts, enters a key or payment card, and approves costs. The person enters keys directly into .env. Never ask for a key in chat. Never open, print, copy, log, upload or screenshot .env unless the person is opening it themselves to enter a key.
+4. Never send private, personal or adult work to any cloud service, including Modal, Kaggle, Colab and an online computer. That work stays on this computer: Ollama for chat and ComfyUI for images. Never add a cloud fallback to `local-private`.
+5. Keep existing .env values and settings. Never delete the person's files. Ask before installing software for the whole computer or changing existing apps.
+6. Before a large download, tell the person its size and ask. Check free disk space first.
+7. Describe planned parts as unavailable. Do not tell the person they are ready.
 
-    bash install.sh
+## Step 1. Find the setup folder
 
-The installer is safe to run again. It:
+1. Look in the current folder and its subfolder `free-ai-stack` for `AGENT-SETUP.md`. If it is already open, use it.
+2. If you cannot find it, look in the person's usual download folders or ask where they installed OSminiAI. Do not search their whole computer.
+3. If they do not have it, download the public ZIP from https://github.com/jblack541-sketch/osminiai/archive/refs/heads/main.zip into a new folder. Tell the person first and check the size if you can. The files are also listed at https://github.com/jblack541-sketch/osminiai/tree/main/free-ai-stack.
+   - Windows PowerShell:
+     ```powershell
+     $dest = Join-Path $HOME "OSminiAI-Free-AI"
+     if (-not (Test-Path $dest)) { New-Item -ItemType Directory -Path $dest | Out-Null; Invoke-WebRequest -Uri "https://github.com/jblack541-sketch/osminiai/archive/refs/heads/main.zip" -OutFile "$dest\osminiai.zip" -UseBasicParsing; Expand-Archive -LiteralPath "$dest\osminiai.zip" -DestinationPath $dest }
+     Set-Location "$dest\osminiai-main\free-ai-stack"
+     ```
+   - macOS/Linux:
+     ```bash
+     dest="$HOME/OSminiAI-Free-AI"
+     if [ ! -e "$dest" ]; then mkdir -p "$dest" && curl -fL "https://github.com/jblack541-sketch/osminiai/archive/refs/heads/main.zip" -o "$dest/osminiai.zip" && (unzip -q "$dest/osminiai.zip" -d "$dest" || python3 -m zipfile -e "$dest/osminiai.zip" "$dest"); fi
+     cd "$dest/osminiai-main/free-ai-stack"
+     ```
+   - If the folder already exists, check whether it contains the setup files before changing it. If the download fails, ask the person to check their internet connection and try again.
+4. Run all remaining commands **inside the free-ai-stack folder**. On Windows use PowerShell (open Start and search for PowerShell). If each tool opens a new terminal, change to this folder again first.
 
-- finds Python 3.12 or 3.13, or uses uv if those are missing
-- creates .venv and installs litellm[proxy] and the Modal CLI
-- creates .env from .env.example if .env does not exist
-- writes a random LITELLM_MASTER_KEY into .env if it is empty or still the placeholder, and does not print it
-- checks Ollama at http://127.0.0.1:11434/api/tags and, if LOCAL_OLLAMA_MODEL is empty or still the placeholder, stores the first installed chat model
-- checks ComfyUI at http://127.0.0.1:8188
-- copies skills/free-stack.json and skills/setup-free-stack.json into the OSminiAI skills folder
-- makes sure start-router.bat (Windows) or start-router.sh (Linux / macOS) exists
+Expect: the folder contains `install.ps1`, `install.sh` and `AGENT-SETUP.md`. If it does not, you are in the wrong folder.
 
-Skills folder detection:
+## Step 2. Check what is already installed
 
-- Windows: %USERPROFILE%\OSminiAI\.osminiai\skills, or OSMINIAI_HOME\skills if OSMINIAI_HOME is set
-- Linux / macOS: $HOME/OSminiAI/.osminiai/skills, or $OSMINIAI_HOME/skills if set
-- If the installer says it could not find the folder, ask the user where OSminiAI keeps its data, then run again:
-  - Windows: powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -SkillsDir "PATH\TO\.osminiai\skills"
-  - Linux / macOS: bash install.sh --skills-dir "PATH/TO/.osminiai/skills"
-- If the user does not use OSminiAI, run with -NoSkills or --no-skills.
-
-If Python is missing, tell the user and ask before installing Python 3.12 or uv. Do not install it yourself unless they agree.
-
-Read the installer output. It does not contain secrets. Tell the user whether Ollama and ComfyUI were found.
-
-## Step 2. Add the four free API keys
-
-These four free tiers do not require a credit card. The user can skip any of them. A skipped provider simply shows SKIP in the smoke test.
-
-| Variable in .env | Where the user creates the key | Free tier note |
-| --- | --- | --- |
-| GEMINI_API_KEY | https://aistudio.google.com/apikey | Google AI Studio free tier. No credit card. |
-| GROQ_API_KEY | https://console.groq.com/keys | Groq free tier. No credit card. |
-| OPENROUTER_API_KEY | https://openrouter.ai/settings/keys | Use models whose names end in :free. No credit card. |
-| NVIDIA_NIM_API_KEY | https://build.nvidia.com | NVIDIA Build free endpoints. No credit card. Sign in, open a model, choose Get API Key. |
-
-Preferred way, and the right way for a small model:
-
-1. Give the user the table above.
-2. Ask them to open .env in a local editor and paste each key after the equals sign, then save.
-   - Windows: notepad .env
-   - Linux: nano .env
-   - macOS: open -e .env
-3. Ask them to say "done" when the file is saved. Do not ask them to show you the keys.
-
-If you have browser access and the user approves:
-
-1. Ask first: "May I open the provider sites in the browser and save the keys into .env without showing them?"
-2. The user signs in themselves. Do not ask for their password.
-3. Create or copy the key on the provider page.
-4. Write it into .env under the matching variable without displaying it, without putting it in the command line, and without saving it anywhere else.
-5. If you cannot write the file without the key appearing on screen or in chat, stop and use the preferred way instead.
-
-To check that a key was saved, without printing it, test only whether the value is empty:
-
-Windows:
-
-    powershell -NoProfile -Command "$m=@{}; Get-Content .env | ForEach-Object { if ($_ -match '^\s*([A-Z0-9_]+)=(.*)$') { $m[$matches[1]]=$matches[2].Trim() } }; foreach ($k in 'GEMINI_API_KEY','GROQ_API_KEY','OPENROUTER_API_KEY','NVIDIA_NIM_API_KEY') { if ($m[$k]) { \"$k is set\" } else { \"$k is empty\" } }"
-
-Linux or macOS:
-
-    python3 -c 'import pathlib
-want = ["GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "NVIDIA_NIM_API_KEY"]
-vals = {}
-for line in pathlib.Path(".env").read_text().splitlines():
-    if "=" in line and not line.lstrip().startswith("#"):
-        k, v = line.split("=", 1)
-        vals[k.strip()] = v.strip()
-for k in want:
-    print(k, "is set" if vals.get(k) else "is empty")'
-
-## Step 3. Optional Modal GPU burst
-
-Skip this step unless the user wants cloud GPU burst for image-to-3D or a larger model. Modal's Starter plan includes monthly credits, listed as $30 per month, and bills per second. Modal requires a payment card, unlike the four free API keys. Ask the user before starting. If they say no, go to step 4.
-
-Use the Modal CLI from the kit's .venv:
-
-- Windows: .venv\Scripts\modal.exe
-- Linux / macOS: .venv/bin/modal
-
-1. Sign in. This opens the user's browser. The user completes the sign-in.
-
-       .venv\Scripts\modal.exe token new
-       .venv/bin/modal token new
-
-2. Create a random endpoint token and store it in the Modal secret free-stack-auth and in .env, without printing it.
+1. Run the command for this computer. It shows only whether settings and programs exist. It does not show keys.
 
 Windows PowerShell:
+```powershell
+foreach ($f in '.env','.venv\Scripts\litellm.exe') { if (Test-Path $f) { "$f found" } else { "$f missing" } }
+Get-Command py,python,uv,ollama,osminiai -ErrorAction SilentlyContinue | Select-Object Name
+try { Invoke-WebRequest http://127.0.0.1:4000/health/liveliness -UseBasicParsing -TimeoutSec 3 | Select-Object StatusCode } catch { "Switchboard is off" }
+try { (Invoke-RestMethod http://127.0.0.1:11434/api/tags -TimeoutSec 3).models | Select-Object name } catch { "Ollama is off" }
+try { Invoke-WebRequest http://127.0.0.1:8188/system_stats -UseBasicParsing -TimeoutSec 3 | Select-Object StatusCode } catch { "ComfyUI is off (optional)" }
+if (Test-Path workstation-progress.md) { Get-Content workstation-progress.md }
+if ((Test-Path .venv\Scripts\python.exe) -and (Test-Path .env)) { .\.venv\Scripts\python.exe router\stack.py inspect }
+```
 
-    $bytes = New-Object byte[] 32
-    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-    $token = ([Convert]::ToBase64String($bytes).TrimEnd('=') -replace '\+','-' -replace '/','_')
-    Set-Content -Path .modal-secret.env -Value ("API_TOKEN=" + $token) -NoNewline
-    .\.venv\Scripts\modal.exe secret create free-stack-auth --from-dotenv .modal-secret.env
-    $lines = Get-Content .env
-    $lines = $lines | ForEach-Object { if ($_ -match '^\s*MODAL_LLM_API_KEY=') { "MODAL_LLM_API_KEY=$token" } else { $_ } }
-    Set-Content -Path .env -Value $lines
-    Remove-Item .modal-secret.env
-    Remove-Variable token
+macOS/Linux:
+```bash
+for f in .env .venv/bin/litellm; do if [ -f "$f" ]; then echo "$f found"; else echo "$f missing"; fi; done
+for p in python3 uv ollama osminiai; do if command -v "$p" >/dev/null 2>&1; then echo "$p found"; else echo "$p missing"; fi; done
+if curl -fs --max-time 3 http://127.0.0.1:4000/health/liveliness >/dev/null 2>&1; then echo "Switchboard is running"; else echo "Switchboard is off"; fi
+if curl -fs --max-time 3 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then echo "Ollama is running"; ollama list 2>/dev/null || true; else echo "Ollama is off"; fi
+if curl -fs --max-time 3 http://127.0.0.1:8188/system_stats >/dev/null 2>&1; then echo "ComfyUI is running"; else echo "ComfyUI is off (optional)"; fi
+if [ -f workstation-progress.md ]; then cat workstation-progress.md; fi
+if [ -x .venv/bin/python ] && [ -f .env ]; then .venv/bin/python router/stack.py inspect; fi
+```
 
-Linux or macOS:
+**Expected result:** on a first setup, .env and the installed software are missing. That is normal. Ollama being off is also fine if the person will use free cloud AI.
 
-    python3 - <<'PY'
-    import pathlib, secrets
-    token = secrets.token_urlsafe(32)
-    pathlib.Path(".modal-secret.env").write_text("API_TOKEN=" + token + "\n")
-    env = pathlib.Path(".env")
-    lines = env.read_text().splitlines()
-    out, done = [], False
-    for line in lines:
-        if line.startswith("MODAL_LLM_API_KEY="):
-            out.append("MODAL_LLM_API_KEY=" + token); done = True
-        else:
-            out.append(line)
-    if not done:
-        out.append("MODAL_LLM_API_KEY=" + token)
-    env.write_text("\n".join(out) + "\n")
-    PY
-    .venv/bin/modal secret create free-stack-auth --from-dotenv .modal-secret.env
-    rm -f .modal-secret.env
+**If different:**
+- If software is installed and a key or private model is already saved, complete **Choose what this workstation needs**, then go to Step 5 if their chosen chat is already set up. Keep existing settings.
+- If the switchboard is already running but this folder has no settings, another copy may be using it. Do not stop it; ask the person which setup they want to use.
+- If curl is missing on macOS/Linux, use the installer in Step 3; it also checks these programs.
 
-If the secret already exists and .env already has MODAL_LLM_API_KEY, do not replace it. If the secret exists but .env does not have the token, stop and ask the user. Do not overwrite a secret unless the user says yes.
+## Choose what this workstation needs
 
-3. Deploy from the modal folder. The first 3D deploy compiles CUDA extensions and can take a long time. Let it finish.
+1. Ask in everyday words: **"What would you like your computer to help you with? For example: answer questions, write things, keep private work on this PC, make pictures, turn pictures into 3D objects, or keep working while your PC is off."** Wait for the answer. If they already said what they want in this conversation, use that answer. When resuming, use the general task saved earlier and ask only whether they want to continue with it.
+2. Ask whether any of that work is private, personal or adult. Keep such work only on their PC.
 
-       .venv\Scripts\modal.exe deploy modal\modal_llm_burst.py
-       .venv\Scripts\modal.exe deploy modal\modal_3d_trellis.py
+3. Check the computer's free disk space, memory (RAM) and graphics memory:
+   - Windows PowerShell:
+     ```powershell
+     Get-PSDrive -PSProvider FileSystem | Select-Object Name,@{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+     Get-CimInstance Win32_ComputerSystem | Select-Object @{n='RAM_GB';e={[math]::Round($_.TotalPhysicalMemory/1GB,1)}}
+     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { nvidia-smi --query-gpu=name,memory.total --format=csv } else { Get-CimInstance Win32_VideoController | Select-Object Name }
+     ```
+   - macOS:
+     ```bash
+     df -h "$HOME"
+     sysctl -n hw.memsize
+     system_profiler SPDisplaysDataType
+     ```
+     On a Mac, `hw.memsize` is memory in bytes; divide by 1,073,741,824 to get GB. Apple silicon shares memory between the computer and its graphics.
+   - Linux:
+     ```bash
+     df -h "$HOME"
+     free -h
+     if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi --query-gpu=name,memory.total --format=csv; else echo "NVIDIA graphics memory not detected"; fi
+     ```
+   If models are stored somewhere else (the OLLAMA_MODELS setting), check that drive too. If you cannot read the graphics memory, say that it is unknown.
 
-       .venv/bin/modal deploy modal/modal_llm_burst.py
-       .venv/bin/modal deploy modal/modal_3d_trellis.py
+4. Recommend only the parts they need, in a short list. Explain why each one fits.
+   - Everyday questions or writing, without downloading an AI model: one free cloud AI (Step 4A).
+   - Private questions or work without internet: private chat on this PC (Step 4B).
+   - An assistant that helps with tasks: start with one of the two chat choices, then create an agent in Step 7.
+   - Making private pictures: ComfyUI on this PC (Step 8).
+   - Heavy non-private jobs that this PC cannot handle: optional cloud graphics card (Step 8), with costs explained first.
+   - Non-private work while the PC is off: optional cloud server (Step 8).
+5. Wait until the person agrees to the list, then save the plan. Start with one chat choice. If everything they chose is planned and not available yet, say so and offer a working chat choice instead.
+6. Set up **one part at a time**. Test it, save progress, and only then move to the next chosen part. If a part fails, try the recovery steps once. If it still fails, record it and ask whether to continue with another part.
 
-4. The deploy output prints https URLs. Those URLs are not secret, but they belong to this user's Modal account. Save them only in .env:
-   - MODAL_LLM_BASE_URL = the LLM URL with /v1 added at the end
-   - MODAL_3D_URL = the 3D generate URL
-   Do not copy those URLs into chat logs you share, into the kit files, or into git.
+## Step 3. Install the switchboard
 
-5. Restart the router after changing .env, so it reads the new values.
+1. If Python 3.10 or newer and uv are both missing, tell the person that Python is needed. With their agreement, help them install Python 3.13 or 3.12 from https://www.python.org/downloads/ (on Windows, tick "Add python.exe to PATH" if shown). Open a new terminal, return to the free-ai-stack folder and repeat Step 2.
+2. Tell the person that the first install downloads the switchboard software and its supporting packages (about 800 MB of disk space once installed) into this folder, and make sure there is at least 2 GB of free disk space:
+   - Windows: `Get-PSDrive -Name ((Get-Location).Drive.Name) | Select-Object @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}`
+   - macOS/Linux: `df -h .`
+   - If there is less than 2 GB free, stop and ask the person to free some space.
+3. Run the installer. The first run can take a few minutes:
+   - Windows PowerShell: `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
+   - macOS/Linux: `bash install.sh`
 
-## Step 4. Start the router and test every lane
+**Expected result:** the output includes `Launcher ready` and `Next: follow AGENT-SETUP.md`. The installer creates .env and a private password for the switchboard without showing it. If .env already exists, it keeps its values.
 
-Start the router. On Windows the start script stays in the foreground, so start it in the background if your tool waits for commands to finish.
+**If different:**
+- If Python cannot create a virtual environment on Linux, ask the person before installing the `python3-venv` package for their distribution, then run the installer again.
+- If a download fails, check the internet connection and run the same installer again.
+- If the installer says it copied instruction files nowhere, that only means OSminiAI's data folder was not found. Continue with setup.
 
-Windows:
+4. Follow the chat choice the person agreed to: **Step 4A** for free cloud AI or **Step 4B** for private chat.
 
-    start-router.bat
+## Step 4A. Use one free cloud key
 
-or, in the background:
+1. Suggest Groq, or let the person choose one service below. Do not ask for more than one.
+2. Ask the person to open the official page, sign in or create an account themselves, and create an API key.
 
-    powershell -NoProfile -Command "Start-Process -FilePath .\start-router.bat -WindowStyle Minimized"
+| Service | Official key page | Line to fill in .env |
+| --- | --- | --- |
+| Groq | https://console.groq.com/keys | GROQ_API_KEY= |
+| Google Gemini | https://aistudio.google.com/apikey | GEMINI_API_KEY= |
+| OpenRouter | https://openrouter.ai/settings/keys | OPENROUTER_API_KEY= |
+| NVIDIA | https://build.nvidia.com/settings/api-keys | NVIDIA_NIM_API_KEY= |
 
-Linux or macOS, in the background:
+3. Open .env in a text editor for the person:
+   - Windows PowerShell: `notepad .\.env`
+   - macOS: `open -e .env`
+   - Linux desktop: `xdg-open .env`
+   - Linux without a desktop: ask the person to run `nano .env` in their own terminal.
+4. Tell the person: paste your key right after the `=` on the line for your service, save the file as `.env` and close the editor. Then say "done". Do not paste the key into chat. If they do paste a key into chat, tell them to delete that key on the service's website and create a new one.
+5. Check that the key was saved, without showing it:
+   - Windows PowerShell: `.\.venv\Scripts\python.exe router\stack.py inspect`
+   - macOS/Linux: `.venv/bin/python router/stack.py inspect`
 
-    nohup bash start-router.sh > router.log 2>&1 &
+**Expected result:** the chosen service shows `key saved`. The other services show `not set up`, which is fine.
 
-Wait until the router answers, then run the smoke test.
+**If different:** ask the person to open the same file again and check that the key is on the correct line after `=`, and that the file was saved. Do not ask them to show you the file.
 
-Windows:
+6. Go to **Step 5**.
 
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-test.ps1
+## Step 4B. Use private chat on this PC
 
-Linux or macOS:
+1. Use the hardware check from [Choose what this workstation needs](#choose-what-this-workstation-needs). Run it again if disk space or the computer has changed.
 
-    bash smoke-test.sh
+2. Check for Ollama: `ollama list` (same command on Windows, macOS and Linux).
+   - If it lists models, use a downloaded chat model and go to point 4 below. Do not choose a model whose name contains `cloud` or `embed`.
+   - If Ollama is not installed, tell the person that they need to install it from https://ollama.com/download and ask before installing. The installer size is shown by the download page. After installation, open Ollama and run the command again.
+   - If Ollama is installed but does not answer, ask the person to open the Ollama app. They can also run `ollama serve` and leave that window open.
+   - If the list is empty, continue to point 3.
 
-The smoke test reads LITELLM_MASTER_KEY from .env and never prints it. It checks /health/liveliness, then tests these lanes:
+3. Suggest one model only after checking point 1:
+   - With at least `8 GB RAM` and `5 GB free disk space`: `llama3.2:3b`, download about `2.0 GB`.
+   - With at least `4 GB RAM` and `3 GB free disk space`: `llama3.2:1b`, download about `1.3 GB`.
+   - With less than that, suggest free cloud AI instead.
+   - Ollama can run without a graphics card, but replies will be slower.
+   - Wait for the person to say yes. Then run one of these (same on Windows, macOS and Linux):
+     ```text
+     ollama pull llama3.2:3b
+     ```
+     or
+     ```text
+     ollama pull llama3.2:1b
+     ```
+   - Run `ollama list` again. Expect the downloaded model in the list. If it is missing, check disk space and internet, then retry the same download.
 
-- local-private
-- groq-gpt-oss-120b
-- gemini-hydrogen
-- nim-kimi
-- openrouter-intellect
-- reasoning
-- fast
-- cloud-burst
+4. If the model was downloaded before Step 3, the installer may already have selected it. To select a model now, replace `llama3.2:3b` with the exact name from `ollama list`:
+   - Windows PowerShell: `.\.venv\Scripts\python.exe router\stack.py choose --model llama3.2:3b`
+   - macOS/Linux: `.venv/bin/python router/stack.py choose --model llama3.2:3b`
 
-Each lane prints PASS, SKIP, or FAIL.
+**Expected result:** `Private chat model selected.`
 
-- PASS: the lane answered.
-- SKIP: that lane is not configured, for example its key is empty, Ollama is not running, or Modal was not set up. A skip is not an error.
-- FAIL: the lane is configured but did not answer. Read the short reason. It is redacted, but do not paste raw provider errors into a shared place if you are unsure.
+**If different:** if the output says it kept an existing model, keep that model unless the person asks to change it. Otherwise run `ollama list` and check the spelling. The private address must stay `http://127.0.0.1:11434`.
 
-If the router itself says FAIL, start it and run the smoke test again.
+5. Go to **Step 5**.
 
-## Step 5. Tell the user what is ready
+## Step 5. Start the switchboard and check chat
 
-Report, without any secret values:
+1. If the switchboard was already running and nothing changed, leave it running. If you changed .env while it was running, restart only the switchboard for this folder. In OSminiAI, the person can click **Start switchboard** in **Free AI Stack** when that button is shown.
+2. Otherwise start it:
+   - Windows PowerShell:
+     ```powershell
+     Start-Process -FilePath "powershell.exe" -WorkingDirectory (Get-Location) -ArgumentList '-NoProfile', '-NoExit', '-ExecutionPolicy', 'Bypass', '-Command', '.\router\start-local.ps1'
+     ```
+   - macOS/Linux:
+     ```bash
+     nohup bash router/start-local.sh > router.log 2>&1 < /dev/null &
+     echo $! > router.pid
+     ```
+3. Wait about 10 to 30 seconds, then run the check:
+   - Windows PowerShell: `powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-test.ps1`
+   - macOS/Linux: `bash smoke-test.sh`
 
-- whether the router is running at http://127.0.0.1:4000/v1
-- which lanes passed, were skipped, or failed
-- whether the free-stack and setup-free-stack skills were installed, and where
-- that private or adult work must use local-private and local ComfyUI only
-- that apps should use http://127.0.0.1:4000/v1 and the master key stored in .env, without quoting the key
+**Expected result:** `Switchboard: working`, and at least one chat line says `working`. Lines that say `not set up` are normal for options the person skipped.
 
-If the user wants the older lane-by-lane prompt, AI-INSTALL-PROMPT.md is still in the kit.
+**If different:**
+- If the switchboard failed, wait 20 seconds and run the check again.
+- If it still fails, on Windows look at the switchboard window. On macOS/Linux the `router.log` file may contain error details; do not paste raw logs into a shared chat. Run the installer from Step 3 again, fix the cause, and start the switchboard again.
+- If a chat line says `failed`, follow the instruction printed on that line. Check the internet connection too. For a rejected key, the person creates a new key and enters it in .env themselves. Then restart the switchboard.
+- To restart a switchboard that **you started** on macOS/Linux: `kill "$(cat router.pid)"`, wait a few seconds, then start it again.
+- To restart one that **you started** on Windows: close that switchboard window, then start it again.
+- Some AI assistants stop programs they started when their turn ends. Tell the person: if the switchboard is off later, open **Free AI Stack**, click **Refresh**, then click **Start switchboard**. If that button is missing, expand **Start the switchboard by hand** on the same page.
+- If OSminiAI started it and you cannot close it, ask the person to close and reopen OSminiAI's switchboard. Never stop a program you cannot identify.
+- If chat still fails, do not send private work to a cloud service as a workaround.
+
+## Step 6. Report the result
+
+1. Tell the person about each part, using one of these words:
+   - **Working:** it answered a test.
+   - **Not set up:** it was skipped. Say whether it is optional.
+   - **Failed:** say what to do next.
+2. Include the switchboard, free cloud AI, private chat, and, briefly, images and optional extras. Say which parts stay on this computer.
+
+Example:
+```text
+Switchboard: working.
+Free cloud AI (Groq): working. Messages go to Groq.
+Private chat on this PC: not set up. Optional unless you want private chat.
+Images on this PC (ComfyUI): not set up. Optional.
+Cloud graphics card (Modal): not set up. Optional and can cost money.
+Cloud server for when this PC is off: not set up. Optional; guided setup is planned.
+```
+
+## Step 7. Make a first agent and get a reply
+
+1. Open OSminiAI. If it is closed, the person can open the OSminiAI app, or you can run `osminiai ui --no-open` and tell them the local address it prints (normally http://127.0.0.1:7777).
+2. Help the person create an agent:
+   - Click **Agents**, then **+ New Agent**.
+   - Enter a name, for example `My assistant`.
+   - Leave **Connect through** set to `Free AI Stack switchboard`.
+   - For **AI model**, choose `Free cloud AI for quick answers` if a free cloud key works, or `Private chat on this PC` if they set up private chat.
+   - Leave **What this agent can do** set to `Can only read`. Leave both sharing checkboxes unchecked.
+   - Click **Save agent**.
+3. If you are an AI that can run commands, and the person agrees, you may create and test the same agent yourself. These commands create a **Chat only** agent with sharing off, or reuse one created this way, and send it a greeting.
+   - Private chat, Windows PowerShell: `.\.venv\Scripts\python.exe router\stack.py agent --private`
+   - Private chat, macOS/Linux: `.venv/bin/python router/stack.py agent --private`
+   - Free cloud, Windows PowerShell: `.\.venv\Scripts\python.exe router\stack.py agent`
+   - Free cloud, macOS/Linux: `.venv/bin/python router/stack.py agent`
+   - If OSminiAI uses a different port, add `--app-port` followed by that port number.
+   - On success, save progress and continue with any remaining parts in Step 8. The manual steps above work with any assistant.
+4. Send the agent this non-private message: `Say hello in one sentence.`
+5. **Expected result:** the agent writes a greeting. Only say setup is finished after you or the person see a real reply.
+6. **If the agent fails:**
+   - If OSminiAI cannot find the setup or does not show **Start switchboard**, connect the existing folder without moving it. Ask the person first. Never replace an existing folder or link.
+     - macOS/Linux, from the `free-ai-stack` folder: `if [ ! -e "$HOME/osminiai-free-stack" ] && [ ! -L "$HOME/osminiai-free-stack" ]; then ln -s "$PWD" "$HOME/osminiai-free-stack"; else echo "Another setup is already there"; fi`
+     - Windows: OSminiAI looks for `free-ai-stack` inside its data folder, `free-ai-stack` beside the OSminiAI program, and `C:\AI\osminiai-free-stack`. With the person's agreement, create a directory junction from an unused one of these locations to the existing setup folder. If that fails, use the manual start commands.
+     - Click **Refresh**. If **Start switchboard** appears, OSminiAI found the setup.
+   - Run the check in Step 5 again.
+   - If the local model does not support tools, edit the agent and set **What this agent can do** to `Chat only`.
+7. If OSminiAI is not installed, get one reply directly from the switchboard:
+   - Free cloud, Windows: `powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-test.ps1 -Reply fast`
+   - Free cloud, macOS/Linux: `bash smoke-test.sh --reply fast`
+   - Private chat, Windows: `powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-test.ps1 -Reply local-private`
+   - Private chat, macOS/Linux: `bash smoke-test.sh --reply local-private`
+
+   Expect a line starting with `Reply:`. Tell the person this reply came directly from the switchboard and that they can create an agent after installing OSminiAI.
+
+## Step 8. Add the other parts the person chose
+
+1. Continue with the remaining parts the person chose, one at a time. If all chosen parts are done, ask once whether they want anything else. Stop if they say no.
+2. **Another free cloud service:** repeat Step 4A with a different service, then restart the switchboard and run the check in Step 5. It can take over if the first service fails or reaches its limit.
+3. **Private chat or free cloud AI:** if they chose the other one, follow Step 4A or 4B, restart the switchboard and run Step 5.
+4. **Images on this PC:** if ComfyUI is already installed, ask the person to open it. If it is missing, check the hardware results and ask before installing it from https://comfy.org/download. Tell the person the download size shown there. Ask separately before downloading any image model and state its size.
+   - Check it with the ComfyUI command in Step 2. Expect `ComfyUI is running` on macOS/Linux or status 200 on Windows.
+   - Ask the person to make one test picture using a local model. This part is working only after a picture is created. If it fails, look at ComfyUI's own error message with the person and check that the model is downloaded.
+   - Save progress before moving on.
+5. **Cloud server for when the PC is off:** only if the person wants it.
+   <!-- workstation-slot: cloud-server -->
+   - Guided setup for a free Oracle cloud server is **planned and not available yet**. Tell the person and save this part as not set up.
+   - There is a separate [manual guide](cpu-box/README.md) for experienced users. Do not start it automatically. The person must create any account and approve any possible cost themselves. Never put private work on this server.
+6. **Cloud graphics card (Modal GPU):** only if the person chose it and clearly agrees.
+   - **Before any Modal step**, tell them: Modal requires a [payment method](https://modal.com/docs/guide/gpu) to use its graphics cards. The Starter plan costs $0 per month and includes $30 of credit each month. Anything above that is billed by the second, including time to start up and about one or two minutes after the last request. They can [check current prices](https://modal.com/pricing).
+   - Wait for a clear yes. Then install Modal's software:
+     - Windows PowerShell: `.\.venv\Scripts\python.exe -m pip install modal`
+     - macOS/Linux: `.venv/bin/python -m pip install modal`
+     - If pip is missing because uv created the folder, use `uv pip install --python .venv/Scripts/python.exe modal` on Windows or `uv pip install --python .venv/bin/python modal` on macOS/Linux.
+   - Expect the install to report success. If it fails, check the internet connection and retry with the person's agreement.
+   - For Modal chat only, follow [modal/README.md](modal/README.md). Never send private work to Modal.
+   - Restart the switchboard after connecting Modal. Ask again before running a Modal test, because it uses credits.
+   <!-- workstation-slot: modal-jobs -->
+   - **Picture to 3D (planned):** the planned tool uses ComfyUI Pixal3D on Modal, needs no Hugging Face account, and will ask the person to approve each job. It is not available in this version. Do not install or deploy an older 3D tool as a substitute unless the person separately asks for that older manual tool.
+7. After each added part, save progress. In the final summary, list every workstation part, including parts that are planned or skipped.

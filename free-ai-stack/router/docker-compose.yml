@@ -1,22 +1,15 @@
-# Unified OpenAI-compatible router (LiteLLM) for the OSminiAI Free AI Stack.
-# Start from the kit root:  docker compose --env-file .env -f router/docker-compose.yml up -d
+# The same filter runs inside the image; no host Python needed.
 services:
   litellm:
     image: ghcr.io/berriai/litellm:main-stable
     container_name: free-stack-router
-    restart: unless-stopped
-    command: ["--config", "/app/config.yaml", "--port", "4000"]
-    env_file:
-      - ../.env
+    restart: on-failure:3
+    entrypoint: ["python", "/stack/router/stack.py", "docker"]
     volumes:
-      # The start scripts point this at the runtime copy that applies LOCAL_OLLAMA_MODEL.
-      - ${LITELLM_CONFIG_FILE:-./litellm_config.yaml}:/app/config.yaml:ro
+      - ./stack.py:/stack/router/stack.py:ro
+      - ./litellm_config.yaml:/stack/router/litellm_config.yaml:ro
+      - ../.env:/stack/.env:ro
     ports:
-      # Bound to localhost only, so the router is not reachable from the network.
       - "127.0.0.1:${LITELLM_PORT:-4000}:4000"
     extra_hosts:
-      # Lets the container reach Ollama running on the host PC.
       - "host.docker.internal:host-gateway"
-    environment:
-      # Inside Docker, 127.0.0.1 is the container itself, so use the host gateway for Ollama.
-      OLLAMA_API_BASE: http://host.docker.internal:11434

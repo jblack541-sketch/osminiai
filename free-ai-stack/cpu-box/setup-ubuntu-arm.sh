@@ -34,7 +34,7 @@ if [[ ! -x "$VENV/bin/python" ]]; then
 fi
 "$VENV/bin/python" -m pip install --upgrade pip >/dev/null
 echo "Installing litellm[proxy] (this can take a few minutes on Arm) ..."
-"$VENV/bin/python" -m pip install "litellm[proxy]" >/dev/null
+"$VENV/bin/python" -m pip install "litellm[proxy]" PyYAML >/dev/null
 
 ENV_FILE="$KIT_ROOT/.env"
 if [[ ! -f "$ENV_FILE" ]]; then
@@ -48,35 +48,5 @@ if [[ ! -f "$ENV_FILE" ]]; then
 fi
 chmod 600 "$ENV_FILE"
 
-set -a
-# shellcheck disable=SC1090
-source "$ENV_FILE"
-set +a
-if [[ -z "${LITELLM_MASTER_KEY:-}" || "${LITELLM_MASTER_KEY}" == "change-me-to-a-long-random-string" ]]; then
-  echo "Set LITELLM_MASTER_KEY in .env to a long random string first."
-  exit 1
-fi
-PORT="${LITELLM_PORT:-4000}"
-
-# Cloud copy of the config: drop the local-private entry.
-CLOUD_CONFIG="$KIT_ROOT/router/.litellm_config.cloud.yaml"
-"$VENV/bin/python" - "$KIT_ROOT/router/litellm_config.yaml" "$CLOUD_CONFIG" <<'PY'
-import sys
-src, dst = sys.argv[1], sys.argv[2]
-try:
-    import yaml
-except ImportError:
-    sys.exit("PyYAML is missing; reinstall litellm[proxy].")
-cfg = yaml.safe_load(open(src, encoding="utf-8"))
-cfg["model_list"] = [m for m in cfg.get("model_list", []) if m.get("model_name") != "local-private"]
-yaml.safe_dump(cfg, open(dst, "w", encoding="utf-8"), sort_keys=False)
-print("Cloud config written without the local-private route.")
-PY
-chmod 600 "$CLOUD_CONFIG"
-
-echo
-echo "Starting router on http://127.0.0.1:${PORT}/v1 (Ctrl+C to stop)."
-echo "To keep it running after you log out, see cpu-box/README.md (systemd or tmux)."
-echo "To reach it from your PC, use an SSH tunnel, not a public port:"
-echo "  ssh -L ${PORT}:127.0.0.1:${PORT} <user>@<your-box-address>"
-exec "$VENV/bin/litellm" --config "$CLOUD_CONFIG" --host 127.0.0.1 --port "$PORT"
+echo "Starting a cloud-only switchboard. See cpu-box/README.md for private access."
+exec "$VENV/bin/python" router/stack.py cloud

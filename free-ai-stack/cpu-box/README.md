@@ -10,7 +10,7 @@ A small free Linux machine can keep the LiteLLM router and background tools runn
 ## Setup
 
 1. Create the machine (Ubuntu on Oracle Arm, or a Lightning CPU Studio) and open its terminal.
-2. Copy this kit folder to the machine, for example with `scp -r free-ai-stack <user>@<address>:~`.
+2. Use a fresh copy of `free-ai-stack` from the public download. Never upload your local settings, keys or private files.
 3. Run:
 
 ```bash
@@ -22,10 +22,10 @@ bash cpu-box/setup-ubuntu-arm.sh
 5. Connect from your PC through an SSH tunnel, so the router is never open to the internet:
 
 ```bash
-ssh -L 4000:127.0.0.1:4000 <user>@<your-box-address>
+ssh -L 4001:127.0.0.1:4000 <user>@<your-box-address>
 ```
 
-Then use `http://127.0.0.1:4000/v1` on your PC.
+Then use `http://127.0.0.1:4001/v1` for non-private work. Keep the local switchboard address separate.
 
 ## Keep it running (Oracle, systemd)
 

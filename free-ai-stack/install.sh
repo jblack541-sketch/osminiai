@@ -38,8 +38,8 @@ env_get() {
   local key="$1"
   [[ -f "$ENV_FILE" ]] || return 0
   awk -v k="$key" '
-    { line=$0; sub(/\r$/, "", line) }
-    line ~ "^[[:space:]]*" k "=" { sub("^[[:space:]]*" k "=", "", line); val=line }
+    { line=$0; sub(/^\357\273\277/, "", line); sub(/\r$/, "", line) }
+    line ~ "^[[:space:]]*(export[[:space:]]+)?" k "[[:space:]]*=" { sub(/^[^=]*=[[:space:]]*/, "", line); sub(/[[:space:]]+#.*/, "", line); gsub(/[\042\047[:space:]]/, "", line); val=line }
     END { print val }
   ' "$ENV_FILE"
 }
@@ -51,7 +51,7 @@ env_set() {
   awk -v k="$key" -v v="$value" '
     BEGIN { done=0 }
     { line=$0; sub(/\r$/, "", line) }
-    line ~ "^[[:space:]]*" k "=" { if (!done) { print k "=" v; done=1 } ; next }
+    line ~ "^[[:space:]]*(export[[:space:]]+)?" k "[[:space:]]*=" { if (!done) { print k "=" v; done=1 } ; next }
     { print line }
     END { if (!done) print k "=" v }
   ' "$ENV_FILE" > "$tmp"
@@ -73,7 +73,7 @@ fallback_ok() {
   "$1" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1
 }
 
-for cand in python3.13 python3.12 python3 python; do
+for cand in "$VENV/bin/python" python3.13 python3.12 python3 python; do
   if command -v "$cand" >/dev/null 2>&1 && version_ok "$cand"; then
     PY="$(command -v "$cand")"; PY_KIND="system"; break
   fi
@@ -115,15 +115,15 @@ if [[ "$SKIP_PACKAGES" -eq 0 ]]; then
     fi
   fi
   PY="$VENV/bin/python"
-  if "$PY" -c 'import litellm, modal' >/dev/null 2>&1 && [[ -x "$VENV/bin/litellm" ]]; then
-    say "LiteLLM and the Modal CLI are already installed in .venv."
+  if "$PY" -c 'import importlib.util as u; exit(int(not all(u.find_spec(n) for n in ("litellm","yaml"))))' >/dev/null 2>&1 && [[ -x "$VENV/bin/litellm" ]]; then
+    say "The switchboard software is already installed."
   else
-    say "Installing litellm[proxy] and modal into .venv (this can take a few minutes) ..."
+    say "Installing the switchboard software (LiteLLM) ..."
     if [[ -n "$UV" ]]; then
-      "$UV" pip install --python "$PY" "litellm[proxy]" modal >/dev/null
+      "$UV" pip install --python "$PY" "litellm[proxy]" PyYAML >/dev/null
     else
       "$PY" -m pip install --upgrade pip >/dev/null
-      "$PY" -m pip install "litellm[proxy]" modal >/dev/null
+      "$PY" -m pip install "litellm[proxy]" PyYAML >/dev/null
     fi
     say "Packages installed."
   fi
@@ -161,8 +161,7 @@ except Exception:
 PY
 }
 
-OLLAMA_BASE="$(env_get OLLAMA_API_BASE)"
-OLLAMA_BASE="${OLLAMA_BASE:-http://127.0.0.1:11434}"
+OLLAMA_BASE=http://127.0.0.1:11434
 CURRENT_MODEL="$(env_get LOCAL_OLLAMA_MODEL)"
 if TAGS="$(http_get "${OLLAMA_BASE%/}/api/tags")"; then
   MODELS="$(printf '%s' "$TAGS" | "$PY" -c '
@@ -178,22 +177,24 @@ print("\n".join(names))
     say "Ollama is running. Installed models:"
     printf '%s\n' "$MODELS" | sed 's/^/  - /'
     if [[ -z "$CURRENT_MODEL" || "$CURRENT_MODEL" == "your-local-chat-model" ]]; then
-      PICK="$(printf '%s\n' "$MODELS" | grep -vi 'embed' | head -n1 || true)"
-      [[ -n "$PICK" ]] || PICK="$(printf '%s\n' "$MODELS" | head -n1)"
-      env_set LOCAL_OLLAMA_MODEL "$PICK"
-      say "Set LOCAL_OLLAMA_MODEL=$PICK in .env."
+      PICK="$(printf '%s\n' "$MODELS" | grep -viE 'embed|cloud|bge|minilm' | head -n1 || true)"
+      if [[ -n "$PICK" ]]; then
+        env_set LOCAL_OLLAMA_MODEL "$PICK"
+        say "Selected downloaded private chat model: $PICK"
+      else
+        say "No downloaded private chat model found. See AGENT-SETUP.md."
+      fi
     else
-      say "LOCAL_OLLAMA_MODEL is already set to $CURRENT_MODEL. Kept."
+      say 'Kept your model setting.'
     fi
   else
-    say "Ollama is running but has no models. Pull one, for example: ollama pull llama3.2"
+    say 'Ollama has no models. See AGENT-SETUP.md before downloading one.'
   fi
 else
-  say "Ollama was not reachable at $OLLAMA_BASE. The local-private lane needs Ollama running."
+  say 'For private chat, open Ollama.'
 fi
 
-COMFY="$(env_get COMFYUI_URL)"
-COMFY="${COMFY:-http://127.0.0.1:8188}"
+COMFY=http://127.0.0.1:8188
 if http_get "${COMFY%/}/system_stats" >/dev/null; then
   say "ComfyUI is running at $COMFY."
 else
@@ -248,6 +249,6 @@ chmod +x "$LAUNCHER" "$KIT_ROOT/router/start-local.sh" 2>/dev/null || true
 say "Launcher ready: start-router.sh"
 
 say ""
-say "Bootstrap finished. Next: add free API keys to .env (see AGENT-SETUP.md, step 2),"
-say "then start the router with:  bash start-router.sh"
-say "and check every lane with:   bash smoke-test.sh"
+say "Next: follow AGENT-SETUP.md to use one free cloud key or private chat on this PC."
+say "Then start the switchboard with:  bash start-router.sh"
+say "and check chat with:              bash smoke-test.sh"
