@@ -2,6 +2,7 @@
 //! Wake actions and routing configuration remain dashboard-only.
 pub(crate) mod archive;
 mod client;
+pub(crate) mod context;
 pub(crate) mod voice;
 pub(crate) mod wake;
 use super::{discovery::now, launch};
