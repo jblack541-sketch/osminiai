@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and publish, for example v1.9.16
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -18,6 +23,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Test
         run: |
@@ -64,6 +71,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Cross-platform check
         run: cargo check --locked --all-targets --features desktop-gui
@@ -98,36 +107,33 @@ jobs:
 
   linux-arm64:
     name: linux-arm64
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Package
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user-static
-          rustup target add aarch64-unknown-linux-gnu
           chmod +x scripts/package-release-arm64.sh
           scripts/package-release-arm64.sh
-      - name: Run the ARM64 program on Ubuntu 24.04 ARM64
+      - name: Run the ARM64 program natively on Ubuntu 24.04 ARM64
         shell: bash
         run: |
+          uname -m
+          test "$(uname -m)" = aarch64
+          . /etc/os-release
+          echo "$PRETTY_NAME"
           archive=$(ls dist/releases/osminiai-v*-linux-arm64.tar.gz)
-          mkdir -p "$RUNNER_TEMP/arm64"
+          mkdir -p "$RUNNER_TEMP/arm64" "$RUNNER_TEMP/arm-home"
           tar -xzf "$archive" -C "$RUNNER_TEMP/arm64"
           bin=$(echo "$RUNNER_TEMP"/arm64/osminiai-v*-linux-arm64/osminiai)
+          file "$bin"
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          root="$RUNNER_TEMP/armroot"
-          sudo apt-get install -y debootstrap
-          sudo debootstrap --arch=arm64 --variant=minbase --foreign noble "$root" http://ports.ubuntu.com/ubuntu-ports
-          sudo cp "$(command -v qemu-aarch64-static)" "$root/usr/bin/"
-          sudo chroot "$root" /usr/bin/qemu-aarch64-static /debootstrap/debootstrap --second-stage
-          sudo mkdir -p "$root/mnt/pkg" "$root/mnt/home"
-          sudo cp "$bin" "$root/mnt/pkg/osminiai"
-          reported=$(sudo chroot "$root" /mnt/pkg/osminiai --version)
+          reported=$("$bin" --version)
           echo "reported: $reported"
           test "$reported" = "osminiai $version"
-          sudo chroot "$root" /bin/sh -c 'OSMINIAI_AUTOSTART_FREE_STACK=0 OSMINIAI_NO_COMPANION=1 timeout 40 /mnt/pkg/osminiai serve --home /mnt/home --bind 127.0.0.1:18759 --no-mini' > "$RUNNER_TEMP/arm-serve.log" 2>&1 &
+          OSMINIAI_AUTOSTART_FREE_STACK=0 OSMINIAI_NO_COMPANION=1 timeout 60 "$bin" serve --home "$RUNNER_TEMP/arm-home" --bind 127.0.0.1:18759 --no-mini > "$RUNNER_TEMP/arm-serve.log" 2>&1 &
           ok=0
           for i in $(seq 1 30); do
             if curl -fsS -o /dev/null http://127.0.0.1:18759/; then ok=1; break; fi
@@ -136,7 +142,7 @@ jobs:
           cat "$RUNNER_TEMP/arm-serve.log"
           test "$ok" = 1
           curl -fsS -X POST http://127.0.0.1:18759/mcp -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' | grep -q '"result"'
-          sudo chroot "$root" /mnt/pkg/osminiai --home /mnt/home vfs list / >/dev/null
+          "$bin" --home "$RUNNER_TEMP/arm-home" vfs list / >/dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: osminiai-linux-arm64
@@ -147,9 +153,18 @@ jobs:
     name: publish
     needs: [linux, windows, linux-arm64]
     runs-on: ubuntu-24.04
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     steps:
+      - name: Check the requested tag
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Not a release tag: $TAG"; exit 1; }
+          git ls-remote --exit-code --tags https://github.com/${{ github.repository }} "refs/tags/$TAG" >/dev/null || { echo "Tag $TAG does not exist"; exit 1; }
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -163,6 +178,7 @@ jobs:
           cat dist/releases/SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           files: |
             dist/releases/osminiai-v*-linux-x86_64.tar.gz
             dist/releases/osminiai-v*-linux-arm64.tar.gz
