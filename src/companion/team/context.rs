@@ -1,6 +1,8 @@
 //! Owner-configured, read-only context for Team bots.
 #![cfg_attr(not(test), allow(dead_code))] // Until the context clients are wired in.
 
+mod index;
+
 use crate::{secrets, OsMiniError as E, Result};
 use regex_automata::meta::Regex;
 use serde::{Deserialize, Serialize};
@@ -164,12 +166,44 @@ pub(crate) struct ContextBox {
 }
 
 pub(crate) fn build(home: &Path, settings: &Settings) -> Result<ContextBox> {
-    let store = secrets::Store::load(home)?;
-    let history = read_or_default(&home.join("team/history.json"))?;
-    Ok(render(&store, &settings.note, history, super::now()))
+    Ok(build_with_search(home, settings, None)?.0)
 }
 
-fn render(store: &secrets::Store, note: &str, mut history: History, now: u64) -> ContextBox {
+fn build_with_search(
+    home: &Path,
+    settings: &Settings,
+    words: Option<&str>,
+) -> Result<(ContextBox, Vec<index::Hit>)> {
+    let store = secrets::Store::load(home)?;
+    let snapshot = index::snapshot(home, settings, &store, words)?;
+    let history = read_or_default(&home.join("team/history.json"))?;
+    Ok((
+        render(
+            &store,
+            &settings.note,
+            history,
+            snapshot.recent,
+            super::now(),
+        ),
+        snapshot.results,
+    ))
+}
+
+struct Row {
+    label: String,
+    at_ns: i128,
+    suffix: String,
+}
+
+const SECOND: i128 = 1_000_000_000;
+
+fn render(
+    store: &secrets::Store,
+    note: &str,
+    mut history: History,
+    recent: Vec<(String, i64)>,
+    now: u64,
+) -> ContextBox {
     let mut answered: HashSet<_> = history
         .messages
         .iter()
@@ -200,13 +234,20 @@ fn render(store: &secrets::Store, note: &str, mut history: History, now: u64) ->
         } else {
             (&mut posts, post.doing.as_str())
         };
-        section.push(format!(
-            "- {} {}: {}",
-            redact(store, &post.bot),
-            age(now.saturating_sub(post.at)),
-            redact(store, content)
-        ));
+        section.push(Row {
+            label: redact(store, &post.bot),
+            at_ns: i128::from(post.at) * SECOND,
+            suffix: format!(": {}", redact(store, content)),
+        });
     }
+    let files = recent
+        .into_iter()
+        .map(|(label, ns)| Row {
+            label,
+            at_ns: ns.into(),
+            suffix: String::new(),
+        })
+        .collect();
 
     // Reserve the hash suffix, but omit it from its own digest.
     let mut text = HEADER.to_owned();
@@ -217,22 +258,37 @@ fn render(store: &secrets::Store, note: &str, mut history: History, now: u64) ->
         remaining = remaining.saturating_sub(line.chars().count());
     }
     // Keep a prefix of whole entries, including a section label only with its first row.
-    'sections: for (title, rows) in [("Needs you", questions), ("Latest posts", posts)] {
+    let mut digest = Sha256::new();
+    digest.update(&text);
+    'sections: for (title, rows) in [
+        ("Needs you", questions),
+        ("Latest posts", posts),
+        ("Recently changed files", files),
+    ] {
         for (i, row) in rows.into_iter().enumerate() {
-            let line = if i == 0 {
-                format!("\n{title}:\n{row}")
+            let heading = if i == 0 {
+                format!("\n{title}:")
             } else {
-                format!("\n{row}")
+                String::new()
             };
-            let len = line.chars().count();
+            let prefix = format!("{heading}\n- {} ", row.label);
+            // Reserve a fixed age width so even 9m -> 10m cannot evict a row.
+            let len = prefix.chars().count() + row.suffix.chars().count() + 16;
             if len > remaining {
                 break 'sections;
             }
-            text.push_str(&line);
+            let seconds =
+                (i128::from(now) - row.at_ns.div_euclid(SECOND)).clamp(0, u64::MAX.into());
+            text.push_str(&prefix);
+            text.push_str(&age(seconds as u64));
+            text.push_str(&row.suffix);
+            digest.update(prefix);
+            digest.update(row.at_ns.to_string());
+            digest.update(row.suffix);
             remaining -= len;
         }
     }
-    let hash = format!("{:x}", Sha256::digest(text.as_bytes()))[..16].to_owned();
+    let hash = format!("{:x}", digest.finalize())[..16].to_owned();
     text.insert_str(HEADER.len(), &format!(" {hash}"));
     ContextBox { text, hash }
 }
@@ -248,6 +304,15 @@ pub(crate) fn reply(home: &Path, since: Option<&str>) -> Result<Value> {
     } else {
         Ok(json!({"unchanged":false, "hash":hash, "text":text}))
     }
+}
+
+pub(crate) fn search(home: &Path, words: &str) -> Result<Value> {
+    let settings = Settings::load(home)?;
+    if !settings.shared() {
+        return Ok(json!({"shared":false,"text":"Context sharing is off."}));
+    }
+    let (context, results) = build_with_search(home, &settings, Some(words))?;
+    Ok(json!({"hash":context.hash,"results":results}))
 }
 
 #[cfg(test)]
@@ -270,11 +335,254 @@ mod tests {
             r#"{"posts":[{"bot":"a","doing":"private post"}]}"#,
         )?;
         assert_eq!(reply(home, Some("old"))?, off);
+        assert_eq!(search(home, "private")?, off);
+        assert!(!home.join("team/context-index.sqlite").exists());
         s.remove_folder(home)?;
         s.share = true;
         s.save(home)?;
         assert_eq!(reply(home, None)?, off);
+        assert_eq!(search(home, "private")?, off);
         Ok(())
+    }
+
+    fn workspace(home: &Path) -> Result<PathBuf> {
+        let root = home.join("work");
+        fs::create_dir(&root)?;
+        let mut settings = Settings {
+            share: true,
+            ..Settings::default()
+        };
+        settings.add_folder(&root)?;
+        settings.save(home)?;
+        Ok(root)
+    }
+
+    #[test]
+    fn only_allowed_text_is_listed_and_searchable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let root = workspace(home)?;
+        for name in [
+            ".env",
+            ".env.local",
+            "Secret.md",
+            "myTOKEN",
+            "credential.txt",
+            "password",
+            "passwd",
+            "api_key",
+            "apikey",
+            "private_key",
+            "key.txt",
+            "id_rsa.pub",
+            "id_ed25519",
+            "a.key",
+            "b.PEM",
+            "c.p12",
+            "d.pfx",
+            "e.kdbx",
+            "f.jks",
+            "g.crt",
+            "h.der",
+        ] {
+            fs::write(root.join(name), "forbidden")?;
+        }
+        for name in [
+            ".git",
+            "node_modules",
+            ".secrets",
+            ".secrets-backup",
+            "target",
+            ".cache",
+            ".hg",
+            ".svn",
+        ] {
+            fs::create_dir(root.join(name))?;
+            fs::write(root.join(name).join("data"), "forbidden")?;
+        }
+        fs::write(root.join("binary"), b"forbidden\0")?;
+        fs::write(root.join("invalid"), b"forbidden\xff")?;
+        fs::write(
+            root.join("large"),
+            format!("forbidden{}", " ".repeat(1024 * 1024)),
+        )?;
+        fs::write(root.join("plain"), "allowed")?;
+        let b = reply(home, None)?;
+        let text = b["text"].as_str().unwrap();
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(text.contains("Recently changed files:\n- plain "));
+        assert_eq!(search(home, "forbidden")?["results"], json!([]));
+        assert_eq!(search(home, "allowed")?["results"][0]["path"], "work/plain");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_file_directory_and_replaced_root_links() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let root = workspace(home)?;
+        let outside = home.join("work-other");
+        fs::create_dir(&outside)?;
+        fs::write(outside.join("data"), "outside")?;
+        symlink(outside.join("data"), root.join("file"))?;
+        symlink(&outside, root.join("sub"))?;
+        assert_eq!(search(home, "outside")?["results"], json!([]));
+        assert!(!reply(home, None)?["text"]
+            .as_str()
+            .unwrap()
+            .contains("Recently"));
+        fs::remove_dir_all(&root)?;
+        symlink(outside, &root)?;
+        assert_eq!(search(home, "outside")?["results"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_refresh_and_removal() -> Result<()> {
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let path = workspace(home)?.join("doc");
+        fs::write(&path, "original")?;
+        let first = reply(home, None)?;
+        let db = rusqlite::Connection::open(home.join("team/context-index.sqlite")).unwrap();
+        let row = || {
+            db.query_row("SELECT id,mtime_ns,hash FROM files", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+        };
+        let initial = row();
+        let version = || {
+            db.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        let before = version();
+        assert_eq!(search(home, "original")?["hash"], first["hash"]);
+        assert_eq!(before, version());
+        assert_eq!(row(), initial);
+        fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))?;
+        assert_ne!(reply(home, None)?["hash"], first["hash"]);
+        let touched = row();
+        assert_eq!(initial.0, touched.0);
+        assert_ne!(initial.1, touched.1);
+        assert_eq!(initial.2, touched.2);
+        fs::write(&path, "replacement")?;
+        assert_eq!(search(home, "original")?["results"], json!([]));
+        assert_eq!(
+            search(home, "replacement")?["results"][0]["path"],
+            "work/doc"
+        );
+        assert_ne!(row().2, initial.2);
+        fs::write(&path, b"replacement\0")?;
+        assert_eq!(search(home, "replacement")?["results"], json!([]));
+        fs::write(&path, "another")?;
+        reply(home, None)?;
+        fs::remove_file(path)?;
+        assert_eq!(search(home, "another")?["results"], json!([]));
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM files", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_search_quotes_terms_and_scrubs_before_highlighting() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let root = workspace(home)?;
+        for i in 0..8 {
+            fs::write(
+                root.join(format!("doc{i}")),
+                format!(
+                    "needle password=hidden ghp_example opaque-value {}",
+                    "padding ".repeat(200)
+                ),
+            )?;
+        }
+        reply(home, None)?;
+        secrets::update(
+            home,
+            "example".into(),
+            Some((
+                "env".into(),
+                "bot".into(),
+                "VAR".into(),
+                "opaque-value".into(),
+            )),
+        )?;
+        let response = search(home, "\"needle* NEAR( OR hidden opaque")?;
+        let hits = response["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 5);
+        for hit in hits {
+            assert!(hit["path"].as_str().unwrap().starts_with("work/doc"));
+            let snippet = hit["snippet"].as_str().unwrap();
+            assert!(
+                snippet.starts_with("[needle] [redacted] [redacted] [REDACTED]"),
+                "{snippet}"
+            );
+            assert!(snippet.split_whitespace().count() <= 31);
+        }
+        assert_eq!(search(home, "*** () \"")?["results"], json!([]));
+        assert_eq!(search(home, "opaque hidden example")?["results"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn recent_paths_order_and_folder_removal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let root = workspace(home)?;
+        let other = home.join("other");
+        fs::create_dir_all(other.join("nested"))?;
+        let mut settings = Settings::load(home)?;
+        settings.add_folder(&other)?;
+        settings.save(home)?;
+        fs::File::create(root.join("old"))?.set_modified(std::time::UNIX_EPOCH)?;
+        fs::write(other.join("nested/new"), "newest")?;
+        let b = build(home, &settings)?;
+        assert!(b.text.find("other/nested/new").unwrap() < b.text.find("work/old").unwrap());
+        settings.remove_folder(&other)?;
+        settings.save(home)?;
+        assert_eq!(search(home, "newest")?["results"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn hash_ignores_clock_changes() {
+        let at = |now| {
+            render(
+                &secrets::Store::default(),
+                "",
+                History {
+                    posts: vec![Post {
+                        bot: "bot".into(),
+                        doing: "working".into(),
+                        at: 1,
+                        ..Post::default()
+                    }],
+                    ..History::default()
+                },
+                vec![("doc".into(), 0)],
+                now,
+            )
+        };
+        let early = at(550);
+        for later in [at(610), at(8000), at(200000)] {
+            assert_ne!(early.text, later.text);
+            assert_eq!(early.hash, later.hash);
+        }
     }
 
     #[test]
@@ -316,7 +624,13 @@ mod tests {
             {"bot":"a","at":199940,"doing":"latest"},
             {"bot":"a","at":199900,"doing":"stale"}
         ],"messages":[{"reply_to":"1"}]}))?;
-        let b = render(&secrets::Store::default(), "pinned", history, 200000);
+        let b = render(
+            &secrets::Store::default(),
+            "pinned",
+            history,
+            vec![],
+            200000,
+        );
         assert_eq!(b.text,format!("{HEADER} {}\nOwner note: pinned\nNeeds you:\n- c 5m: ready?\n- a 3h: fallback\nLatest posts:\n- a 1m: latest\n- b 2d: resolved",b.hash));
         Ok(())
     }
@@ -336,13 +650,13 @@ mod tests {
                 .collect(),
             ..History::default()
         };
-        let b = render(&store, "📌", history(), 100);
+        let b = render(&store, "📌", history(), vec![("file".into(), 0)], 100);
         assert!(b.text.chars().count() <= LIMIT);
         assert!(b.text.contains("📌\nNeeds you:\n- bot0 "));
         assert!(b.text.contains("Latest posts:\n- bot99 "));
         assert!(!b.text.contains("- bot1 "));
         assert!(b.text.ends_with(&"木".repeat(90)));
-        let full = render(&store, &"📌".repeat(LIMIT), history(), 100);
+        let full = render(&store, &"📌".repeat(LIMIT), history(), vec![], 100);
         assert_eq!(full.text.chars().count(), LIMIT);
         assert!(full.text.ends_with('📌'));
     }
@@ -413,7 +727,7 @@ mod tests {
                 ],
                 ..History::default()
             };
-            let b = render(&store, sample, history, 0);
+            let b = render(&store, sample, history, vec![], 0);
             assert_eq!(b.text.matches("[redacted]").count(), 3, "{sample}");
         }
         assert_eq!(
