@@ -99,6 +99,7 @@ Exit 3 means routing is off (the default); answer in your usual chat. Exit 1 mea
 | Files or settings missing | Check that CLI, dashboard and MCP use the same home. `osminiai host` can pick a running app's home when other commands would not. |
 | Team says "Connect first with a Team address and token" | Start the dashboard with the same home, or join with `osminiai team join --code-stdin --json`. An explicit `--home` stores a separate Team connection in that home; without it, Team uses the per-user `~/.osminiai/team-client/`. |
 | Team uses the wrong hub | Check `osminiai team status --json`. A saved per-user connection takes precedence over the local dashboard. Use `--replace` on join only if the user wants to switch hubs. |
+| Team post fails with 404 Not Found | Enable the Remote Agent Feed on the dashboard host. Posting uses that feed; pairing is in [Team](agent-team.md). |
 | Permission denied or pending approval | Run `osminiai host show` or call `approvals_list`. Leave the decision to the user. Retry the identical host action within five minutes after approval. |
 | File is locked by another agent | Call `lock_list`. Coordinate with the owner; use the same `owner` when writing or releasing. |
 | Browser or Blender unavailable | Run `osminiai adapters list` and `osminiai doctor --json`. |
