@@ -36,7 +36,9 @@ fn set_dacl(path: &Path, sddl: &str) {
                 &mut sd,
                 std::ptr::null_mut(),
             ),
-            0
+            0,
+            "build test ACL: {}",
+            std::io::Error::last_os_error()
         );
         let ok = SetFileSecurityW(
             wide(path).as_ptr(),
@@ -62,7 +64,13 @@ fn actual_dacl(path: &Path) -> String {
             std::ptr::null_mut(),
             &mut sd,
         );
-        assert_eq!(status, 0, "read actual file ACL");
+        assert_eq!(
+            status,
+            0,
+            "GetNamedSecurityInfoW({}): {}",
+            path.display(),
+            std::io::Error::from_raw_os_error(status as i32)
+        );
         let mut text = std::ptr::null_mut();
         let mut len = 0;
         let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
@@ -94,9 +102,41 @@ fn assert_private_acl(path: &Path, expected_aces: &str) {
     let (flags, aces) = actual.split_once('(').expect("nonempty DACL");
     assert!(
         flags.starts_with("D:") && flags.contains('P'),
-        "protected DACL required"
+        "protected DACL required for {}: {actual}",
+        path.display()
     );
-    assert_eq!(format!("({aces}"), expected_aces);
+    assert_eq!(format!("({aces}"), expected_aces, "ACL for {}", path.display());
+}
+
+#[test]
+fn credential_staging_windows_acl_is_private_before_writing() {
+    let root = tempfile::tempdir().unwrap();
+    make_shared(root.path());
+    let mut tmp = private_credential_tmp(root.path())
+        .unwrap_or_else(|e| panic!("create and secure empty credential staging file: {e}"));
+    assert_eq!(tmp.as_file().metadata().unwrap().len(), 0);
+    assert_private_file(tmp.path());
+    use std::io::{Read, Seek, SeekFrom, Write};
+    tmp.write_all(b"test-only-placeholder")
+        .expect("write staging file");
+    tmp.as_file().sync_all().expect("sync staging file");
+    tmp.seek(SeekFrom::Start(0))
+        .expect("rewind staging file");
+    let mut bytes = Vec::new();
+    tmp.read_to_end(&mut bytes).expect("read staging file");
+    assert_eq!(bytes, b"test-only-placeholder");
+    let path = root.path().join("saved.txt");
+    tmp.persist(&path).expect("persist secured staging file");
+    assert_private_file(&path);
+}
+
+#[test]
+fn shared_private_helper_windows_acl_leaves_existing_directories_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    make_shared(root.path());
+    let before = actual_dacl(root.path());
+    crate::adapters::login::private(root.path()).expect("private on existing shared directory");
+    assert_eq!(actual_dacl(root.path()), before);
 }
 
 #[test]
@@ -118,11 +158,13 @@ fn saved_wake_secrets_have_private_windows_acls_in_shared_directories() {
             None
         };
         let path = parent.join("wake-secret-test.txt");
-        save_private_secret(&path, "test-only-placeholder").unwrap();
+        save_private_secret(&path, "test-only-placeholder")
+            .unwrap_or_else(|e| panic!("first wake secret save ({name}): {e}"));
         assert_private_file(&path);
         // Replacing a preexisting broad file must also result in a private ACL.
         make_shared(&path);
-        save_private_secret(&path, "replacement-placeholder").unwrap();
+        save_private_secret(&path, "replacement-placeholder")
+            .unwrap_or_else(|e| panic!("replace broad wake secret ({name}): {e}"));
         assert_private_file(&path);
         if let Some(before) = before {
             assert_eq!(actual_dacl(&parent), before, "save directory ACL changed");
@@ -151,13 +193,14 @@ fn team_connection_windows_acls_secure_existing_directory_and_backups() {
         ..Default::default()
     };
     let hub = normalize_hub_url(&c.url).unwrap();
-    commit_connection(&path, &c, std::slice::from_ref(&hub), &hub, false).unwrap();
+    commit_connection(&path, &c, std::slice::from_ref(&hub), &hub, false)
+        .unwrap_or_else(|e| panic!("first Team connection commit in existing shared directory: {e}"));
     assert_private_file(&path);
     assert_private_acl(&dir, "(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)");
     make_shared(&path);
     let backup = commit_connection(&path, &c, std::slice::from_ref(&hub), &hub, true)
-        .unwrap()
-        .unwrap();
+        .unwrap_or_else(|e| panic!("replace Team connection and secure backup: {e}"))
+        .expect("replacement must return backup path");
     assert_private_file(&path);
     assert_private_file(&backup);
     assert_eq!(actual_dacl(root.path()), before);
@@ -166,18 +209,59 @@ fn team_connection_windows_acls_secure_existing_directory_and_backups() {
 #[test]
 fn wake_secret_windows_acl_failure_saves_nothing() {
     let root = tempfile::tempdir().unwrap();
-    // The directory owner can create files, but child OWNER RIGHTS explicitly
-    // omit WRITE_DAC. This makes the native protection call fail deterministically.
+    // Keep directory read/delete/WRITE_DAC, but omit FILE_ADD_FILE so staging
+    // creation fails deterministically for a normal, non-elevated owner.
+    let no_create = "D:P(A;;0x170089;;;OW)(A;OICIIO;FRFWSD;;;OW)(A;OICI;FA;;;SY)";
+    set_dacl(root.path(), no_create);
+    let path = root.path().join("wake-secret-test.txt");
+    let error = save_private_secret(&path, "must-never-be-saved").unwrap_err();
+    assert!(
+        error.to_string().contains("create credential staging file with WRITE_DAC"),
+        "expected staging-file creation failure, got: {error}"
+    );
+    assert!(!path.exists());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    make_shared(root.path());
+    fs::write(&path, b"existing-placeholder").unwrap();
+    set_dacl(root.path(), no_create);
+    let error = save_private_secret(&path, "must-never-replace").unwrap_err();
+    assert!(
+        error.to_string().contains("create credential staging file with WRITE_DAC"),
+        "expected replacement staging-file creation failure, got: {error}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"existing-placeholder");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    make_shared(root.path());
+}
+
+#[test]
+fn saved_wake_secret_windows_acl_does_not_reopen_restrictively_inherited_file() {
+    let root = tempfile::tempdir().unwrap();
+    // A newly created handle can receive the requested rights, while reopening
+    // the resulting file would be checked against this restrictive child DACL.
     set_dacl(
         root.path(),
         "D:P(A;;FA;;;OW)(A;OICIIO;FRFWSD;;;OW)(A;OICI;FA;;;SY)",
     );
     let path = root.path().join("wake-secret-test.txt");
-    assert!(save_private_secret(&path, "must-never-be-saved").is_err());
-    assert!(!path.exists());
-    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
-    fs::write(&path, b"existing-placeholder").unwrap();
-    assert!(save_private_secret(&path, "must-never-replace").is_err());
-    assert_eq!(fs::read(&path).unwrap(), b"existing-placeholder");
-    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    save_private_secret(&path, "test-only-placeholder")
+        .unwrap_or_else(|e| panic!("save without reopening restrictively inherited file: {e}"));
+    assert_private_file(&path);
+}
+
+#[test]
+fn credential_windows_acl_reports_set_security_info_failure() {
+    let root = tempfile::tempdir().unwrap();
+    set_dacl(
+        root.path(),
+        "D:P(A;;FA;;;OW)(A;OICIIO;FRFWSD;;;OW)(A;OICI;FA;;;SY)",
+    );
+    let tmp = tempfile::NamedTempFile::new_in(root.path()).expect("create ordinary read/write tempfile");
+    let error = crate::adapters::login::private_windows_handle(tmp.as_file(), false)
+        .expect_err("read/write handle must not allow changing the DACL");
+    assert!(
+        error.to_string().contains("SetSecurityInfo"),
+        "native failure context: {error}"
+    );
+    assert_eq!(tmp.as_file().metadata().unwrap().len(), 0);
 }

@@ -700,7 +700,22 @@ fn ensure_credentials_dir(dir: &Path) -> Result<()> {
         crate::adapters::login::private(dir)?;
     } else {
         #[cfg(windows)]
-        crate::adapters::login::private(dir)?;
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+            // Only this dedicated credential directory needs existing-directory
+            // hardening; shared login::private callers retain their old behavior.
+            let directory = fs::OpenOptions::new()
+                .access_mode(0x0004_0000) // WRITE_DAC
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(dir)
+                .map_err(|e| {
+                    E::msg(format!(
+                        "Cannot open Team credentials directory for WRITE_DAC: {e}"
+                    ))
+                })?;
+            crate::adapters::login::private_windows_handle(&directory, true)?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -731,17 +746,40 @@ fn lock_credentials(dir: &Path) -> Result<fs::File> {
     file.lock()?;
     Ok(file)
 }
-fn prepare_private_connection_tmp(dir: &Path, c: &Connection) -> Result<tempfile::NamedTempFile> {
-    use std::io::Write;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+fn private_credential_tmp(dir: &Path) -> Result<tempfile::NamedTempFile> {
     #[cfg(windows)]
-    crate::adapters::login::private_windows_handle(tmp.as_file(), false)?;
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+        // Obtain WRITE_DAC at creation, rather than trying to elevate the access
+        // of tempfile's read/write-only handle with ReOpenFile afterwards.
+        let tmp = tempfile::Builder::new()
+            .make_in(dir, |path| {
+                fs::OpenOptions::new()
+                    .create_new(true)
+                    .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | 0x0004_0000)
+                    .open(path)
+            })
+            .map_err(|e| {
+                E::msg(format!(
+                    "Cannot create credential staging file with WRITE_DAC: {e}"
+                ))
+            })?;
+        crate::adapters::login::private_windows_handle(tmp.as_file(), false)?;
+        Ok(tmp)
+    }
     #[cfg(unix)]
     {
+        let tmp = tempfile::NamedTempFile::new_in(dir)?;
         use std::os::unix::fs::PermissionsExt;
         tmp.as_file()
             .set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(tmp)
     }
+}
+fn prepare_private_connection_tmp(dir: &Path, c: &Connection) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut tmp = private_credential_tmp(dir)?;
     tmp.write_all(&serde_json::to_vec_pretty(c)?)?;
     tmp.as_file().sync_all()?;
     Ok(tmp)
@@ -780,24 +818,16 @@ fn replace_with_backup(path: &Path, c: &Connection) -> Result<PathBuf> {
         use std::os::windows::fs::OpenOptionsExt;
         let existing = fs::OpenOptions::new()
             .access_mode(0x0004_0000) // WRITE_DAC
-            .open(path)?;
+            .open(path)
+            .map_err(|e| E::msg(format!("Cannot open existing Team connection for WRITE_DAC: {e}")))?;
         crate::adapters::login::private_windows_handle(&existing, false)?;
     }
     let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let pid = std::process::id();
     match fs::read(path) {
         Ok(exact_bytes) => {
-            let mut tmp = tempfile::NamedTempFile::new_in(dir)
+            let mut tmp = private_credential_tmp(dir)
                 .map_err(|e| E::msg(format!("Cannot create Team connection backup: {e}")))?;
-            #[cfg(windows)]
-            crate::adapters::login::private_windows_handle(tmp.as_file(), false)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                tmp.as_file()
-                    .set_permissions(fs::Permissions::from_mode(0o600))
-                    .map_err(|e| E::msg(format!("Cannot secure Team connection backup: {e}")))?;
-            }
             tmp.write_all(&exact_bytes)
                 .map_err(|e| E::msg(format!("Cannot write Team connection backup: {e}")))?;
             tmp.as_file()
@@ -1545,15 +1575,7 @@ fn save_private_secret(path: &Path, secret: &str) -> Result<()> {
     if parent.file_name().is_some_and(|n| n == "team-client") {
         crate::adapters::login::private(parent)?;
     }
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    #[cfg(windows)]
-    crate::adapters::login::private_windows_handle(tmp.as_file(), false)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
+    let mut tmp = private_credential_tmp(parent)?;
     tmp.write_all(secret.as_bytes())?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
@@ -2470,16 +2492,21 @@ mod tests {
                 .split_once(end)
                 .unwrap()
                 .0;
-            let guard = body.find("#[cfg(windows)]\n").unwrap();
-            let secure = body[guard..]
-                .find("private_windows_handle(tmp.as_file(), false)?;")
-                .unwrap()
-                + guard;
+            let secure = body.find("private_credential_tmp(").unwrap();
             assert!(
                 secure < body.find("tmp.write_all(").unwrap(),
                 "ACL must precede secret writes"
             );
         }
+        let helper = source
+            .split_once("fn private_credential_tmp(")
+            .unwrap()
+            .1
+            .split_once("fn prepare_private_connection_tmp(")
+            .unwrap()
+            .0;
+        assert!(helper.contains(".access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | 0x0004_0000)"));
+        assert!(helper.contains("private_windows_handle(tmp.as_file(), false)?;"));
     }
 
     #[test]
