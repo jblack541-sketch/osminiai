@@ -11,7 +11,7 @@ The result is a local router at http://127.0.0.1:4000/v1. Apps ask it for these 
 | reasoning | Free cloud reasoning models, with fallback |
 | fast | Free cloud models for short answers |
 | local-private | The user's local Ollama model only. Never the cloud. |
-| cloud-burst | The optional Modal LLM endpoint |
+| cloud-burst | Old Modal LLM address. OSminiAI does not start it; cloud chat runs only as an approved job |
 | gemini-hydrogen, groq-gpt-oss-120b, nim-kimi, openrouter-intellect | One provider each, useful for testing |
 
 ## Never do
@@ -20,7 +20,8 @@ The result is a local router at http://127.0.0.1:4000/v1. Apps ask it for these 
 - Never run a command that prints .env, such as type .env, Get-Content .env, cat .env, or echo of a key variable.
 - Never commit .env. It is already listed in .gitignore. Do not remove that line.
 - Never ask the user to paste a key into the chat. Ask them to put it directly into .env, or, only with their approval and only if you can write the file yourself, save it without displaying it.
-- Never send private, personal, or adult work to a cloud provider, Modal, Kaggle, or Colab. That work stays on this computer: Ollama at http://127.0.0.1:11434 and ComfyUI at http://127.0.0.1:8188.
+- Never send private, personal, or adult work to a cloud provider, Kaggle, or Colab. That work stays on this computer: Ollama at http://127.0.0.1:11434 and ComfyUI at http://127.0.0.1:8188. Modal jobs marked private or 18+ are the owner's choice: OSminiAI shows a warning in the approval, and only the owner's click starts the job.
+- Never send sexual content involving minors to any cloud, including Modal.
 - Never add a cloud model as a fallback for local-private.
 - Never delete the user's files. Never change Ollama, ComfyUI, Open WebUI, or OSminiAI settings unless the user says yes.
 - Never install system-wide software without asking first. The installer only writes inside the kit folder and copies two skill files.
@@ -114,72 +115,28 @@ for line in pathlib.Path(".env").read_text().splitlines():
 for k in want:
     print(k, "is set" if vals.get(k) else "is empty")'
 
-## Step 3. Optional Modal GPU burst
+## Step 3. Optional Modal cloud GPU jobs (on only while a job runs)
 
-Skip this step unless the user wants cloud GPU burst for image-to-3D or a larger model. Modal's Starter plan includes monthly credits, listed as $30 per month, and bills per second. Modal requires a payment card, unlike the four free API keys. Ask the user before starting. If they say no, go to step 4.
+Skip this step unless the user wants cloud GPU jobs for picture-to-3D or a larger chat model. Modal's Starter plan includes monthly credits, listed as $30 per month, and bills per second. Modal requires a payment card, unlike the four free API keys. Ask the user before starting. If they say no, go to step 4.
 
-Use the Modal CLI from the kit's .venv:
+The rented GPUs stay off. One starts only when the user approves a single job in OSminiAI, under **Free AI Stack > Cloud GPU jobs**, and it shuts down when that job ends. Do not deploy anything to Modal.
 
-- Windows: .venv\Scripts\modal.exe
-- Linux / macOS: .venv/bin/modal
-
-1. Sign in. This opens the user's browser. The user completes the sign-in.
+1. Sign in to Modal with the kit's Modal command. This opens the user's browser. The user completes the sign-in.
 
        .venv\Scripts\modal.exe token new
        .venv/bin/modal token new
 
-2. Create a random endpoint token and store it in the Modal secret free-stack-auth and in .env, without printing it.
+2. That is all. No Modal Secret, no endpoint token, no public URL, and no Hugging Face account or token is needed. Do not put Modal URLs in .env.
 
-Windows PowerShell:
+3. Never run `modal deploy`, and never run `modal run` on the job files yourself. Only the user's Approve click in OSminiAI starts a job.
 
-    $bytes = New-Object byte[] 32
-    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-    $token = ([Convert]::ToBase64String($bytes).TrimEnd('=') -replace '\+','-' -replace '/','_')
-    Set-Content -Path .modal-secret.env -Value ("API_TOKEN=" + $token) -NoNewline
-    .\.venv\Scripts\modal.exe secret create free-stack-auth --from-dotenv .modal-secret.env
-    $lines = Get-Content .env
-    $lines = $lines | ForEach-Object { if ($_ -match '^\s*MODAL_LLM_API_KEY=') { "MODAL_LLM_API_KEY=$token" } else { $_ } }
-    Set-Content -Path .env -Value $lines
-    Remove-Item .modal-secret.env
-    Remove-Variable token
+4. If an old always-on app is still deployed (`free-stack-llm-burst` or `free-stack-trellis2`), tell the user. Stopping it needs the user's yes: `modal app stop <app-name>`.
 
-Linux or macOS:
+Warning: an always-on public Modal address can be woken by any request, including automatic checks from other programs. The old setup used such addresses, and background checks woke the chat GPU.
 
-    python3 - <<'PY'
-    import pathlib, secrets
-    token = secrets.token_urlsafe(32)
-    pathlib.Path(".modal-secret.env").write_text("API_TOKEN=" + token + "\n")
-    env = pathlib.Path(".env")
-    lines = env.read_text().splitlines()
-    out, done = [], False
-    for line in lines:
-        if line.startswith("MODAL_LLM_API_KEY="):
-            out.append("MODAL_LLM_API_KEY=" + token); done = True
-        else:
-            out.append(line)
-    if not done:
-        out.append("MODAL_LLM_API_KEY=" + token)
-    env.write_text("\n".join(out) + "\n")
-    PY
-    .venv/bin/modal secret create free-stack-auth --from-dotenv .modal-secret.env
-    rm -f .modal-secret.env
+3D licenses: the default 3D job uses ComfyUI's Pixal3D workflow. Pixal3D, the TRELLIS.2 decoders and BiRefNet are MIT, but the DINOv3 image encoder is under the DINOv3 License, which is not MIT. Show the user `modal/LICENSES-3D.md` before the first 3D job. Never accept a license for the user.
 
-If the secret already exists and .env already has MODAL_LLM_API_KEY, do not replace it. If the secret exists but .env does not have the token, stop and ask the user. Do not overwrite a secret unless the user says yes.
-
-3. Deploy from the modal folder. The first 3D deploy compiles CUDA extensions and can take a long time. Let it finish.
-
-       .venv\Scripts\modal.exe deploy modal\modal_llm_burst.py
-       .venv\Scripts\modal.exe deploy modal\modal_3d_trellis.py
-
-       .venv/bin/modal deploy modal/modal_llm_burst.py
-       .venv/bin/modal deploy modal/modal_3d_trellis.py
-
-4. The deploy output prints https URLs. Those URLs are not secret, but they belong to this user's Modal account. Save them only in .env:
-   - MODAL_LLM_BASE_URL = the LLM URL with /v1 added at the end
-   - MODAL_3D_URL = the 3D generate URL
-   Do not copy those URLs into chat logs you share, into the kit files, or into git.
-
-5. Restart the router after changing .env, so it reads the new values.
+Jobs marked private or 18+ are allowed on Modal. The approval shows a warning that the job and its files leave this PC and go to Modal, Modal's rules apply, and this could limit or ban the account. The owner decides. Sexual content involving minors is refused.
 
 ## Step 4. Start the router and test every lane
 
@@ -221,7 +178,7 @@ The smoke test reads LITELLM_MASTER_KEY from .env and never prints it. It checks
 Each lane prints PASS, SKIP, or FAIL.
 
 - PASS: the lane answered.
-- SKIP: that lane is not configured, for example its key is empty, Ollama is not running, or Modal was not set up. A skip is not an error.
+- SKIP: that lane is not configured, for example its key is empty or Ollama is not running. A skip is not an error. cloud-burst is always skipped on purpose, because a test request would start a rented GPU.
 - FAIL: the lane is configured but did not answer. Read the short reason. It is redacted, but do not paste raw provider errors into a shared place if you are unsure.
 
 If the router itself says FAIL, start it and run the smoke test again.
@@ -233,7 +190,7 @@ Report, without any secret values:
 - whether the router is running at http://127.0.0.1:4000/v1
 - which lanes passed, were skipped, or failed
 - whether the free-stack and setup-free-stack skills were installed, and where
-- that private or adult work must use local-private and local ComfyUI only
+- that private or adult work for the free cloud APIs, Kaggle and Colab must use local-private and local ComfyUI only; Modal jobs marked private or 18+ are allowed after the warning and the owner's approval
 - that apps should use http://127.0.0.1:4000/v1 and the master key stored in .env, without quoting the key
 
 If the user wants the older lane-by-lane prompt, AI-INSTALL-PROMPT.md is still in the kit.

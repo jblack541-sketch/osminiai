@@ -1,75 +1,51 @@
-# Modal cloud GPU burst
+# Modal cloud GPU jobs (on only while a job runs)
 
-Modal runs GPU code only while it is working and scales to zero afterwards, with per-second billing. The Starter plan includes monthly free credits (listed as $30 per month). A payment card is required to sign up. Check current prices and credits at https://modal.com/pricing.
+The rented cloud GPUs stay **off**. One starts only when you approve a single job in OSminiAI, under **Free AI Stack > Cloud GPU jobs**, and it shuts down as soon as that job ends. There is no public web address, so nothing outside this computer can wake a GPU.
 
 | File | What it does | GPU |
 | --- | --- | --- |
-| `modal_3d_trellis.py` | Image-to-3D: one image in, a textured `.glb` mesh out, using Microsoft TRELLIS.2-4B (MIT license) | L40S (48 GB) |
-| `modal_llm_burst.py` | Optional OpenAI-compatible chat endpoint (`/v1`) served by vLLM, for bigger open models than the local 8 GB card can run | L40S (48 GB) |
+| `modal_3d_pixal3d.py` | Picture to 3D: one picture in, a textured `.glb` model out, using ComfyUI's built-in Pixal3D workflow | L40S (48 GB) |
+| `modal_llm_job.py` | Big-model chat: one chat request answered by gpt-oss-20b | L40S (48 GB) |
+| `modal_3d_triposg_fallback.py` | Fallback picture to 3D with TripoSG. Shape only, no texture. Not used unless the default cannot be used | L40S (48 GB) |
+| `modal_3d_trellis.py`, `modal_llm_burst.py` | **Old always-on endpoints. Do not deploy them.** See below | |
 
-Both endpoints require `Authorization: Bearer <API_TOKEN>`. The token lives in a Modal Secret named `free-stack-auth`, never in these files.
+## How a job works
+
+1. Pick the job and the message or picture. Click **Show cost and time**. This only reads your Modal billing. It never starts a GPU.
+2. OSminiAI shows what will run, the estimated cost and time, this month's Modal use, and the monthly limit.
+3. Nothing starts until you click **Approve and start this job**. Agents cannot approve a job.
+4. While it runs, at most one GPU is used. A failed start is not retried. Each job has a hard time limit (15 minutes for chat, 20 minutes for 3D). **Cancel** stops it.
+5. When the job ends, for any reason (finished, error, cancel, time limit, or OSminiAI closing), OSminiAI stops the job, checks that no container is left, and shows the actual cost from Modal billing. The next time OSminiAI starts, it checks again for leftovers.
+6. 3D results are saved in the OSminiAI workspace under `modal-3d/`.
+
+The monthly limit is $20 by default, under the $30 monthly credit Modal lists for the Starter plan. Check your own credit on Modal's billing page. If this month's use plus the estimate would pass the limit, the job does not start. If billing cannot be read, the job does not start either.
+
+Jobs marked private or 18+ are allowed. The approval then shows one warning: the job and its files leave this PC and go to Modal, Modal's rules apply, and this could limit or ban the account. The owner decides and approves as usual. Sexual content involving minors is refused.
 
 ## Setup
 
-```bash
-pip install modal
-modal setup
-```
+1. Install the Modal command and sign in (the kit's `.venv` has it after `install`): `modal setup`.
+2. That is all. Jobs need no Modal Secret, no public URL, and no Hugging Face account or token.
 
-1. In the Modal dashboard, open **Secrets** and create a secret named `free-stack-auth`.
-2. Add one key, `API_TOKEN`, with a long random string you make up. Keep a copy in your password manager.
-3. Deploy what you want:
+The first 3D job builds the ComfyUI container and downloads about 9.3 GB of public model files. That build runs on CPU. Later jobs reuse it.
 
-```bash
-modal deploy modal_3d_trellis.py
-modal deploy modal_llm_burst.py
-```
+## Old always-on endpoints: warning
 
-4. Copy the printed URLs into your local `.env`: `MODAL_3D_URL` for the 3D endpoint, and `MODAL_LLM_BASE_URL` (the LLM URL plus `/v1`). Put the same `API_TOKEN` value in `MODAL_LLM_API_KEY`.
+`modal_3d_trellis.py` and `modal_llm_burst.py` were deployed as public web addresses that stayed available. Any request to such an address wakes a GPU, including automatic checks. For example, the local router asks its cloud-burst address for its model list in the background, and that woke the chat GPU. The old 3D endpoint also crashed on startup: it tried to download the gated facebook DINOv3 model without access, and Modal kept restarting it.
 
-The first deploy of the 3D endpoint builds TRELLIS.2's CUDA extensions and can take a long time. Later deploys reuse the cached build.
+Do not run `modal deploy` for these files. If an old app is still deployed, stop it with `modal app stop <app-name>`.
 
-## Test the 3D endpoint
+The earlier notes said the TRELLIS.2 path was all MIT. That was wrong: it depended on DINOv3 (DINOv3 License, not MIT) and on RMBG-2.0 (non-commercial).
 
-Linux or macOS:
+## 3D licenses
 
-```bash
-base64 -w0 sample.png > sample.b64
-curl -X POST "$MODAL_3D_URL" \
-  -H "Authorization: Bearer $API_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d "{\"image_base64\": \"$(cat sample.b64)\", \"resolution\": 1024}" \
-  --output model.glb
-```
+See `LICENSES-3D.md`. Short version: Pixal3D, the TRELLIS.2 decoders and BiRefNet are MIT. The DINOv3 image encoder is under the [DINOv3 License](https://ai.meta.com/resources/models-and-libraries/dinov3-license/), which is not MIT. ComfyUI is GPL-3.0 and runs as a separate program. The template's MoGe step is left out because Microsoft licenses the MoGe weights as non-commercial (CC BY-NC-SA 4.0).
 
-Windows PowerShell:
+## Costs
 
-```powershell
-$b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes("sample.png"))
-$body = @{ image_base64 = $b64; resolution = 1024 } | ConvertTo-Json
-Invoke-WebRequest -Uri $env:MODAL_3D_URL -Method Post -OutFile model.glb `
-  -Headers @{ Authorization = "Bearer $env:API_TOKEN" } `
-  -ContentType "application/json" -Body $body
-```
-
-Open `model.glb` in Blender, Windows 3D Viewer, or OSminiAI's headless Blender adapter.
-
-Options in the JSON body: `resolution` (512, 1024 or 1536), `seed`, `decimation_target` (default 200000 triangles), `texture_size` (default 2048).
-
-## TRELLIS.2 Turbo
-
-TRELLIS.2 Turbo (from Voyager, released December 2026) is a faster set of TRELLIS.2 weights. Its speed-up is reported mainly together with Voyager's own exporter, mostly in ComfyUI workflows. To try it, change `MODEL_ID` only after checking the Turbo model card for its license and loading instructions. The default here is the official Microsoft TRELLIS.2-4B.
-
-## Hunyuan3D 2.1
-
-Hunyuan3D 2.1 is often preferred for realistic people and hair. It uses the Tencent Hunyuan 3D 2.1 Community License, which excludes the European Union, the United Kingdom and South Korea, including for outputs. TRELLIS.2 is MIT licensed, so it is the default. If you add Hunyuan3D 2.1, read its license first.
-
-## Costs and limits
-
-- You pay only while a container runs. Both apps stop shortly after the last request (`scaledown_window` of 60 s for 3D, 120 s for the LLM).
-- A cold start after idle time adds model loading time, often tens of seconds to a few minutes.
-- Watch usage in the Modal dashboard and stop an app with `modal app stop <app-name>` if needed.
+- You pay only while a container runs, per second. A cold start adds model loading time.
+- Watch usage with `modal billing summary --for "this month"` or on the Modal dashboard.
 
 ## Privacy
 
-Everything sent to Modal runs in Modal's cloud. Use it for non-private work only. Private images and prompts stay on your PC (local ComfyUI and Ollama).
+Everything sent to Modal runs in Modal's cloud. Use it for non-private work only.

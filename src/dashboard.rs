@@ -92,6 +92,9 @@ pub async fn ui_page() -> Response {
     let mut response = Html(DASHBOARD_HTML.replace(
         "/* picture picker */",
         include_str!("chat_pictures.js"),
+    ).replace(
+        "</body>",
+        concat!("<script>\n", include_str!("modal_jobs_ui.js"), "\n</script></body>"),
     ))
     .into_response();
     let headers = response.headers_mut();

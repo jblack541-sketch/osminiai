@@ -30,6 +30,7 @@ pub mod mounts;
 pub mod native;
 pub mod scheduler;
 mod bots;
+pub mod modal_jobs;
 pub mod server;
 pub mod skills;
 pub mod tools;

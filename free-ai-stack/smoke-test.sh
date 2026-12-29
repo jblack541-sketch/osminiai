@@ -178,11 +178,9 @@ done
 check_lane reasoning "$any_cloud" "no free API key is set"
 check_lane fast "$any_cloud" "no free API key is set"
 
-if configured MODAL_LLM_BASE_URL && configured MODAL_LLM_API_KEY; then
-  check_lane cloud-burst yes "" 240
-else
-  check_lane cloud-burst no "Modal LLM endpoint is not configured"
-fi
+# Never send a test request to cloud-burst: a request to a Modal address starts a rented GPU.
+# Cloud GPU jobs run only when the owner approves one in OSminiAI > Free AI Stack > Cloud GPU jobs.
+check_lane cloud-burst no "not tested on purpose: a test request would start a rented GPU"
 
 echo ""
 echo "Summary: $passes PASS, $skips SKIP, $fails FAIL"

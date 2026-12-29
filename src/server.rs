@@ -74,6 +74,7 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
     use crate::companion::team;
     let controls = Router::new()
         .merge(crate::bots::routes())
+        .merge(crate::modal_jobs::routes())
         .route("/api/team",get(team::view).post(team::settings))
         .route("/api/team/check",post(team::check))
         .route("/api/team/context",get(team::context::owner))
@@ -315,6 +316,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
             }
         }
         shutdown_kernel.processes().stop_all();
+        crate::modal_jobs::cancel_all_for_shutdown();
     };
     let result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown)

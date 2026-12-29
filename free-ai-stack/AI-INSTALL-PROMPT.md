@@ -17,7 +17,7 @@ PRIVACY AND SAFETY RULES (always follow):
 
 STEP 0 - Ask me which lanes to set up (any mix):
   [1] Free reasoning and coding APIs (Google AI Studio, NVIDIA NIM, OpenRouter, Groq, OpenCode Zen)
-  [2] Modal cloud GPU burst (TRELLIS.2 image-to-3D, optional larger LLM)
+  [2] Modal cloud GPU jobs, on only for an approved job (Pixal3D picture-to-3D, optional larger LLM)
   [3] Kaggle / Colab batch notebooks
   [4] Always-on CPU box (Oracle Cloud Always Free or Lightning AI)
   [5] Local private lane check (Ollama + ComfyUI already on this PC)
@@ -50,13 +50,11 @@ STEP 4 - Lane 5, local private lane (if chosen):
   - Ask me which installed Ollama model to use for "local-private" and write that name to LOCAL_OLLAMA_MODEL in .env.
   - Confirm "local-private" answers through the router and that it has no cloud fallback.
 
-STEP 5 - Lane 2, Modal (if chosen):
+STEP 5 - Lane 2, Modal cloud GPU jobs (if chosen):
   - Guide me: pip install modal, then modal setup (opens my browser to sign in).
-  - Ask me to create a Modal Secret named "free-stack-auth" with key API_TOKEN set to a long random string I choose.
-  - Deploy: modal deploy modal/modal_3d_trellis.py
-    Optional: modal deploy modal/modal_llm_burst.py
-  - Ask me to copy the printed URLs and the API_TOKEN into .env (MODAL_3D_URL, MODAL_LLM_BASE_URL, MODAL_LLM_API_KEY).
-  - Test the 3D endpoint with a non-private sample image and save the .glb locally.
+  - Do not deploy anything and do not run any Modal job. The GPUs stay off until I approve a single job in OSminiAI, under Free AI Stack > Cloud GPU jobs.
+  - No Modal Secret, public URL, .env entry, or Hugging Face account is needed.
+  - Show me modal/LICENSES-3D.md before the first 3D job. The 3D path is not all MIT: its DINOv3 image encoder uses the DINOv3 License.
   - Remind me Modal uses monthly free credits and bills per second; check usage in the Modal dashboard.
 
 STEP 6 - Lane 3, notebooks (if chosen):

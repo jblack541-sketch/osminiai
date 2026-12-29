@@ -9,7 +9,7 @@ This kit contains **no API keys and no personal information**. Keys go only into
 | Lane | Where it runs | Use it for | Private work? |
 | --- | --- | --- | --- |
 | 1. Reasoning and coding | Google AI Studio, NVIDIA NIM, OpenRouter `:free`, Groq, OpenCode Zen | Planning, coding, long reasoning, quick answers | No. Cloud providers may log or train on free-tier prompts. |
-| 2. Cloud GPU burst | Modal (Starter plan, monthly free credits, per-second billing, scales to zero) | Image-to-3D with TRELLIS.2, optional larger open LLM | No |
+| 2. Cloud GPU burst | Modal (Starter plan, monthly free credits, per-second billing, scales to zero) | Picture-to-3D with ComfyUI Pixal3D, optional larger open LLM; runs only for a job the owner approves | No |
 | 3. Batch notebooks | Kaggle (about 30 GPU hrs/week, 2x T4), Google Colab (1x T4) | Manual batch runs and model tests inside the notebook | No |
 | 4. Always-on CPU box | Oracle Cloud Always Free (Arm), Lightning AI CPU Studio | Hosting the LiteLLM router and background tools 24/7 | No |
 | 5. Local private lane | Your PC: Ollama on `127.0.0.1:11434`, ComfyUI on `127.0.0.1:8188` | Anything private, personal or adult | **Yes. Only here.** |
@@ -57,7 +57,7 @@ The router listens on `http://127.0.0.1:4000/v1` and speaks the OpenAI API. Use 
 | `reasoning` | Best free reasoning models, with automatic fallback to the next provider |
 | `fast` | Quick free models for short answers |
 | `local-private` | Your local Ollama model only. Never falls back to the cloud. |
-| `cloud-burst` | Your Modal LLM endpoint, if you deployed one |
+| `cloud-burst` | Old Modal LLM address; OSminiAI does not start it. Cloud chat runs only as an approved job |
 
 Test it:
 
@@ -74,7 +74,7 @@ Point any OpenAI-compatible client (including tools you run through OSminiAI) at
 
 | Path | What it is |
 | --- | --- |
-| `AGENT-SETUP.md` | Step-by-step playbook an AI agent follows to install, add keys, optionally deploy Modal, and verify |
+| `AGENT-SETUP.md` | Step-by-step playbook an AI agent follows to install, add keys, optionally set up Modal sign-in, and verify |
 | `install.ps1`, `install.sh` | One-command bootstrap for Windows and for Linux / macOS. Safe to run again. |
 | `start-router.bat`, `start-router.sh` | Start the local router |
 | `smoke-test.ps1`, `smoke-test.sh` | Check the router and print PASS, SKIP, or FAIL for each lane |
@@ -82,7 +82,7 @@ Point any OpenAI-compatible client (including tools you run through OSminiAI) at
 | `AI-INSTALL-PROMPT.md` | Copy-paste prompt so an AI installs and configures the lanes you choose |
 | `.env.example` | Placeholder settings. Copy to `.env` and fill in locally. |
 | `router/` | LiteLLM config, Docker Compose file, and start scripts for Windows and Linux |
-| `modal/` | TRELLIS.2 image-to-3D endpoint and optional LLM burst endpoint, plus setup notes |
+| `modal/` | On-demand picture-to-3D (ComfyUI Pixal3D) and big-model chat jobs, 3D license notes, plus the old endpoints kept only for reference |
 | `notebooks/` | Kaggle and Colab batch templates (no tunnels, no servers) |
 | `cpu-box/` | One-command setup for Oracle Cloud Always Free or Lightning AI CPU Studio |
 | `osminiai-skill/free-stack/` | `SKILL.md` routing guide, plus `free-stack.json`, an importable OSminiAI skill recipe |

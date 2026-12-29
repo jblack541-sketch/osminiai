@@ -138,11 +138,9 @@ $anyCloud = (Test-Configured "GROQ_API_KEY") -or (Test-Configured "GEMINI_API_KE
 Test-Lane "reasoning" $anyCloud "no free API key is set"
 Test-Lane "fast" $anyCloud "no free API key is set"
 
-if ((Test-Configured "MODAL_LLM_BASE_URL") -and (Test-Configured "MODAL_LLM_API_KEY")) {
-    Test-Lane "cloud-burst" $true "" 240
-} else {
-    Test-Lane "cloud-burst" $false "Modal LLM endpoint is not configured"
-}
+# Never send a test request to cloud-burst: a request to a Modal address starts a rented GPU.
+# Cloud GPU jobs run only when the owner approves one in OSminiAI > Free AI Stack > Cloud GPU jobs.
+Test-Lane "cloud-burst" $false "not tested on purpose: a test request would start a rented GPU"
 
 Write-Host ""
 Write-Host "Summary: $script:passes PASS, $script:skips SKIP, $script:fails FAIL"
