@@ -160,30 +160,63 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(not(windows))]
 use std::fs::rename as move_file;
 
-fn swap(target: &Path, staged: &Path) -> std::io::Result<()> {
-    let old = loop {
-        let old = old_name(target);
-        if old.try_exists()? {
-            continue;
-        }
-        match move_file(target, &old) {
-            Ok(()) => break old,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return move_file(staged, target),
-            Err(e) => return Err(e),
-        }
-    };
-    if let Err(e) = move_file(staged, target) {
-        move_file(&old, target).map_err(|rollback| {
-            std::io::Error::other(format!(
-                "install failed ({e}), could not restore {} ({rollback})",
-                old.display()
-            ))
-        })?;
-        return Err(e);
+fn remove(path: &Path) {
+    if path.is_dir() {
+        let _ = fs::remove_dir_all(path);
+    } else {
+        let _ = fs::remove_file(path);
     }
-    let _ = fs::remove_file(old);
+}
+
+// Keep every original until the entire batch commits. Restore stages too,
+// so a sharing violation can defer the exact same batch.
+fn swap_all(files: &[(PathBuf, PathBuf)]) -> std::result::Result<(), (PathBuf, std::io::Error)> {
+    let mut backups = Vec::new();
+    let mut installed = 0;
+    let attempt = (|| {
+        for (target, _) in files {
+            let old = old_name(target);
+            match move_file(target, &old) {
+                Ok(()) => backups.push((target, old)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err((target.clone(), e)),
+            }
+        }
+        for (target, stage) in files {
+            move_file(stage, target).map_err(|e| (target.clone(), e))?;
+            installed += 1;
+        }
+        Ok(())
+    })();
+    if let Err((path, err)) = attempt {
+        let mut failures = Vec::new();
+        for (target, stage) in files[..installed].iter().rev() {
+            if let Err(e) = move_file(target, stage) {
+                failures.push(format!("{}: {e}", target.display()));
+            }
+        }
+        for (target, old) in backups.into_iter().rev() {
+            if let Err(e) = move_file(&old, target) {
+                failures.push(format!("{}: {e}", old.display()));
+            }
+        }
+        if failures.is_empty() {
+            return Err((path, err));
+        }
+        return Err((
+            path,
+            std::io::Error::other(format!("{err}; rollback failed: {}", failures.join(", "))),
+        ));
+    }
+    for (_, old) in backups {
+        remove(&old);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+fn swap(target: &Path, stage: &Path) -> std::io::Result<()> {
+    swap_all(&[(target.into(), stage.into())]).map_err(|(_, e)| e)
 }
 
 #[cfg(windows)]
@@ -220,7 +253,11 @@ pub(super) fn error(path: &Path, err: std::io::Error) -> OsMiniError {
 
 #[cfg(windows)]
 #[derive(Default)]
-pub(super) struct Batch(Vec<(PathBuf, tempfile::TempPath)>);
+pub(super) struct Batch {
+    paths: Vec<(PathBuf, PathBuf)>,
+    files: Vec<tempfile::TempPath>,
+    dirs: Vec<tempfile::TempDir>,
+}
 
 #[cfg(windows)]
 impl Batch {
@@ -249,27 +286,68 @@ impl Batch {
             .keep()
             .map_err(|e| error(dir, e.error))?;
         let staged = tempfile::TempPath::try_from_path(path)?;
-        match swap(&target, &staged) {
-            Ok(()) => (),
-            Err(e) if failure(&target, &e) == Failure::InUse && !target.is_dir() => {
-                self.0.push((target, staged))
+        self.paths.push((target, staged.to_path_buf()));
+        self.files.push(staged);
+        Ok(())
+    }
+
+    fn browser(&mut self, source: &Path, dir: &Path) -> Result<()> {
+        use std::os::windows::fs::MetadataExt;
+        validate_browser(source)?;
+        let target = dir.join("osminibrowser");
+        let stage = tempfile::tempdir_in(dir)?;
+        for root in [target.as_path(), source] {
+            if !root.try_exists()? {
+                continue;
             }
-            Err(e) => return Err(error(&target, e)),
+            for entry in walkdir::WalkDir::new(root).follow_root_links(false) {
+                let entry = entry.map_err(std::io::Error::from)?;
+                let rel = entry.path().strip_prefix(root).unwrap();
+                if !allowed(rel)
+                    || fs::symlink_metadata(entry.path())?.file_attributes() & 0x400 != 0
+                {
+                    return Err(OsMiniError::Invalid(format!(
+                        "Protected browser path: {}",
+                        entry.path().display()
+                    )));
+                }
+                if root == source && entry.depth() > 0 {
+                    let dest = stage.path().join(rel);
+                    if entry.file_type().is_dir() {
+                        fs::create_dir(dest)?;
+                    } else {
+                        fs::copy(entry.path(), dest)?;
+                    }
+                }
+            }
         }
+        self.paths.push((target, stage.path().into()));
+        self.dirs.push(stage);
         Ok(())
     }
 
     pub(super) fn finish(self, relaunch: bool) -> Result<bool> {
-        use std::io::Read;
+        match swap_all(&self.paths) {
+            Ok(()) => Ok(false),
+            Err((path, e)) if failure(&path, &e) == Failure::InUse => self.defer(relaunch, &path),
+            Err((path, e)) => Err(error(&path, e)),
+        }
+    }
+
+    fn defer(self, relaunch: bool, locked: &Path) -> Result<bool> {
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
-        if self.0.is_empty() {
-            return Ok(false);
-        }
         let files = self
-            .0
+            .paths
             .iter()
-            .map(|(target, tmp)| json!({"target":target,"stage":tmp.to_path_buf()}))
+            .map(|(target, stage)| {
+                json!({
+                    "target":target,
+                    "stage":stage,
+                    "directory":stage.is_dir(),
+                    "old":old_name(target)
+                })
+            })
             .collect::<Vec<_>>();
         let arguments = std::env::args_os()
             .skip(1)
@@ -298,46 +376,88 @@ impl Batch {
         let launch_error = |e| {
             OsMiniError::Other(format!(
                 "{} is in use by another program and OSminiAI could not start the update helper ({e}). Download the update from {RELEASES_PAGE}",
-                self.0[0].0.display()
+                locked.display()
             ))
         };
-        // Spawn outside the managed process tree. Fail before handoff if
-        // an enclosing job forbids breakaway.
-        use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
-        let mut child = Command::new(shell)
-            .creation_flags(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
+        // A worker in Start-Process -Wait's job can hold up the very
+        // caller that releases the lock. Never fall back to an attached child.
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use windows_sys::Win32::System::{
+            JobObjects::IsProcessInJob,
+            Threading::{GetCurrentProcess, CREATE_NO_WINDOW},
+        };
+        let mut in_job = 0;
+        let known =
+            unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) };
+        let brokered = known == 0 || in_job != 0;
+        let handoff = tempfile::tempdir()?;
+        let path = handoff.path().join("job.json");
+        fs::write(&path, job.to_string())?;
+        let encode = |s: &str| {
+            STANDARD.encode(
+                s.encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let worker = encode(&format!(
+            "$path = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{}'))\n{}",
+            encode(&path.to_string_lossy()),
+            include_str!("swap.ps1")
+        ));
+        let mut command = Command::new(shell);
+        command
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
-                "-Command",
-                include_str!("swap.ps1"),
+                "-WindowStyle",
+                "Hidden",
+                "-EncodedCommand",
             ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(launch_error)?;
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(job.to_string().as_bytes())
-            .map_err(launch_error)?;
-        // Do not shut down unless the helper has parsed the complete job.
-        let mut ready = [0];
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .read_exact(&mut ready)
-            .map_err(launch_error)?;
-        if ready != [1] {
-            let _ = child.kill();
-            return Err(launch_error(std::io::Error::other(
-                "invalid helper response",
-            )));
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let error_path = handoff.path().join("launch-error");
+        if brokered {
+            command
+                .env("OSMINIAI_LAUNCH_ERROR", &error_path)
+                .env("OSMINIAI_WORKER", worker)
+                .arg(encode(include_str!("launch.ps1")));
+        } else {
+            command.arg(worker);
         }
-        for (_, mut tmp) in self.0 {
+        let mut child = command.spawn().map_err(launch_error)?;
+        let ready = handoff.path().join("ready");
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                if !brokered || !status.success() {
+                    let detail = fs::read_to_string(&error_path)
+                        .unwrap_or_else(|_| format!("helper launch: {status}"));
+                    return Err(launch_error(std::io::Error::other(detail)));
+                }
+            }
+            if ready.try_exists()? {
+                // Only the acknowledged worker may touch the staged files.
+                // A late WMI launch after timeout never gets this signal.
+                fs::rename(&ready, handoff.path().join("go"))?;
+                let _ = handoff.keep();
+                break;
+            }
+            if start.elapsed() >= Duration::from_secs(30) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(launch_error(std::io::Error::other(
+                    "helper acknowledgement timed out",
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for dir in self.dirs {
+            let _ = dir.keep();
+        }
+        for mut tmp in self.files {
             tmp.disable_cleanup(true);
         }
         Ok(true)
@@ -405,7 +525,7 @@ fn validate_browser(browser: &Path) -> Result<()> {
                 "headless_shell.exe" | "chrome-headless-shell.exe"
             )
         {
-            if !magic.starts_with(b"MZ") {
+            if !matches!(subsystem(entry.path()), Ok(2 | 3)) {
                 return Err(OsMiniError::Invalid(format!(
                     "Invalid Windows executable {name}"
                 )));
@@ -464,30 +584,13 @@ pub(crate) fn prepare_managed_browser(dest: &Path, current: &Path) -> Result<()>
 
 #[cfg(windows)]
 pub(crate) fn bundle(cli: &Path, current: &Path, relaunch: bool) -> Result<bool> {
-    use std::os::windows::fs::MetadataExt;
     let root = cli.parent().unwrap();
     let files = programs(root, current)?;
     let dir = current.parent().unwrap();
     let mut batch = Batch::default();
     let browser = root.join("osminibrowser");
     if browser.is_dir() && !invalid_browser(&browser) {
-        for entry in walkdir::WalkDir::new(browser).follow_root_links(false) {
-            let entry = entry.map_err(std::io::Error::from)?;
-            let rel = entry.path().strip_prefix(root).unwrap();
-            if !allowed(rel) {
-                continue;
-            }
-            let dest = dir.join(rel);
-            if fs::symlink_metadata(&dest).is_ok_and(|m| m.file_attributes() & 0x400 != 0) {
-                return Err(OsMiniError::Invalid(format!(
-                    "Refusing to update through a link at {}",
-                    dest.display()
-                )));
-            }
-            if entry.file_type().is_file() {
-                batch.replace(&dest, &fs::read(entry.path())?)?;
-            }
-        }
+        batch.browser(&browser, dir)?;
     }
     for (source, target) in files {
         batch.replace(&target, &fs::read(source)?)?;
@@ -495,9 +598,233 @@ pub(crate) fn bundle(cli: &Path, current: &Path, relaunch: bool) -> Result<bool>
     batch.finish(relaunch)
 }
 
+// The linker marks the desktop binary IMAGE_SUBSYSTEM_WINDOWS_GUI (2)
+// and the CLI WINDOWS_CUI (3), even when both use desktop-gui.
+fn subsystem(path: &Path) -> std::io::Result<u16> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path)?;
+    let mut dos = [0; 64];
+    file.read_exact(&mut dos)?;
+    let offset = u32::from_le_bytes(dos[60..].try_into().unwrap());
+    file.seek(SeekFrom::Start(offset.into()))?;
+    let mut pe = [0; 94];
+    file.read_exact(&mut pe)?;
+    if &dos[..2] != b"MZ" || &pe[..4] != b"PE\0\0" {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(u16::from_le_bytes([pe[92], pe[93]]))
+}
+
+#[cfg(windows)]
+pub async fn startup_repair() -> bool {
+    if std::env::var_os("OSMINIAI_NO_REPAIR").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    let log = |message: &str| {
+        eprintln!("OSminiAI repair: {message}");
+        if let Ok(mut file) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("osminiai-update.log"))
+        {
+            let _ = writeln!(file, "{} repair: {message}", chrono::Utc::now());
+        }
+    };
+    match repair(&exe, dir, &log).await {
+        Ok(exit) => exit,
+        Err(e) => {
+            log(&format!("failed: {e}"));
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn repair(exe: &Path, dir: &Path, log: &dyn Fn(&str)) -> Result<bool> {
+    let desktop = dir.join(PROGRAMS[1]);
+    let browser = dir.join("osminibrowser");
+    let broken_desktop = matches!(subsystem(&desktop), Ok(3));
+    let broken_browser = browser.is_dir() && validate_browser(&browser).is_err();
+    if !broken_desktop && !broken_browser {
+        return Ok(false);
+    }
+    let tag = format!("v{}", current_version());
+    let stamp = dir.join(format!(".osminiai-repair-{tag}"));
+    if stamp
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(900))
+    {
+        return Ok(false);
+    }
+    fs::write(stamp, b"")?;
+    log(&format!(
+        "restoring {tag} (desktop={broken_desktop}, browser={broken_browser})"
+    ));
+    let api = format!(
+        "{}/tags/{tag}",
+        latest_release_url().trim_end_matches("/latest")
+    );
+    let info = fetch_latest_release(&api).await?;
+    if info.tag != tag {
+        return Err(OsMiniError::Invalid("Unexpected repair release tag".into()));
+    }
+    let work = tempfile::tempdir()?;
+    let archive = download_verified_archive(&info, work.path(), |_, _| {}).await?;
+    let cli = extract_osminiai_binary(&archive.archive_path, &work.path().join("release"))?;
+    let root = cli.parent().unwrap();
+    let mut batch = Batch::default();
+    if broken_browser {
+        batch.browser(&root.join("osminibrowser"), dir)?;
+    }
+    if broken_desktop {
+        let source = root.join(PROGRAMS[1]);
+        if subsystem(&source)? != 2 {
+            return Err(OsMiniError::Invalid(
+                "Expected a GUI desktop executable".into(),
+            ));
+        }
+        batch.replace(&desktop, &fs::read(source)?)?;
+    }
+    // Windows may allow renaming the running image. Even then, wait
+    // for the old desktop to exit before launching its GUI replacement.
+    let repairing_self = broken_desktop
+        && exe
+            .file_name()
+            .unwrap()
+            .eq_ignore_ascii_case(std::ffi::OsStr::new(PROGRAMS[1]));
+    if repairing_self {
+        batch.defer(true, exe)?;
+    } else if !batch.finish(true)? {
+        log("repair complete");
+        return Ok(false);
+    }
+    log("staged for repair and restart after exit");
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise the actual job boundary. The locker only lets go once
+    // Start-Process -Wait returns. The restarted test must survive the worker.
+    #[cfg(windows)]
+    #[test]
+    fn deferred_swap_under_wait() {
+        use std::os::windows::{fs::OpenOptionsExt, process::CommandExt};
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        let exe = std::env::current_exe().unwrap();
+        let root = exe.parent().unwrap();
+        if exe.file_name().unwrap() == "swap-probe.exe" {
+            let target = root.join("locked.exe");
+            if fs::read(&target).unwrap() == b"new" {
+                std::thread::sleep(Duration::from_secs(1));
+                fs::write(root.join("restarted"), b"ok").unwrap();
+            } else {
+                let mut batch = Batch::default();
+                batch.replace(&root.join("first.exe"), b"new").unwrap();
+                batch.replace(&target, b"new").unwrap();
+                assert!(batch.finish(true).unwrap());
+            }
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let probe = root.join("swap-probe.exe");
+        fs::copy(exe, &probe).unwrap();
+        let target = root.join("locked.exe");
+        let first = root.join("first.exe");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&first, b"old").unwrap();
+        let lock = File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&target)
+            .unwrap();
+        let start = std::time::Instant::now();
+        let status = std::process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .env("SWAP_PROBE", probe)
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "$ErrorActionPreference='Stop'; $p=Start-Process -WindowStyle Hidden -Wait -PassThru -FilePath $env:SWAP_PROBE -ArgumentList deferred_swap_under_wait; exit $p.ExitCode"])
+            .status().unwrap();
+        assert!(status.success());
+        assert!(start.elapsed() < Duration::from_secs(45));
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        drop(lock);
+        let log = root.join("osminiai-update.log");
+        for _ in 0..200 {
+            if root.join("restarted").exists() {
+                assert_eq!(fs::read(first).unwrap(), b"new");
+                assert_eq!(fs::read(target).unwrap(), b"new");
+                assert!(fs::read_to_string(log)
+                    .unwrap()
+                    .contains("backup locked.exe"));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("missing restart: {:?}", fs::read_to_string(log));
+    }
+
+    fn pe_image(kind: u8) -> [u8; 158] {
+        let mut image = [0; 158];
+        image[..2].copy_from_slice(b"MZ");
+        image[60] = 64;
+        image[64..66].copy_from_slice(b"PE");
+        image[156] = kind;
+        image
+    }
+
+    #[test]
+    fn desktop_subsystem_distinguishes_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(PROGRAMS[1]);
+        for kind in [2, 3] {
+            let image = pe_image(kind);
+            fs::write(&path, image).unwrap();
+            assert_eq!(subsystem(&path).unwrap(), kind as u16);
+        }
+    }
+
+    #[test]
+    fn browser_and_program_commit_or_rollback_together() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let browser = root.join("osminibrowser");
+        let next = root.join("next");
+        let exe = root.join(PROGRAMS[0]);
+        let stage = root.join("stage");
+        for path in [&browser, &next] {
+            fs::create_dir(path).unwrap();
+        }
+        fs::write(browser.join("linux.so"), b"old").unwrap();
+        fs::write(next.join("headless_shell.exe"), b"MZ").unwrap();
+        fs::write(&exe, b"before").unwrap();
+        let files = [
+            (browser.clone(), next.clone()),
+            (exe.clone(), stage.clone()),
+        ];
+        assert!(swap_all(&files).is_err());
+        assert!(browser.join("linux.so").exists());
+        assert_eq!(fs::read(&exe).unwrap(), b"before");
+        fs::write(stage, b"after").unwrap();
+        swap_all(&files).unwrap();
+        assert!(!browser.join("linux.so").exists());
+        assert!(browser.join("headless_shell.exe").exists());
+        assert_eq!(fs::read(exe).unwrap(), b"after");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    }
 
     #[test]
     fn programs_never_fall_back_to_cli() {
@@ -528,13 +855,13 @@ mod tests {
         let root = dir.path();
         assert!(validate_browser(root).is_err());
         for shell in ["headless_shell.exe", "chrome-headless-shell.exe"] {
-            fs::write(root.join(shell), b"bad").unwrap();
-            assert!(validate_browser(root).is_err());
             fs::write(root.join(shell), b"MZ").unwrap();
+            assert!(validate_browser(root).is_err());
+            fs::write(root.join(shell), pe_image(3)).unwrap();
             assert!(validate_browser(root).is_ok());
             fs::remove_file(root.join(shell)).unwrap();
         }
-        fs::write(root.join("headless_shell.exe"), b"MZ").unwrap();
+        fs::write(root.join("headless_shell.exe"), pe_image(3)).unwrap();
         fs::create_dir(root.join("bin")).unwrap();
         for (name, data) in [
             ("bin/x.so", "x"),

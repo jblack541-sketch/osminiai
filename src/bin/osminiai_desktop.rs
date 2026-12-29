@@ -63,6 +63,13 @@ mod windows_desktop {
     }
 
     pub fn run() -> osminiai::Result<()> {
+        if tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(osminiai::updater::startup_repair())
+        {
+            return Ok(());
+        }
         osminiai::updater::cleanup_leftover_old_binary();
         let args: Vec<String> = std::env::args().skip(1).collect();
         let no_mini = args

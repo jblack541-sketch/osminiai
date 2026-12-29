@@ -909,6 +909,8 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
 
 #[cfg(any(windows, test))]
 mod windows;
+#[cfg(windows)]
+pub use windows::startup_repair;
 
 #[cfg(windows)]
 pub(crate) use windows::{bundle as replace_windows_bundle, prepare_managed_browser};

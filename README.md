@@ -66,6 +66,12 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 
 **Download OSminiAI v1.8.9:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/osminiai-v1.8.9-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/osminiai-v1.8.9-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
+## What's new in v1.9.12
+
+- **Windows updates no longer fail on locked files.** Files in use are moved aside under unique backup names, and if a file is still locked a hidden helper finishes the update after OSminiAI closes. The desktop app and the command-line program are each updated with their own file.
+- **The real OSminiBrowser on Windows.** The Windows download now ships Joe's own Windows OSminiBrowser build (earlier Windows zips carried the Linux browser), the Linux download keeps the Linux OSminiBrowser and VROOOM, and a check stops the release if an archive has the wrong one.
+- Mini Android 1.9.9 remains the latest companion app.
+
 ## What's new in v1.9.11
 
 - **Agents can use tools on your PC.** Workspace agents get a tool-calling loop with a per-agent PC Access setting: Off, Read-only (the default), Ask (you approve or deny each change with an inline Approve/Deny card), or Auto (up to 8 tool steps per turn, with a workspace snapshot saved before anything is changed).
@@ -495,7 +501,7 @@ scripts/package-release.ps1
 
 The Linux script writes `dist/releases/osminiai-v1.8.9-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.8.9-win64.zip`. The Linux archive contains the `osminiai` binary. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains the built-in Tailscale helper (`osminiai-tailnet` or `osminiai-tailnet.exe`) next to the program, plus `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, the example `skills/` recipes, and the zero-secrets `free-ai-stack/` kit. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
 
-Release CI downloads a pinned Chrome for Testing headless shell for each platform. For local packaging, set `OSMINIBROWSER_RUNTIME_DIR` for Linux and `OSMINIBROWSER_RUNTIME_DIR_WINDOWS` for Windows (including MinGW cross-builds). Each points directly to the folder containing the shell and its libraries. Unset inputs omit that platform’s browser. Validation requires Python 3.
+Release CI downloads the pinned OSminiBrowser runtime assets for Linux and Windows and the VROOOM renderer for Linux. For local packaging, set `OSMINIBROWSER_RUNTIME_DIR` for Linux and `OSMINIBROWSER_RUNTIME_DIR_WINDOWS` for Windows (including MinGW cross-builds). Each points directly to the folder containing the shell and its libraries. Unset inputs omit that platform’s browser. Validation requires Python 3.
 
 For a manual Windows repackage, extract the ZIP into a clean staging folder, replace the entire `osminibrowser/` beside the CLI with the contents of `OSMINIBROWSER_RUNTIME_DIR_WINDOWS`, and create a fresh ZIP preserving the top-level folder. Run `python scripts/check-browser-payload.py windows dist/releases/osminiai-v*-win64.zip --required` in Bash before regenerating SHA256SUMS.txt and uploading. For Linux use the Linux input and `python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-x86_64.tar.gz --required`.
 

@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 env:
-  HEADLESS_VERSION: "159.0.8154.112"
+  RUNTIME_BASE_URL: https://github.com/jblack541-sketch/osminiai/releases/download/osminibrowser-runtime-2026-12-28
 
 jobs:
   linux:
@@ -23,21 +23,31 @@ jobs:
         run: |
           rustup target add x86_64-unknown-linux-gnu
           RUSTFLAGS="-D warnings" cargo test --locked --all-targets
-      - name: Fetch pinned browser
+      - name: Fetch pinned OSminiBrowser and VROOOM
         shell: bash
         run: |
           cd "$RUNNER_TEMP"
-          curl -fSL --retry 3 "https://storage.googleapis.com/chrome-for-testing-public/$HEADLESS_VERSION/linux64/chrome-headless-shell-linux64.zip" -o browser.zip
-          unzip -q browser.zip
-          mv chrome-headless-shell-linux64/chrome-headless-shell chrome-headless-shell-linux64/headless_shell
-          echo "OSMINIBROWSER_RUNTIME_DIR=$RUNNER_TEMP/chrome-headless-shell-linux64" >> "$GITHUB_ENV"
+          curl -fSL --retry 3 "$RUNTIME_BASE_URL/osminibrowser-linux-x86_64.zip" -o osminibrowser-linux-x86_64.zip
+          echo "cfe8058338b74ab19228c5c9f55aaa1844c2644dc1ecf3e1aa79ff1dbff6349e  osminibrowser-linux-x86_64.zip" | sha256sum -c -
+          unzip -q osminibrowser-linux-x86_64.zip -d osminibrowser-linux
+          curl -fSL --retry 3 "$RUNTIME_BASE_URL/vrooom-linux-x86_64.zip" -o vrooom-linux-x86_64.zip
+          echo "0084d4208d8449df4e1ea243f556e736aa30b849ddd1a071eb901dcd7037f4d1  vrooom-linux-x86_64.zip" | sha256sum -c -
+          unzip -q vrooom-linux-x86_64.zip -d vrooom-linux
+          chmod +x osminibrowser-linux/headless_shell
+          echo "OSMINIBROWSER_RUNTIME_DIR=$RUNNER_TEMP/osminibrowser-linux" >> "$GITHUB_ENV"
+          echo "VROOOM_ICD_DIR=$RUNNER_TEMP/vrooom-linux" >> "$GITHUB_ENV"
       - name: Package
         run: |
           sudo apt-get update
           sudo apt-get install -y zip
           chmod +x scripts/package-release.sh
           scripts/package-release.sh
-          ls dist/releases/osminiai-v*-linux-x86_64.tar.gz
+      - name: Verify linux VROOOM
+        shell: bash
+        run: |
+          for archive in dist/releases/osminiai-v*-linux-x86_64.tar.gz; do
+            tar -tzf "$archive" "$(basename "$archive" .tar.gz)/vrooom/libvulkan_vrooom.so"
+          done
       - name: Verify linux browser
         shell: bash
         run: python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-x86_64.tar.gz --required
@@ -61,10 +71,10 @@ jobs:
         shell: bash
         run: |
           cd "$RUNNER_TEMP"
-          curl -fSL --retry 3 "https://storage.googleapis.com/chrome-for-testing-public/$HEADLESS_VERSION/win64/chrome-headless-shell-win64.zip" -o browser.zip
-          unzip -q browser.zip
-          mv chrome-headless-shell-win64/chrome-headless-shell.exe chrome-headless-shell-win64/headless_shell.exe
-          echo "OSMINIBROWSER_RUNTIME_DIR_WINDOWS=$RUNNER_TEMP/chrome-headless-shell-win64" >> "$GITHUB_ENV"
+          curl -fSL --retry 3 "$RUNTIME_BASE_URL/osminibrowser-win64.zip" -o osminibrowser-win64.zip
+          echo "cf3318f84d19f80eee5eaf38a7c617489cb2696bc4ce7d9b010db9f40560b242  osminibrowser-win64.zip" | sha256sum -c -
+          unzip -q osminibrowser-win64.zip -d osminibrowser-win64
+          echo "OSMINIBROWSER_RUNTIME_DIR_WINDOWS=$RUNNER_TEMP/osminibrowser-win64" >> "$GITHUB_ENV"
       - name: Package
         shell: pwsh
         run: scripts/package-release.ps1

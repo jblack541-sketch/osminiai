@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## v1.9.12
+
+- Windows updates now retry hidden helper startup under PowerShell `Start-Process -Wait`, replace the entire browser folder, and roll back failed batches.
+- Windows startup repairs CLI copies installed as the desktop app and incompatible browser files left by 1.9.11 using the verified current release. Set `OSMINIAI_NO_REPAIR=1` to skip repair.
+- Windows updater: program files that are in use are moved aside to unique `.old-<timestamp>-<pid>-<n>` names instead of a fixed `.old` that an earlier update may have left locked. When a file is still in use, the new file is staged beside it and a hidden PowerShell helper finishes the swap after OSminiAI exits, then relaunches it. Stale `.old`/`.old-*` backups are cleaned up at startup, and a backup is restored if the installed file is missing.
+- Windows updater errors now say a file is read-only only when it has the read-only attribute; otherwise they say the file may be in use.
+- Windows updates map each program by name, so `OSminiAI-Desktop.exe` is never overwritten by the CLI `osminiai.exe`.
+- Release packages: CI downloads Joe's own pinned OSminiBrowser runtime for each platform (the Windows OSminiBrowser build for the win64 zip, the Linux OSminiBrowser 162 build plus VROOOM for the Linux tarball) by sha256 from the `osminibrowser-runtime-2026-12-28` release, instead of stock Chrome for Testing, and the release stops if a Windows or Linux archive carries the wrong browser. The updater also skips an incompatible `osminibrowser` payload and keeps the installed browser.
+- Mini Android stays at 1.9.9; there are no Mini changes in 1.9.12.
+
 ## v1.9.11
 
 - Agents PC tool-calling loop: workspace agents can now use tools during a turn. Each agent has a PC Access setting (`tool_mode`): `off`, `read-only` (the default), `ask` (each changing action shows an inline Approve/Deny card before it runs), or `auto` (up to 8 tool steps per turn, with a workspace snapshot taken before any tool that changes files).

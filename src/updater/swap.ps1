@@ -1,58 +1,127 @@
-# Static -Command script. All paths and arguments arrive as data over stdin.
+# $path is supplied by the encoded launcher. Never evaluate job data as code.
 $ErrorActionPreference = 'Stop'
-$reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
-$job = $reader.ReadToEnd() | ConvertFrom-Json
-$reader.Dispose()
+$job = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
 if (!$job.files) { exit 1 }
-# The parent waits for our acknowledgement, so acquire its handle first.
-$parentProcess = Get-Process -Id $job.parent
-[void]$parentProcess.Handle
-$ack = [Console]::OpenStandardOutput()
-$ack.WriteByte(1)
-$ack.Flush()
-$ack.Dispose()
-# No further pipe I/O. A successful Move consumes the stage. Leave all
-# unprocessed stages intact on timeout, swap failure or rollback failure.
-try {
-    if (!$parentProcess.WaitForExit(120000)) { throw 'Parent did not exit within two minutes.' }
-    $deadline = [DateTime]::UtcNow.AddMinutes(2)
-    foreach ($file in $job.files) {
-        $counter = 0
-        $old = $null
-        while ([IO.File]::Exists($file.target)) {
-            $counter++
-            $candidate = $file.target + '.old-' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + '-' + $PID + '-' + $counter
+$dir = [IO.Path]::GetDirectoryName($path)
+$log = [IO.Path]::Combine([IO.Path]::GetDirectoryName($job.exe), 'osminiai-update.log')
+function LogMessage($message) {
+    try {
+        [IO.File]::AppendAllText($log, ([DateTime]::UtcNow.ToString('o') + " worker=$PID " + $message + [Environment]::NewLine))
+    } catch {}
+}
+function MoveItemExact($item, $source, $destination, $phase) {
+    try {
+        if ($item.directory) { [IO.Directory]::Move($source, $destination) }
+        else { [IO.File]::Move($source, $destination) }
+    } catch {
+        $cause = $_.Exception.GetBaseException()
+        $from = [IO.Path]::GetFileName($source)
+        $to = [IO.Path]::GetFileName($destination)
+        throw "$phase $from -> $to (HRESULT $($cause.HResult), $($cause.GetType().Name))"
+    }
+}
+function RemoveItemExact($item, $name) {
+    try {
+        if ($item.directory) { [IO.Directory]::Delete($name, $true) }
+        else { [IO.File]::Delete($name) }
+    } catch { LogMessage "cleanup failed: $([IO.Path]::GetFileName($name))" }
+}
+function RestoreBatch($installed, $backups) {
+    # Retry transient rollback locks independently of the update deadline.
+    # Always attempt remaining restores, even if one move stays blocked.
+    $until = [DateTime]::UtcNow.AddMinutes(2)
+    $failed = @()
+    # An entry can occur in both lists. Undo its install first, then
+    # restore its original in the second pass.
+    $index = 0
+    foreach ($item in ($installed + $backups)) {
+        $undo = $index -lt $installed.Count
+        $index++
+        $reported = $false
+        while ($true) {
             try {
-                [IO.File]::Move($file.target, $candidate)
-                $old = $candidate
+                if ($undo) { MoveItemExact $item $item.target $item.stage 'rollback' }
+                else { MoveItemExact $item $item.old $item.target 'restore' }
                 break
             } catch {
-                if ([DateTime]::UtcNow -gt $deadline) { throw }
+                if (!$reported) {
+                    LogMessage "retrying: $($_.Exception.Message)"
+                    $reported = $true
+                }
+                if ([DateTime]::UtcNow -ge $until) {
+                    $failed += $_.Exception.Message
+                    break
+                }
                 Start-Sleep -Milliseconds 250
             }
         }
-        try {
-            [IO.File]::Move($file.stage, $file.target)
-        } catch {
-            if ($old) { [IO.File]::Move($old, $file.target) }
-            throw
-        }
-        if ($old) {
-            try { [IO.File]::Delete($old) } catch {}
-        }
     }
+    if ($failed.Count) { throw ($failed -join ', ') }
+}
+try {
+    $parentProcess = Get-Process -Id $job.parent
+    [void]$parentProcess.Handle
+    # Publish only after closing the file so the parent can rename it immediately.
+    $pending = [IO.Path]::Combine($dir, 'pending')
+    [IO.File]::WriteAllText($pending, '1')
+    [IO.File]::Move($pending, [IO.Path]::Combine($dir, 'ready'))
+    $exited = $parentProcess.WaitForExit(120000)
+    $parentProcess.Dispose()
+    $go = [IO.Path]::Combine($dir, 'go')
+    if (![IO.File]::Exists($go)) { exit 1 }
+    try {
+        [IO.File]::Delete($go)
+        [IO.File]::Delete($path)
+        [IO.Directory]::Delete($dir)
+    } catch { LogMessage 'handoff cleanup failed' }
+    try {
+        if (!$exited) { throw 'Parent did not exit within two minutes.' }
+        $deadline = [DateTime]::UtcNow.AddMinutes(2)
+        $attempt = 0
+        $lastFailure = ''
+        while ($true) {
+            $attempt++
+            $backups = @()
+            $installed = @()
+            try {
+                foreach ($file in $job.files) {
+                    if ([IO.File]::Exists($file.target) -or [IO.Directory]::Exists($file.target)) {
+                        MoveItemExact $file $file.target $file.old 'backup'
+                        $backups = @($file) + $backups
+                    }
+                }
+                foreach ($file in $job.files) {
+                    MoveItemExact $file $file.stage $file.target 'install'
+                    $installed = @($file) + $installed
+                }
+                break
+            } catch {
+                $failure = $_.Exception.Message
+                if ($lastFailure -ne $failure) {
+                    LogMessage "attempt $attempt failed: $failure"
+                    $lastFailure = $failure
+                }
+                RestoreBatch $installed $backups
+                if ([DateTime]::UtcNow -ge $deadline) { throw "timeout after $attempt attempts: $failure" }
+                Start-Sleep -Milliseconds 250
+            }
+        }
+    } catch {
+        foreach ($file in $job.files) { RemoveItemExact $file $file.stage }
+        throw
+    }
+    foreach ($file in $backups) { RemoveItemExact $file $file.old }
+    LogMessage "swap complete after $attempt attempts"
     if ($job.restart) {
         $start = New-Object System.Diagnostics.ProcessStartInfo
         $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
         $start.FileName = $job.exe
         $start.Arguments = $job.arguments
-        [void][Diagnostics.Process]::Start($start)
+        $process = [Diagnostics.Process]::Start($start)
+        LogMessage "restarted $([IO.Path]::GetFileName($job.exe)) pid=$($process.Id)"
     }
 } catch {
-    $failure = $_.Exception.Message
-    try {
-        $log = [IO.Path]::Combine([IO.Path]::GetDirectoryName($job.exe), 'osminiai-update.log')
-        [IO.File]::WriteAllText($log, ([DateTime]::UtcNow.ToString('o') + ' ' + $failure))
-    } catch {}
+    LogMessage "failed: $($_.Exception.Message)"
     exit 1
 }

@@ -826,6 +826,10 @@ async fn companion_command(
 }
 
 pub async fn run() -> osminiai::Result<()> {
+    #[cfg(windows)]
+    if crate::updater::startup_repair().await {
+        return Ok(());
+    }
     crate::auto_update::startup().await;
     let mut matches = Cli::command().try_get_matches().unwrap_or_else(|e| {
         if e.use_stderr() && std::env::args_os().any(|s| s == "--json") {
@@ -1188,6 +1192,9 @@ fn maybe_handoff_to_desktop() -> osminiai::Result<bool> {
     let desktop = osminiai::desktop::desktop_exe_beside(&cli_exe);
     if osminiai::desktop::should_handoff_to_desktop(args_len, desktop.as_deref()) {
         if let Some(desktop) = desktop {
+            if desktop.file_name().unwrap().eq_ignore_ascii_case(cli_exe.file_name().unwrap()) {
+                return Ok(false);
+            }
             osminiai::desktop::launch_desktop_detached(&desktop)?;
             return Ok(true);
         }
