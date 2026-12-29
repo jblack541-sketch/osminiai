@@ -1971,7 +1971,7 @@ pub async fn run(
             }
             println!("{}", super::INSTRUCTIONS);
             let name = serde_json::to_string(&c.bot)?;
-            println!("osminiai team inbox --bot {name}\nosminiai team post --bot {name} --reply-to <id> --doing \"...\" --strict");
+            println!("osminiai team inbox --bot {name}\nosminiai team post --bot {name} --reply-to <id> --doing \"...\"");
             println!(
                 "{}",
                 super::route_rule(c.bot.as_deref().unwrap_or_default())

@@ -17,7 +17,8 @@ pub fn annotate(mut t: Value) -> Value {
     let name = t["name"].as_str().unwrap_or_default();
     let read = matches!(
         name,
-        "session_list"
+        "team_context"
+            | "session_list"
             | "lock_list"
             | "vfs_read"
             | "vfs_list"
