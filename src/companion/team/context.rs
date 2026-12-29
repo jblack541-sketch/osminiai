@@ -413,6 +413,11 @@ mod tests {
         assert_eq!(reply(home, Some("old"))?, off);
         assert_eq!(search(home, "private")?, off);
         assert!(!home.join("team/context-index.sqlite").exists());
+        let owner = preview(home)?;
+        assert_eq!(owner["settings"]["share"], false);
+        assert_eq!(owner["settings"]["folders"], json!(s.folders));
+        assert!(owner["text"].as_str().unwrap().contains("private note"));
+        assert_eq!(reply(home, None)?, off);
         s.remove_folder(home)?;
         s.share = true;
         s.save(home)?;
@@ -741,10 +746,12 @@ mod tests {
     fn stable_hash_and_short_since_reply() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let home = dir.path();
-        let mut s = Settings::default();
-        s.share = true;
+        let mut s = Settings {
+            share: true,
+            note: "token=hidden".into(),
+            ..Settings::default()
+        };
         s.add_folder(home)?;
-        s.note = "token=hidden".into();
         s.save(home)?;
         let first = reply(home, None)?;
         let hash = first["hash"].as_str().unwrap();
@@ -829,8 +836,10 @@ mod tests {
                 "opaque-value".into(),
             )),
         )?;
-        let mut s = Settings::default();
-        s.note = "opaque-value".into();
+        let mut s = Settings {
+            note: "opaque-value".into(),
+            ..Settings::default()
+        };
         s.save(home)?;
         fs::write(
             home.join("team/history.json"),

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Owners can preview and share a Team context box with bots, including a pinned note, Team updates and recent file changes. Bots can search selected folders for snippets. Sharing is off by default.
+
 ## v1.9.14
 
 - Version 1.9.13 was never published; its changes ship in 1.9.14 together with the fixes below.
