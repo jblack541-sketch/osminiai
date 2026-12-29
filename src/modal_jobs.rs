@@ -33,7 +33,9 @@ fn err(code: StatusCode, msg: impl Into<String>) -> Error {
 }
 
 /// L40S list price used only for the estimate shown before a job. Modal bills per second.
-const L40S_USD_PER_HOUR: f64 = 1.95;
+/// modal.com/pricing lists the L40S at $0.000553 per second, about $1.99 per hour.
+const L40S_USD_PER_SECOND: f64 = 0.000553;
+const L40S_USD_PER_HOUR: f64 = L40S_USD_PER_SECOND * 3600.0;
 const DEFAULT_MONTHLY_LIMIT_USD: f64 = 20.0;
 const DEFAULT_MONTHLY_CREDIT_USD: f64 = 30.0;
 const APPROVAL_TTL: Duration = Duration::from_secs(10 * 60);

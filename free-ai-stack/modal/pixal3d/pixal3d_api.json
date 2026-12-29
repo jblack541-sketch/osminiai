@@ -423,11 +423,6 @@
     "class_type": "RemeshMesh",
     "inputs": {
       "resolution": 768,
-      "sign_mode": {
-        "sign_mode": "solid",
-        "fill": 20,
-        "qef": false
-      },
       "band": 1,
       "project_back": 0,
       "fix_poles": false,
@@ -437,7 +432,10 @@
       "mesh": [
         "92",
         0
-      ]
+      ],
+      "sign_mode": "solid",
+      "sign_mode.fill": 20,
+      "sign_mode.qef": false
     }
   },
   "248": {

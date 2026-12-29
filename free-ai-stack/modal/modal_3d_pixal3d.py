@@ -122,6 +122,7 @@ def _has_transparency(data: bytes) -> bool:
     timeout=JOB_TIMEOUT_SECONDS,
     retries=0,  # never restart automatically after a failure
     max_containers=1,  # one GPU at most
+    scaledown_window=2,  # stop the container as soon as the job ends
 )
 def picture_to_3d(picture: bytes, seed: int = 42) -> bytes:
     import glob
@@ -198,6 +199,97 @@ def picture_to_3d(picture: bytes, seed: int = 42) -> bytes:
             server.wait(timeout=20)
         except subprocess.TimeoutExpired:
             server.kill()
+
+
+def _check_setup() -> dict:
+    """CPU only: model files present, ComfyUI starts, workflow passes validation."""
+    import json
+    import urllib.request
+
+    _link_models()
+    files = {}
+    for _, name in MODEL_FILES:
+        p = os.path.join(COMFY_DIR, "models", name)
+        files[name] = os.path.getsize(p) if os.path.exists(p) else 0
+    with open("/opt/pixal3d_api.json", encoding="utf-8") as fh:
+        prompt = json.load(fh)
+    prompt["316"]["inputs"]["value"] = False
+    # A tiny opaque PNG as the input picture.
+    import struct, zlib
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+    w = h = 64
+    raw = b"".join(b"\x00" + b"\xc0\x80\x40" * w for _ in range(h))
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+    os.makedirs(os.path.join(COMFY_DIR, "input"), exist_ok=True)
+    with open(os.path.join(COMFY_DIR, "input", "osminiai_input.png"), "wb") as fh:
+        fh.write(png)
+    prompt["122"]["inputs"]["image"] = "osminiai_input.png"
+
+    server = subprocess.Popen(
+        ["python", "main.py", "--cpu", "--listen", "127.0.0.1", "--port", "8188", "--disable-all-custom-nodes"],
+        cwd=COMFY_DIR,
+    )
+    try:
+        base = "http://127.0.0.1:8188"
+        deadline = time.time() + 240
+        while True:
+            try:
+                urllib.request.urlopen(base + "/system_stats", timeout=5)
+                break
+            except Exception:
+                if time.time() > deadline or server.poll() is not None:
+                    raise RuntimeError("ComfyUI did not start")
+                time.sleep(1)
+        info = json.load(urllib.request.urlopen(base + "/object_info", timeout=60))
+        missing_nodes = sorted({n["class_type"] for n in prompt.values()} - set(info))
+        req = urllib.request.Request(
+            base + "/prompt", data=json.dumps({"prompt": prompt}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            res = json.load(urllib.request.urlopen(req, timeout=60))
+            accepted, errors = True, res.get("node_errors")
+            pid = res.get("prompt_id")
+            # Do not run the workflow on CPU: remove it from the queue and interrupt.
+            urllib.request.urlopen(urllib.request.Request(
+                base + "/queue", data=json.dumps({"delete": [pid]}).encode(),
+                headers={"Content-Type": "application/json"}), timeout=30)
+            urllib.request.urlopen(urllib.request.Request(base + "/interrupt", data=b"", method="POST"), timeout=30)
+        except urllib.error.HTTPError as e:
+            accepted, errors = False, json.loads(e.read().decode())
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            server.kill()
+    import subprocess as sp
+    commit = sp.check_output(["git", "-C", COMFY_DIR, "rev-parse", "HEAD"], text=True).strip()
+    return {"files": files, "missing_nodes": missing_nodes, "accepted": accepted,
+            "errors": errors, "comfy_commit": commit, "nodes": len(prompt)}
+
+
+@app.function(
+    image=image,
+    volumes={CACHE_DIR: model_cache},
+    timeout=15 * 60,
+    retries=0,
+    max_containers=1,
+    scaledown_window=2,
+)
+def setup_check() -> dict:
+    return _check_setup()
+
+
+@app.local_entrypoint()
+def setup():
+    import json
+
+    print("OSMINIAI_SETUP " + json.dumps(setup_check.remote()))
 
 
 @app.local_entrypoint()
