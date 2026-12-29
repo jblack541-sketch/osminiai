@@ -577,6 +577,7 @@
           <button class="primary" id="context-save" type="button">Save</button>
         </fieldset>
         <p id="context-status" role="status"></p>
+        <p id="context-warning" role="status" hidden></p>
         <div class="row">Owner preview <button class="ghost" id="context-refresh">Refresh</button></div>
         <pre id="context-preview"></pre>
         <div class="row">
@@ -1544,8 +1545,13 @@
           renderContext(result.settings, "note" in change);
           if (change.add_folder) contextFolder.value = "";
         }
-        const {settings, text} = await api(teamPath + "/context");
+        const {settings, text, warning} = await api(teamPath + "/context");
         renderContext(settings);
+        const warn = $("context-warning");
+        if (warn) {
+          warn.hidden = !warning;
+          warn.textContent = warning || "";
+        }
         $("context-preview").textContent = text;
         const shared = settings.share && settings.folders.length > 0;
         status.textContent = (saved ? "Saved. " : "") + (shared ? "Sharing with bots." : "Nothing shared.");
