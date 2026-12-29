@@ -16,7 +16,7 @@
       '<p>Jobs you mark private or 18+ can still run. They leave this PC and go to Modal, so the approval shows a warning first.</p>' +
       '<p id="mj-startup"></p>' +
       '<label>Job: <select id="mj-kind"><option value="chat">Big-model chat (gpt-oss-20b)</option><option value="3d">Picture to 3D model (Pixal3D)</option></select></label> ' +
-      '<div id="mj-chat"><label>Message<br><textarea id="mj-prompt" rows="3" style="width:100%"></textarea></label></div>' +
+      '<div id="mj-chat"><label>Message<br><textarea id="mj-prompt" rows="3" style="width:100%;min-height:80px"></textarea></label></div>' +
       '<div id="mj-3d" hidden><label>Picture (PNG or JPG; transparent PNG is fine)<br><input id="mj-image" type="file" accept="image/png,image/jpeg,image/webp"></label></div>' +
       '<p><label><input type="checkbox" id="mj-private"> This is private</label> <label><input type="checkbox" id="mj-adult"> This is 18+ content</label></p>' +
       '<p>Sexual content involving minors is not allowed and will not be run.</p>' +
