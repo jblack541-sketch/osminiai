@@ -282,27 +282,51 @@ fn wake_secret_windows_acl_failure_saves_nothing() {
 }
 
 #[test]
-fn saved_wake_secret_windows_acl_does_not_reopen_restrictively_inherited_file() {
+fn saved_wake_secret_windows_acl_refuses_private_creation_under_restrictive_inheritance() {
     let root = tempfile::tempdir().unwrap();
-    // Inherited child rights omit WRITE_DAC. Creation must supply a protected
-    // private descriptor instead of relying on a later DACL change.
+    // Windows permits ordinary inherited file creation here, but refuses
+    // creation with our explicit protected private DACL (Access denied).
+    // Saving must fail closed rather than fall back to an inherited DACL.
     set_dacl(
         root.path(),
         "D:P(A;;FA;;;OW)(A;OICIIO;FRFWSD;;;OW)(A;OICI;FA;;;SY)",
     );
     let before = actual_dacl(root.path());
-    let tmp = private_credential_tmp(root.path()).expect("stage with private creation ACL");
-    assert_eq!(tmp.as_file().metadata().unwrap().len(), 0);
-    assert_private_file(tmp.path());
-    let staging_path = tmp.path().to_path_buf();
-    drop(tmp);
-    assert!(!staging_path.exists(), "tempfile must clean up its open file");
+    let error = private_credential_tmp(root.path()).unwrap_err();
+    assert!(
+        error.to_string().contains("os error 5"),
+        "expected private creation to be denied, got: {error}"
+    );
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     let path = root.path().join("wake-secret-test.txt");
-    save_private_secret(&path, "test-only-placeholder")
-        .unwrap_or_else(|e| panic!("save without reopening restrictively inherited file: {e}"));
-    assert_private_file(&path);
-    assert_eq!(fs::read(&path).unwrap(), b"test-only-placeholder");
-    assert_eq!(actual_dacl(root.path()), before);
+    for preexisting in [false, true] {
+        let file_acl = if preexisting {
+            // Ordinary creation succeeds with this parent's inherited rights.
+            fs::write(&path, b"existing-placeholder\n").unwrap();
+            Some(actual_dacl(&path))
+        } else {
+            None
+        };
+        let error = save_private_secret(&path, "must-never-be-saved").unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains("create private credential staging file")
+                && message.contains("os error 5"),
+            "expected private staging creation to be denied, got: {error}"
+        );
+        if let Some(file_acl) = file_acl {
+            assert_eq!(fs::read(&path).unwrap(), b"existing-placeholder\n");
+            assert_eq!(actual_dacl(&path), file_acl, "existing file ACL changed");
+        } else {
+            assert!(!path.exists(), "failed save must not create the secret file");
+        }
+        assert_eq!(
+            fs::read_dir(root.path()).unwrap().count(),
+            usize::from(preexisting),
+            "failed save must not leave staging files"
+        );
+        assert_eq!(actual_dacl(root.path()), before, "parent ACL changed");
+    }
 }
 
 #[test]
