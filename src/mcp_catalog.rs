@@ -6,7 +6,7 @@ use std::{fs::File, io::Read, path::Path};
 use walkdir::WalkDir;
 
 const MAX: usize = 1024 * 1024;
-const PROMPTS: [(&str, &str); 4] = [
+pub(crate) const PROMPTS: [(&str, &str); 4] = [
     ("osminiai_guide","Read the OSminiAI command and tool guide."),
     ("workspace-review", "Inspect the workspace with vfs_list and vfs_read. Summarize its structure and flag risks with file references. Make no changes."),
     ("change-plan", "Use vfs_search and vfs_read to identify affected files. Propose a minimal change plan and concrete verification steps. Wait for confirmation before edits."),
@@ -17,7 +17,8 @@ pub fn annotate(mut t: Value) -> Value {
     let name = t["name"].as_str().unwrap_or_default();
     let read = matches!(
         name,
-        "session_list"
+        "team_context"
+            | "session_list"
             | "lock_list"
             | "vfs_read"
             | "vfs_list"

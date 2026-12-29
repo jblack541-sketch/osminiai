@@ -84,7 +84,7 @@ pub fn render(machine: bool) -> String {
     }
     let version = env!("CARGO_PKG_VERSION");
     let team = crate::companion::team::INSTRUCTIONS;
-    let start = format!("Run `osminiai connect --list`, then `osminiai connect <agent>` and restart the agent. For manual MCP setup use stdio with `osminiai mcp`. Start with kernel_info and vfs_list before editing. For Team, use Add agent on the dashboard and share the code privately. Run `osminiai team join --code-stdin` on the agent machine. {team} Click Mini to chat. Check with `osminiai update --check` or enable daily checks with `osminiai update --auto on`.");
+    let start = format!("Run `osminiai connect --list`, then `osminiai connect <agent>` and restart the agent. For manual MCP setup use stdio with `osminiai mcp`. Start with kernel_info and vfs_list before editing. For Team, use Add agent on the dashboard and share the code privately. Run `osminiai team join --code-stdin` on the agent machine. {team} Click Mini to chat. See https://osminiai.org/agents.md for when and how to use each capability. Check with `osminiai update --check` or enable daily checks with `osminiai update --auto on`.");
     if machine {
         return json!({
             "version": version,
@@ -138,5 +138,87 @@ mod tests {
         let parsed: Value = serde_json::from_str(&json_str).unwrap();
         assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
         assert!(json_str.contains("osminiai connect") && json_str.contains("vfs_read"));
+    }
+}
+
+#[cfg(test)]
+mod agent_docs_tests {
+    use super::*;
+
+    const CORE: &str = include_str!("../docs/agents.md");
+    const INDEX: &str = include_str!("../docs/llms.txt");
+    const DETAILS: [(&str, &str); 4] = [
+        (
+            "agent-workspaces.md",
+            include_str!("../docs/agent-workspaces.md"),
+        ),
+        (
+            "agent-automation.md",
+            include_str!("../docs/agent-automation.md"),
+        ),
+        ("agent-team.md", include_str!("../docs/agent-team.md")),
+        ("agent-setup.md", include_str!("../docs/agent-setup.md")),
+    ];
+
+    fn mentioned(docs: &str, name: &str) -> bool {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+        docs.match_indices(name).any(|(start, _)| {
+            let before = docs[..start].chars().next_back();
+            let after = docs[start + name.len()..].chars().next();
+            !before.is_some_and(word) && !after.is_some_and(word)
+        })
+    }
+
+    fn commands(cmd: &Command, path: &str, out: &mut Vec<String>) {
+        for child in cmd.get_subcommands() {
+            if child.get_name() == "help" {
+                continue;
+            }
+            let next = format!("{path} {}", child.get_name());
+            out.push(next.clone());
+            commands(child, &next, out);
+        }
+    }
+
+    #[test]
+    fn agent_guide_mentions_every_cli_command_and_mcp_tool() {
+        let mut docs = CORE.to_string();
+        for (page, text) in DETAILS {
+            docs.push('\n');
+            docs.push_str(text);
+            assert!(CORE.contains(page), "docs/agents.md does not link to {page}");
+            assert!(INDEX.contains(page), "docs/llms.txt does not link to {page}");
+        }
+
+        let mut cmd = crate::cli::Cli::command();
+        cmd.build();
+        let mut names = Vec::new();
+        commands(&cmd, "osminiai", &mut names);
+        for tool in crate::mcp::tool_catalog() {
+            names.push(tool["name"].as_str().expect("MCP tool name").to_string());
+        }
+        for prompt in crate::mcp_catalog::PROMPTS {
+            names.push(prompt.0.to_string());
+        }
+        names.push("osminiai://guide".to_string());
+
+        let missing: Vec<_> = names
+            .iter()
+            .filter(|name| !mentioned(&docs, name))
+            .cloned()
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "Document these in docs/agents.md or its linked agent pages:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    #[test]
+    fn agent_guide_matching_requires_whole_names() {
+        let docs = "Run `osminiai host desktop-add app` or call `vfs_read_extra`.";
+        assert!(mentioned(docs, "osminiai host desktop-add"));
+        assert!(!mentioned(docs, "osminiai host desktop"));
+        assert!(!mentioned(docs, "vfs_read"));
     }
 }

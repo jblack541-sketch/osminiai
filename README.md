@@ -31,7 +31,7 @@ The built-in `setup-free-stack` and `free-stack` skills write that playbook and 
 
 ## Team in v1.9.3
 
-- **Automatic Route rule.** When Route outputs to OSminiAI turns on for a bot, it receives one Team message with the rule: Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails. Repeating the toggle while on sends nothing. Wake bodies include `route_rule` while routing is on.
+- **Automatic Route rule.** When Route outputs to OSminiAI turns on for a bot, it receives one Team message with the rule: Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: "queued"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why. Repeating the toggle while on sends nothing. Wake bodies include `route_rule` while routing is on.
 - **`osminiai team route --all --json`** lists every bot's effective route state read-only, on the host or remotely with the bot token (GET `/api/team/routes`). `--all on|off` still configures the dashboard.
 - **Needs you.** Bots forward questions with `osminiai team post --needs-you --question "..." --option A --option B --link <url>` and approval prompts with `--approval --question "..." --link <url>`. Mini and the Team card highlight them. Options and typed answers return to the bot as replies. Approval cards link back to the bot's chat.
 - **Pair phone.** Pair the Mini Android app by QR code with a scoped phone token.
@@ -64,7 +64,13 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.8.9:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/osminiai-v1.8.9-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/osminiai-v1.8.9-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.8.9/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.9.15:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.15/osminiai-v1.9.15-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.15/osminiai-v1.9.15-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.15/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+
+## What's new in v1.9.15
+
+- **Team context box.** Owners can preview and share a context box with bots: a pinned note, Team updates and recent file changes. Bots can search selected folders for snippets. Sharing is off by default.
+- **Agent guide.** [docs/agents.md](docs/agents.md) explains when and how an AI agent should use each capability. Detail pages cover workspaces, automation, Team and setup.
+- Mini Android 1.9.9 remains the latest companion app.
 
 ## What's new in v1.9.14
 
@@ -188,7 +194,7 @@ This release also raises the auto-updater archive size limit from 64 MiB to 512 
 
 ## Quick start
 
-1. Download the v1.8.9 build for your computer from the links above and unpack it.
+1. Download the v1.9.15 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `OSminiAI-Desktop.exe` for a native desktop window with no console and no browser tab. If you double-click `osminiai.exe` and `OSminiAI-Desktop.exe` is beside it, OSminiAI opens that desktop window and exits. Desktop Mini still appears with a system tray icon.
    - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
@@ -206,7 +212,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.8.9 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.9.15 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Agents and Team
 
@@ -247,7 +253,7 @@ Set `OSMINIAI_BOT` to omit `--bot`. Override saved settings with `OSMINIAI_TEAM_
 
 Posts and inbox reads make no model calls. A post makes one request with up to 12 links and files, 8 MiB of files total. Only HTTP and HTTPS links open in a browser. Common raster images appear inline. Save other attachments only if you trust the sender. Files are transferred as supplied, so check their contents before posting. With usage logging enabled, a post includes today's date, command count, failures and elapsed command time for that bot. No command text is attached.
 
-Since v1.9.0 a successful post prints its ID, timestamp and destination. Failed posts exit nonzero even without `--strict`. Use `--json` for machine-readable receipts. No offline posts are queued. For a best-effort progress line in Bash, set `OSMINIAI_BOT` first and use this wrapper.
+Since v1.9.0 a successful post prints its ID, timestamp and destination. Failed posts exit nonzero even without `--strict`. Use `--json` for machine-readable receipts. Temporary failures retry and then queue the post in the local outbox; check `osminiai team outbox list --json`. For a best-effort progress line in Bash, set `OSMINIAI_BOT` first and use this wrapper.
 
 ```bash
 osminiai team post --doing "Running tests" >/dev/null 2>&1 || :
@@ -668,6 +674,8 @@ osminiai ai status
 osminiai ai summarize
 ```
 
+See the [agent guide](docs/agents.md) for when and how an AI agent should use each capability.
+
 Global flags: `--home <dir>`, `--session <id>`, `--memory-only`, `--no-mini`, `--no-update-check`.
 
 ## Browser QA and long runs
@@ -783,7 +791,7 @@ Copy `result.json` from the job folder back to the runner.
 Both MCP transports advertise tools, resources and prompts. Each tool includes read-only, destructive, idempotence and open-world hints. These describe possible effects and grant no permissions.
 
 - Call `resources/list` with an optional `session` (default `default`), then pass a returned `uri` to `resources/read`. Resources require session read access and cover regular workspace files up to 1 MiB. Portable transfer path checks exclude symbolic and hard links, Git metadata and mounts. Listing scans the workspace without pagination. Results contain UTF-8 text or a base64 blob after literal secret filtering.
-- Use `prompts/list` and `prompts/get` with `workspace-review`, `change-plan` or `skill-match` and an optional `arguments.goal`. Prompts return instructions without running tools.
+- Read the built-in reference with `resources/read` and `osminiai://guide`. Use `prompts/list` and `prompts/get` with `osminiai_guide`, `workspace-review`, `change-plan` or `skill-match` and an optional `arguments.goal`. Prompts return instructions without running tools.
 - Local MCP clients sharing a home and session can call `lock_acquire` with e.g. `{"owner":"agent-7","path":"src/app.rs","ttl_secs":300}`. Omit `path` for the whole workspace. Repeat to renew, inspect with `lock_list`, and use the same owner and path with `lock_release`. TTL defaults to 300 seconds and accepts 1–86400. Locks persist across restarts until expiry or release. Up to 1,024 locks can be active per session.
 - Pass the same `owner` to `vfs_write`, `vfs_append` and `vfs_delete`. Conflicting and anonymous VFS changes, including parent directory deletes, are refused while held. Lock comparisons ignore case even on Linux. While a lock is active, mutations require portable paths without links, and snapshot rollback and WASI execution are blocked for the whole session. Reads remain available. Owner names are self-declared, so coordinate only with trusted agents. Locks do not cover mounts, native commands or external filesystem changes. The remote listener rejects lock management and owner claims, including owner claims in scheduled tool calls.
 
