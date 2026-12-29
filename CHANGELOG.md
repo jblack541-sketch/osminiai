@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Windows generated wake secrets now receive a protected owner/SYSTEM-only file ACL before writing, including existing and custom save directories; Team connection saves also secure existing credentials directories, connection files, and replacement backups.
 - Remote bots can register their own public HTTPS webhook wake with `osminiai team wake register` (over the bot's Team connection), generating a private signing secret saved to a `0600` file on the bot and creating a pending request that the owner approves or rejects with one click on the Team tab.
 - Approving or rejecting a pending wake is now bound to a cryptographically unguessable request ID covering the bot, destination, and signing configuration shown on the dashboard; if the request changes before the owner clicks, the host refuses with HTTP 409 (`This request changed, please check it again`) with no side effects and the dashboard refreshes immediately.
 - Approving a pending wake in the dashboard activates the checked request atomically, trusts it locally, and runs an automatic webhook test; remote registration enforces public-HTTPS-only SSRF rules (DNS rebinding check at registration and each send, no redirects, no commands).

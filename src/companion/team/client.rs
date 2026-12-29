@@ -699,6 +699,8 @@ fn ensure_credentials_dir(dir: &Path) -> Result<()> {
     if !dir.try_exists()? {
         crate::adapters::login::private(dir)?;
     } else {
+        #[cfg(windows)]
+        crate::adapters::login::private(dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -732,6 +734,8 @@ fn lock_credentials(dir: &Path) -> Result<fs::File> {
 fn prepare_private_connection_tmp(dir: &Path, c: &Connection) -> Result<tempfile::NamedTempFile> {
     use std::io::Write;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    #[cfg(windows)]
+    crate::adapters::login::private_windows_handle(tmp.as_file(), false)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -771,12 +775,22 @@ fn replace_with_backup(path: &Path, c: &Connection) -> Result<PathBuf> {
             path.display()
         )));
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let existing = fs::OpenOptions::new()
+            .access_mode(0x0004_0000) // WRITE_DAC
+            .open(path)?;
+        crate::adapters::login::private_windows_handle(&existing, false)?;
+    }
     let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
     let pid = std::process::id();
     match fs::read(path) {
         Ok(exact_bytes) => {
             let mut tmp = tempfile::NamedTempFile::new_in(dir)
                 .map_err(|e| E::msg(format!("Cannot create Team connection backup: {e}")))?;
+            #[cfg(windows)]
+            crate::adapters::login::private_windows_handle(tmp.as_file(), false)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -1527,10 +1541,13 @@ fn save_private_secret(path: &Path, secret: &str) -> Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
+    #[cfg(unix)]
     if parent.file_name().is_some_and(|n| n == "team-client") {
         crate::adapters::login::private(parent)?;
     }
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(windows)]
+    crate::adapters::login::private_windows_handle(tmp.as_file(), false)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1542,6 +1559,11 @@ fn save_private_secret(path: &Path, secret: &str) -> Result<()> {
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
+
+#[cfg(all(test, windows))]
+#[path = "client_windows_acl_tests.rs"]
+mod windows_acl_tests;
+
 fn wake_state_exit(state: &str) -> i32 {
     match state {
         "ready" => 0,
@@ -2398,6 +2420,66 @@ mod tests {
         let mut p = post();
         p.bot = value;
         assert!(redact(&mut p, &store).is_err());
+    }
+
+    #[test]
+    fn wake_secret_private_save_regression() {
+        let root = tempfile::tempdir().unwrap();
+        for parent in [root.path().join("team-client"), root.path().join("custom")] {
+            fs::create_dir(&parent).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let path = parent.join("wake-secret-test.txt");
+            save_private_secret(&path, "test-only-placeholder").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                let expected = if parent.ends_with("team-client") {
+                    0o700
+                } else {
+                    0o755
+                };
+                assert_eq!(
+                    fs::metadata(&parent).unwrap().permissions().mode() & 0o777,
+                    expected
+                );
+            }
+            assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        }
+        // Keep the Windows before-write guard covered by the default Linux run.
+        let source = include_str!("client.rs");
+        for (start, end) in [
+            ("fn save_private_secret(", "fn wake_state_exit("),
+            (
+                "fn prepare_private_connection_tmp(",
+                "fn save_private_connection(",
+            ),
+            ("fn replace_with_backup(", "fn commit_connection("),
+        ] {
+            let body = source
+                .split_once(start)
+                .unwrap()
+                .1
+                .split_once(end)
+                .unwrap()
+                .0;
+            let guard = body.find("#[cfg(windows)]\n").unwrap();
+            let secure = body[guard..]
+                .find("private_windows_handle(tmp.as_file(), false)?;")
+                .unwrap()
+                + guard;
+            assert!(
+                secure < body.find("tmp.write_all(").unwrap(),
+                "ACL must precede secret writes"
+            );
+        }
     }
 
     #[test]
