@@ -1726,6 +1726,9 @@ fn print_context(v: Value, machine: bool) {
             results.len(),
             v["hash"].as_str().unwrap_or_default()
         );
+        if let Some(notice) = v["notice"].as_str() {
+            println!("{notice}");
+        }
         for hit in results {
             println!(
                 "{}: {}",

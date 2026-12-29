@@ -106,7 +106,7 @@ fn redact(store: &secrets::Store, input: &str) -> String {
     });
     static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-        r#"(?i:\b(?:password|passwd|secret|token|api_key|apikey|access_key|private_key|authorization)["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?|\bbearer\s+)"#,
+        r#"(?i:[\w-]*(?:password|passwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|authorization|credentials?)[\w-]*["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?|\bbearer\s+)"#,
         r#"(?:"(?:\\.|[^"\\])*(?:"|\z)|'(?:\\.|[^'\\])*(?:'|\z)|[^\s,;"']+)"#,
         r"|(?:sk-|sk_live_|sk_test_|ghp_|gho_|github_pat_|xoxb-|xoxp-)[a-zA-Z0-9_./+=-]+",
         r"|AKIA[A-Z0-9]{16}|eyJ[\w-]*\.[\w-]+\.[\w-]+"
@@ -316,7 +316,7 @@ pub(crate) fn search(home: &Path, words: &str) -> Result<Value> {
         return Ok(json!({"shared":false,"text":"Context sharing is off."}));
     }
     let (context, results) = build_with_search(home, &settings, Some(words))?;
-    Ok(json!({"hash":context.hash,"results":results}))
+    Ok(json!({"hash":context.hash,"notice":HEADER,"results":results}))
 }
 
 #[derive(Deserialize)]
@@ -820,6 +820,41 @@ mod tests {
             ),
             "before\n[redacted]\nafter"
         );
+    }
+
+    #[test]
+    fn prefixed_and_plural_credentials_are_redacted_everywhere() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let root = workspace(home)?;
+        let samples = [
+            "MY_PASSWORD=FakeSecretOne",
+            "OSMINIAI_TEAM_TOKEN=FakeSecretTwo",
+            "OPENAI_API_KEY=FakeSecretThree",
+            "client-secret: FakeSecretFour",
+            r#"{"access_token": "FakeSecretFive"}"#,
+            "secrets=FakeSecretSix",
+            "AWS_SECRET_ACCESS_KEY=FakeSecretSeven",
+            "password_hint=FakeSecretEight",
+        ];
+        let combined = samples.join("\n");
+        let mut settings = Settings::load(home)?;
+        settings.note = combined.clone();
+        settings.save(home)?;
+        fs::write(
+            home.join("team/history.json"),
+            json!({"posts":[{"bot":"a","doing":combined}]}).to_string(),
+        )?;
+        fs::write(root.join("doc.md"), format!("marker\n{combined}"))?;
+        let b = reply(home, None)?.to_string();
+        let found = search(home, "marker")?;
+        assert_eq!(found["notice"], HEADER);
+        assert_eq!(found["results"].as_array().unwrap().len(), 1);
+        for output in [b, found.to_string()] {
+            assert!(!output.contains("FakeSecret"), "{output}");
+            assert!(output.contains("[redacted]"));
+        }
+        Ok(())
     }
 
     #[test]

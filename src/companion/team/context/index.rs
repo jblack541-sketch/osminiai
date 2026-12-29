@@ -242,7 +242,10 @@ pub(super) fn snapshot(
     let team = home.join("team");
     fs::create_dir_all(&team)?;
     let team = dunce::canonicalize(team)?;
-    let fingerprint = Sha256::digest(serde_json::to_vec(store)?);
+    let mut fingerprint = Sha256::new();
+    fingerprint.update(b"context-redaction-v2\0");
+    fingerprint.update(serde_json::to_vec(store)?);
+    let fingerprint = fingerprint.finalize();
     Connection::open(team.join("context-index.sqlite"))
         .and_then(|mut db| refresh(&mut db, &team, settings, store, &fingerprint, words))
         .map_err(|e| E::msg(format!("context index: {e}")))
