@@ -2,14 +2,14 @@
 
 > Local workspace, MCP tools, browser automation and Team messaging for AI agents.
 
-Start with the core guide and read only the detail pages needed for the task. The **context box is in the next release** (not in v1.9.14).
+Start with the core guide and read only the detail pages needed for the task. The **context box is included in v1.9.15**.
 
 ## Agent guide
 
 - [Core agent guide](https://osminiai.org/agents.md): check installation, connect, choose the right tool, safety, token saving and troubleshooting.
 - [Workspaces and jobs](agent-workspaces.md): files, sessions, locks, snapshots, mounts, processes, Wasm, HTTP, tasks, memory, MCP resources and prompts.
 - [Browser, adapters and automation](agent-automation.md): browser, Blender, custom adapters, skills and workflow packs, recording, portable tools, permissions, secrets, desktop control, Mini and local AI.
-- [Team](agent-team.md): pairing, posts, inbox, routing, outbox, wake, remote access, context box (in the next release) and phone.
+- [Team](agent-team.md): pairing, posts, inbox, routing, outbox, wake, remote access, context box (in v1.9.15) and phone.
 - [Install and maintain](agent-setup.md): installation, connecting clients, servers, updates, rollback, uninstall and usage logging.
 
 ## Other resources

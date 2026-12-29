@@ -1,8 +1,11 @@
 # Changelog
 
-## Unreleased
+## v1.9.15
 
 - Owners can preview and share a Team context box with bots, including a pinned note, Team updates and recent file changes. Bots can search selected folders for snippets. Sharing is off by default.
+- The agent guide at docs/agents.md now covers when and how to use each capability, with detail pages for workspaces, automation, Team, and setup. docs/llms.txt is the index.
+- Team CLI help and MCP tool descriptions were filled in or corrected. The dashboard, README and Team join text now use the current routing and outbox rules.
+- Mini Android stays at 1.9.9; there are no Mini changes in 1.9.15.
 
 ## v1.9.14
 

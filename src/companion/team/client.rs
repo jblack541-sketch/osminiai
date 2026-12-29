@@ -42,7 +42,7 @@ pub enum ContextAction {
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
-    /// Read or configure the Team context box (available in the next release)
+    /// Read or configure the Team context box (available in v1.9.15)
     #[command(args_conflicts_with_subcommands = true)]
     Context {
         /// Skip unchanged context by passing the previous hash

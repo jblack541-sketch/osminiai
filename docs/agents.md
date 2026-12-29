@@ -2,7 +2,7 @@
 
 This guide tells an AI agent when and how to use OSminiAI. Run commands on the user's machine, as that user.
 
-This guide covers v1.9.14. **The context box is in the next release** and is marked below.
+This guide covers v1.9.15. **The context box is included in v1.9.15.**
 
 ## Start
 
@@ -52,7 +52,7 @@ In MCP, start with `kernel_info` and `vfs_list`. The default session is `default
 | Tell the user about progress | Team or Desktop Mini | `osminiai team post --bot NAME --doing "Working" --json` / `companion_say` |
 | Ask the user a question | Team | `osminiai team post --bot NAME --question "Which one?" --option A --option B --json` |
 | Read the user's messages | Team inbox | `osminiai team inbox --bot NAME --wait 30 --json` |
-| Catch up on shared work (in the next release) | Context box | `osminiai team context --json` / `team_context` |
+| Catch up on shared work (in v1.9.15) | Context box | `osminiai team context --json` / `team_context` |
 
 ## Details
 
@@ -60,7 +60,7 @@ Read only the page you need:
 
 - [Workspaces and jobs](agent-workspaces.md): files, sessions, locks, snapshots, mounts, processes, Wasm, HTTP, tasks, memory, MCP resources and prompts.
 - [Browser, adapters and automation](agent-automation.md): browser, Blender, custom adapters, skills, recording, portable tools, host permissions, secrets, desktop control, Mini and local AI.
-- [Team](agent-team.md): pairing, posts, inbox, routing, outbox, wake, remote access, context box (in the next release) and phone.
+- [Team](agent-team.md): pairing, posts, inbox, routing, outbox, wake, remote access, context box (in v1.9.15) and phone.
 - [Install and maintain](agent-setup.md): installation, connecting clients, servers, updates, rollback, uninstall and usage logging.
 
 The complete reference for **your installed version** is `osminiai guide --format json`, or the MCP resource `osminiai://guide`. It is long; prefer `osminiai COMMAND --help` or the relevant MCP `tools/list` entry.
@@ -89,7 +89,7 @@ Exit 3 means routing is off (the default); answer in your usual chat. Exit 1 mea
 - Use `vfs_search`, `vfs_glob` and `vfs_stat` to find the right file before reading it. Use `snapshot_diff` to review changes instead of rereading whole files.
 - Use a browser page map or `headless_browser_observe` instead of a screenshot or full DOM when you only need controls. Use `osminiai visual check` or `visual_diff` to test images without viewing them.
 - Reuse a saved skill or workflow pack with `skills_run`; preview it first with `dry_run`.
-- In Team, use `--wait` on the inbox instead of polling. In the next release, pass the previous context hash to `--since` (`team_context` argument `since`) to get a short reply when nothing changed.
+- In Team, use `--wait` on the inbox instead of polling. In v1.9.15, pass the previous context hash to `--since` (`team_context` argument `since`) to get a short reply when nothing changed.
 
 ## Troubleshooting
 
@@ -104,8 +104,8 @@ Exit 3 means routing is off (the default); answer in your usual chat. Exit 1 mea
 | File is locked by another agent | Call `lock_list`. Coordinate with the owner; use the same `owner` when writing or releasing. |
 | Browser or Blender unavailable | Run `osminiai adapters list` and `osminiai doctor --json`. |
 | Team post uncertain | Check `osminiai team outbox list --json` and `osminiai team sent --json` before posting again. |
-| `Team context requires a bot connection` | In the next release, the CLI reads shared context through a joined bot connection. On the host, use `osminiai team context show` to preview it or MCP `team_context` in the same home. |
-| Unknown command or tool for context | The installed version may be v1.9.14 or earlier. The context box is in the next release. |
+| `Team context requires a bot connection` | In v1.9.15, the CLI reads shared context through a joined bot connection. On the host, use `osminiai team context show` to preview it or MCP `team_context` in the same home. |
+| Unknown command or tool for context | The installed version may be older than v1.9.15. The context box is included in v1.9.15. |
 | Other installation problems | Run `osminiai doctor --json`; it returns the failed check and a fix. |
 
 Most commands exit 0 on success, 1 on an operational failure and 2 on invalid CLI arguments. Where a command supports `--json`, read JSON from stdout; diagnostics go to stderr.

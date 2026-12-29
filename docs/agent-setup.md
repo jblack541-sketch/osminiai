@@ -1,6 +1,6 @@
 # OSminiAI setup and maintenance
 
-Use this guide to install OSminiAI, configure a home, register MCP clients, run diagnostics, manage updates/rollbacks, log local usage, and run the dashboard, stdio MCP, or HTTP daemon. For Team messaging, routing, wakes, and the context box (in the next release), see [agent-team.md](agent-team.md).
+Use this guide to install OSminiAI, configure a home, register MCP clients, run diagnostics, manage updates/rollbacks, log local usage, and run the dashboard, stdio MCP, or HTTP daemon. For Team messaging, routing, wakes, and the context box (in v1.9.15), see [agent-team.md](agent-team.md).
 
 Run commands yourself on the user's machine, as that user. Use the same writable `OSMINIAI_HOME` for every command (defaults to `./.osminiai` in the working directory; `osminiai host` prefers the running app's home). Keep credentials, invitations, and webhook secrets out of transcripts.
 
@@ -34,7 +34,7 @@ From a trusted checkout use `powershell.exe -NoProfile -NonInteractive -WindowSt
 - Supported platforms: Windows x64 and Linux x86_64 only. macOS and ARM have no native release; on a Mac with an existing Linux x86_64 VM, run the Linux installer **inside that VM** (do not install the Linux archive as a native Mac binary). A macOS agent can still connect to a Team host over HTTP.
 - Installers fetch the release's `SHA256SUMS.txt` and verify archive digests before extraction, aborting on missing checksums or mismatch. For independent verification compare with `Get-FileHash -Algorithm SHA256 FILE` or `sha256sum FILE`. Checksum checks do not authenticate a downloaded script; inspect or pin scripts separately if required.
 - Custom locations: `OSMINIAI_PREFIX=/opt/my-user-folder sh scripts/install.sh` or `$env:OSMINIAI_PREFIX='D:\Apps'; .\scripts\install.ps1`. Defaults are `~/.local` (uses `bin` and `share/osminiai`) and `%LOCALAPPDATA%` (appends `OSminiAI`). Keep the same prefix for future updates and removal.
-- Optional env vars: `OSMINIAI_NO_PATH=1` leaves `PATH` unchanged; `OSMINIAI_VERSION=1.9.14` pins a published version; `OSMINIAI_UNINSTALL=1` uninstalls when re-running the site installer (clear it before reinstalling).
+- Optional env vars: `OSMINIAI_NO_PATH=1` leaves `PATH` unchanged; `OSMINIAI_VERSION=1.9.15` pins a published version; `OSMINIAI_UNINSTALL=1` uninstalls when re-running the site installer (clear it before reinstalling).
 - Refresh `PATH` in your process (adding `<prefix>/bin` or `<prefix>\OSminiAI\current`) and verify `osminiai --version` before continuing.
 - Uninstall removes managed binaries/versions/staging, restores any backed-up Linux launcher, removes OSminiAI PATH entries and Windows Desktop/Start Menu/Startup shortcuts, and leaves `.osminiai` workspaces intact.
 
