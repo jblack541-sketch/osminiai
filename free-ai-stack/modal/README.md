@@ -1,6 +1,6 @@
 # Modal cloud GPU burst
 
-Modal runs GPU code only while it is working and scales to zero afterwards, with per-second billing. The Starter plan includes monthly free credits (listed as $30 per month). A payment card is required to sign up. Check current prices and credits at https://modal.com/pricing.
+Optional, for non-private work only. Modal requires a [valid payment method to use a GPU](https://modal.com/docs/guide/gpu). Starter costs $0 with $30/month compute credits. Extra usage is billed per second, including loading and about 120 seconds after chat or 60 seconds after 3D work. [Check current prices](https://modal.com/pricing). Get explicit permission before installing, deploying or testing. Picture-to-3D is not connected to agents yet.
 
 | File | What it does | GPU |
 | --- | --- | --- |

@@ -29,7 +29,7 @@ function Read-EnvMap {
             $line = $raw.Trim()
             if ($line -and -not $line.StartsWith("#") -and $line.Contains("=")) {
                 $name, $value = $line.Split("=", 2)
-                $map[$name.Trim()] = $value.Trim()
+                $map[($name.Trim() -replace '^export\s+', '')] = ($value -replace '\s+#.*$', '').Trim().Trim('"', "'")
             }
         }
     }
@@ -43,7 +43,7 @@ function Set-EnvValue([string]$Key, [string]$Value) {
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($raw in $lines) {
         $line = $raw.TrimEnd("`r")
-        if ($line -match ("^\s*" + [regex]::Escape($Key) + "=")) {
+        if ($line -match ("^\s*(export\s+)?" + [regex]::Escape($Key) + "\s*=")) {
             if (-not $done) { $out.Add("$Key=$Value"); $done = $true }
             continue
         }
@@ -85,6 +85,7 @@ $pyExe = $null
 $pyPrefix = @()
 $pyKind = ""
 $candidates = @(
+    @{ Exe = $VenvPython; Prefix = @() },
     @{ Exe = "py"; Prefix = @("-3.13") },
     @{ Exe = "py"; Prefix = @("-3.12") },
     @{ Exe = "python"; Prefix = @() },
@@ -132,17 +133,17 @@ if (-not $SkipPackages) {
         if (-not (Test-Path $VenvPython)) { throw "Could not create .venv" }
     }
     $haveLitellm = Test-Path (Join-Path $Venv "Scripts\litellm.exe")
-    & $VenvPython -c "import litellm, modal" *> $null
+    & $VenvPython -c "import importlib.util as u; exit(int(not all(u.find_spec(n) for n in ('litellm','yaml'))))" *> $null
     $haveImports = ($LASTEXITCODE -eq 0)
     if ($haveLitellm -and $haveImports) {
-        Say "LiteLLM and the Modal CLI are already installed in .venv."
+        Say "The switchboard software is already installed."
     } else {
-        Say "Installing litellm[proxy] and modal into .venv (this can take a few minutes) ..."
+        Say "Installing the switchboard software (LiteLLM) ..."
         if ($uv) {
-            & uv pip install --python $VenvPython "litellm[proxy]" modal | Out-Null
+            & uv pip install --python $VenvPython "litellm[proxy]" PyYAML | Out-Null
         } else {
             & $VenvPython -m pip install --upgrade pip | Out-Null
-            & $VenvPython -m pip install "litellm[proxy]" modal | Out-Null
+            & $VenvPython -m pip install "litellm[proxy]" PyYAML | Out-Null
         }
         if ($LASTEXITCODE -ne 0) { throw "Package install failed" }
         Say "Packages installed."
@@ -170,7 +171,6 @@ if (-not $master -or $master -eq "change-me-to-a-long-random-string") {
 # ---------------------------------------------------------------- local services
 $map = Read-EnvMap
 $ollamaBase = "http://127.0.0.1:11434"
-if ($map.ContainsKey("OLLAMA_API_BASE") -and $map["OLLAMA_API_BASE"]) { $ollamaBase = $map["OLLAMA_API_BASE"] }
 $currentModel = ""
 if ($map.ContainsKey("LOCAL_OLLAMA_MODEL")) { $currentModel = $map["LOCAL_OLLAMA_MODEL"] }
 
@@ -185,23 +185,25 @@ if ($null -ne $tags) {
         Say "Ollama is running. Installed models:"
         foreach ($n in $names) { Say "  - $n" }
         if (-not $currentModel -or $currentModel -eq "your-local-chat-model") {
-            $pick = $names | Where-Object { $_ -notmatch "embed" } | Select-Object -First 1
-            if (-not $pick) { $pick = $names[0] }
-            Set-EnvValue "LOCAL_OLLAMA_MODEL" $pick
-            Say "Set LOCAL_OLLAMA_MODEL=$pick in .env."
+            $pick = $names | Where-Object { $_ -notmatch 'embed|cloud|bge|minilm' } | Select-Object -First 1
+            if ($pick) {
+                Set-EnvValue "LOCAL_OLLAMA_MODEL" $pick
+                Say "Selected downloaded private chat model: $pick"
+            } else {
+                Say 'No downloaded private chat model found. See AGENT-SETUP.md.'
+            }
         } else {
-            Say "LOCAL_OLLAMA_MODEL is already set to $currentModel. Kept."
+            Say 'Kept your model setting.'
         }
     } else {
-        Say "Ollama is running but has no models. Pull one, for example: ollama pull llama3.2"
+        Say 'Ollama has no models. See AGENT-SETUP.md before downloading one.'
     }
 } else {
-    Say "Ollama was not reachable at $ollamaBase. The local-private lane needs Ollama running."
+    Say 'For private chat, open Ollama.'
 }
 
 $map = Read-EnvMap
 $comfy = "http://127.0.0.1:8188"
-if ($map.ContainsKey("COMFYUI_URL") -and $map["COMFYUI_URL"]) { $comfy = $map["COMFYUI_URL"] }
 if ($null -ne (Get-HttpBody ($comfy.TrimEnd("/") + "/system_stats"))) {
     Say "ComfyUI is running at $comfy."
 } else {
@@ -271,6 +273,6 @@ if errorlevel 1 pause
 Say "Launcher ready: start-router.bat"
 
 Say ""
-Say "Bootstrap finished. Next: add free API keys to .env (see AGENT-SETUP.md, step 2),"
-Say "then start the router with start-router.bat"
-Say "and check every lane with:  powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-test.ps1"
+Say "Next: follow AGENT-SETUP.md to use one free cloud key or private chat on this PC."
+Say "Then start the switchboard with start-router.bat"
+Say "and check chat with:  powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-test.ps1"

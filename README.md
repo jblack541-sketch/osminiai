@@ -17,17 +17,17 @@ Daily CLI update checks are off by default. Use `osminiai update --auto on` to s
 
 ## Free AI Stack
 
-The [free-ai-stack](free-ai-stack/) kit sets up a local LiteLLM router on port 4000, detects local Ollama and ComfyUI, and can wire the four free cloud reasoning APIs (Google AI Studio, Groq, OpenRouter `:free`, NVIDIA Build) plus optional Modal GPU burst. The kit has no API keys and no personal data. Keys go only into a local `.env` file.
+The [Free AI Stack](free-ai-stack/README.md) adds a switchboard on this PC that sends requests to the AI you choose. Start with one free cloud service (within its limits) or private chat on this PC with Ollama. Keep keys in the private settings file (`.env`).
+
+OSminiAI brings all of this together as one AI workstation: your PC for agents, private chat and pictures; free cloud AI; a cloud graphics card for heavy jobs; and an optional free cloud server for when your PC is off. The assistant asks what you want to do and checks your computer, then sets up and tests only the parts you need, one at a time. Paste the same message later to continue. Only you make accounts, enter keys or a payment card, and approve costs.
 
 Let your AI set it up for you. Paste this into any assistant, including a free one:
 
 ```text
-Set up the OSminiAI Free AI Stack for me. Read free-ai-stack/AGENT-SETUP.md and follow it step by step.
-Run the installer, help me add my free API keys straight into .env without showing them, then start the router and run the smoke test.
-Tell me which lanes passed, and never print any key or token.
+Set up my OSminiAI workstation and resume any earlier setup. Use the guide AGENT-SETUP.md in my existing free-ai-stack folder. If you can't find that folder, read https://raw.githubusercontent.com/jblack541-sketch/osminiai/main/free-ai-stack/AGENT-SETUP.md and get the files from https://github.com/jblack541-sketch/osminiai/archive/refs/heads/main.zip. Ask me in everyday words what I want to do, check what my computer can run, and recommend only what I need from these parts: my PC for agents, private chat and pictures; free cloud AI; a cloud graphics card for heavy jobs; and an optional free cloud server for when my PC is off. Set up and test one part at a time. If you can run commands on my computer, do the work yourself; if you can only chat, guide me one step at a time and wait for me. Keep my existing settings. Tell me plainly which steps only I can do: making accounts, entering keys or a payment card, and approving costs. I will enter keys myself into the private .env file; never ask for them in chat or show them. Keep private, personal and adult work on my computer. Ask me before large downloads or anything that can cost money. Finish with a plain summary of what is working, what is not set up and what failed, then help me create my first agent and get one real reply.
 ```
 
-The built-in `setup-free-stack` and `free-stack` skills write that playbook and check which lanes are reachable. Private work stays on `local-private` (Ollama) and never falls back to the cloud. See [free-ai-stack/README.md](free-ai-stack/README.md).
+The built-in `setup-free-stack` skill writes that message into your workspace. `free-stack` checks which local programs answer. Choose `local-private` (Ollama) for private chat. It never falls back to the cloud.
 
 ## Team in v1.9.3
 
@@ -1146,7 +1146,7 @@ Four example recipes ship in `skills/`:
 
 - `page-snapshot` captures a web page screenshot and writes a short metadata file
 - `blender-preview` runs a Blender Python script, then renders a preview image
-- `setup-free-stack` writes the Free AI Stack setup playbook into the workspace
+- `setup-free-stack` writes the Free AI Stack setup message into the workspace
 - `free-stack` checks whether the local router, Ollama, and ComfyUI are reachable
 
 ```bash

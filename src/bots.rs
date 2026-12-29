@@ -126,6 +126,10 @@ async fn status(State(s): State<DashboardState>) -> Result<Json<Value>> {
     );
     let mut data = report(router, tags, comfy);
     data["configured"] = json!(stack::launcher(&s.kernel.config().home).is_some());
+    data["saved"] = stack::saved(
+        stack::directories(&s.kernel.config().home).chain([Dir::new("free-ai-stack").to_owned()]),
+    )
+        .unwrap_or(Value::Null);
     Ok(Json(data))
 }
 

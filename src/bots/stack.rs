@@ -65,6 +65,32 @@ pub(super) fn launcher(home: &Path) -> Option<PathBuf> {
     discover(directories(home))
 }
 
+pub(super) fn saved(dirs: impl Iterator<Item = PathBuf>) -> Option<Value> {
+    let path = dirs.map(|dir| dir.join(".env")).find(|p| p.is_file())?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let has = |key: &str| {
+        text.trim_start_matches('\u{feff}')
+            .lines()
+            .rev()
+            .find_map(|line| {
+                let (name, value) = line.split_once('=')?;
+                let name = name.trim();
+                let name = name.strip_prefix("export ").unwrap_or(name).trim();
+                (name == key).then(|| {
+                    let value = value.split('#').next().unwrap_or_default().trim();
+                    !value.trim_matches(['\'', '"']).trim().is_empty()
+                })
+            })
+            .unwrap_or(false)
+    };
+    Some(json!({
+        "Gemini": has("GEMINI_API_KEY"), "Groq": has("GROQ_API_KEY"),
+        "NVIDIA NIM": has("NVIDIA_NIM_API_KEY"), "OpenRouter": has("OPENROUTER_API_KEY"),
+        "Modal": has("MODAL_LLM_BASE_URL") && has("MODAL_LLM_API_KEY"),
+        "3D": has("MODAL_3D_URL")
+    }))
+}
+
 fn enabled(value: Option<&str>) -> bool {
     value != Some("0")
 }
@@ -139,11 +165,11 @@ pub(super) fn start(home: &Path) -> Value {
     let (started, message) = match &script {
         _ if running => {
             *last = None;
-            (false, "Port 4000 is already listening.")
+            (false, "Switchboard address in use. Click Refresh.")
         }
         None => (false, "No configured Free AI Stack found."),
         Some(_) if last.is_some_and(|t| t.elapsed() < Duration::from_secs(30)) => {
-            (false, "Router startup already requested.")
+            (false, "Already starting. Try Refresh in a moment.")
         }
         Some(path) => {
             let parent = path.parent().unwrap();
@@ -164,9 +190,9 @@ pub(super) fn start(home: &Path) -> Value {
                     let _ = thread::Builder::new().spawn(move || {
                         let _ = child.wait();
                     });
-                    (true, "Router startup requested.")
+                    (true, "Starting the switchboard. Try Refresh in a moment.")
                 }
-                Err(_) => (false, "Could not launch the router."),
+                Err(_) => (false, "Start failed. Try starting it by hand."),
             }
         }
     };
@@ -176,6 +202,47 @@ pub(super) fn start(home: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_message_is_identical_everywhere() {
+        let message = include_str!("../ui.html")
+            .split_once("id=\"stack-prompt\" class=\"setup-message\">")
+            .unwrap()
+            .1
+            .split_once("</p>")
+            .unwrap()
+            .0;
+        assert!(message.starts_with("Set up my OSminiAI workstation"));
+        for doc in [
+            include_str!("../../README.md"),
+            include_str!("../../free-ai-stack/README.md"),
+            include_str!("../../free-ai-stack/AI-INSTALL-PROMPT.md"),
+            include_str!("../../docs/proposed-public-setup-page.md"),
+        ] {
+            let lines: Vec<_> = doc.lines().collect();
+            assert!(lines.windows(3).any(|w| w == ["```text", message, "```"]));
+        }
+        for source in [
+            include_str!("../../skills/setup-free-stack.json"),
+            include_str!("../../free-ai-stack/skills/setup-free-stack.json"),
+            include_str!("../../free-ai-stack/osminiai-skill/setup-free-stack.json"),
+        ] {
+            let skill: Value = serde_json::from_str(source).unwrap();
+            assert_eq!(skill["steps"][0]["args"]["content"], message);
+        }
+    }
+    #[test]
+    fn settings_only_reveal_presence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let check = || saved(std::iter::once(tmp.path().to_owned()));
+        assert_eq!(check(), None);
+        std::fs::write(tmp.path().join(".env"), "\u{feff}export GEMINI_API_KEY=test\n# GROQ_API_KEY=test\nNVIDIA_NIM_API_KEY='' # empty\nOPENROUTER_API_KEY=\"\"\nMODAL_LLM_BASE_URL=test\nMODAL_3D_URL=test").unwrap();
+        let expected = json!({
+            "Gemini": true, "Groq": false, "NVIDIA NIM": false,
+            "OpenRouter": false, "Modal": false, "3D": true
+        });
+        assert_eq!(check(), Some(expected));
+    }
     #[test]
     fn discovery_requires_config_and_prefers_override() {
         let tmp = tempfile::tempdir().unwrap();

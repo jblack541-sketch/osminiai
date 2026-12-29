@@ -26,8 +26,8 @@ The router is OpenAI-compatible at `http://127.0.0.1:4000/v1`. The API key is `L
 2. If the user does not say, and the content looks personal or adult, treat it as private.
 3. Non-private reasoning, coding or planning: use `reasoning`. The router falls back across free providers when one is rate-limited.
 4. Non-private short tasks: use `fast`.
-5. Image-to-3D for non-private images: call the Modal 3D endpoint with the bearer token from `.env`. Save the `.glb` in the workspace.
-6. Bigger non-private model needed than free APIs give: use `cloud-burst` if the Modal LLM endpoint is deployed.
+5. Picture-to-3D is not connected to agents yet. For optional manual use with non-private images, see `free-ai-stack/modal/README.md`.
+6. Before any Modal step, explain that a GPU [requires a valid payment method](https://modal.com/docs/guide/gpu), Starter includes $30/month compute credits and extra usage is billed per second. Check https://modal.com/pricing and get explicit permission. For non-private chat, `cloud-burst` tries free cloud AI if Modal is unavailable.
 7. Large batches or model experiments: suggest the Kaggle or Colab batch templates. Remind the user these are batch-only, with no tunnels or servers.
 8. OpenCode Zen free models work inside the OpenCode client, not through the router.
 
