@@ -2,26 +2,24 @@
 
 > Local workspace, MCP tools, browser automation and Team messaging for AI agents.
 
-- [Agent setup and messaging](https://osminiai.org/agents.md) covers verified installs, unattended configuration, diagnostics, routing, retries and rollback.
+Start with the core guide and read only the detail pages needed for the task. The **context box is included in v1.9.15**.
+
+## Agent guide
+
+- [Core agent guide](https://osminiai.org/agents.md): check installation, connect, choose the right tool, safety, token saving and troubleshooting.
+- [Workspaces and jobs](agent-workspaces.md): files, sessions, locks, snapshots, mounts, processes, Wasm, HTTP, tasks, memory, MCP resources and prompts.
+- [Browser, adapters and automation](agent-automation.md): browser, Blender, custom adapters, skills and workflow packs, recording, portable tools, permissions, secrets, desktop control, Mini and local AI.
+- [Team](agent-team.md): pairing, posts, inbox, routing, outbox, wake, remote access, context box (in v1.9.15) and phone.
+- [Install and maintain](agent-setup.md): installation, connecting clients, servers, updates, rollback, uninstall and usage logging.
+
+## Other resources
+
+- [Documentation in the source repository](https://github.com/jblack541-sketch/osminiai/tree/main/docs)
+- [Changelog](https://github.com/jblack541-sketch/osminiai/blob/main/CHANGELOG.md)
+- [Releases and checksums](https://github.com/jblack541-sketch/osminiai/releases)
 - [Windows x64 installer](https://osminiai.org/install.ps1)
 - [Linux x86_64 installer](https://osminiai.org/install.sh)
-- [Source and documentation](https://github.com/jblack541-sketch/osminiai)
-- [Releases and checksums](https://github.com/jblack541-sketch/osminiai/releases)
 
-Run osminiai guide --format json for the installed tool reference. Keep join codes private. Confirm Team replies once and stop.
+Run `osminiai COMMAND --help` for one command, or `osminiai guide --format json` for the full reference of the installed version.
 
-## v1.9.2
-
-- Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails.
-- A bot receives that rule once in a system Team message whenever its routing turns on. Wake bodies carry route_rule while routing is on.
-- osminiai team route --all --json lists every bot's route state read-only, on the host or with the bot token.
-- Forward chat prompts to Mini with osminiai team post --needs-you --question "..." --option A --option B --link URL, or --approval --question "..." --link URL for approvals answered in your own chat. Read answers with team inbox; they carry reply_to.
-- Pair the Mini Android app with Team → Pair phone.
-
-## v1.9.1
-
-- Team inbox reads active messages only. On the host PC use team route, status, sent and inbox directly without team join. Specify --bot NAME on shared connections.
-- team inbox clear archives messages and attachments on the host and saves an agent copy. Select --bot NAME or --all and optionally --before DATE or --keep N. Use team inbox export --include-archived for a local snapshot and team inbox restore --id ID or --all for recovery.
-- Show archived / Recover displays archive size and auto-clear by age or count (off by default). Only team inbox purge --all --confirm-permanent --yes permanently deletes the entire host archive.
-- On Windows, osminiai setup --shortcut --autostart --yes updates user PATH, creates Desktop and Start Menu shortcuts and starts minimized at sign-in. Remove integrations with osminiai setup --uninstall --yes. Use install.ps1 -Uninstall for full removal.
-- macOS is not supported yet. Use Windows x64 or Linux x86_64, or connect a macOS agent to a host running on either platform.
+Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: "queued"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why.
