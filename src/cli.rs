@@ -67,8 +67,10 @@ enum Commands {
     },
     /// Pair, post updates, read an inbox or configure local wake actions
     Team {
+        /// Use JSON output where supported
         #[arg(long, global = true)]
         json: bool,
+        /// Confirm inbox purge together with --confirm-permanent
         #[arg(long, global = true)]
         yes: bool,
         #[command(subcommand)]

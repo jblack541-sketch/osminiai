@@ -13,48 +13,64 @@ use std::{
 
 #[derive(Debug, Subcommand)]
 pub enum ContextAction {
+    /// Turn context sharing on or off for this home
     Share {
+        /// Whether bots can read the context box
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Choose which folders to include in the context box
     Folder {
+        /// Add or remove a folder from the selection
         #[arg(value_parser = ["add", "remove"])]
         operation: String,
+        /// Local folder path
         path: PathBuf,
     },
+    /// Set or clear the context note
     Note {
+        /// New note for the context box
         #[arg(required_unless_present = "clear")]
         text: Option<String>,
+        /// Remove the current note
         #[arg(long, conflicts_with = "text")]
         clear: bool,
     },
+    /// Preview local context even when sharing is off
     Show,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
-    /// Read shared Team context or configure this home's context locally
+    /// Read or configure the Team context box (available in the next release)
     #[command(args_conflicts_with_subcommands = true)]
     Context {
+        /// Skip unchanged context by passing the previous hash
         #[arg(long)]
         since: Option<String>,
+        /// Search shared text files instead of reading the context box
         #[arg(long)]
         search: Option<String>,
         #[command(subcommand)]
         action: Option<ContextAction>,
     },
+    /// Inspect or retry locally queued posts
     Outbox {
         #[command(subcommand)]
         action: OutboxAction,
     },
     /// Check an invitation and save a private Team connection
     Join {
+        /// Private invitation code (prefer --code-stdin)
         #[arg(conflicts_with = "code_stdin")]
         code: Option<String>,
+        /// Read the invitation code from standard input
         #[arg(long)]
         code_stdin: bool,
+        /// Override the bot name in the invitation
         #[arg(long)]
         bot: Option<String>,
+        /// HTTP proxy URL for the Team connection
         #[arg(long)]
         proxy: Option<String>,
         /// Replace an existing saved Team connection to another hub (creates a 0600 backup)
@@ -63,41 +79,57 @@ pub enum Action {
     },
     /// Enable the feed and print a private join command from the local dashboard
     Invite {
+        /// Bot name to include in the invitation
         #[arg(long)]
         bot: String,
     },
+    /// Save a Team hub URL and token without checking connectivity
     Connect {
+        /// Hub URL (defaults to OSMINIAI_TEAM_URL)
         url: Option<String>,
+        /// Team access token (prefer --token-stdin)
         #[arg(long, conflicts_with = "token_stdin")]
         token: Option<String>,
+        /// Read the token from standard input
         #[arg(long)]
         token_stdin: bool,
+        /// HTTP proxy URL for the Team connection
         #[arg(long)]
         proxy: Option<String>,
         /// Replace an existing saved Team connection to another hub (creates a 0600 backup)
         #[arg(long)]
         replace: bool,
     },
+    /// Check the Team connection or look up a post
     Status {
+        /// Check whether this message ID exists on the hub
         message_id: Option<String>,
     },
+    /// List recent sent post IDs and times, newest first
     Sent {
+        /// Maximum number of posts to list
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
     /// Read routing (exit 3 when off), list every bot with bare --all, or
     /// configure the local dashboard with --set or --all on|off
     Route {
+        /// Bot whose output routing to check or change
         #[arg(long)]
         bot: Option<String>,
+        /// Turn routing on or off for this bot locally
         #[arg(long,value_parser=["on","off"])]
         set: Option<String>,
+        /// List all routes, or pass on or off to change routing for all bots locally
         #[arg(long,num_args=0..=1,default_missing_value="list",value_parser=["list","on","off"],conflicts_with_all=["bot","set"])]
         all: Option<String>,
     },
+    /// Send a Team update or queue it for retry on a temporary failure
     Post {
+        /// Reuse this key on retries to avoid duplicate posts
         #[arg(long)]
         dedupe_key: Option<String>,
+        /// Bot name to post under
         #[arg(long)]
         bot: Option<String>,
         /// Update text. Defaults to --question when omitted.
@@ -115,22 +147,30 @@ pub enum Action {
         /// An approval prompt that must be answered in the bot's own chat; implies --needs-you
         #[arg(long)]
         approval: bool,
+        /// Report whether the bot is using OSminiAI
         #[arg(long,value_parser=["yes","no"])]
         using_osminiai: Option<String>,
+        /// Include a web link or upload a local file (repeatable)
         #[arg(long)]
         link: Vec<String>,
+        /// ID of the inbox message this post answers
         #[arg(long)]
         reply_to: Option<String>,
+        /// Accepted for compatibility; has no effect
         #[arg(long)]
         strict: bool,
     },
+    /// Read and acknowledge new bot messages or manage Team history
     Inbox {
         #[command(subcommand)]
         action: Option<InboxAction>,
+        /// List active posts and messages for all bots without acknowledging them
         #[arg(long, conflicts_with = "bot")]
         all: bool,
+        /// Bot whose messages to read and acknowledge
         #[arg(long)]
         bot: Option<String>,
+        /// Wait up to 120 seconds for messages (30 if no value is given)
         #[arg(long,num_args=0..=1,default_missing_value="30",default_value="0",value_parser=clap::value_parser!(u64).range(0..=120))]
         wait: u64,
     },
@@ -141,31 +181,43 @@ pub enum Action {
     },
     /// Forget a bot, its posts and its inbox on the local dashboard only
     Remove {
+        /// Bot name to forget
         #[arg(long)]
         bot: String,
     },
 }
 #[derive(Debug, Subcommand)]
 pub enum Wake {
+    /// Configure a webhook or command on the local dashboard
     Set {
+        /// Bot to wake
         #[arg(long)]
         bot: String,
+        /// Webhook URL to store for this bot
         #[arg(long,conflicts_with_all=["url_secret","command"])]
         url: Option<String>,
+        /// Name of a stored secret containing the webhook URL
         #[arg(long, conflicts_with = "command")]
         url_secret: Option<String>,
+        /// Webhook HTTP method: POST, PUT or PATCH
         #[arg(long, default_value = "POST")]
         method: String,
+        /// Webhook authentication method
         #[arg(long,value_parser=["bearer","header","hmac"])]
         auth: Option<String>,
+        /// Name of a stored authentication or signing secret
         #[arg(long)]
         secret: Option<String>,
+        /// Read the secret from a file or - for standard input
         #[arg(long, conflicts_with_all=["secret","command"])]
         secret_file: Option<String>,
+        /// Sign webhook requests with a Stripe-style signature
         #[arg(long,value_parser=["stripe"],conflicts_with_all=["auth","command"])]
         sign: Option<String>,
+        /// Header name for header authentication or signatures
         #[arg(long)]
         header: Option<String>,
+        /// Local executable followed by its arguments
         #[arg(long,num_args=1..,allow_hyphen_values=true)]
         command: Vec<String>,
         /// JSON string array or object with command and args
@@ -175,15 +227,21 @@ pub enum Wake {
         #[arg(long, visible_alias="command-file", conflicts_with_all=["command","url","url_secret","method","auth","secret","secret_file","sign","header"])]
         args_file: Option<PathBuf>,
     },
+    /// Remove a bot's local wake settings
     Clear {
+        /// Bot whose wake settings to clear
         #[arg(long)]
         bot: String,
     },
+    /// Show a bot's local wake settings
     Show {
+        /// Bot whose wake settings to show
         #[arg(long)]
         bot: String,
     },
+    /// Run a test wake from the local dashboard
     Test {
+        /// Bot whose wake action to test
         #[arg(long)]
         bot: String,
     },
@@ -191,16 +249,22 @@ pub enum Wake {
     /// States: ready (exit 0), waiting_approval (exit 2), not_set_up (exit 3), test_failed (exit 4); error (exit 1).
     /// Registering with --url exits 0 on success unless --test fails or is pending approval.
     Register {
+        /// Bot name (defaults to OSMINIAI_BOT or the saved name)
         #[arg(long)]
         bot: Option<String>,
+        /// Webhook URL to register; omit to check the existing wake
         #[arg(long)]
         url: Option<String>,
+        /// Signature format for registration (default: stripe)
         #[arg(long, value_parser = ["stripe", "hmac"])]
         sign: Option<String>,
+        /// Read an existing signing secret from a file or - for standard input
         #[arg(long, conflicts_with = "save_secret")]
         secret_file: Option<String>,
+        /// Save a newly generated signing secret to this private file
         #[arg(long, conflicts_with = "secret_file")]
         save_secret: Option<PathBuf>,
+        /// Send a test wake if approved
         #[arg(long)]
         test: bool,
     },
@@ -1236,39 +1300,57 @@ async fn join_connect(
 }
 #[derive(Debug, Subcommand)]
 pub enum InboxAction {
+    /// Archive active posts and messages and save a local JSONL copy
     Clear {
+        /// Archive only this bot's history
         #[arg(long)]
         bot: Option<String>,
+        /// Archive across all bots
         #[arg(long)]
         all: bool,
+        /// Archive entries before a UTC date (YYYY-MM-DD) or RFC 3339 timestamp
         #[arg(long)]
         before: Option<String>,
+        /// Leave this many newest entries active
         #[arg(long)]
         keep: Option<usize>,
     },
+    /// Save active posts and messages with attachments as JSONL
     Export {
+        /// Export only this bot's history
         #[arg(long)]
         bot: Option<String>,
+        /// Output file (defaults to a dated file under team/archive)
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Include archived entries as well
         #[arg(long)]
         include_archived: bool,
     },
+    /// Return archived posts and messages to active history
     Restore {
+        /// Restore only this bot's entries
         #[arg(long)]
         bot: Option<String>,
+        /// Restore a post or message by ID
         #[arg(long)]
         id: Option<String>,
+        /// Match an archive filename (ID.json) on the hub
         #[arg(long)]
         archive: Option<String>,
+        /// Restore archived entries across all bots
         #[arg(long)]
         all: bool,
     },
+    /// Permanently delete archived posts and messages
     Purge {
+        /// Delete only this bot's archived entries
         #[arg(long)]
         bot: Option<String>,
+        /// Delete archived entries for all bots
         #[arg(long)]
         all: bool,
+        /// Confirm permanent deletion together with --yes
         #[arg(long)]
         confirm_permanent: bool,
     },
@@ -1441,8 +1523,11 @@ fn record(home: &Path, v: &Value) -> std::io::Result<()> {
 }
 #[derive(Debug, Subcommand)]
 pub enum OutboxAction {
+    /// List queued posts and their last errors
     List,
+    /// Retry queued posts for the current hub
     Flush {
+        /// Retry every 15 seconds until empty or 15 minutes have passed
         #[arg(long)]
         watch: bool,
     },
