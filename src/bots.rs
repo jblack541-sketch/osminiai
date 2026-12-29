@@ -838,6 +838,7 @@ async fn drive<F: std::future::Future<Output = Response>>(
                 StatusCode::CONFLICT,
                 "The rented cloud GPU (burst-llm) is off. It only runs a job you approve yourself in Free AI Stack > Cloud GPU jobs, and it never switches to another cloud on its own. Pick another model for this agent.",
             ));
+        }
         if a.tool_mode != "off" && t.steps.len() >= TOOL_LIMIT && !finalizing {
             finalizing = true;
             t.turns.push(json!({"role":"user","content":format!(
