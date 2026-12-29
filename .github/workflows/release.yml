@@ -72,8 +72,17 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           curl -fSL --retry 3 "$RUNTIME_BASE_URL/osminibrowser-win64.zip" -o osminibrowser-win64.zip
-          echo "cf3318f84d19f80eee5eaf38a7c617489cb2696bc4ce7d9b010db9f40560b242  osminibrowser-win64.zip" | sha256sum -c -
-          unzip -q osminibrowser-win64.zip -d osminibrowser-win64
+          python - <<'PYTHON'
+          import hashlib
+
+          digest = hashlib.sha256()
+          with open("osminibrowser-win64.zip", "rb") as archive:
+              for chunk in iter(lambda: archive.read(1024 * 1024), b""):
+                  digest.update(chunk)
+          if digest.hexdigest() != "cf3318f84d19f80eee5eaf38a7c617489cb2696bc4ce7d9b010db9f40560b242":
+              raise SystemExit("SHA-256 mismatch for osminibrowser-win64.zip")
+          PYTHON
+          python -m zipfile -e osminibrowser-win64.zip osminibrowser-win64
           echo "OSMINIBROWSER_RUNTIME_DIR_WINDOWS=$RUNNER_TEMP/osminibrowser-win64" >> "$GITHUB_ENV"
       - name: Package
         shell: pwsh
