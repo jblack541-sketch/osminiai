@@ -217,6 +217,21 @@ Tell me which lanes passed, and never print any key or token.</p>
           <button class="primary" id="stack-copy">Copy setup prompt</button>
           <p>Ask your assistant to run the <code>setup-free-stack</code> skill. Already configured? In <code>free-ai-stack/</code>, run <code>start-router.bat</code> on Windows or <code>bash start-router.sh</code> on macOS/Linux.</p>
         </div>
+        <!-- free cloud server card (wip/cloud-server): self-contained -->
+        <div class="card" id="cloud-server-card" style="margin-top:14px">
+          <h2>Free cloud server <small class="muted">(Oracle Cloud Always Free)</small></h2>
+          <p>Keeps your agents and the switchboard <small class="muted">(router)</small> running on a small free Linux computer in the cloud, so they keep working while this PC is off.</p>
+          <ul style="margin:6px 0 6px 18px">
+            <li><b>Cost:</b> $0 on Oracle's Always Free Arm server (2 processor cores, 12 GB memory, 200 GB storage). Oracle asks for a card only to check who you are.</li>
+            <li><b>Your choice:</b> no agent moves unless you pick it. Private and 18+ agents are not picked by default; if you pick one, you get one short warning first.</li>
+            <li><b>You do:</b> create the Oracle account, pass its check, create the server with the sign-in key, and approve moving agents. Your AI or the script does the rest and tests it.</li>
+            <li><b>Stop or remove:</b> <code>python3 cpu-box/cloud-server.py stop</code> or <code>remove --yes</code> in <code>free-ai-stack/</code>.</li>
+          </ul>
+          <p class="muted">Guide for any AI: <code>free-ai-stack/cpu-box/CLOUD-SERVER-GUIDE.md</code>. Oracle may reclaim a server that sits almost idle for 7 days; do not add fake load, just keep a copy of finished work.</p>
+          <button class="primary" id="cloud-server-copy">Copy cloud server setup message</button>
+          <p id="cloud-server-copied" class="muted" aria-live="polite"></p>
+        </div>
+        <!-- end free cloud server card -->
       </section>
       <section id="bot-chat" class="panel">
         <h1>Agents</h1>
@@ -3293,5 +3308,20 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
     }
     setInterval(() => { loadAiSuite().catch(() => {}); }, 2000);
   </script>
+<script>
+/* free cloud server card (wip/cloud-server) */
+(() => {
+  const b = document.getElementById("cloud-server-copy");
+  if (!b) return;
+  const msg = "Set up my OSminiAI free cloud server so my agents keep working while my PC is off. Read free-ai-stack/cpu-box/CLOUD-SERVER-GUIDE.md and follow it step by step.\n" +
+    "I will create the Oracle account, pass its card check and approve things myself. Do everything else, test it, and tell me in plain words what works.\n" +
+    "Never show, print or ask me to paste a private key, password or API key in chat. Move an agent only after I pick it. Private and 18+ agents are not picked by default.";
+  b.onclick = async () => {
+    const out = document.getElementById("cloud-server-copied");
+    try { await navigator.clipboard.writeText(msg); out.textContent = "Copied. Paste it to your AI assistant."; }
+    catch (e) { out.textContent = msg; }
+  };
+})();
+</script>
 </body>
 </html>
