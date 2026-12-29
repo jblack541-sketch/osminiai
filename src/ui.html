@@ -78,6 +78,11 @@
     #wake-dialog::backdrop { background:#0009; }
     #wake-dialog label { display:grid; gap:4px; margin:12px 0; }
     #wake-dialog textarea { min-height:100px; }
+    #context-controls { border:0; padding:0; margin:0; min-width:0; }
+    #context-controls .row { margin:8px 0; overflow-wrap:anywhere; }
+    #context-folder { flex:1; min-width:0; }
+    #context-note { min-height:80px; }
+    #context-preview { max-height:16em; overflow:auto; }
     #phone-dialog { width:min(420px,96vw); max-height:92vh; overflow:auto; color:var(--text); background:var(--surface); }
     #phone-dialog::backdrop { background:#0009; }
     #phone-warning { padding:12px; background:#382609; color:#ffedbf; border:1px solid #fbbf24; border-radius:8px; }
@@ -402,6 +407,21 @@ Tell me which lanes passed, and never print any key or token.</p>
         </dialog>
         <div id="wake-approvals" hidden></div>
         <h3>Route outputs to OSminiAI</h3><p>All agents resets individual choices. You can then override each agent.</p><div class="routing"></div>
+        <h3>Share context with bots</h3>
+        <p>Nothing is shared until you turn on the switch and pick at least one folder.</p>
+        <fieldset id="context-controls" disabled>
+          <label class="check"><input type="checkbox" role="switch" id="context-share"> Share the context box and let bots search selected folders</label>
+          <div id="context-folders"></div>
+          <form class="row" id="context-add">
+            <input type="text" id="context-folder" aria-label="Folder path" placeholder="Folder path on this computer" required>
+            <button class="ghost">Add folder</button>
+          </form>
+          <label>Pinned note<textarea id="context-note" rows="3" maxlength="2000"></textarea></label>
+          <button class="primary" id="context-save" type="button">Save</button>
+        </fieldset>
+        <p id="context-status" role="status"></p>
+        <div class="row">Owner preview <button class="ghost" id="context-refresh">Refresh</button></div>
+        <pre id="context-preview"></pre>
         <div class="row">
           <h2 id="team-heading">Agents</h2>
           <button class="primary" id="agents-add">Add agent</button>
@@ -478,7 +498,7 @@ Tell me which lanes passed, and never print any key or token.</p>
             <div id="agent-links"></div>
           </div>
           <details class="agent-help" id="agent-help">
-            <summary>Connect Any Agent</summary><p id="team-rule">When answering a Team message, reply only with `osminiai team post --reply-to &lt;id&gt;`, confirm it was posted from the printed confirmation, then stop. Do not also send a copy in your own chat app, unless the post fails. Before every reply run `osminiai team route --bot &lt;NAME&gt; --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat, falling back to chat only if the post fails. When Route outputs to OSminiAI is on and reachable, send all results, updates, questions and pictures to Team instead of your usual chat. Use --doing for text and --link for files. Forward questions and approval prompts with `osminiai team post --needs-you --question "..." --option A --option B` or `--approval --question "..." --link &lt;url&gt;`. Read answers from the Team chat box with team inbox. Fall back to normal chat if unreachable or posting fails.</p>
+            <summary>Connect Any Agent</summary><p id="team-rule">When answering a Team message, reply only with `osminiai team post --reply-to &lt;id&gt;`, confirm it was posted or queued from the printed confirmation, then stop. Do not also send a copy in your own chat app. Before every reply run `osminiai team route --bot &lt;NAME&gt; --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: "queued"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why. When Route outputs to OSminiAI is on and reachable, send all results, updates, questions and pictures to Team instead of your usual chat. Use --doing for text and --link for files. Forward questions and approval prompts with `osminiai team post --needs-you --question "..." --option A --option B` or `--approval --question "..." --link &lt;url&gt;`. Read answers from the Team chat box with team inbox.</p>
             <p class="muted">Instead of message, try {"thinking":"Running tests"} or {"summary":"Tests passed"}.</p>
             <pre id="agent-examples" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
             <h3>Remote Agent Feed (Tailscale / LAN)</h3>
@@ -1184,6 +1204,59 @@ Tell me which lanes passed, and never print any key or token.</p>
         reject.onclick = () => decideWake(bot, "reject", pendingId, reject);
       }
     }
+    const contextShare = $("context-share"), contextNote = $("context-note");
+    const contextFolder = $("context-folder"), contextRefresh = $("context-refresh");
+    let contextSettings;
+    function renderContext(settings, savedNote) {
+      contextShare.checked = settings.share;
+      if (savedNote || !contextSettings || contextNote.value === contextSettings.note) {
+        contextNote.value = settings.note;
+      }
+      contextSettings = settings;
+      const folders = $("context-folders");
+      folders.replaceChildren();
+      for (const path of settings.folders) {
+        const row = part(folders, "div", "", "row");
+        part(row, "span", path);
+        part(row, "button", "Remove", "ghost").onclick = () => loadContext({remove_folder:path});
+      }
+    }
+    async function loadContext(change) {
+      if (contextRefresh.disabled) return;
+      const controls = $("context-controls"), status = $("context-status");
+      controls.disabled = contextRefresh.disabled = true;
+      status.textContent = change ? "Saving…" : "Loading preview…";
+      let saved = false;
+      try {
+        if (change) {
+          const result = await teamPost("/context-settings", change);
+          saved = true;
+          renderContext(result.settings, "note" in change);
+          if (change.add_folder) contextFolder.value = "";
+        }
+        const {settings, text} = await api(teamPath + "/context");
+        renderContext(settings);
+        $("context-preview").textContent = text;
+        const shared = settings.share && settings.folders.length > 0;
+        status.textContent = (saved ? "Saved. " : "") + (shared ? "Sharing with bots." : "Nothing shared.");
+      } catch (err) {
+        contextShare.checked = contextSettings?.share ?? false;
+        $("context-preview").textContent = "";
+        status.textContent = (saved ? "Saved, but preview unavailable. " : "") + err.message;
+      } finally {
+        controls.disabled = !contextSettings;
+        contextRefresh.disabled = false;
+      }
+    }
+    contextRefresh.onclick = () => loadContext();
+    contextShare.onchange = () => loadContext({share:contextShare.checked});
+    $("context-add").onsubmit = event => {
+      event.preventDefault();
+      const path = contextFolder.value.trim();
+      if (path) loadContext({add_folder:path});
+    };
+    $("context-save").onclick = () => loadContext({note:contextNote.value});
+
     function routing(data) {
       renderWakeApprovals(data);
       for(const container of document.querySelectorAll(".routing")){
@@ -2791,6 +2864,7 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
         if (state.panel === "bot-chat") bots.load().catch(err => toast(err.message));
         if (state.panel === "team") {
           loadTeam();
+          loadContext();
           loadAgentArea();
         }
         else { revealTeam=false; $("team-example").textContent=""; }
