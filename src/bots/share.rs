@@ -1181,6 +1181,7 @@ mod tests {
             "Reader",
             "offer_file",
             &json!({"text": "hello owner", "name": "draft.md", "note": "review me"}),
+        &ro,
         )
         .await
         .unwrap();
@@ -1210,6 +1211,7 @@ mod tests {
             "Reader",
             "offer_file",
             &json!({"path": ".env"}),
+        &ro,
         )
         .await
         .is_err());
@@ -1219,6 +1221,7 @@ mod tests {
             "Reader",
             "offer_file",
             &json!({"path": "../outside.txt"}),
+        &ro,
         )
         .await
         .is_err());

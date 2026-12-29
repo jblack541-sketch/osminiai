@@ -30,6 +30,7 @@ pub mod mounts;
 pub mod native;
 pub mod scheduler;
 mod bots;
+pub use bots::proposals::desktop_owner_setup;
 pub mod server;
 pub mod skills;
 pub mod tools;

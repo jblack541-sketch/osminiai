@@ -91,6 +91,7 @@ mod windows_desktop {
             let _ = focus_proxy.send_event(UserEvent::Focus(agents));
         });
 
+        let owner_script = osminiai::desktop_owner_setup();
         let (ready_tx, ready_rx) = mpsc::channel();
         let home_for_server = home.clone();
         std::thread::Builder::new()
@@ -151,6 +152,7 @@ mod windows_desktop {
         center_window(&window, &event_loop);
 
         let webview = WebViewBuilder::new()
+            .with_initialization_script(&owner_script)
             .with_url(&url)
             .build(&window)
             .map_err(|e| osminiai::OsMiniError::Other(e.to_string()))?;
