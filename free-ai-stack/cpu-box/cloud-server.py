@@ -244,6 +244,68 @@ def kit_tar():
     return name
 
 
+RELEASE_DOWNLOADS = "https://github.com/jblack541-sketch/osminiai/releases/download"
+
+
+def download_release_binary(arch, say):
+    """Download the official Linux release for this processor type and check its SHA-256.
+
+    Returns the path of the extracted program, or None if it could not be downloaded or verified.
+    The archive checksum comes from the release's SHA256SUMS.txt.
+    """
+    import hashlib
+    asset_arch = {"aarch64": "linux-arm64", "x86_64": "linux-x86_64"}.get(arch)
+    if not asset_arch:
+        return None
+    version = os.environ.get("OSMINIAI_VERSION", "").strip().lstrip("vV")
+    try:
+        if not version:
+            req = urllib.request.Request("https://github.com/jblack541-sketch/osminiai/releases/latest", method="HEAD")
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                final = resp.geturl()
+            if "/tag/v" not in final:
+                return None
+            version = final.rsplit("/tag/v", 1)[1].strip("/")
+        if not version or any(c not in "0123456789." for c in version):
+            return None
+        name = f"osminiai-v{version}-{asset_arch}"
+        asset = name + ".tar.gz"
+        base = f"{RELEASE_DOWNLOADS}/v{version}"
+        with urllib.request.urlopen(f"{base}/SHA256SUMS.txt", timeout=60) as resp:
+            sums = resp.read().decode("utf-8", "replace")
+        expected = ""
+        for line in sums.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].lstrip("*").removeprefix("./") == asset:
+                expected = parts[0].lower()
+                break
+        if len(expected) != 64:
+            say(f"NOTE: release v{version} has no checksum for {asset}.")
+            return None
+        folder = Path(tempfile.mkdtemp(prefix="osminiai-release-"))
+        archive = folder / asset
+        with urllib.request.urlopen(f"{base}/{asset}", timeout=300) as resp, open(archive, "wb") as out:
+            shutil.copyfileobj(resp, out)
+        actual = hashlib.sha256(archive.read_bytes()).hexdigest()
+        if actual != expected:
+            say(f"NOTE: {asset} did not match its published checksum; not using it.")
+            return None
+        with tarfile.open(archive, "r:gz") as tar:
+            member = tar.getmember(f"{name}/osminiai")
+            if not member.isfile():
+                return None
+            src = tar.extractfile(member)
+            binary = folder / "osminiai"
+            with open(binary, "wb") as out:
+                shutil.copyfileobj(src, out)
+        binary.chmod(0o700)
+        say(f"Downloaded the official OSminiAI v{version} program for {asset_arch}; checksum matches SHA256SUMS.txt.")
+        return binary
+    except (urllib.error.URLError, OSError, KeyError, tarfile.TarError) as e:
+        say(f"NOTE: could not download the official OSminiAI program ({e}).")
+        return None
+
+
 def find_binary(args, arch):
     if args.binary:
         return Path(args.binary)
@@ -291,6 +353,8 @@ def cmd_install(args, home):
         os.unlink(tar)
     say("Copied a clean kit to the server (no settings, keys or private files).")
     binary = find_binary(args, arch)
+    if not (binary and binary.is_file()) and not args.binary and not args.no_download:
+        binary = download_release_binary(arch, say)
     if binary and binary.is_file():
         import hashlib
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
@@ -605,6 +669,7 @@ def main():
     p.add_argument("--address")
     p.add_argument("--user")
     p.add_argument("--binary", help="OSminiAI program for the server's processor type")
+    p.add_argument("--no-download", action="store_true", help="do not download the official OSminiAI release when no program is found locally")
     p.add_argument("--local-root", help=argparse.SUPPRESS)
     p.add_argument("--no-systemd", action="store_true")
     p.add_argument("--copy-keys", action="store_true", help="copy cloud AI keys from this PC, only after the owner says yes")

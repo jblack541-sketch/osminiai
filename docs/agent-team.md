@@ -2,7 +2,7 @@
 
 Use Team to pair bots with an OSminiAI host, exchange messages and files, route replies, wake webhooks or scripts, and manage inbox history. For installation, `setup`, `connect`, `doctor`, and running `ui` or `serve`, see [agent-setup.md](agent-setup.md).
 
-This page describes v1.9.15, including the **Context box** (`osminiai team context`, `team_context`, wake `context`).
+This page describes v1.9.16, including the **Context box** (`osminiai team context`, `team_context`, wake `context`).
 
 ## Safety rules
 

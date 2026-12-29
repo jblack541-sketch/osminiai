@@ -42,7 +42,7 @@ All commands run on the person's PC, inside the free-ai-stack folder.
    To copy the cloud AI keys from this PC's free-ai-stack/.env, add --copy-keys, but only after the person says yes.
 
    This copies a clean kit (never the PC's .env or private files), sends the OSminiAI program, starts the services and runs a self-test.
-   Oracle's free server uses an Arm processor. It needs the Linux Arm version of OSminiAI, named osminiai-linux-arm64, in cpu-box/bin/ or given with --binary <path>. There is no official Arm download yet; it has to be built from the OSminiAI source for aarch64. If it is missing, the install says so and only the switchboard runs, and agents cannot run there. Tell the person and stop before step 6.
+   Oracle's free server uses an Arm processor. From v1.9.16 there is an official Linux ARM64 download, osminiai-v<version>-linux-arm64.tar.gz. If no Arm program is found in cpu-box/bin/ or given with --binary <path>, the install downloads the latest official release and checks it against the release's SHA256SUMS.txt before sending it. Use --no-download to skip that. The Linux ARM64 build needs Ubuntu 24.04 or newer. If no program can be found or downloaded, the install says so and only the switchboard runs, and agents cannot run there. Tell the person and stop before step 6.
 
 5. Check:
    python3 cpu-box/cloud-server.py test

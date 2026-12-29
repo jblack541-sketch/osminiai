@@ -64,7 +64,20 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.9.15:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.15/osminiai-v1.9.15-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.15/osminiai-v1.9.15-win64.zip) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.15/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.9.16:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.16/osminiai-v1.9.16-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.16/osminiai-v1.9.16-win64.zip) · [Linux ARM64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.16/osminiai-v1.9.16-linux-arm64.tar.gz) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.16/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+
+## What's new in v1.9.16
+
+- **Save, Download and Send.** Save a copy of a chat, a Team message, a workspace file or a run result, download it, or send it to another agent, Team chat or a paired device. If a file name looks like it holds passwords or keys, you get one warning and can still continue.
+- **Agents can suggest new agents.** An in-app agent can propose a new agent. Nothing is created until you approve it in the Agents tab. A new agent starts read-only, with no schedules.
+- **Recommend a model.** In Agents, describe the task and click **Recommend a model**. It asks whether the work is private and keeps private or unsure work on this computer.
+- **Updates.** On Windows, an update waits for the old program to close and starts again with the same home and settings. An update replaces the files that ship with the release and keeps your own data and edited skills.
+- **Cloud GPU jobs.** The switchboard no longer sends requests to Modal. Rented chat or picture-to-3D runs only as one job that you approve in **Free AI Stack > Cloud GPU jobs**, with a cost and time limit. This has been tested with a stand-in for Modal, not with a real Modal job started from the app.
+- **Free cloud server.** A guided setup can put the switchboard and chosen agents on a free cloud server, so they can keep working when your PC is off. It has been tested on a pretend server, not on a real Oracle server.
+- **Plainer setup.** The setup message and guides use everyday words and set up one part at a time.
+- **Narrow screens.** The Team page now fits on a narrow window.
+- **Linux ARM64.** There is a Linux ARM64 download for Ubuntu 24.04 or newer. It does not include the bundled browser or the VROOOM renderer.
+- Mini Android 1.9.9 remains the latest companion app.
 
 ## What's new in v1.9.15
 
@@ -194,7 +207,7 @@ This release also raises the auto-updater archive size limit from 64 MiB to 512 
 
 ## Quick start
 
-1. Download the v1.9.15 build for your computer from the links above and unpack it.
+1. Download the v1.9.16 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `OSminiAI-Desktop.exe` for a native desktop window with no console and no browser tab. If you double-click `osminiai.exe` and `OSminiAI-Desktop.exe` is beside it, OSminiAI opens that desktop window and exits. Desktop Mini still appears with a system tray icon.
    - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
@@ -212,7 +225,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.9.15 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.9.16 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Agents and Team
 

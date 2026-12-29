@@ -12,7 +12,7 @@ Never ask for keys in chat, print keys or display `.env`. Follow [Free AI Stack 
 
 This guide tells an AI agent when and how to use OSminiAI. Run commands on the user's machine, as that user.
 
-This guide covers v1.9.15. **The context box is included in v1.9.15.**
+This guide covers v1.9.16. **The context box is included in v1.9.15.**
 
 ## Start
 

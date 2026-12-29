@@ -548,9 +548,11 @@ pub fn platform_asset_name(version: &str) -> Result<String> {
         Ok(format!("osminiai-v{version}-win64.zip"))
     } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
         Ok(format!("osminiai-v{version}-linux-x86_64.tar.gz"))
+    } else if cfg!(target_os = "linux") && cfg!(target_arch = "aarch64") {
+        Ok(format!("osminiai-v{version}-linux-arm64.tar.gz"))
     } else {
         Err(OsMiniError::Invalid(
-            "automatic updates are available for Windows x86_64 and Linux x86_64".into(),
+            "automatic updates are available for Windows x86_64, Linux x86_64 and Linux ARM64".into(),
         ))
     }
 }

@@ -79,8 +79,12 @@ main() {
     shift
   done
 
-  [ "$(uname -s)" != Darwin ] || die "OSminiAI does not support macOS yet. Use Windows x64 or Linux x86_64, or connect a macOS agent to a Windows/Linux OSminiAI host."
-  [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || die 'Requires Linux x86_64. macOS and ARM are not supported yet.'
+  [ "$(uname -s)" != Darwin ] || die "OSminiAI does not support macOS yet. Use Windows x64, Linux x86_64 or Linux ARM64, or connect a macOS agent to a Windows/Linux OSminiAI host."
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) linux_arch=linux-x86_64 ;;
+    Linux-aarch64|Linux-arm64) linux_arch=linux-arm64 ;;
+    *) die 'Requires Linux x86_64 or Linux ARM64 (aarch64). The Linux ARM64 build needs Ubuntu 24.04 or newer. macOS is not supported yet.' ;;
+  esac
   case "$prefix" in /*) ;; *) die 'Use an absolute prefix' ;; esac
 
   root=$prefix/share/osminiai
@@ -128,7 +132,7 @@ main() {
   case "$v" in *[!0-9.]*) die 'Invalid version' ;; esac
 
   base=${OSMINIAI_DOWNLOAD_BASE:-https://github.com/jblack541-sketch/osminiai/releases/download}/v$v
-  name=osminiai-v$v-linux-x86_64
+  name=osminiai-v$v-$linux_arch
   asset=$name.tar.gz
 
   mkdir -p "$root/versions" "$bin"

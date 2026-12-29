@@ -96,9 +96,56 @@ jobs:
           path: dist/releases/osminiai-v*-win64.zip
           if-no-files-found: error
 
+  linux-arm64:
+    name: linux-arm64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu qemu-user-static
+          rustup target add aarch64-unknown-linux-gnu
+          chmod +x scripts/package-release-arm64.sh
+          scripts/package-release-arm64.sh
+      - name: Run the ARM64 program on Ubuntu 24.04 ARM64
+        shell: bash
+        run: |
+          archive=$(ls dist/releases/osminiai-v*-linux-arm64.tar.gz)
+          mkdir -p "$RUNNER_TEMP/arm64"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/arm64"
+          bin=$(echo "$RUNNER_TEMP"/arm64/osminiai-v*-linux-arm64/osminiai)
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          root="$RUNNER_TEMP/armroot"
+          sudo apt-get install -y debootstrap
+          sudo debootstrap --arch=arm64 --variant=minbase --foreign noble "$root" http://ports.ubuntu.com/ubuntu-ports
+          sudo cp "$(command -v qemu-aarch64-static)" "$root/usr/bin/"
+          sudo chroot "$root" /usr/bin/qemu-aarch64-static /debootstrap/debootstrap --second-stage
+          sudo mkdir -p "$root/mnt/pkg" "$root/mnt/home"
+          sudo cp "$bin" "$root/mnt/pkg/osminiai"
+          reported=$(sudo chroot "$root" /mnt/pkg/osminiai --version)
+          echo "reported: $reported"
+          test "$reported" = "osminiai $version"
+          sudo chroot "$root" /bin/sh -c 'OSMINIAI_AUTOSTART_FREE_STACK=0 OSMINIAI_NO_COMPANION=1 timeout 40 /mnt/pkg/osminiai serve --home /mnt/home --bind 127.0.0.1:18759 --no-mini' > "$RUNNER_TEMP/arm-serve.log" 2>&1 &
+          ok=0
+          for i in $(seq 1 30); do
+            if curl -fsS -o /dev/null http://127.0.0.1:18759/; then ok=1; break; fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/arm-serve.log"
+          test "$ok" = 1
+          curl -fsS -X POST http://127.0.0.1:18759/mcp -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' | grep -q '"result"'
+          sudo chroot "$root" /mnt/pkg/osminiai --home /mnt/home vfs list / >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osminiai-linux-arm64
+          path: dist/releases/osminiai-v*-linux-arm64.tar.gz
+          if-no-files-found: error
+
   publish:
     name: publish
-    needs: [linux, windows]
+    needs: [linux, windows, linux-arm64]
     runs-on: ubuntu-24.04
     if: startsWith(github.ref, 'refs/tags/')
     steps:
@@ -112,12 +159,13 @@ jobs:
           find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} dist/releases/ \;
           python3 scripts/check-browser-payload.py windows dist/releases/osminiai-v*-win64.zip --required
           python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-x86_64.tar.gz --required
-          (cd dist/releases && sha256sum osminiai-v*-linux-x86_64.tar.gz osminiai-v*-win64.zip > SHA256SUMS.txt)
+          (cd dist/releases && sha256sum osminiai-v*-linux-x86_64.tar.gz osminiai-v*-linux-arm64.tar.gz osminiai-v*-win64.zip > SHA256SUMS.txt)
           cat dist/releases/SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/releases/osminiai-v*-linux-x86_64.tar.gz
+            dist/releases/osminiai-v*-linux-arm64.tar.gz
             dist/releases/osminiai-v*-win64.zip
             dist/releases/SHA256SUMS.txt
           generate_release_notes: true

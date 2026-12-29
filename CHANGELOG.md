@@ -1,11 +1,19 @@
 # Changelog
 
-## Unreleased
+## v1.9.16
 
-- In-app agents can propose a new agent with the `agent_propose` tool (name, one-line description, instructions, and a model lane already used by an existing agent). The proposal waits in the Agents tab, showing the name, description, instructions, lane, access and proposer. The agent is created, read-only and with no schedules, only when the owner approves that proposal; denying it creates nothing. Proposals cannot set providers, keys or access, and a new agent gets no more file or chat access than the agent that proposed it. Approving or denying needs the dashboard's owner token, which the Windows desktop app injects into its own window; requests without it, from other origins, from the network, or marked as coming from an agent are refused.
-- In-app agents are told what they can and cannot do: use `agent_propose` when asked to make agents, not write scripts instead, and not claim something is done unless a tool result shows it.
-- When an in-app agent reaches the limit of eight tool calls in a turn, it now gets one last reply without tools to say what is done and what is left. If that reply is empty, the chat shows the limit, the tool calls that ran, and says to send "continue".
-- Agents have an optional description, shown in the Agents tab. Existing agents.json files load unchanged.
+- Save, Download and Send: you can save a copy of an agent chat, a single reply, a Team post or message, a workspace file or folder, or a saved run result. You can download it, or send it to another in-app agent, Team chat or a paired device. Existing files are not overwritten. A workspace file whose name looks like it holds passwords or keys shows one warning, and you can continue. In-app agents can offer a file for you to save, download or send; an offer does not send anything by itself.
+- In-app agents can propose a new agent. The proposal waits in the Agents tab with its details. The agent is created only when you approve it, and it starts read-only with no schedules. Denying it creates nothing. Only your own dashboard can approve or deny a proposal.
+- In-app agents are told to use that proposal when asked to make an agent, and not to say something is done unless a tool result shows it.
+- When an in-app agent reaches its limit of eight tool calls in one turn, it gets one last reply to say what is done and what is left. If that reply is empty, the chat says the limit was reached and suggests sending "continue".
+- Agents have an optional short description, shown in the Agents tab. Existing agent lists load unchanged.
+- Recommend a model: in Agents, describe the task and answer whether the work is private. The suggestion keeps private or unsure work on this computer. An optional side-by-side test sends a made-up sample only after you confirm.
+- Updates: on Windows, the restart after an update waits for the old program to close, tries again if needed, and keeps the same home and settings. An update replaces the files that ship with the release and keeps your own data and skills you edited. The Team context box no longer lists OSminiAI's own folders, browser profiles or program files as recent changes.
+- Cloud GPU jobs: the Free AI Stack switchboard no longer has a Modal route, and the always-on Modal scripts are no longer included. Rented chat, or picture-to-3D with Pixal3D, runs only as one job that you approve in Free AI Stack > Cloud GPU jobs, with a spending limit, a time limit, cancel, and a check that the job stopped. Running Modal jobs from the app has been tested only with a stand-in for Modal. It has not been proven end to end with a real Modal job started from the app.
+- Free cloud server: a guided setup can install the switchboard and chosen agents on a free cloud server, with a job queue for when your PC is off. This has been tested on a pretend server on this computer. A real Oracle install has not been proven end to end. There is now an official Linux ARM64 download. The Linux installer and the cloud server setup can use it and check its checksum. The Linux ARM64 build needs Ubuntu 24.04 or newer. It was run on Ubuntu 24.04 ARM64 under emulation. It does not include the bundled browser or the VROOOM renderer, and automatic updates on ARM64 have not been tried.
+- Setup: the setup message and guides explain the workstation in everyday words and set up one part at a time.
+- The Team page fits on a narrow window. Long choices and rows of buttons no longer run off the side.
+- Mini Android stays at 1.9.9; there are no Mini changes in 1.9.16.
 
 ## v1.9.15
 
