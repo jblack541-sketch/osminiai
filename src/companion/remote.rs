@@ -343,6 +343,7 @@ fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
             axum::routing::get(super::team::archive::list).post(super::team::archive::action),
         )
         .route("/api/team/check", post(super::team::check))
+        .route("/api/team/wake-self", post(super::team::wake::register_self))
         // Read-only route list for bots; changing routes stays dashboard-only.
         .route("/api/team/routes", get(super::team::routes))
         // Mini phone app, authorized by the scoped phone token.
@@ -392,7 +393,11 @@ impl Scope {
         if path.starts_with("/api/team/inbox/")
             || matches!(
                 path,
-                "/api/team/post" | "/api/team/inbox" | "/api/team/check" | "/api/team/routes"
+                "/api/team/post"
+                    | "/api/team/inbox"
+                    | "/api/team/check"
+                    | "/api/team/routes"
+                    | "/api/team/wake-self"
             )
         {
             Scope::Bot
@@ -742,6 +747,80 @@ async fn remote_routes_without_sockets() {
             assert_eq!(remote.clone().oneshot(req).await.unwrap().status(), status);
         }
     }
+    // Remote /api/team/wake-self requires the Team bot token; dashboard-only /api/team/wake refuses it.
+    let wake_body = json!({"bot":"Routed","op":"status"}).to_string();
+    assert_eq!(
+        remote
+            .clone()
+            .oneshot(request(Method::POST, "/api/team/wake-self", "", &wake_body))
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        remote
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/team/wake-self",
+                "Bearer wrong",
+                &wake_body
+            ))
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        remote
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/team/wake-self",
+                &auth,
+                &wake_body
+            ))
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        remote
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/team/wake-self",
+                &limited,
+                &wake_body
+            ))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    for op in ["approve", "reject"] {
+        let approve_body = json!({"op":op,"bot":"Routed"}).to_string();
+        assert_eq!(
+            remote
+                .clone()
+                .oneshot(request(
+                    Method::POST,
+                    "/api/team/wake",
+                    &limited,
+                    &approve_body
+                ))
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let mut req = request(Method::POST, "/api/team/wake", &limited, &approve_body);
+        req.headers_mut()
+            .insert(header::HOST, "localhost".parse().unwrap());
+        assert_eq!(local.clone().oneshot(req).await.unwrap().status(), 403);
+    }
     let _ = super::team::settings(State(state.clone()), Json(json!({"action":"revoke"})))
         .await
         .unwrap();
@@ -865,6 +944,7 @@ fn token_scopes() {
         "/api/team/inbox/clear",
         "/api/team/check",
         "/api/team/routes",
+        "/api/team/wake-self",
     ] {
         assert_eq!(Scope::of(path), Scope::Bot, "{path}");
     }

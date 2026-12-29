@@ -92,6 +92,9 @@ async fn ui_serves_html_dashboard() {
     assert!(body.contains("Record as Skill"));
     assert!(body.contains("Ask before risky actions"));
     assert!(body.contains("Optional local AI"));
+    assert!(body.contains("wake-approvals"));
+    assert!(body.contains("Copy wake setup"));
+    assert!(body.contains("osminiai team wake register"));
 }
 
 #[tokio::test]

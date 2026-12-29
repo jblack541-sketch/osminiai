@@ -98,7 +98,7 @@ pub enum Action {
         #[arg(long,num_args=0..=1,default_missing_value="30",default_value="0",value_parser=clap::value_parser!(u64).range(0..=120))]
         wait: u64,
     },
-    /// Manage a wake on the local dashboard only
+    /// Configure wakes locally or register a remote bot wake
     Wake {
         #[command(subcommand)]
         action: Wake,
@@ -151,6 +151,23 @@ pub enum Wake {
         #[arg(long)]
         bot: String,
     },
+    /// Register or check a remote bot wake using the saved Team connection.
+    /// States: ready (exit 0), waiting_approval (exit 2), not_set_up (exit 3), test_failed (exit 4); error (exit 1).
+    /// Registering with --url exits 0 on success unless --test fails or is pending approval.
+    Register {
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long, value_parser = ["stripe", "hmac"])]
+        sign: Option<String>,
+        #[arg(long, conflicts_with = "save_secret")]
+        secret_file: Option<String>,
+        #[arg(long, conflicts_with = "secret_file")]
+        save_secret: Option<PathBuf>,
+        #[arg(long)]
+        test: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -195,6 +212,9 @@ impl Wake {
             Self::Clear { bot } => json!({"op":"clear","bot":bot}),
             Self::Show { bot } => json!({"op":"show","bot":bot}),
             Self::Test { bot } => json!({"op":"test","bot":bot}),
+            Self::Register { .. } => {
+                return Err(E::msg("Wake register uses the remote Team endpoint"))
+            }
             Self::Set {
                 bot,
                 url,
@@ -618,7 +638,7 @@ async fn join(
     code: &str,
     bot: Option<String>,
     proxy: Option<String>,
-) -> Result<Connection> {
+) -> Result<(Connection, Value)> {
     let bad = || E::msg("Invalid Team join code");
     if code.len() > 65536 {
         return Err(bad());
@@ -673,8 +693,11 @@ async fn join(
     let mut retry = Vec::new();
     let mut last = E::msg("Team code revoked");
     for c in attempts.into_iter().chain(fallback) {
-        match c.call("check", Some(json!({})), 0, Duration::ZERO).await {
-            Ok(v) if v["ok"] == true => return Ok(c),
+        match c
+            .call("check", Some(json!({"bot": name})), 0, Duration::ZERO)
+            .await
+        {
+            Ok(v) if v["ok"] == true => return Ok((c, v)),
             Ok(_) => last = E::msg("Team code revoked"),
             Err(f) => {
                 if f.transient {
@@ -691,8 +714,11 @@ async fn join(
         if remaining.is_zero() {
             break;
         }
-        match c.call("check", Some(json!({})), 0, remaining).await {
-            Ok(v) if v["ok"] == true => return Ok(c),
+        match c
+            .call("check", Some(json!({"bot": name})), 0, remaining)
+            .await
+        {
+            Ok(v) if v["ok"] == true => return Ok((c, v)),
             Ok(_) => last = E::msg("Team code revoked"),
             Err(f) => last = f.into(),
         }
@@ -1111,6 +1137,52 @@ impl Connection {
         }
     }
 }
+fn read_wake_secret(path: &str) -> Result<String> {
+    let mut value = String::new();
+    if path == "-" {
+        std::io::stdin().read_line(&mut value)?;
+    } else {
+        value = fs::read_to_string(path)?;
+    }
+    let cleaned = value
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches(['\r', '\n']);
+    if cleaned.is_empty() {
+        return Err(E::msg("Wake secret cannot be empty"));
+    }
+    Ok(cleaned.to_owned())
+}
+fn save_private_secret(path: &Path, secret: &str) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    if parent.file_name().is_some_and(|n| n == "team-client") {
+        crate::adapters::login::private(parent)?;
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.write_all(secret.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+fn wake_state_exit(state: &str) -> i32 {
+    match state {
+        "ready" => 0,
+        "waiting_approval" => 2,
+        "not_set_up" => 3,
+        "test_failed" => 4,
+        _ => 1,
+    }
+}
 pub async fn run(
     home: PathBuf,
     explicit_home: bool,
@@ -1148,13 +1220,53 @@ pub async fn run(
             if code_stdin {
                 std::io::stdin().read_line(&mut code)?;
             }
-            let c = join(&home, clean(&code), bot, proxy).await?;
+            let (c, check_v) = join(&home, clean(&code), bot, proxy).await?;
             let dir = path.parent().unwrap();
             fs::create_dir_all(dir.parent().unwrap())?;
             crate::adapters::login::private(dir)?;
             host::save(&path, &c)?;
+            let mut wake_state = check_v
+                .get("wake_state")
+                .and_then(|s| s.as_str())
+                .map(str::to_owned);
+            let mut wake_setup = check_v
+                .get("wake_setup")
+                .and_then(|s| s.as_str())
+                .map(str::to_owned);
+            if wake_state.is_none() {
+                if let Some(bot_s) = c.bot.as_deref() {
+                    if let Ok(ws) = c
+                        .call(
+                            "wake-self",
+                            Some(json!({"bot": bot_s, "op": "status"})),
+                            0,
+                            Duration::ZERO,
+                        )
+                        .await
+                    {
+                        wake_state = ws.get("state").and_then(|s| s.as_str()).map(str::to_owned);
+                        wake_setup = ws.get("setup").and_then(|s| s.as_str()).map(str::to_owned);
+                    }
+                }
+            }
+            let setup_text = wake_state.as_deref().and_then(|ws| {
+                wake_setup.clone().or_else(|| {
+                    c.bot
+                        .as_deref()
+                        .and_then(|b| super::wake::status_setup_text(b, ws))
+                })
+            });
             if machine {
-                println!("{}", json!({"ok":true,"bot":c.bot}));
+                let mut out = json!({"ok":true,"bot":c.bot});
+                if let Some(ws) = &wake_state {
+                    out["wake_state"] = json!(ws);
+                    if ws != "ready" {
+                        if let Some(setup) = &setup_text {
+                            out["wake_setup"] = json!(setup);
+                        }
+                    }
+                }
+                println!("{out}");
                 return Ok(());
             }
             println!("{}", super::INSTRUCTIONS);
@@ -1164,6 +1276,139 @@ pub async fn run(
                 "{}",
                 super::route_rule(c.bot.as_deref().unwrap_or_default())
             );
+            if let Some(ws) = &wake_state {
+                match ws.as_str() {
+                    "ready" => println!("Wake: ready"),
+                    "waiting_approval" => {
+                        println!("Wake: waiting for owner approval in OSminiAI.")
+                    }
+                    _ => println!(
+                        "Wake: {ws}. {}",
+                        setup_text.as_deref().unwrap_or_default()
+                    ),
+                }
+            }
+        }
+        Action::Wake {
+            action:
+                Wake::Register {
+                    bot,
+                    url,
+                    sign,
+                    secret_file,
+                    save_secret,
+                    test,
+                },
+        } => {
+            if url.is_none() && (secret_file.is_some() || save_secret.is_some()) {
+                return Err(E::msg("--secret-file and --save-secret require --url"));
+            }
+            let c = connection(&home, &path);
+            c.validate()?;
+            let bot = bot_name(bot, c.bot.clone())?;
+            if let Some(url) = url {
+                let sign = sign.unwrap_or_else(|| "stripe".into());
+                let mut body = json!({
+                    "bot": bot,
+                    "op": "register",
+                    "url": url,
+                    "sign": sign,
+                });
+                if let Some(sf) = &secret_file {
+                    body["secret_value"] = json!(read_wake_secret(sf)?);
+                }
+                let mut v = c.request("wake-self", &body, 0).await?;
+                if let Some(secret_val) = v
+                    .as_object_mut()
+                    .and_then(|m| m.remove("secret"))
+                    .and_then(|s| s.as_str().map(str::to_owned))
+                {
+                    let dest = save_secret.unwrap_or_else(|| {
+                        home.join("team-client")
+                            .join(format!("wake-secret-{}.txt", &host::digest(bot.as_bytes())[..8]))
+                    });
+                    save_private_secret(&dest, &secret_val)?;
+                    let dest_str = dest.display().to_string();
+                    v["secret_file"] = json!(dest_str);
+                    let sign_str = v["sign"].as_str().unwrap_or("stripe");
+                    let header_str = v["header"].as_str().unwrap_or("OSminiAI-Wake-Signature");
+                    v["verify"] = json!(super::wake::verify_instructions(
+                        sign_str,
+                        header_str,
+                        Some(&dest_str),
+                    ));
+                }
+                if test && v["state"] != "waiting_approval" {
+                    let tv = c
+                        .request("wake-self", &json!({"bot": bot, "op": "test"}), 0)
+                        .await?;
+                    v["state"] = tv["state"].clone();
+                    v["tested"] = tv["tested"].clone();
+                    if let Some(last) = tv.get("last") {
+                        v["last"] = last.clone();
+                    }
+                    if let Some(setup) = tv.get("setup") {
+                        v["setup"] = setup.clone();
+                    }
+                }
+                if machine {
+                    println!("{v}");
+                } else {
+                    let state = v["state"].as_str().unwrap_or("unknown");
+                    println!(
+                        "{}: {}",
+                        state,
+                        v["message"].as_str().unwrap_or_default()
+                    );
+                    if let Some(sf) = v["secret_file"].as_str() {
+                        println!("Secret saved to: {sf}");
+                    }
+                    if let Some(verify) = v["verify"].as_str() {
+                        println!("{verify}");
+                    }
+                    if let Some(last) = v["last"].as_str() {
+                        println!("Test: {last}");
+                    }
+                    if let Some(setup) = v["setup"].as_str() {
+                        println!("{setup}");
+                    }
+                }
+                if test {
+                    let code = wake_state_exit(v["state"].as_str().unwrap_or("unknown"));
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+            } else {
+                let op = if test { "test" } else { "status" };
+                let mut v = c
+                    .request("wake-self", &json!({"bot": bot, "op": op}), 0)
+                    .await?;
+                let state = v["state"].as_str().unwrap_or("unknown").to_owned();
+                if state != "ready" && v.get("setup").is_none() {
+                    if let Some(setup) = super::wake::status_setup_text(&bot, &state) {
+                        v["setup"] = json!(setup);
+                    }
+                }
+                if machine {
+                    println!("{v}");
+                } else {
+                    println!("Wake: {state}");
+                    if let Some(last) = v["last"].as_str() {
+                        println!("Last: {last}");
+                    }
+                    if let Some(msg) = v["message"].as_str() {
+                        println!("{msg}");
+                    }
+                    if let Some(setup) = v["setup"].as_str() {
+                        println!("{setup}");
+                    }
+                }
+                let code = wake_state_exit(&state);
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
         }
         Action::Wake { action } => {
             let testing = matches!(action, Wake::Test { .. });
@@ -1337,6 +1582,20 @@ pub async fn run(
                                 json!({"bot":name,"reachable":r.is_ok(),"route_outputs":on});
                             if on {
                                 v["route_rule"] = json!(super::route_rule(&name));
+                            }
+                            if let Ok(resp) = &r {
+                                if let Some(ws) = resp.get("wake_state").and_then(|s| s.as_str()) {
+                                    v["wake_state"] = json!(ws);
+                                    if let Some(setup) =
+                                        resp.get("wake_setup").and_then(|s| s.as_str())
+                                    {
+                                        v["wake_setup"] = json!(setup);
+                                    } else if let Some(setup) =
+                                        super::wake::setup_hint(&name, ws)
+                                    {
+                                        v["wake_setup"] = json!(setup);
+                                    }
+                                }
                             }
                             println!("{v}")
                         } else {

@@ -629,10 +629,9 @@ async fn host_route_list_and_answers() {
     );
     assert_eq!(cli(&["route", "--all"])["route_all"], true);
     let inbox = cli(&["inbox", "--bot", "Bob"]);
-    assert_eq!(
-        inbox[0]["text"],
-        "[System] Route outputs to OSminiAI is now ON for Bob. Before every reply run `osminiai team route --bot \"Bob\" --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: \"queued\"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why."
-    );
+    let bob_text = inbox[0]["text"].as_str().unwrap();
+    assert!(bob_text.starts_with("[System] Route outputs to OSminiAI is now ON for Bob. Before every reply run `osminiai team route --bot \"Bob\" --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: \"queued\"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why."));
+    assert!(bob_text.contains("osminiai team wake register --bot \"Bob\" --url"));
     assert_eq!(run(&["route", "--all", "off"]).stdout, b"off\n");
     assert_eq!(cli(&["route", "--all"])["route_all"], false);
     // An answer from Mini reaches the bot with reply_to.
@@ -750,4 +749,275 @@ async fn wake_argv_round_trip_and_errors() {
         String::from_utf8_lossy(&out.stderr).contains("wake rejected by fixture"),
         "{out:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_wake_register_cli_lifecycle() {
+    if std::env::var_os("OSMINIAI_TEAM_WAKE_CLI_CHILD").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("remote_wake_register_cli_lifecycle")
+            .env("OSMINIAI_TEAM_WAKE_CLI_CHILD", "1")
+            .env("OSMINIAI_TEST_ALLOW_LOCAL_WAKE", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    use axum::{http::HeaderMap, routing::post, Router};
+    use serde_json::{json, Value};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let host_home = tempfile::tempdir().unwrap();
+    let bot_home = tempfile::tempdir().unwrap();
+
+    // Start local OSminiAI host server and enable its remote feed via /api/companion/remote.
+    let mut config = osminiai::KernelConfig::new(host_home.path().to_owned());
+    config.memory_only = true;
+    let kernel = osminiai::Kernel::boot(config).await.unwrap();
+    let local_app = osminiai::server::router(kernel);
+    let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = local_listener.local_addr().unwrap();
+    let local_url = format!("http://{local_addr}");
+    tokio::spawn(async move { axum::serve(local_listener, local_app).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    let remote_info: Value = client
+        .post(format!("{local_url}/api/companion/remote"))
+        .json(&json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(remote_info["running"], true);
+    let remote_port = remote_info["port"].as_u64().unwrap();
+    let remote_url = format!("http://127.0.0.1:{remote_port}");
+
+    let invite: Value = client
+        .post(format!("{local_url}/api/team/invite"))
+        .json(&json!({"bot":"GrokHelper"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = invite["code"].as_str().unwrap().to_owned();
+
+    // Start a mock webhook receiver on loopback (allowed in debug tests with OSMINIAI_TEST_ALLOW_LOCAL_WAKE=1).
+    let hits = Arc::new(AtomicUsize::new(0));
+    let last_sig = Arc::new(parking_lot::Mutex::new(String::new()));
+    let hits_c = hits.clone();
+    let sig_c = last_sig.clone();
+    let hook_app = Router::new().route(
+        "/wake",
+        post(move |headers: HeaderMap| {
+            let hits_c = hits_c.clone();
+            let sig_c = sig_c.clone();
+            async move {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                *sig_c.lock() = headers
+                    .get("OSminiAI-Wake-Signature")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default()
+                    .to_owned();
+                axum::http::StatusCode::OK
+            }
+        }),
+    );
+    let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_addr = hook_listener.local_addr().unwrap();
+    let hook_url = format!("http://{hook_addr}/wake");
+    tokio::spawn(async move { axum::serve(hook_listener, hook_app).await.unwrap() });
+
+    let run_bot = |args: &[&str]| {
+        let mut cmd = team_command();
+        cmd.env("OSMINIAI_HOME", bot_home.path())
+            .env("OSMINIAI_USER_DIR", bot_home.path())
+            .env("OSMINIAI_AGENT_COMMAND", "1")
+            .env("OSMINIAI_TEST_ALLOW_LOCAL_WAKE", "1")
+            .env_remove("OSMINIAI_BOT")
+            .arg("team")
+            .args(args);
+        cmd.output().unwrap()
+    };
+
+    // Wait for remote feed listener to come up before join.
+    for _ in 0..20 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", remote_port as u16))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    // 1. Join reports wake is not set up and prints the exact register command (text and --json).
+    let join_text = run_bot(&["join", &code]);
+    assert!(join_text.status.success(), "{join_text:?}");
+    let join_stdout = String::from_utf8(join_text.stdout).unwrap();
+    assert!(join_stdout.contains("not_set_up"));
+    assert!(join_stdout.contains("osminiai team wake register --bot \"GrokHelper\" --url"));
+
+    // Overwrite connection.json to point directly to remote_url (in case invite advertised another local IP).
+    let mut conn: Value =
+        serde_json::from_slice(&std::fs::read(bot_home.path().join("team-client/connection.json")).unwrap())
+            .unwrap();
+    conn["url"] = json!(remote_url);
+    std::fs::write(
+        bot_home.path().join("team-client/connection.json"),
+        conn.to_string(),
+    )
+    .unwrap();
+
+    let join_json = run_bot(&["join", &code, "--json"]);
+    assert!(join_json.status.success(), "{join_json:?}");
+    let jv: Value = serde_json::from_slice(&join_json.stdout).unwrap();
+    assert_eq!(jv["wake_state"], "not_set_up");
+    assert!(jv["wake_setup"]
+        .as_str()
+        .unwrap()
+        .contains("osminiai team wake register"));
+    // Restore connection url to local remote_url
+    conn["url"] = json!(remote_url);
+    std::fs::write(
+        bot_home.path().join("team-client/connection.json"),
+        conn.to_string(),
+    )
+    .unwrap();
+
+    // 2. `team route --json` includes wake_state and wake_setup while keeping exit code 3 when off.
+    let route_out = run_bot(&["route", "--bot", "GrokHelper", "--json"]);
+    assert_eq!(route_out.status.code(), Some(3));
+    let rv: Value = serde_json::from_slice(&route_out.stdout).unwrap();
+    assert_eq!(rv["route_outputs"], false);
+    assert_eq!(rv["wake_state"], "not_set_up");
+    assert!(rv["wake_setup"]
+        .as_str()
+        .unwrap()
+        .contains("osminiai team wake register --bot \"GrokHelper\""));
+
+    // 3. `team wake register` without --url checks status and exits 3 when not_set_up.
+    let st_out = run_bot(&["wake", "register", "--json"]);
+    assert_eq!(st_out.status.code(), Some(3));
+    let st_v: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_v["state"], "not_set_up");
+    assert!(st_v["setup"].as_str().unwrap().contains("osminiai team wake register"));
+
+    // 4. Register with --url even with OSMINIAI_AGENT_COMMAND=1 set; secret saved to 0600 file and never printed.
+    let reg_out = run_bot(&["wake", "register", "--url", &hook_url, "--json"]);
+    assert!(reg_out.status.success(), "{reg_out:?}");
+    let reg_stdout = String::from_utf8(reg_out.stdout).unwrap();
+    let reg_v: Value = serde_json::from_str(&reg_stdout).unwrap();
+    assert_eq!(reg_v["state"], "waiting_approval");
+    assert!(reg_v.get("secret").is_none(), "secret must not be printed");
+    assert!(!reg_stdout.contains("whsec_"), "secret value must not be printed");
+    let secret_path = reg_v["secret_file"].as_str().unwrap();
+    assert!(std::path::Path::new(secret_path).starts_with(bot_home.path().join("team-client")));
+    let saved_secret = std::fs::read_to_string(secret_path).unwrap();
+    assert!(saved_secret.starts_with("whsec_"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(secret_path).unwrap().permissions().mode() & 0o077;
+        assert_eq!(mode, 0);
+    }
+    assert!(reg_v["verify"]
+        .as_str()
+        .unwrap()
+        .contains("OSminiAI-Wake-Signature"));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 5. Status check before approval exits 2 (waiting_approval).
+    let wait_out = run_bot(&["wake", "register", "--test", "--json"]);
+    assert_eq!(wait_out.status.code(), Some(2));
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 6. Owner approves in local dashboard -> activates + auto-tests with Stripe signature!
+    let app_res: Value = client
+        .post(format!("{local_url}/api/team/wake"))
+        .json(&json!({"op":"approve","bot":"GrokHelper"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(app_res["wake_state"], "ready");
+    assert_eq!(app_res["last"], "Test succeeded");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(last_sig.lock().starts_with("t="));
+
+    // 7. Status check after approval exits 0 (ready), and route/view never expose the secret.
+    let ready_out = run_bot(&["wake", "register", "--json"]);
+    assert_eq!(ready_out.status.code(), Some(0));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ready_out.stdout).unwrap()["state"],
+        "ready"
+    );
+    let view_v: Value = client
+        .get(format!("{local_url}/api/team"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(view_v["wake_status"]["GrokHelper"]["state"], "ready");
+    assert!(!view_v.to_string().contains(&saved_secret));
+
+    // 8. --save-secret and --secret-file work for a second bot.
+    let custom_secret_path = bot_home.path().join("custom-secret.txt");
+    let hook2 = format!("{hook_url}?b=2");
+    let reg2 = run_bot(&[
+        "wake",
+        "register",
+        "--bot",
+        "BotTwo",
+        "--url",
+        &hook2,
+        "--save-secret",
+        custom_secret_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(reg2.status.success(), "{reg2:?}");
+    let r2v: Value = serde_json::from_slice(&reg2.stdout).unwrap();
+    assert_eq!(r2v["secret_file"], custom_secret_path.to_str().unwrap());
+    assert!(std::fs::read_to_string(&custom_secret_path)
+        .unwrap()
+        .starts_with("whsec_"));
+
+    let provided_secret_path = bot_home.path().join("provided-secret.txt");
+    std::fs::write(&provided_secret_path, "my_provided_wake_secret\n").unwrap();
+    let hook3 = format!("{hook_url}?b=3");
+    let reg3 = run_bot(&[
+        "wake",
+        "register",
+        "--bot",
+        "BotThree",
+        "--url",
+        &hook3,
+        "--sign",
+        "hmac",
+        "--secret-file",
+        provided_secret_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(reg3.status.success(), "{reg3:?}");
+    let r3v: Value = serde_json::from_slice(&reg3.stdout).unwrap();
+    assert_eq!(r3v["sign"], "hmac");
+    assert_eq!(r3v["header"], "X-OSminiAI-Signature");
+    assert!(r3v.get("secret_file").is_none());
+
+    let _ = client
+        .post(format!("{local_url}/api/companion/remote"))
+        .json(&json!({"enabled": false}))
+        .send()
+        .await;
 }

@@ -398,6 +398,7 @@ Tell me which lanes passed, and never print any key or token.</p>
             </div><p id="wake-status" role="status"></p>
           </form>
         </dialog>
+        <div id="wake-approvals" hidden></div>
         <h3>Route outputs to OSminiAI</h3><p>All agents resets individual choices. You can then override each agent.</p><div class="routing"></div>
         <div class="row">
           <h2 id="team-heading">Agents</h2>
@@ -1121,13 +1122,62 @@ Tell me which lanes passed, and never print any key or token.</p>
     };
 
     $("setup-ai").onclick=()=>copyRemote("Read https://osminiai.org/agents.md and install, configure and verify OSminiAI for this machine. Do every step yourself. Ask me only for browser sign-in, UAC approval or a private Team join code.");
+    function wakeStatusLabel(state) {
+      return ({
+        ready: ["Wake: ready", "pill"],
+        not_set_up: ["Wake: not set up", "pill off"],
+        waiting_approval: ["Wake: waiting for your approval", "pill warn"],
+        test_failed: ["Wake: last test failed", "pill bad"]
+      })[state] || ["Wake: not set up", "pill off"];
+    }
+    function wakeSetupMessage(bot) {
+      return `Please set up your OSminiAI wake so my messages here can wake you. 1) Create a webhook that receives POST requests (for a Grok Bot: a routine with a webhook trigger). 2) Run: osminiai team wake register --bot ${JSON.stringify(bot)} --url <your webhook URL> --sign stripe 3) Make the webhook check the OSminiAI-Wake-Signature header with the secret saved by that command. I'll approve it in OSminiAI.`;
+    }
+    async function decideWake(bot, op, btn) {
+      if (btn) btn.disabled = true;
+      try {
+        const res = await teamPost("/wake", { op, bot });
+        if (op === "approve") toast("Wake approved · " + (res.last || res.wake_state || "done"));
+        else toast("Pending wake rejected");
+        await loadTeam();
+      } catch (e) {
+        toast(e.message);
+        if (btn) btn.disabled = false;
+      }
+    }
+    function renderWakeApprovals(data) {
+      const box = $("wake-approvals");
+      if (!box) return;
+      const pending = Object.entries(data.wake_status || {}).filter(([, ws]) => ws?.state === "waiting_approval");
+      const snapshot = JSON.stringify(pending);
+      if (box.dataset.snapshot === snapshot) return;
+      box.dataset.snapshot = snapshot;
+      box.replaceChildren();
+      box.hidden = !pending.length;
+      for (const [bot, ws] of pending) {
+        const card = part(box, "div", "", "needs-you");
+        const row = part(card, "div", "", "row");
+        part(row, "span", "Wake approval needed", "pill needs");
+        part(row, "strong", bot);
+        part(row, "span", "Destination: " + (ws.pending_destination || "(unknown)"), "muted");
+        const approve = part(row, "button", "Approve", "primary");
+        approve.type = "button";
+        approve.onclick = () => decideWake(bot, "approve", approve);
+        const reject = part(row, "button", "Reject", "ghost");
+        reject.type = "button";
+        reject.onclick = () => decideWake(bot, "reject", reject);
+      }
+    }
     function routing(data) {
+      renderWakeApprovals(data);
       for(const container of document.querySelectorAll(".routing")){
-        const snapshot=JSON.stringify([data.all,data.routes,Object.keys(data.bots)]);
+        const snapshot=JSON.stringify([data.all,data.routes,Object.keys(data.bots),data.wake_status]);
         if(container.dataset.snapshot===snapshot)continue;
         container.dataset.snapshot=snapshot;
         container.replaceChildren();
         for(const bot of [null,...Object.keys(data.bots)]){
+          const row=part(container,"div","","row");
+          row.style.margin="6px 0";
           const label=document.createElement("label"), toggle=document.createElement("input");
           toggle.type="checkbox";
           toggle.setAttribute("role","switch");
@@ -1136,12 +1186,33 @@ Tell me which lanes passed, and never print any key or token.</p>
             toggle.disabled=true;
             try{
               await teamPost("/route",{bot,all:bot===null,on:toggle.checked});
-              routing(await api(teamPath));
+              const fresh = await api(teamPath);
+              teamData = fresh;
+              routing(fresh);
             }catch(e){toggle.checked=!toggle.checked;toast(e.message)}
             finally{toggle.disabled=false}
           };
           label.append(toggle," "+(bot||"All agents"));
-          container.append(label,document.createElement("br"));
+          row.append(label);
+          if (bot) {
+            const ws = data.wake_status?.[bot] || {state:"not_set_up"};
+            const [text, cls] = wakeStatusLabel(ws.state);
+            part(row,"span",text,cls);
+            if (ws.state==="not_set_up") {
+              part(row,"span","This bot won't wake up when you message it here until it sets up its wake.","muted");
+              const copy=part(row,"button","Copy wake setup","ghost");
+              copy.type="button";
+              copy.onclick=()=>copyRemote(wakeSetupMessage(bot));
+            } else if (ws.state==="waiting_approval") {
+              part(row,"span","Destination: "+(ws.pending_destination||"(unknown)"),"muted");
+              const approve=part(row,"button","Approve","primary");
+              approve.type="button";
+              approve.onclick=()=>decideWake(bot,"approve",approve);
+              const reject=part(row,"button","Reject","ghost");
+              reject.type="button";
+              reject.onclick=()=>decideWake(bot,"reject",reject);
+            }
+          }
         }
       }
     }
@@ -1821,7 +1892,8 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
       }
       const posts=run?[]:teamData.posts.filter(p=>p.bot===bot).reverse();
       const messages=teamData.messages.filter(m=>run?m.run===run.id:!m.run&&m.bot===bot);
-      const snapshot=JSON.stringify([posts,messages,settings,run]);
+      const ws=!run?teamData?.wake_status?.[bot]:null;
+      const snapshot=JSON.stringify([posts,messages,settings,run,ws]);
       if (card.snapshot===snapshot) return;
       card.snapshot=snapshot;
       const {el,body,input,send}=card;
@@ -1852,6 +1924,26 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
           }
         } else part(body,"p","Waiting for the first post.","muted");
         if (settings.action) part(body,"p",(settings.action.kind==="webhook"?"Webhook · "+(settings.action.auth||"none")+" · URL hidden":"Local command")+(settings.last?" · "+settings.last+" · "+teamTime(settings.at):""),"muted");
+        if (ws?.state==="waiting_approval") {
+          const box=part(body,"div","","needs-you");
+          part(box,"span","Wake approval needed","pill needs");
+          part(box,"p","Destination: "+(ws.pending_destination||"(unknown)"));
+          const row=part(box,"div","","row");
+          const approve=part(row,"button","Approve","primary");
+          approve.type="button";
+          approve.onclick=()=>decideWake(bot,"approve",approve);
+          const reject=part(row,"button","Reject","ghost");
+          reject.type="button";
+          reject.onclick=()=>decideWake(bot,"reject",reject);
+        } else if (ws?.state==="not_set_up") {
+          const row=part(body,"div","","row");
+          part(row,"span","Wake: not set up","pill off");
+          const copy=part(row,"button","Copy wake setup","ghost");
+          copy.type="button";
+          copy.onclick=()=>copyRemote(wakeSetupMessage(bot));
+        } else if (ws?.state==="test_failed") {
+          part(body,"span","Wake: last test failed","pill bad");
+        }
       }
       const thread=part(body,"div","","thread");
       for (const m of messages) {
@@ -1877,7 +1969,7 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
         const data=await api(teamPath);
         if (!remoteFeed || remoteFeed.port!== (data.port || null)) await loadRemote();
         if (reloadTeam) return;
-        routing(data); teamData=data;
+        teamData=data; routing(data);
         pairing();
         const current=new Set();
         for (const [bot,settings] of Object.entries(data.bots)) {

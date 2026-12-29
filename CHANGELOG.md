@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Remote bots can register their own public HTTPS webhook wake with `osminiai team wake register` (over the bot's Team connection), generating a private signing secret saved to a `0600` file on the bot and creating a pending request that the owner approves or rejects with one click on the Team tab.
+- Approving a pending wake in the dashboard activates it, trusts it locally, and runs an automatic webhook test; remote registration enforces public-HTTPS-only SSRF rules (DNS rebinding check at registration and each send, no redirects, no commands).
+- `osminiai team join`, `osminiai team route --bot <NAME> --json`, the route-on notice, and the Team Route toggles now show each bot's wake status (`not_set_up`, `waiting_approval`, `ready`, `test_failed`) along with a one-click copyable setup prompt and pending approval controls.
+
 ## v1.9.12
 
 - Windows updates now retry hidden helper startup under PowerShell `Start-Process -Wait`, replace the entire browser folder, and roll back failed batches.

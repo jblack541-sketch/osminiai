@@ -254,7 +254,19 @@ Type a message on an external bot card. It stays pending until the bot checks it
 
 ### Wake a cloud bot through its webhook
 
-On the receiving computer choose **Team → Add agent → When a message arrives → Wake by webhook**. Use the same name as the sender. Enter an HTTPS URL or a named URL secret and choose POST, PUT or PATCH. Mini saves a pasted URL as a named secret and hides it. Paste the matching secret, generate one to share privately with the agent, or use a named secret. Click **Save**, then **Test saved action**.
+A joined remote bot can register its own public HTTPS webhook using its saved Team connection, and the owner approves it with one click in OSminiAI:
+
+```sh
+osminiai team wake register --bot "<name>" --url "https://example.org/wake" --sign stripe --json
+osminiai team wake register --json
+osminiai team wake register --test --json
+```
+
+`team wake register --url ...` stores the webhook as a pending request (`waiting_approval`). If `--secret-file` is omitted, the host generates a random signing secret once, and the CLI saves it to `--save-secret FILE` (or a private `0600` file under `<OSMINIAI_HOME>/team-client/`) and prints only the file path. On the host dashboard's **Team** tab, click **Approve** next to the pending destination to activate it and run an automatic test (or **Reject** to discard it). Existing wakes stay active until a replacement is approved. Remote registration accepts public `https://` URLs only (no private, loopback, or link-local addresses, and no redirects).
+
+Without `--url`, `osminiai team wake register` checks the bot's wake status (`--test` asks the host to test an already-approved wake, at most once every 10 seconds). States are `ready` (exit 0), `waiting_approval` (exit 2), `not_set_up` (exit 3), and `test_failed` (exit 4); errors exit 1. Registering with `--url` exits 0 once the request is recorded (unless `--test` is also passed and not ready). Both `osminiai team join` and `osminiai team route --bot <name> --json` include the bot's wake status and setup command when wake is not set up.
+
+On the receiving computer you can also configure wakes directly under **Team → Add agent → When a message arrives → Wake by webhook**. Use the same name as the sender. Enter an HTTPS URL or a named URL secret and choose POST, PUT or PATCH. Mini saves a pasted URL as a named secret and hides it. Paste the matching secret, generate one to share privately with the agent, or use a named secret. Click **Save**, then **Test saved action**.
 
 For a Grok Bot routine choose **Stripe signature**. The default header is `OSminiAI-Wake-Signature`. Each attempt sends `t=<unix>,v1=<hex>` using HMAC-SHA256 over the timestamp, a period and the exact JSON bytes. Verify the signature and timestamp before processing, deduplicate by `Idempotency-Key` and return a 2xx response within six seconds. Stripe mode requires HTTPS except on loopback.
 

@@ -31,11 +31,24 @@ fn route_notice(bot: &str) -> String {
         route_rule(bot)
     )
 }
+fn route_notice_for(bot: &str, settings: Option<&wake::Settings>) -> String {
+    let base = route_notice(bot);
+    match wake::state_of(settings) {
+        "not_set_up" => format!(
+            "{base} {}",
+            wake::setup_hint(bot, "not_set_up").unwrap_or_default()
+        ),
+        "waiting_approval" => {
+            format!("{base} Your OSminiAI wake is waiting for owner approval in OSminiAI.")
+        }
+        _ => base,
+    }
+}
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::PathBuf,
     sync::Arc,
@@ -350,12 +363,14 @@ impl Log {
                 continue;
             }
             let mid = id();
-            let action = self.bots.get(&bot).is_some_and(|s| s.action.is_some());
+            let settings = self.bots.get(&bot);
+            let action = settings.is_some_and(|s| s.action.is_some());
+            let notice = route_notice_for(&bot, settings);
             self.append(Message {
                 files: vec![],
                 id: mid.clone(),
                 bot: bot.clone(),
-                text: route_notice(&bot),
+                text: notice,
                 at: now(),
                 status: "pending".into(),
                 run: None,
@@ -394,6 +409,7 @@ pub(crate) struct Team {
     focus: Arc<Mutex<Option<(std::time::Instant, Value)>>>,
     pub(super) voice: Arc<voice::State>,
     active: Arc<Mutex<HashSet<String>>>,
+    wake_limits: Arc<Mutex<HashMap<String, wake::RateLimit>>>,
     changed: watch::Sender<()>,
 }
 impl Team {
@@ -429,6 +445,7 @@ impl Team {
             focus: Default::default(),
             voice: Default::default(),
             active: Default::default(),
+            wake_limits: Default::default(),
             changed: watch::channel(()).0,
         }
     }
@@ -716,6 +733,11 @@ pub(crate) async fn check(State(s): State<DashboardState>, Json(q): Json<Value>)
         if log.route(bot) {
             v["route_rule"] = json!(route_rule(bot));
         }
+        let wake_state = wake::state_of(log.bots.get(bot));
+        v["wake_state"] = json!(wake_state);
+        if let Some(setup) = wake::setup_hint(bot, wake_state) {
+            v["wake_setup"] = json!(setup);
+        }
     }
     if q["all"] == true {
         let all = routes_json(log);
@@ -925,12 +947,20 @@ pub(crate) async fn view(State(s): State<DashboardState>) -> Reply {
             |row| json!({"agent":row["agent"],"state":row["state"],"updated_at":row["updated_at"]}),
         )
         .collect();
+    let store = secrets::Store::load(&hub.team().home).map_err(|_| IO)?;
+    let mut wake_status = serde_json::Map::new();
+    if let Some(obj) = bots.as_object() {
+        for name in obj.keys() {
+            wake_status.insert(
+                name.clone(),
+                wake::view_status(&store, name, log.bots.get(name)),
+            );
+        }
+    }
     let mut runs = json!(*hub.runs().lock());
-    secrets::Store::load(&hub.team().home)
-        .map_err(|_| IO)?
-        .clean(&mut runs);
+    store.clean(&mut runs);
     Ok(Json(json!({
-        "all":log.all,"routes":log.routes,"token":log.token,"address":log.address,"bots":bots,"reporters":reporters,"posts":log.posts,
+        "all":log.all,"routes":log.routes,"token":log.token,"address":log.address,"bots":bots,"wake_status":wake_status,"reporters":reporters,"posts":log.posts,
         "messages":log.messages,"runs":runs,"port":hub.remote().port()
     })))
 }
@@ -1699,12 +1729,16 @@ pub(crate) mod tests {
         };
         // Per-bot toggle: one message per OFF -> ON flip, none while already on.
         set(json!({"bot":"Alpha","on":true})).await.unwrap();
-        assert_eq!(rule_messages(&team, "Alpha"), [route_notice("Alpha")]);
+        assert_eq!(
+            rule_messages(&team, "Alpha"),
+            [route_notice_for("Alpha", None)]
+        );
         set(json!({"bot":"Alpha","on":true})).await.unwrap();
         assert_eq!(rule_messages(&team, "Alpha").len(), 1, "already on");
         let m = team.log.lock().clone().unwrap().messages;
         assert_eq!(m[0].status, "pending");
         assert!(m[0].text.contains("--bot \"Alpha\" --json"));
+        assert!(m[0].text.contains("osminiai team wake register"));
         assert!(team
             .log
             .lock()
@@ -1735,8 +1769,14 @@ pub(crate) mod tests {
             2,
             "Alpha was already on"
         );
-        assert_eq!(rule_messages(&team, "Beta"), [route_notice("Beta")]);
-        assert_eq!(rule_messages(&team, "Gamma"), [route_notice("Gamma")]);
+        assert_eq!(
+            rule_messages(&team, "Beta"),
+            [route_notice_for("Beta", None)]
+        );
+        assert_eq!(
+            rule_messages(&team, "Gamma"),
+            [route_notice_for("Gamma", None)]
+        );
         set(json!({"all":true,"on":true})).await.unwrap();
         for bot in ["Beta", "Gamma"] {
             assert_eq!(rule_messages(&team, bot).len(), 1, "{bot} already on");
@@ -1752,7 +1792,7 @@ pub(crate) mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(rows[0]["text"], route_notice("Beta"));
+        assert_eq!(rows[0]["text"], route_notice_for("Beta", None));
         // Turning all off and on again notifies every bot once more.
         set(json!({"all":true,"on":false})).await.unwrap();
         assert!(team.log.lock().as_ref().unwrap().route_notified.is_empty());
@@ -1781,6 +1821,22 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(checked.get("route_rule").is_none() && checked.get("bots").is_none());
+        // A bot with an active wake receives only the route notice without wake setup hint.
+        set(json!({"bot":"WokenBot","on":false})).await.unwrap();
+        let _ = wake::control(
+            State(s.clone()),
+            Ok(Json(json!({
+                "op":"set","bot":"WokenBot",
+                "action":{"kind":"webhook","method":"POST","url":"https://example.invalid/wake"}
+            }))),
+        )
+        .await
+        .unwrap();
+        set(json!({"bot":"WokenBot","on":true})).await.unwrap();
+        assert_eq!(
+            rule_messages(&team, "WokenBot"),
+            [route_notice("WokenBot")]
+        );
         // Removing a bot forgets that it was notified.
         team.change(|log| {
             log.remove("Alpha");

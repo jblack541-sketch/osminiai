@@ -15,13 +15,27 @@ pub(super) enum Action {
         auth: Option<String>,
         secret: Option<String>,
         header: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remote: bool,
     },
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct PendingWake {
+    pub action: Action,
+    pub requested_at: u64,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub(super) struct Settings {
     pub action: Option<Action>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending: Option<PendingWake>,
     last: Option<String>,
     at: Option<u64>,
+}
+#[derive(Default)]
+pub(super) struct RateLimit {
+    last_test: Option<std::time::Instant>,
+    register_times: Vec<std::time::Instant>,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub(super) struct Pending {
@@ -90,6 +104,229 @@ fn secure(u: &reqwest::Url) -> bool {
 fn endpoint(url: &str) -> Option<reqwest::Url> {
     web(url).filter(|u| u.fragment().is_none())
 }
+/// Test-only override allowing loopback HTTP webhooks in debug builds when
+/// `OSMINIAI_TEST_ALLOW_LOCAL_WAKE=1` is set. Impossible in release builds.
+pub(crate) fn test_allow_local_wake() -> bool {
+    cfg!(debug_assertions) && std::env::var("OSMINIAI_TEST_ALLOW_LOCAL_WAKE").as_deref() == Ok("1")
+}
+fn is_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(o[0] == 0
+        || o[0] == 10
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
+        || o[0] == 127
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 198 && (18..=19).contains(&o[1]))
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        || o[0] >= 224)
+}
+fn is_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return false;
+    }
+    let s = ip.segments();
+    if s[0..5] == [0, 0, 0, 0, 0] && (s[5] == 0xffff || s[5] == 0) {
+        let embedded = std::net::Ipv4Addr::from(((s[6] as u32) << 16) | (s[7] as u32));
+        return is_public_ipv4(embedded);
+    }
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+        let embedded = std::net::Ipv4Addr::from(((s[6] as u32) << 16) | (s[7] as u32));
+        return is_public_ipv4(embedded);
+    }
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001 {
+        return false;
+    }
+    if (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xffc0) == 0xfec0 {
+        return false;
+    }
+    if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
+        return false;
+    }
+    if s[0] == 0x2001 && (s[1] == 0x0db8 || (s[1] == 0x0002 && s[2] == 0) || s[1] == 0) {
+        return false;
+    }
+    if s[0] == 0x2002 {
+        let embedded = std::net::Ipv4Addr::from(((s[1] as u32) << 16) | (s[2] as u32));
+        return is_public_ipv4(embedded);
+    }
+    (s[0] & 0xe000) == 0x2000
+}
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_public_ipv4(v4),
+        std::net::IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+fn is_localhost_domain(domain: &str) -> bool {
+    let clean = domain.trim_end_matches('.').to_ascii_lowercase();
+    clean == "localhost" || clean.ends_with(".localhost")
+}
+async fn system_resolve(host: String, port: u16) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS lookup timed out"))??;
+    Ok(addrs.collect())
+}
+async fn resolve_and_check_remote_url_with<R, Fut>(
+    raw: &str,
+    resolver: R,
+) -> std::result::Result<(reqwest::Url, Vec<std::net::SocketAddr>), &'static str>
+where
+    R: FnOnce(String, u16) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>>,
+{
+    if raw.len() > 2048 {
+        return Err("Webhook URL exceeds 2048 bytes");
+    }
+    let u = endpoint(raw).ok_or("Invalid webhook URL: use a public https:// URL without userinfo or fragments")?;
+    let port = u
+        .port_or_known_default()
+        .ok_or("Invalid webhook URL port")?;
+    let host = u.host_str().ok_or("Invalid webhook URL host")?;
+    let bare = host.trim_matches(['[', ']']);
+    let allow_local = test_allow_local_wake();
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        if allow_local && ip.is_loopback() && matches!(u.scheme(), "http" | "https") {
+            return Ok((u, vec![std::net::SocketAddr::new(ip, port)]));
+        }
+        if u.scheme() != "https" {
+            return Err("Remote webhook URLs must use https://");
+        }
+        if !is_public_ip(ip) {
+            return Err(
+                "Remote webhook URL cannot target a private, loopback, or reserved IP address",
+            );
+        }
+        return Ok((u, vec![std::net::SocketAddr::new(ip, port)]));
+    }
+    let clean = host.trim_end_matches('.');
+    if clean.is_empty() {
+        return Err("Invalid webhook hostname");
+    }
+    let is_local_name = clean.eq_ignore_ascii_case("localhost");
+    if is_localhost_domain(host) {
+        if !(allow_local && is_local_name && matches!(u.scheme(), "http" | "https")) {
+            return Err("Remote webhook URL cannot target localhost");
+        }
+    } else if u.scheme() != "https" {
+        return Err("Remote webhook URLs must use https://");
+    }
+    let addrs = resolver(clean.to_owned(), port)
+        .await
+        .map_err(|_| "Could not resolve webhook hostname")?;
+    if addrs.is_empty() {
+        return Err("Webhook hostname did not resolve to any address");
+    }
+    if is_local_name && allow_local {
+        if !addrs.iter().all(|a| a.ip().is_loopback()) {
+            return Err("Local test webhook resolved to a non-loopback address");
+        }
+    } else if !addrs.iter().all(|a| is_public_ip(a.ip())) {
+        return Err("Remote webhook hostname resolved to a non-public IP address");
+    }
+    Ok((u, addrs))
+}
+async fn resolve_and_check_remote_url(
+    raw: &str,
+) -> std::result::Result<(reqwest::Url, Vec<std::net::SocketAddr>), &'static str> {
+    resolve_and_check_remote_url_with(raw, system_resolve).await
+}
+pub(super) fn state_of(settings: Option<&Settings>) -> &'static str {
+    if settings.is_some_and(|s| s.pending.is_some()) {
+        "waiting_approval"
+    } else if settings.is_none_or(|s| s.action.is_none()) {
+        "not_set_up"
+    } else if settings.is_some_and(|s| {
+        matches!(s.last.as_deref(), Some("Test failed" | "Wake failed"))
+            || s.last.as_deref().is_some_and(|l| l.starts_with("Blocked"))
+    }) {
+        "test_failed"
+    } else {
+        "ready"
+    }
+}
+pub(crate) fn setup_hint(bot: &str, state: &str) -> Option<String> {
+    if state != "not_set_up" {
+        return None;
+    }
+    let quoted = serde_json::to_string(bot).unwrap_or_default();
+    Some(format!(
+        "Wake is not set up. Create an HTTPS POST webhook receiver (for a Grok Bot, a routine with a webhook trigger), then run: osminiai team wake register --bot {quoted} --url <https-webhook-url> --sign stripe"
+    ))
+}
+pub(crate) fn status_setup_text(bot: &str, state: &str) -> Option<String> {
+    let quoted = serde_json::to_string(bot).unwrap_or_default();
+    match state {
+        "not_set_up" => setup_hint(bot, state),
+        "waiting_approval" => Some(
+            "Wake is waiting for owner approval in OSminiAI. Approve it on the Team tab, then re-check with `osminiai team wake register`."
+                .into(),
+        ),
+        "test_failed" => Some(format!(
+            "Last wake test failed. Fix your webhook receiver, then run `osminiai team wake register --bot {quoted} --test` or test from OSminiAI."
+        )),
+        _ => None,
+    }
+}
+pub(crate) fn verify_instructions(sign: &str, header_name: &str, secret_file: Option<&str>) -> String {
+    let loc = secret_file
+        .map(|p| format!(" saved in {p}"))
+        .unwrap_or_default();
+    match sign {
+        "hmac" => format!(
+            "Verify header {header_name}: format `sha256=<hex>` where hex is HMAC-SHA256 of `<raw_body>` using the secret{loc}. Deduplicate by Idempotency-Key and return 2xx within 6s."
+        ),
+        _ => format!(
+            "Verify header {header_name}: format `t=<unix>,v1=<hex>` where v1 is hex HMAC-SHA256 of `<t>.<raw_body>` using the secret{loc}. Reject stale timestamps, deduplicate by Idempotency-Key, and return 2xx within 6s."
+        ),
+    }
+}
+fn destination_label(url: &str) -> String {
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return String::new();
+    };
+    let host = u.host_str().unwrap_or_default();
+    let mut out = match u.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host.to_owned(),
+    };
+    let path = u.path();
+    if !path.is_empty() && path != "/" {
+        out.push_str(path);
+    }
+    out
+}
+pub(super) fn view_status(
+    store: &secrets::Store,
+    bot: &str,
+    settings: Option<&Settings>,
+) -> Value {
+    let state = state_of(settings);
+    let mut row = json!({"state": state});
+    if let Some(pending) = settings.and_then(|s| s.pending.as_ref()) {
+        row["pending_at"] = json!(pending.requested_at);
+        if let Action::Webhook {
+            url_secret, auth, ..
+        } = &pending.action
+        {
+            if let Some(url) = store.wake(url_secret, bot, "url") {
+                row["pending_destination"] = json!(destination_label(url));
+            }
+            if let Some(sign) = auth {
+                row["pending_sign"] = json!(sign);
+            }
+        }
+    }
+    row
+}
 // The home may be a folder someone else supplied. A wake only runs when this
 // user saved exactly the same action on this computer, recorded outside the home.
 fn trust_file(home: &std::path::Path) -> Option<PathBuf> {
@@ -124,23 +361,36 @@ fn generated(name: &str, bot: &str) -> bool {
     name.strip_prefix(&format!("team-url-{}", host::digest(bot.as_bytes())))
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
 }
-fn retire(home: &std::path::Path, bot: &str, old: Option<&Action>, keep: Option<&Action>) {
-    let auth = |a: Option<&Action>| match a {
-        Some(Action::Webhook { secret, .. }) => secret.clone(),
+fn auth_secret(a: Option<&Action>) -> Option<&str> {
+    match a {
+        Some(Action::Webhook { secret, .. }) => secret.as_deref(),
         _ => None,
-    };
-    if let Some(name) = auth(old).filter(|n| {
-        n.starts_with(&format!("team-auth-{}-", host::digest(bot.as_bytes())))
-            && Some(n) != auth(keep).as_ref()
-    }) {
-        let _ = host::admin(home, host::Action::RemoveSecret { name });
     }
-    let url = |a: Option<&Action>| match a {
-        Some(Action::Webhook { url_secret, .. }) => Some(url_secret.clone()),
+}
+fn url_secret_name(a: Option<&Action>) -> Option<&str> {
+    match a {
+        Some(Action::Webhook { url_secret, .. }) => Some(url_secret.as_str()),
         _ => None,
-    };
-    if let Some(name) = url(old).filter(|n| generated(n, bot) && Some(n) != url(keep).as_ref()) {
-        let _ = host::admin(home, host::Action::RemoveSecret { name });
+    }
+}
+fn retire_unused(
+    home: &std::path::Path,
+    bot: &str,
+    discard: &[Option<&Action>],
+    keep: &[Option<&Action>],
+) {
+    let auth_prefix = format!("team-auth-{}-", host::digest(bot.as_bytes()));
+    for old in discard.iter().copied().flatten() {
+        if let Some(name) = auth_secret(Some(old)).filter(|n| {
+            n.starts_with(&auth_prefix) && !keep.iter().any(|k| auth_secret(*k) == Some(n))
+        }) {
+            let _ = host::admin(home, host::Action::RemoveSecret { name: name.into() });
+        }
+        if let Some(name) = url_secret_name(Some(old))
+            .filter(|n| generated(n, bot) && !keep.iter().any(|k| url_secret_name(*k) == Some(n)))
+        {
+            let _ = host::admin(home, host::Action::RemoveSecret { name: name.into() });
+        }
     }
 }
 impl Action {
@@ -188,12 +438,23 @@ impl Action {
                 auth,
                 secret,
                 header,
+                remote,
             } => {
                 if !matches!(method.as_str(), "POST" | "PUT" | "PATCH")
+                    || (*remote && method != "POST")
                     || store
                         .wake(url_secret, bot, "url")
                         .and_then(endpoint)
-                        .filter(|u| auth.as_deref() != Some("stripe") || secure(u))
+                        .filter(|u| {
+                            if *remote {
+                                u.scheme() == "https"
+                                    || (test_allow_local_wake()
+                                        && u.scheme() == "http"
+                                        && secure(u))
+                            } else {
+                                auth.as_deref() != Some("stripe") || secure(u)
+                            }
+                        })
                         .is_none()
                 {
                     return Err(invalid("Invalid webhook method or URL secret. Use POST, PUT or PATCH and a valid endpoint"));
@@ -256,18 +517,28 @@ impl Action {
                 auth,
                 secret,
                 header,
+                remote,
             } => {
                 let store = secrets::Store::load(&team.home).ok()?;
-                let url = endpoint(store.wake(url_secret, bot, "url")?)?;
-                if auth.as_deref() == Some("stripe") && !secure(&url) {
-                    return None;
-                }
-                let client = reqwest::Client::builder()
+                let raw_url = store.wake(url_secret, bot, "url")?;
+                let mut builder = reqwest::Client::builder()
                     .no_proxy()
                     .timeout(Duration::from_secs(6))
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .ok()?;
+                    .redirect(reqwest::redirect::Policy::none());
+                let url = if *remote {
+                    let (url, addrs) = resolve_and_check_remote_url(raw_url).await.ok()?;
+                    if let Some(domain) = url.domain() {
+                        builder = builder.resolve_to_addrs(domain, &addrs);
+                    }
+                    url
+                } else {
+                    let url = endpoint(raw_url)?;
+                    if auth.as_deref() == Some("stripe") && !secure(&url) {
+                        return None;
+                    }
+                    url
+                };
+                let client = builder.build().ok()?;
                 let mut req = client
                     .request(method.parse().ok()?, url)
                     .header("Content-Type", "application/json")
@@ -559,10 +830,91 @@ async fn apply(
                 Ok(())
             })
             .await?;
-            retire(&team.home, &bot, old.action.as_ref(), None);
+            retire_unused(
+                &team.home,
+                &bot,
+                &[
+                    old.action.as_ref(),
+                    old.pending.as_ref().map(|p| &p.action),
+                ],
+                &[],
+            );
             team.clean_files();
             team.changed.send_replace(());
             return Ok(Json(json!({"removed":bot})));
+        }
+        Some("approve") => {
+            let pending = old
+                .pending
+                .as_ref()
+                .ok_or_else(|| invalid("No pending wake request for this bot"))?
+                .clone();
+            let (home, key, approved) = (team.home.clone(), bot.clone(), pending.action.clone());
+            team.write(move |log| {
+                let store = secrets::Store::load(&home).map_err(|_| IO)?;
+                let fingerprint = approved.fingerprint(&store, &key);
+                trust(&home, &key, Some(fingerprint))?;
+                *log.register(&key)? = Settings {
+                    action: Some(approved),
+                    pending: None,
+                    last: None,
+                    at: None,
+                };
+                for m in log.messages.iter_mut().filter(|m| m.bot == key) {
+                    m.wake = None;
+                }
+                Ok(())
+            })
+            .await?;
+            retire_unused(
+                &team.home,
+                &bot,
+                &[old.action.as_ref()],
+                &[Some(&pending.action)],
+            );
+            team.changed.send_replace(());
+            let status = if !pending.action.allowed(&team.home, &bot) {
+                "Blocked · set up this wake again on this computer"
+            } else if pending.action.fire(team, &bot, &id(), "Wake test").await {
+                "Test succeeded"
+            } else {
+                "Test failed"
+            };
+            let key = bot.clone();
+            let row = team
+                .write(move |log| {
+                    let b = log.register(&key)?;
+                    b.result(status);
+                    Ok(b.clone())
+                })
+                .await?;
+            team.changed.send_replace(());
+            let mut body = json!(row);
+            body["wake_state"] = json!(state_of(Some(&row)));
+            return Ok(Json(body));
+        }
+        Some("reject") => {
+            if old.pending.is_none() {
+                return Err(invalid("No pending wake request for this bot"));
+            }
+            let key = bot.clone();
+            let row = team
+                .write(move |log| {
+                    let b = log.register(&key)?;
+                    b.pending = None;
+                    Ok(b.clone())
+                })
+                .await?;
+            retire_unused(
+                &team.home,
+                &bot,
+                &[old.pending.as_ref().map(|p| &p.action)],
+                &[row.action.as_ref()],
+            );
+            team.changed.send_replace(());
+            let mut body = json!(row);
+            body["wake_state"] = json!(state_of(Some(&row)));
+            return Ok(Json(body));
         }
         Some("set") => {
             let a = &mut v["action"];
@@ -625,14 +977,366 @@ async fn apply(
         .await;
     if result.is_ok() {
         fresh.names.clear();
-        retire(
+        retire_unused(
             &team.home,
             &bot,
-            old.action.as_ref(),
-            config.action.as_ref(),
+            &[
+                old.action.as_ref(),
+                old.pending.as_ref().map(|p| &p.action),
+            ],
+            &[config.action.as_ref()],
         );
     }
     result.map_err(Into::into)
+}
+
+impl Team {
+    fn allow_wake_register(&self, bot: &str) -> bool {
+        let mut map = self.wake_limits.lock();
+        if map.len() > 512 && !map.contains_key(bot) {
+            let cutoff = std::time::Instant::now() - Duration::from_secs(60);
+            map.retain(|_, r| {
+                r.last_test.is_some_and(|t| t > cutoff)
+                    || r.register_times.iter().any(|&t| t > cutoff)
+            });
+        }
+        let now_i = std::time::Instant::now();
+        let entry = map.entry(bot.to_owned()).or_default();
+        entry
+            .register_times
+            .retain(|&t| now_i.duration_since(t) < Duration::from_secs(10));
+        if entry.register_times.len() >= 10 {
+            return false;
+        }
+        entry.register_times.push(now_i);
+        true
+    }
+    fn allow_wake_test(&self, bot: &str) -> bool {
+        let mut map = self.wake_limits.lock();
+        let now_i = std::time::Instant::now();
+        let entry = map.entry(bot.to_owned()).or_default();
+        if entry
+            .last_test
+            .is_some_and(|t| now_i.duration_since(t) < Duration::from_secs(10))
+        {
+            return false;
+        }
+        entry.last_test = Some(now_i);
+        true
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SelfRegisterRequest {
+    bot: String,
+    #[serde(default)]
+    op: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    sign: Option<String>,
+    #[serde(default)]
+    secret_value: Option<String>,
+}
+
+fn wake_header(sign: &str) -> &'static str {
+    match sign {
+        "hmac" => "X-OSminiAI-Signature",
+        _ => "OSminiAI-Wake-Signature",
+    }
+}
+
+pub(crate) async fn register_self(
+    State(s): State<DashboardState>,
+    body: std::result::Result<Json<SelfRegisterRequest>, axum::extract::rejection::JsonRejection>,
+) -> std::result::Result<Json<Value>, WakeError> {
+    let Json(req) = body.map_err(|_| {
+        invalid("Expected a valid webhook registration request (only webhook URLs are allowed)")
+    })?;
+    let team = s.companion.team();
+    if !valid_bot(&req.bot) {
+        return Err(invalid(
+            "Invalid bot name. Use 1–80 bytes without surrounding whitespace or control characters",
+        ));
+    }
+    let store = secrets::Store::load(&team.home).map_err(|_| IO)?;
+    if store.text(&req.bot) != req.bot {
+        return Err(invalid("Bot name contains a stored secret"));
+    }
+    let bot = req.bot;
+    let op = match (req.url.as_ref(), req.op.as_deref()) {
+        (Some(_), None | Some("register")) => "register",
+        (None, Some("test")) => "test",
+        (None, None | Some("status")) => "status",
+        _ => {
+            return Err(invalid(
+                "Specify --url to register, or omit --url to check status or run --test",
+            ))
+        }
+    };
+
+    team.refresh();
+    let old = team
+        .log
+        .lock()
+        .as_ref()
+        .ok_or(IO)?
+        .bots
+        .get(&bot)
+        .cloned()
+        .unwrap_or_default();
+
+    match op {
+        "status" => {
+            let state = state_of(Some(&old));
+            let mut resp = json!({
+                "ok": true,
+                "bot": bot,
+                "state": state,
+            });
+            if let Some(last) = &old.last {
+                resp["last"] = json!(last);
+            }
+            if let Some(setup) = status_setup_text(&bot, state) {
+                resp["setup"] = json!(setup);
+            }
+            if let Some(Action::Webhook { auth, .. }) = old
+                .pending
+                .as_ref()
+                .map(|p| &p.action)
+                .or(old.action.as_ref())
+            {
+                if let Some(sign) = auth {
+                    resp["sign"] = json!(sign);
+                    resp["header"] = json!(wake_header(sign));
+                }
+            }
+            Ok(Json(resp))
+        }
+        "test" => {
+            let state = state_of(Some(&old));
+            if old.pending.is_some() {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "bot": bot,
+                    "state": "waiting_approval",
+                    "tested": false,
+                    "message": "Waiting for owner approval in OSminiAI before testing",
+                    "setup": status_setup_text(&bot, "waiting_approval"),
+                })));
+            }
+            let Some(action) = old.action.as_ref() else {
+                return Ok(Json(json!({
+                    "ok": true,
+                    "bot": bot,
+                    "state": state,
+                    "tested": false,
+                    "message": "Wake is not set up",
+                    "setup": status_setup_text(&bot, state),
+                })));
+            };
+            if !team.allow_wake_test(&bot) {
+                return Err(WakeError(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Rate limited: wait 10 seconds between remote wake tests",
+                ));
+            }
+            let status = if !action.allowed(&team.home, &bot) {
+                "Blocked · set up this wake again on this computer"
+            } else if action.fire(team, &bot, &id(), "Wake test").await {
+                "Test succeeded"
+            } else {
+                "Test failed"
+            };
+            let key = bot.clone();
+            let row = team
+                .write(move |log| {
+                    let b = log.register(&key)?;
+                    b.result(status);
+                    Ok(b.clone())
+                })
+                .await?;
+            team.changed.send_replace(());
+            let new_state = state_of(Some(&row));
+            let mut resp = json!({
+                "ok": true,
+                "bot": bot,
+                "state": new_state,
+                "tested": true,
+                "last": status,
+            });
+            if let Some(setup) = status_setup_text(&bot, new_state) {
+                resp["setup"] = json!(setup);
+            }
+            Ok(Json(resp))
+        }
+        "register" => {
+            if !team.allow_wake_register(&bot) {
+                return Err(WakeError(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Rate limited: too many registration attempts; wait a few seconds",
+                ));
+            }
+            let raw_url = req.url.unwrap_or_default();
+            let sign = req.sign.unwrap_or_else(|| "stripe".into());
+            if !matches!(sign.as_str(), "stripe" | "hmac") {
+                return Err(invalid("Unsupported signing mode. Use stripe or hmac"));
+            }
+            if let Some(sv) = &req.secret_value {
+                if sv.is_empty() || sv.len() > 4096 || sv.contains(['\0', '\r', '\n']) {
+                    return Err(invalid("Invalid wake secret value"));
+                }
+            }
+            resolve_and_check_remote_url(&raw_url)
+                .await
+                .map_err(invalid)?;
+
+            let same_url = |a: Option<&Action>| -> Option<Option<String>> {
+                if let Some(Action::Webhook {
+                    url_secret, auth, ..
+                }) = a
+                {
+                    if store.wake(url_secret, &bot, "url") == Some(raw_url.as_str()) {
+                        return Some(auth.clone());
+                    }
+                }
+                None
+            };
+            if old.pending.is_none() {
+                if let Some(existing_sign) = same_url(old.action.as_ref()) {
+                    let state = state_of(Some(&old));
+                    let sign_str = existing_sign.as_deref().unwrap_or("none");
+                    let header = wake_header(sign_str);
+                    return Ok(Json(json!({
+                        "ok": true,
+                        "bot": bot,
+                        "state": state,
+                        "already_registered": true,
+                        "message": "Already registered",
+                        "sign": existing_sign,
+                        "header": existing_sign.as_deref().map(|_| header),
+                        "verify": existing_sign.as_deref().map(|s| verify_instructions(s, header, None)),
+                    })));
+                }
+            }
+            if let Some(existing_sign) = same_url(old.pending.as_ref().map(|p| &p.action)) {
+                let sign_str = existing_sign.as_deref().unwrap_or("stripe");
+                let header = wake_header(sign_str);
+                return Ok(Json(json!({
+                    "ok": true,
+                    "bot": bot,
+                    "state": "waiting_approval",
+                    "already_registered": true,
+                    "message": "Already registered and waiting for owner approval in OSminiAI",
+                    "sign": sign_str,
+                    "header": header,
+                    "verify": verify_instructions(sign_str, header, None),
+                })));
+            }
+
+            let (secret_val, generated_secret) = match req.secret_value {
+                Some(sv) => (sv, false),
+                None => {
+                    let mut bytes = [0u8; 32];
+                    getrandom::fill(&mut bytes).map_err(|_| IO)?;
+                    (format!("whsec_{}", hex::encode(bytes)), true)
+                }
+            };
+
+            struct Fresh<'a> {
+                home: &'a std::path::Path,
+                names: Vec<String>,
+            }
+            impl Drop for Fresh<'_> {
+                fn drop(&mut self) {
+                    for name in self.names.drain(..) {
+                        let _ = host::admin(self.home, host::Action::RemoveSecret { name });
+                    }
+                }
+            }
+            let mut fresh = Fresh {
+                home: &team.home,
+                names: vec![],
+            };
+            let digest = host::digest(bot.as_bytes());
+            let url_name = format!("team-url-{digest}-{}", Uuid::new_v4().simple());
+            host::admin(
+                &team.home,
+                host::Action::Secret {
+                    name: url_name.clone(),
+                    kind: "wake".into(),
+                    target: bot.clone(),
+                    key: "url".into(),
+                    value: raw_url,
+                },
+            )
+            .map_err(|_| IO)?;
+            fresh.names.push(url_name.clone());
+
+            let auth_name = format!("team-auth-{digest}-{}", Uuid::new_v4().simple());
+            host::admin(
+                &team.home,
+                host::Action::Secret {
+                    name: auth_name.clone(),
+                    kind: "wake".into(),
+                    target: bot.clone(),
+                    key: "auth".into(),
+                    value: secret_val.clone(),
+                },
+            )
+            .map_err(|_| IO)?;
+            fresh.names.push(auth_name.clone());
+
+            let pending_action = Action::Webhook {
+                url_secret: url_name,
+                method: "POST".into(),
+                auth: Some(sign.clone()),
+                secret: Some(auth_name),
+                header: None,
+                remote: true,
+            };
+            let key = bot.clone();
+            let pending_save = PendingWake {
+                action: pending_action,
+                requested_at: now(),
+            };
+            let previous_pending = team
+                .write(move |log| {
+                    let b = log.register(&key)?;
+                    let prev = b.pending.take();
+                    b.pending = Some(pending_save);
+                    Ok(prev)
+                })
+                .await?;
+            fresh.names.clear();
+            if let Some(prev) = previous_pending {
+                retire_unused(
+                    &team.home,
+                    &bot,
+                    &[Some(&prev.action)],
+                    &[old.action.as_ref()],
+                );
+            }
+            team.changed.send_replace(());
+            let header = wake_header(&sign);
+            let mut resp = json!({
+                "ok": true,
+                "bot": bot,
+                "state": "waiting_approval",
+                "already_registered": false,
+                "message": "Registered and waiting for owner approval in OSminiAI",
+                "sign": sign,
+                "header": header,
+                "verify": verify_instructions(&sign, header, None),
+            });
+            if generated_secret {
+                resp["secret"] = json!(secret_val);
+            }
+            Ok(Json(resp))
+        }
+        _ => unreachable!(),
+    }
 }
 
 #[cfg(test)]
@@ -871,5 +1575,356 @@ mod tests {
             .unwrap()
             .bots
             .contains_key(&bot));
+    }
+
+    fn isolated_wake_test() -> bool {
+        if std::env::var_os("OSMINIAI_WAKE_TEST_CHILD").is_some() {
+            return true;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .env("OSMINIAI_WAKE_TEST_CHILD", "1")
+            .env("OSMINIAI_TEST_ALLOW_LOCAL_WAKE", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        false
+    }
+
+    #[test]
+    fn test_override_guard_requires_debug_and_env() {
+        // Without OSMINIAI_TEST_ALLOW_LOCAL_WAKE=1, the override is always disabled.
+        if std::env::var_os("OSMINIAI_TEST_ALLOW_LOCAL_WAKE").is_none() {
+            assert!(!test_allow_local_wake());
+        }
+        // In release builds, cfg!(debug_assertions) is false so it can never return true.
+        assert_eq!(
+            test_allow_local_wake(),
+            cfg!(debug_assertions)
+                && std::env::var("OSMINIAI_TEST_ALLOW_LOCAL_WAKE").as_deref() == Ok("1")
+        );
+    }
+
+    #[tokio::test]
+    async fn ssrf_rules_reject_private_local_and_invalid_urls() {
+        let public_dns = |_host: String, port: u16| async move {
+            Ok(vec![std::net::SocketAddr::new(
+                "93.184.216.34".parse().unwrap(),
+                port,
+            )])
+        };
+        assert!(resolve_and_check_remote_url_with(
+            "https://hooks.example.com/wake",
+            public_dns
+        )
+        .await
+        .is_ok());
+
+        for bad_url in [
+            "http://hooks.example.com/wake",
+            "https://user:pass@hooks.example.com/wake",
+            "https://user@hooks.example.com/wake",
+            "https://hooks.example.com/wake#frag",
+            "https://localhost/wake",
+            "https://localhost./wake",
+            "https://sub.localhost/wake",
+            "https://sub.localhost./wake",
+            "http://127.0.0.1/wake",
+            "https://127.0.0.1/wake",
+            "https://127.1.2.3/wake",
+            "https://0.0.0.0/wake",
+            "https://10.0.0.1/wake",
+            "https://172.16.0.1/wake",
+            "https://172.31.255.254/wake",
+            "https://192.168.1.1/wake",
+            "https://100.64.0.1/wake",
+            "https://100.127.255.254/wake",
+            "https://169.254.169.254/latest/meta-data",
+            "https://192.0.2.1/wake",
+            "https://198.18.0.1/wake",
+            "https://198.51.100.1/wake",
+            "https://203.0.113.1/wake",
+            "https://224.0.0.1/wake",
+            "https://255.255.255.255/wake",
+            "https://[::1]/wake",
+            "https://[::]/wake",
+            "https://[fc00::1]/wake",
+            "https://[fd12::1]/wake",
+            "https://[fe80::1]/wake",
+            "https://[ff02::1]/wake",
+            "https://[2001:db8::1]/wake",
+            "https://[::ffff:127.0.0.1]/wake",
+            "https://[::ffff:10.0.0.1]/wake",
+            "https://[::ffff:169.254.169.254]/wake",
+            "https://[::127.0.0.1]/wake",
+            "https://[64:ff9b::10.0.0.1]/wake",
+            "https://[64:ff9b::169.254.169.254]/wake",
+            "https://[64:ff9b::127.0.0.1]/wake",
+        ] {
+            assert!(
+                resolve_and_check_remote_url_with(bad_url, public_dns)
+                    .await
+                    .is_err(),
+                "expected SSRF rejection for {bad_url}"
+            );
+        }
+
+        // Public IP literals outside reserved ranges pass.
+        for good_ip in [
+            "https://93.184.216.34/wake",
+            "https://100.63.255.255/wake",
+            "https://172.32.0.1/wake",
+            "https://[2606:4700:4700::1111]/wake",
+        ] {
+            assert!(
+                resolve_and_check_remote_url_with(good_ip, public_dns)
+                    .await
+                    .is_ok(),
+                "expected public IP {good_ip} to be allowed"
+            );
+        }
+
+        // Hostname resolving to any private or loopback address is rejected (including mixed public+private).
+        for resolved in [
+            vec!["127.0.0.1".parse().unwrap()],
+            vec!["10.0.0.1".parse().unwrap()],
+            vec!["169.254.169.254".parse().unwrap()],
+            vec!["100.64.0.1".parse().unwrap()],
+            vec!["fc00::1".parse().unwrap()],
+            vec!["fe80::1".parse().unwrap()],
+            vec![
+                "93.184.216.34".parse().unwrap(),
+                "192.168.1.1".parse().unwrap(),
+            ],
+        ] {
+            let res = resolve_and_check_remote_url_with("https://rebind.example.com/wake", |_, p| {
+                let addrs: Vec<_> = resolved
+                    .iter()
+                    .map(|ip| std::net::SocketAddr::new(*ip, p))
+                    .collect();
+                async move { Ok(addrs) }
+            })
+            .await;
+            assert!(res.is_err(), "expected DNS rejection for {resolved:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_registration_approval_redirect_and_rate_limit() {
+        if !isolated_wake_test() {
+            return;
+        }
+        use axum::{http::HeaderMap, routing::post, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+        let s = super::super::tests::state(&home).await;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let last_sig = Arc::new(parking_lot::Mutex::new(String::new()));
+        let last_idem = Arc::new(parking_lot::Mutex::new(String::new()));
+
+        let hits_c = hits.clone();
+        let sig_c = last_sig.clone();
+        let idem_c = last_idem.clone();
+        let r_hits_c = redirect_hits.clone();
+        let app = Router::new()
+            .route(
+                "/hook",
+                post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                    let hits_c = hits_c.clone();
+                    let sig_c = sig_c.clone();
+                    let idem_c = idem_c.clone();
+                    async move {
+                        hits_c.fetch_add(1, Ordering::SeqCst);
+                        *sig_c.lock() = headers
+                            .get("OSminiAI-Wake-Signature")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        *idem_c.lock() = headers
+                            .get("Idempotency-Key")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        assert!(!body.is_empty());
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/redirect",
+                post(move || {
+                    let r_hits_c = r_hits_c.clone();
+                    async move {
+                        r_hits_c.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::FOUND,
+                            [(header::LOCATION, "/hook")],
+                            "redirecting",
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let hook_url = format!("http://127.0.0.1:{}/hook", addr.port());
+        let redir_url = format!("http://127.0.0.1:{}/redirect", addr.port());
+
+        // Remote endpoint rejects commands and url_secret.
+        for bad_json in [
+            json!({"bot":"Bot1","kind":"command","argv":["sh"]}),
+            json!({"bot":"Bot1","url":hook_url,"url_secret":"existing"}),
+            json!({"bot":"Bot1","url":"http://10.0.0.1/hook"}),
+        ] {
+            let bytes = axum::body::Bytes::from(bad_json.to_string());
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(bytes))
+                .unwrap();
+            let extracted = <Json<SelfRegisterRequest> as axum::extract::FromRequest<
+                DashboardState,
+            >>::from_request(req, &s)
+            .await;
+            if let Ok(json_req) = extracted {
+                assert!(register_self(State(s.clone()), Ok(json_req)).await.is_err());
+            }
+        }
+
+        // Register creates pending, generates secret once, sends NOTHING before approval.
+        let bot = "RemoteBot";
+        let reg: SelfRegisterRequest = serde_json::from_value(json!({
+            "bot": bot,
+            "url": hook_url,
+            "sign": "stripe"
+        }))
+        .unwrap();
+        let Json(resp) = register_self(State(s.clone()), Ok(Json(reg))).await.unwrap();
+        assert_eq!(resp["state"], "waiting_approval");
+        assert_eq!(resp["already_registered"], false);
+        let generated_secret = resp["secret"].as_str().unwrap().to_owned();
+        assert!(generated_secret.starts_with("whsec_"));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Secret never appears in show, view, status, or history.json.
+        let Json(shown) = apply(State(s.clone()), Json(json!({"op":"show","bot":bot})))
+            .await
+            .unwrap();
+        assert!(!shown.to_string().contains(&generated_secret));
+        let Json(viewed) = view(State(s.clone())).await.unwrap();
+        assert!(!viewed.to_string().contains(&generated_secret));
+        assert_eq!(viewed["wake_status"][bot]["state"], "waiting_approval");
+        assert_eq!(
+            viewed["wake_status"][bot]["pending_destination"],
+            format!("127.0.0.1:{}/hook", addr.port())
+        );
+        assert!(!fs::read_to_string(home.join("team/history.json"))
+            .unwrap()
+            .contains(&generated_secret));
+
+        // Same pending URL returns already_registered without secret.
+        let reg_again: SelfRegisterRequest =
+            serde_json::from_value(json!({"bot": bot, "url": hook_url})).unwrap();
+        let Json(resp2) = register_self(State(s.clone()), Ok(Json(reg_again)))
+            .await
+            .unwrap();
+        assert_eq!(resp2["already_registered"], true);
+        assert!(resp2.get("secret").is_none());
+
+        // Remote test before approval does not hit the webhook.
+        let test_req: SelfRegisterRequest =
+            serde_json::from_value(json!({"bot": bot, "op": "test"})).unwrap();
+        let Json(t_resp) = register_self(State(s.clone()), Ok(Json(test_req)))
+            .await
+            .unwrap();
+        assert_eq!(t_resp["state"], "waiting_approval");
+        assert_eq!(t_resp["tested"], false);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Reject discards pending and cleans up pending secrets.
+        let Json(rej) = apply(State(s.clone()), Json(json!({"op":"reject","bot":bot})))
+            .await
+            .unwrap();
+        assert_eq!(rej["wake_state"], "not_set_up");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(secrets::Store::load(&home).unwrap().names().is_empty());
+
+        // Register again and approve -> activates wake and automatically runs test.
+        let reg3: SelfRegisterRequest =
+            serde_json::from_value(json!({"bot": bot, "url": hook_url})).unwrap();
+        let Json(r3) = register_self(State(s.clone()), Ok(Json(reg3)))
+            .await
+            .unwrap();
+        let sec3 = r3["secret"].as_str().unwrap().to_owned();
+        let Json(app_resp) = apply(State(s.clone()), Json(json!({"op":"approve","bot":bot})))
+            .await
+            .unwrap();
+        assert_eq!(app_resp["wake_state"], "ready");
+        assert_eq!(app_resp["last"], "Test succeeded");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(last_sig.lock().starts_with("t="));
+        assert!(!last_idem.lock().is_empty());
+
+        // Same URL after approval returns already_registered without rotating secret.
+        let reg_same: SelfRegisterRequest =
+            serde_json::from_value(json!({"bot": bot, "url": hook_url})).unwrap();
+        let Json(same_resp) = register_self(State(s.clone()), Ok(Json(reg_same)))
+            .await
+            .unwrap();
+        assert_eq!(same_resp["already_registered"], true);
+        assert_eq!(same_resp["state"], "ready");
+        assert!(same_resp.get("secret").is_none());
+        assert!(!view(State(s.clone()))
+            .await
+            .unwrap()
+            .0
+            .to_string()
+            .contains(&sec3));
+
+        // Registering a different URL stores pending replacement without replacing active wake!
+        let reg_new: SelfRegisterRequest =
+            serde_json::from_value(json!({"bot": bot, "url": redir_url})).unwrap();
+        let Json(new_resp) = register_self(State(s.clone()), Ok(Json(reg_new)))
+            .await
+            .unwrap();
+        assert_eq!(new_resp["state"], "waiting_approval");
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+        // Active wake still points to hook_url and keeps working until approved!
+        let Json(old_test) = apply(State(s.clone()), Json(json!({"op":"test","bot":bot})))
+            .await
+            .unwrap();
+        assert_eq!(old_test["last"], "Test succeeded");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+
+        // Approving the redirect URL runs auto-test, does NOT follow 302, and marks test_failed.
+        let Json(app_redir) = apply(State(s.clone()), Json(json!({"op":"approve","bot":bot})))
+            .await
+            .unwrap();
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(app_redir["wake_state"], "test_failed");
+        assert_eq!(app_redir["last"], "Test failed");
+
+        // Remote test rate limit (at most once per 10s per bot).
+        let t1: SelfRegisterRequest =
+            serde_json::from_value(json!({"bot": bot, "op": "test"})).unwrap();
+        assert!(register_self(State(s.clone()), Ok(Json(t1))).await.is_ok());
+        let t2: SelfRegisterRequest =
+            serde_json::from_value(json!({"bot": bot, "op": "test"})).unwrap();
+        let err = register_self(State(s.clone()), Ok(Json(t2)))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::TOO_MANY_REQUESTS);
+
+        server.abort();
     }
 }
