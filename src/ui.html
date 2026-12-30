@@ -394,6 +394,11 @@
             <button id="servers-linkcode">Make a link code for this computer</button>
           </div>
           <p id="servers-setup-out" class="muted" style="white-space:pre-wrap" aria-live="polite"></p>
+          <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
+            <button id="servers-allow-render">Allow linked computers to render here</button>
+            <span id="servers-allow-render-state" class="muted"></span>
+          </div>
+          <p class="muted">Off by default. When on, your other linked computers may render .blend files with Blender on this computer. They cannot run scripts or other programs here.</p>
           <h3>Where to run a server</h3>
           <ol id="servers-options"></ol>
           <h3>Connected servers</h3>
@@ -3809,9 +3814,19 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
       const list = v.servers || [];
       $("servers-list").innerHTML = list.length ? list.map(s => "<li>" + s.name + ": " + (s.online ? "online" : "offline") + " (" + (s.kind || "server") + ")</li>").join("") : "<li>No servers connected yet.</li>";
       $("servers-peer").innerHTML = list.map(s => "<option>" + s.name + "</option>").join("");
+      const on = v.allow_render === true;
+      $("servers-allow-render").textContent = on ? "Stop linked computers from rendering here" : "Allow linked computers to render here";
+      $("servers-allow-render-state").textContent = on ? "Remote rendering is on." : "Remote rendering is off.";
+      $("servers-allow-render").dataset.on = on ? "1" : "0";
     } catch (e) { out(String(e)); }
   };
   $("servers-refresh").onclick = refresh;
+  $("servers-allow-render").onclick = async () => {
+    const turnOn = $("servers-allow-render").dataset.on !== "1";
+    const v = await act({action: "allow-render", state: turnOn ? "on" : "off"});
+    out(v.error ? v : (v.allow_render ? "Linked computers may now render .blend files on this computer." : "Linked computers can no longer render on this computer."));
+    refresh();
+  };
   $("servers-setup").onclick = async () => {
     const plan = await act({action: "setup", port: Number(location.port) || 7777});
     const pre = plan.preflight || {}, sl = plan.sleep || {};

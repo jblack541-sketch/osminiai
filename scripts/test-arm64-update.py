@@ -110,7 +110,7 @@ def guides(root):
     return {name: sha256(root / name) for name in GUIDES}
 
 
-def published_check(old, candidate, payload, work, part):
+def published_check(old, candidate, payload, work, part, candidate_version):
     install = work / "install-16"
     home = work / "home-16"
     extract(old, install)
@@ -122,7 +122,7 @@ def published_check(old, candidate, payload, work, part):
     before = guides(install)
     update(install, home, candidate, "v1.9.17", part)
     part["after"] = run(binary, "--version")
-    assert part["after"] == "osminiai 1.9.17", part["after"]
+    assert part["after"] == f"osminiai {candidate_version}", part["after"]
     actual, expected = guides(install), guides(payload)
     status = part["guides"] = {}
     for name in GUIDES:
@@ -140,12 +140,12 @@ def published_check(old, candidate, payload, work, part):
     assert gfx["bundled_browser"] == str(install / BROWSER), gfx
 
 
-def candidate_check(old, payload, work, part):
+def candidate_check(old, payload, work, part, candidate_version):
     install = work / "install-17-check"
     extract(old, install)
     shutil.copy2(payload / "osminiai", install / "osminiai")
     part["before"] = run(install / "osminiai", "--version")
-    assert part["before"] == "osminiai 1.9.17", part["before"]
+    assert part["before"] == f"osminiai {candidate_version}", part["before"]
     shutil.copytree(payload / "vrooom", install / "vrooom")
     with (install / ICD).open("a") as manifest:
         manifest.write("\n// pre-update sentinel\n")
@@ -177,9 +177,12 @@ def main():
         old = published_archive(work, report)
         payload = work / "payload-17"
         extract(candidate, payload)
+        import re
+        match = re.search(r"osminiai-v([0-9]+\.[0-9]+\.[0-9]+)-linux-arm64", candidate.name)
+        candidate_version = match.group(1) if match else "1.9.18"
         for key, check, args in (
-            ("part_a", published_check, (old, candidate, payload, work)),
-            ("part_b", candidate_check, (old, payload, work)),
+            ("part_a", published_check, (old, candidate, payload, work, candidate_version)),
+            ("part_b", candidate_check, (old, payload, work, candidate_version)),
         ):
             try:
                 check(*args, report[key])

@@ -1160,11 +1160,24 @@ impl AdapterRegistry {
         let timeout_ms = self.adapter_timeout(args, "blender");
         let output = arg_str(args, "output").unwrap_or_else(|| "render.png".into());
 
-        let remote = args["remote"] == true
-            || args.get("peer").is_some()
-            || (args["local_cpu"] != true
-                && !crate::servers::local_has_gpu()
-                && !crate::servers::peers_empty(&self.home));
+        let explicit_remote = args["remote"] == true || args.get("peer").is_some();
+        let remote = crate::servers::should_route_render_remotely(
+            explicit_remote,
+            args["local_cpu"] == true,
+            binary.is_some(),
+            crate::servers::local_has_gpu(),
+            !crate::servers::peers_empty(&self.home),
+        );
+        if remote && tool == "headless_blender_python" {
+            if binary.is_some() && !explicit_remote {
+                // Scripts stay on this computer when Blender is installed here.
+            } else {
+                return Err(OsMiniError::msg(
+                    "Blender scripts cannot be sent to another computer. Only rendering a .blend file can run on a linked PC.".into(),
+                ));
+            }
+        }
+        let remote = remote && tool == "headless_blender_render";
         let Some(binary) = binary.filter(|_| !remote) else {
             let mut inputs = Vec::new();
             let mut job = args.clone();

@@ -47,21 +47,34 @@ jobs:
             tar -tzf "$archive" "$base/vrooom/libvulkan_vrooom.so" "$base/vrooom/vrooom_icd.json" "$base/vrooom/LICENSE-VROOOM.txt"
           done
           python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-x86_64.tar.gz --required
+      - name: Unpack packaged Linux binary
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          archive="$(ls dist/releases/osminiai-v*-linux-x86_64.tar.gz | head -n 1)"
+          mkdir -p "$RUNNER_TEMP/linux-extract"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/linux-extract"
+          bin="$(find "$RUNNER_TEMP/linux-extract" -maxdepth 2 -type f -name osminiai | head -n 1)"
+          test -x "$bin"
+          echo "OSMINIAI_PACKAGED_BIN=$bin" >> "$GITHUB_ENV"
       - name: Test two-node Blender render routing (real Blender)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/render-routing"
-          python3 scripts/test-render-routing.py target/release/osminiai "$RUNNER_TEMP/render-routing"
+          python3 scripts/test-render-routing.py "$OSMINIAI_PACKAGED_BIN" "$RUNNER_TEMP/render-routing"
       - name: Test post-update repair (1.9.16 -> 1.9.17 -> 1.9.18 and 1.9.16 -> 1.9.18)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/update-repair"
           archive="$(ls dist/releases/osminiai-v*-linux-x86_64.tar.gz | head -n 1)"
           python3 scripts/test-update-repair.py "$archive" "$RUNNER_TEMP/update-repair"
       - name: Test Servers dashboard panel (plain-language results)
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
-          timeout 15m bash scripts/test-server-setup-linux.sh target/release/osminiai "$RUNNER_TEMP/setup-linux"
+          timeout 15m bash scripts/test-server-setup-linux.sh "$OSMINIAI_PACKAGED_BIN" "$RUNNER_TEMP/setup-linux"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

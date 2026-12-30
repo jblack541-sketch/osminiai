@@ -602,7 +602,7 @@ fn set_render(home: &Path, state: &str) -> Result<Value> {
 }
 
 const RENDER_FIELDS: &[&str] = &[
-    "scene", "script", "output", "outputs", "args", "engine", "device", "animation",
+    "scene", "output", "engine", "device", "animation",
     "frame", "frame_start", "frame_end", "timeout_ms",
 ];
 
@@ -641,68 +641,95 @@ async fn link_render(State(s): State<DashboardState>, headers: HeaderMap, Json(b
         Ok(path) => path,
         Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
     };
-    match execute_render(&home, &job, &b, &n.name).await {
+    match execute_render(&home, &job, &b, &n.name, true).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
 
-async fn execute_render(home: &Path, job: &Path, b: &Value, peer: &str) -> Result<Value> {
+fn inside_job(job: &Path, path: &Path) -> bool {
+    let Ok(job) = fs::canonicalize(job) else { return false };
+    let Ok(real) = fs::canonicalize(path) else { return false };
+    real.starts_with(&job)
+}
+
+async fn execute_render(home: &Path, job: &Path, b: &Value, peer: &str, linked: bool) -> Result<Value> {
     use crate::adapters::blender;
     let tool = b["tool"].as_str().unwrap_or_default();
-    if !matches!(tool, "headless_blender_render" | "headless_blender_python")
+    let allowed_tool = tool == "headless_blender_render" || (!linked && tool == "headless_blender_python");
+    if !allowed_tool
         || b.as_object().into_iter().flat_map(|m| m.keys()).any(|k| {
             !matches!(k.as_str(), "job_id" | "tool") && !RENDER_FIELDS.contains(&k.as_str())
+                && !( !linked && k == "script" )
         }) {
-        return Err(E::msg("Only Blender render and Python jobs are allowed."));
+        return Err(E::msg("Only rendering a .blend file is allowed over the link. Scripts and extra Blender arguments are not accepted."));
     }
     let path = |key: &str| b.get(key).map(|v| render_path(v.as_str().unwrap_or_default())).transpose();
-    let scene = path("scene")?;
-    let script = path("script")?;
+    let scene_name = path("scene")?;
+    if tool == "headless_blender_render" && scene_name.is_none() {
+        return Err(E::msg("Missing scene."));
+    }
+    if let Some(name) = scene_name {
+        if !name.to_ascii_lowercase().ends_with(".blend") {
+            return Err(E::msg("The scene must be a .blend file."));
+        }
+    }
     let output = path("output")?.unwrap_or("render.png");
-    let mut outputs: Vec<String> = b.get("outputs").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default();
-    for name in &outputs { render_path(name)?; }
-    let extra: Vec<String> = b.get("args").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default();
     let binary = crate::adapters::discover_blender_for_home(home)
         .ok_or_else(|| E::msg("Blender is not installed on this computer."))?;
     let job = fs::canonicalize(job)?;
-    let checked = |rel: &str| resolve(&job, &Node::default(), rel, true).map_err(E::msg);
-    let in_dir = checked("in")?;
-    let input = |name: &str| -> Result<PathBuf> {
-        let file = checked(&format!("in/{name}"))?;
-        if !file.is_file() { return Err(E::msg(format!("Missing render input: {name}"))); }
-        Ok(file)
-    };
-    let scene = scene.map(input).transpose()?;
-    let dest = checked(&format!("in/{output}"))?;
-    fs::create_dir_all(dest.parent().unwrap())?;
-    let opts = blender::BlenderRenderOpts::from_args(b)?;
-    let bootstrap = if opts.needs_bootstrap() {
-        let file = checked("bootstrap.py")?;
-        fs::write(&file, blender::bootstrap_script(&opts))?;
-        Some(file)
-    } else { None };
-    let cmd_args = if tool == "headless_blender_render" {
-        let scene = scene.ok_or_else(|| E::msg("Missing scene."))?;
-        blender::render_args_with(&scene, &dest, &opts, bootstrap.as_deref())
-    } else {
-        let script = input(script.ok_or_else(|| E::msg("Missing script."))?)?;
-        let mut args = blender::python_args(scene.as_deref(), &script, &extra);
-        if let Some(file) = bootstrap {
-            let pos = if scene.is_some() { 2 } else { 1 };
-            args.splice(pos..pos, ["--python".into(), dunce::simplified(&file).display().to_string()]);
+    let checked = |rel: &str| -> Result<PathBuf> {
+        let p = resolve(&job, &Node::default(), rel, true).map_err(E::msg)?;
+        if p.exists() && !inside_job(&job, &p) {
+            return Err(E::msg("Render files must stay inside the job folder."));
         }
-        args
+        Ok(p)
     };
+    let in_dir = checked("in")?;
+    let scene = if let Some(scene_name) = scene_name {
+        let scene = checked(&format!("in/{scene_name}"))?;
+        if !scene.is_file() || !inside_job(&job, &scene) {
+            return Err(E::msg(format!("Missing render input: {scene_name}")));
+        }
+        Some(scene)
+    } else {
+        None
+    };
+    let dest = checked(&format!("in/{output}"))?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+        if !inside_job(&job, parent) {
+            return Err(E::msg("Render files must stay inside the job folder."));
+        }
+    }
+    let opts = blender::BlenderRenderOpts::from_args(b)?;
+    let bootstrap = checked("bootstrap.py")?;
+    fs::write(&bootstrap, remote_bootstrap(&opts, &in_dir))?;
+    let mut cmd_args = vec!["--disable-autoexec".to_string()];
+    if tool == "headless_blender_render" {
+        let scene = scene.as_deref().ok_or_else(|| E::msg("Missing scene."))?;
+        cmd_args.extend(blender::render_args_with(scene, &dest, &opts, Some(&bootstrap)));
+    } else {
+        let script_name = b.get("script").and_then(|v| v.as_str()).ok_or_else(|| E::msg("Missing script."))?;
+        let script_name = render_path(script_name)?;
+        let script = checked(&format!("in/{script_name}"))?;
+        if !script.is_file() {
+            return Err(E::msg("Missing script."));
+        }
+        cmd_args.extend(blender::python_args(scene.as_deref(), &script, &[]));
+    }
     let started = std::time::Instant::now();
     let exec = crate::adapters::spawn_adapter(&binary, &cmd_args, &in_dir, render_timeout(b), 65536, 65536).await?;
-    outputs.push(output.into());
-    let prefix = dest.file_name().unwrap().to_string_lossy();
-    for entry in fs::read_dir(dest.parent().unwrap())? {
-        let name = entry?.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if is_render_frame(&prefix, name) {
-            outputs.push(format!("{output}{}", &name[prefix.len()..]));
+    let mut outputs = vec![output.to_string()];
+    let prefix = dest.file_name().unwrap().to_string_lossy().to_string();
+    if let Some(parent) = dest.parent() {
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if is_render_frame(&prefix, name) {
+                outputs.push(format!("{output}{}", &name[prefix.len()..]));
+            }
         }
     }
     outputs.sort();
@@ -710,14 +737,53 @@ async fn execute_render(home: &Path, job: &Path, b: &Value, peer: &str) -> Resul
     let mut saved = Vec::new();
     for name in outputs {
         let src = checked(&format!("in/{name}"))?;
-        if !src.is_file() { continue; }
+        let meta = fs::symlink_metadata(&src).ok();
+        if !meta.as_ref().is_some_and(|m| m.is_file()) || !inside_job(&job, &src) {
+            continue;
+        }
         let dst = checked(&format!("out/{name}"))?;
-        fs::create_dir_all(dst.parent().unwrap())?;
-        fs::copy(src, dst)?;
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+            if !inside_job(&job, parent) {
+                return Err(E::msg("Render files must stay inside the job folder."));
+            }
+        }
+        fs::copy(&src, &dst)?;
+        if !inside_job(&job, &dst) {
+            let _ = fs::remove_file(&dst);
+            return Err(E::msg("Render files must stay inside the job folder."));
+        }
         saved.push(name);
     }
     Ok(json!({"ok": exec.status == 0, "status": exec.status, "stdout": exec.stdout, "stderr": exec.stderr,
-        "outputs": saved, "duration_ms": started.elapsed().as_millis(), "peer": peer}))
+        "outputs": saved, "duration_ms": started.elapsed().as_millis(), "peer": peer,
+        "args": cmd_args}))
+}
+
+fn remote_bootstrap(opts: &crate::adapters::blender::BlenderRenderOpts, in_dir: &Path) -> String {
+    let mut script = crate::adapters::blender::bootstrap_script(opts);
+    let folder = in_dir.display().to_string();
+    script.push_str(&format!(
+        r#"
+import os
+_job = os.path.realpath({folder:?})
+def _keep(path):
+    if not path:
+        return path
+    real = os.path.realpath(bpy.path.abspath(path))
+    if real == _job or real.startswith(_job + os.sep):
+        return path
+    return os.path.join(_job, os.path.basename(real) or "output")
+for _scene in bpy.data.scenes:
+    _scene.render.filepath = _keep(_scene.render.filepath)
+    tree = getattr(_scene, "node_tree", None)
+    if tree is not None:
+        for _node in tree.nodes:
+            if getattr(_node, "bl_idname", "") == "CompositorNodeOutputFile":
+                _node.base_path = _keep(_node.base_path)
+"#
+    ));
+    script
 }
 
 fn link_routes() -> Router<DashboardState> {
@@ -944,6 +1010,27 @@ impl Client {
     }
 }
 
+/// Auto-route a Blender render only when this computer cannot do it well itself.
+/// A PC that has both Blender and a GPU keeps the job, unless the caller asks for another computer.
+pub(crate) fn should_route_render_remotely(
+    explicit_remote: bool,
+    local_cpu: bool,
+    has_local_blender: bool,
+    has_gpu: bool,
+    has_peers: bool,
+) -> bool {
+    if explicit_remote {
+        return true;
+    }
+    if local_cpu {
+        return false;
+    }
+    if !has_local_blender {
+        return has_peers;
+    }
+    !has_gpu && has_peers
+}
+
 pub(crate) fn find_render_peer(home: &Path, preferred: Option<&str>) -> Result<Option<(Peer, Value)>> {
     let mut fallback = None;
     for p in peers(home) {
@@ -975,6 +1062,9 @@ pub(crate) fn run_remote_blender(
     let base = format!("received/render-jobs/{id}");
     let opts = TransferOpts { quiet: true, ..Default::default() };
     let mut report = TransferReport::default();
+    if tool != "headless_blender_render" {
+        return Err(E::msg("Only rendering a .blend file can be sent to another computer. Blender scripts stay on this computer."));
+    }
     for (name, path) in local_inputs {
         render_path(name)?;
         c.send_file(path, &format!("{base}/in/{name}"), &opts, &mut report)?;
@@ -989,8 +1079,7 @@ pub(crate) fn run_remote_blender(
     let output = args["output"].as_str().unwrap_or("render.png");
     for name in names {
         render_path(&name)?;
-        if name != output && !is_render_frame(output, &name)
-            && !args["outputs"].as_array().is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name.as_str()))) {
+        if name != output && !is_render_frame(output, &name) {
             return Err(E::msg("The render PC returned an unexpected output name."));
         }
         let local = resolve(out_dir, &Node::default(), &name, true).map_err(E::msg)?;
@@ -1002,6 +1091,10 @@ pub(crate) fn run_remote_blender(
 fn render_cli(home: &Path, scene: Option<PathBuf>, script: Option<PathBuf>, output: &Path,
               engine: Option<String>, to: Option<&str>, local_cpu: bool) -> Result<Value> {
     let tool = if script.is_some() { "headless_blender_python" } else { "headless_blender_render" };
+    let wants_remote = to.is_some() || !local_has_blender(home) || (!local_has_gpu() && !local_cpu);
+    if script.is_some() && wants_remote {
+        return Err(E::msg("Blender scripts cannot be sent to another computer. Only rendering a .blend file can run on a linked PC. Run the script on a computer that has Blender."));
+    }
     let filename = |p: &Path| -> Result<String> {
         let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
         Ok(render_path(name)?.to_owned())
@@ -1017,7 +1110,7 @@ fn render_cli(home: &Path, scene: Option<PathBuf>, script: Option<PathBuf>, outp
     }
     let stage = tempfile::tempdir()?;
     let out = stage.path().join("out");
-    let mut result = if to.is_some() || !local_has_blender(home) || (!local_has_gpu() && !local_cpu) {
+    let mut result = if wants_remote {
         run_remote_blender(home, to, tool, &args, &inputs, &out)?
     } else {
         if local_cpu {
@@ -1028,7 +1121,7 @@ fn render_cli(home: &Path, scene: Option<PathBuf>, script: Option<PathBuf>, outp
         fs::create_dir(&dir)?;
         for (name, path) in inputs { fs::copy(path, dir.join(name))?; }
         tokio::runtime::Builder::new_current_thread().enable_all().build()?
-            .block_on(execute_render(home, stage.path(), &args, &hostname()))?
+            .block_on(execute_render(home, stage.path(), &args, &hostname(), false))?
     };
     if result["ok"] != true {
         return Err(E::msg(format!("Blender failed: {}", result["stderr"].as_str().unwrap_or_default())));
@@ -1652,6 +1745,9 @@ async fn ui_overview(State(s): State<DashboardState>, headers: HeaderMap) -> Res
         v["sleep"] = sleep_check();
         v["options"] = options()["options"].clone();
         v["backups"] = json!(fs::read_dir(home.join("server-backups")).ok().map(|d| d.filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string())).collect::<Vec<_>>()).unwrap_or_default());
+        let n = node(&home).unwrap_or_default();
+        v["allow_render"] = json!(n.allow_render);
+        v["has_blender"] = json!(local_has_blender(&home));
         v
     }).await.unwrap_or(Value::Null);
     Json(r).into_response()
@@ -1849,12 +1945,12 @@ pub enum Action {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
-    /// Allow trusted linked computers to run Blender jobs, including Python scripts, on this PC
+    /// Allow trusted linked computers to render .blend files on this PC (off by default)
     AllowRender {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
-    /// Render a scene or run a Blender script locally or on a linked PC
+    /// Render a .blend file locally or on a linked PC. Scripts run only on this computer.
     Render {
         #[arg(long)]
         scene: Option<PathBuf>,
@@ -2005,4 +2101,31 @@ fn plain(v: &Value) {
         return;
     }
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+}
+
+#[cfg(test)]
+mod render_route_tests {
+    use super::*;
+
+    #[test]
+    fn gpu_pc_with_blender_keeps_its_own_renders() {
+        assert!(!should_route_render_remotely(false, false, true, true, true));
+        assert!(should_route_render_remotely(true, false, true, true, true));
+    }
+
+    #[test]
+    fn no_gpu_or_no_blender_routes_when_a_peer_is_linked() {
+        assert!(should_route_render_remotely(false, false, true, false, true));
+        assert!(should_route_render_remotely(false, false, false, true, true));
+        assert!(!should_route_render_remotely(false, true, true, false, true));
+        assert!(!should_route_render_remotely(false, false, true, false, false));
+    }
+
+    #[test]
+    fn render_paths_cannot_escape_the_job_folder() {
+        for bad in ["../x.blend", "/etc/passwd", "a/../../b", "C:\x", "foo:bar"] {
+            assert!(render_path(bad).is_err(), "{bad}");
+        }
+        assert!(render_path("scene.blend").is_ok());
+    }
 }

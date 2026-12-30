@@ -122,9 +122,19 @@ def main(work):
         assert failed.returncode and 'no linked PC' in message and 'allow-render on' in message, message
         cli(b, 'allow-render', 'on')
         assert request(b)['allow_render']
-        for invalid in ({'tool': 'shell'}, {'command': 'shell'}, {'job_id': '../bad'},
-                        {'output': '../bad'}, {'outputs': ['C:\\bad']}, {'scene': '/bad'}):
+        for invalid in ({'tool': 'shell'}, {'tool': 'headless_blender_python'}, {'command': 'shell'},
+                        {'script': 'evil.py'}, {'args': ['--python', 'evil.py']}, {'job_id': '../bad'},
+                        {'output': '../bad'}, {'scene': '/bad'}, {'scene': 'notes.txt'}):
             request(b, dict(job, **invalid), 400)
+        put = urllib.request.Request(
+            urls[b] + '/api/servers/link/put?path=../escape.txt&sha256=' + '0' * 64 + '&offset=0&size=1',
+            data=b'x', method='PUT', headers={'Authorization': 'Bearer ' + keys[b]})
+        try:
+            urllib.request.urlopen(put, timeout=5)
+            raise AssertionError('path escape was accepted')
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400, exc.code
+        assert not (b.parent / 'escape.txt').exists()
         result = json.loads(cli(a, *render, '--json').stdout)
         assert result['ok'] and result['peer'] == b.name, result
         remote, = (b / 'received/render-jobs').glob('*/out/*.png')
@@ -132,7 +142,10 @@ def main(work):
         assert len(data) > 8 and data.startswith(b'\x89PNG\r\n\x1a\n')
         digest = hashlib.sha256(data).hexdigest()
         assert digest == hashlib.sha256(remote.read_bytes()).hexdigest()
-        print(f'PASS: Node B -> Node A: {len(data)} bytes, SHA-256 {digest}')
+        assert '--disable-autoexec' in result.get('args', []), result.get('args')
+        shutil.copy2(output, work.parent / 'rendered.png')
+        print(f'PASS: rendered on linked PC: {len(data)} bytes, SHA-256 {digest}')
+        print('BLENDER:', blender)
     finally:
         for server in servers:
             server.terminate()
