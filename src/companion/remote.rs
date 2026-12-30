@@ -1382,7 +1382,7 @@ async fn owner_endpoints_serve_only_the_paired_phone() {
     let (_stop, rx) = watch::channel(false);
     let remote = router(state.clone(), rx);
     for action in ["rotate", "rotate_phone"] {
-        super::team::settings(State(state.clone()), Json(json!({ "action": action })))
+        let _ = super::team::settings(State(state.clone()), Json(json!({ "action": action })))
             .await
             .unwrap();
     }
@@ -1530,7 +1530,7 @@ async fn owner_endpoints_serve_only_the_paired_phone() {
     let (status, body) = call(Method::GET, &format!("/api/team/file/{id}"), &phone, None, Value::Null).await;
     assert_eq!((status, &body[..]), (200, &b"%PDF-1.4\n"[..]));
     // Old phone tokens stop working after rotation, and rotation revokes phone_control until re-granted.
-    super::team::settings(State(state.clone()), Json(json!({ "action": "rotate_phone" })))
+    let _ = super::team::settings(State(state.clone()), Json(json!({ "action": "rotate_phone" })))
         .await
         .unwrap();
     let (status, _) = call(Method::GET, "/api/phone/approvals", &phone, None, Value::Null).await;
@@ -1550,7 +1550,7 @@ async fn approvals_do_not_block_vfs_http_runtime() {
 
     let dir = tempfile::tempdir().unwrap();
     let state = super::team::tests::state(dir.path()).await;
-    super::team::settings(State(state.clone()), Json(json!({"action": "rotate_phone"})))
+    let _ = super::team::settings(State(state.clone()), Json(json!({"action": "rotate_phone"})))
         .await.unwrap();
     crate::host::admin(dir.path(), crate::host::Action::PhoneControl {
         state: crate::host::PhoneControl::Allow,

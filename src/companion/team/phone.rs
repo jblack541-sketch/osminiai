@@ -457,7 +457,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = super::super::tests::state(dir.path()).await;
         for action in ["rotate", "rotate_phone"] {
-            settings(State(s.clone()), Json(json!({ "action": action })))
+            let _ = settings(State(s.clone()), Json(json!({ "action": action })))
                 .await
                 .unwrap();
         }
