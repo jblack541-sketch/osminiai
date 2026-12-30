@@ -35,6 +35,8 @@ Paths on a server are inside its data folder, or `<root>:path` for a shared fold
 
 - `osminiai servers control --on <NAME> [status|logs|restart]`: check or restart a connected server's services, for example a spare-PC server.
 - `osminiai servers allow-control <on|off>`: allow or block remote restarts of this computer's services.
+- `osminiai servers allow-render <on|off>`: allow or block remote Blender render jobs from your other linked computers (off by default; restricted to Blender render/Python jobs, never arbitrary commands).
+- `osminiai servers render --scene <FILE> [--script <FILE>] [--output <FILE>] [--engine <EEVEE|CYCLES>] [--to <PEER>] [--local-cpu]`: send a Blender render job to a linked PC that has Blender and remote rendering enabled, and pull the SHA-256-verified output back; falls back to `--local-cpu` only when Blender is installed locally.
 
 ## Guides for AI tools
 
