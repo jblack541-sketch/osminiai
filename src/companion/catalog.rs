@@ -301,8 +301,9 @@ fn ollama_manifest_name() {
 #[test]
 fn portable_tools_in_home_are_discovered() {
     let home = tempfile::tempdir().unwrap();
-    let ollama_bin = home.path().join("tools/ollama/bin/ollama");
-    let node_bin = home.path().join("tools/node/node-v22-linux-x64/bin/node");
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let ollama_bin = home.path().join(format!("tools/ollama/bin/ollama{suffix}"));
+    let node_bin = home.path().join(format!("tools/node/node-v22-linux-x64/bin/node{suffix}"));
     for (name, bin) in [("ollama", &ollama_bin), ("node", &node_bin)] {
         fs::create_dir_all(bin.parent().unwrap()).unwrap();
         fs::write(bin, b"#!/bin/sh\n").unwrap();

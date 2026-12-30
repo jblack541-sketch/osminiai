@@ -306,12 +306,18 @@ fn browser_daemon_auto_spawns_and_forwards_without_db_lock() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn watch_preserves_both_streams_and_exit_code_without_mini() {
+    #[cfg(unix)]
     let output = Command::new(bin())
         .args(["companion", "watch", "--url", "http://127.0.0.1:0", "--", "sh", "-c"])
         .arg(r#"test "$OSMINIAI_AGENT_COMMAND" = 1 || exit 42; printf '%s\n' '{"type":"item.completed","item":{"type":"reasoning","text":"Testing"}}' 'plain text'; printf 'partial\377' >&2; exit 23"#)
+        .output()
+        .unwrap();
+    #[cfg(windows)]
+    let output = Command::new(bin())
+        .args(["companion", "watch", "--url", "http://127.0.0.1:0", "--", "python", "-c"])
+        .arg(r#"import os, sys; sys.exit(42) if os.environ.get('OSMINIAI_AGENT_COMMAND') != '1' else None; sys.stdout.buffer.write(b'{"type":"item.completed","item":{"type":"reasoning","text":"Testing"}}\nplain text\n'); sys.stdout.buffer.flush(); sys.stderr.buffer.write(b'partial\xff'); sys.stderr.buffer.flush(); sys.exit(23)"#)
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(23), "{output:?}");

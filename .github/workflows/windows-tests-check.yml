@@ -1,0 +1,25 @@
+name: windows-tests-check
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "wip/windows-tests"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: cargo-test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run full test suite
+        run: cargo test --locked --all-targets

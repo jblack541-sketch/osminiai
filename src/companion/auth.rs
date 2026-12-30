@@ -1065,20 +1065,44 @@ mod tests {
         assert_eq!(url(&text).unwrap().as_str(), link);
         assert!(url("https://auth.openai.com/x?id_token=abc").is_none());
     }
-    #[cfg(unix)]
     #[test]
     fn a_running_login_is_told_apart_from_a_finished_one() {
-        for (program, arg, expected) in [
-            ("sleep", "30", None),
-            ("true", "", Some(true)),
-            ("false", "", Some(false)),
-        ] {
+        #[cfg(unix)]
+        let cases: [(&str, &[&str], Option<bool>); 3] = [
+            ("sleep", &["30"], None),
+            ("true", &[], Some(true)),
+            ("false", &[], Some(false)),
+        ];
+        #[cfg(windows)]
+        let cases: [(&str, &[&str], Option<bool>); 3] = [
+            ("ping.exe", &["-n", "31", "127.0.0.1"], None),
+            ("where.exe", &["cmd.exe"], Some(true)),
+            (
+                "where.exe",
+                &["nonexistent-osminiai-login-test-binary-xyz"],
+                Some(false),
+            ),
+        ];
+        for (program, args, expected) in cases {
             let (tx, _rx) = mpsc::channel(1);
             let mut cmd = Command::new(program);
-            cmd.arg(arg);
+            cmd.args(args);
             let (mut child, _writer) = spawn(cmd, false, tx).unwrap();
-            std::thread::sleep(Duration::from_millis(200));
-            assert_eq!(child.exited(), expected, "{program}");
+            let got = if expected.is_none() {
+                std::thread::sleep(Duration::from_millis(200));
+                child.exited()
+            } else {
+                let mut status = None;
+                for _ in 0..40 {
+                    if let Some(done) = child.exited() {
+                        status = Some(done);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                status
+            };
+            assert_eq!(got, expected, "{program} {args:?}");
         }
         assert!(LOGIN_TIMEOUT >= Duration::from_secs(600));
     }
