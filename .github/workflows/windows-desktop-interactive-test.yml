@@ -56,6 +56,7 @@ jobs:
           path: |
             ${{ runner.temp }}/win-desktop-interactive/windows-desktop-interactive-report.json
             ${{ runner.temp }}/win-desktop-interactive/windows-desktop-send.png
+            ${{ runner.temp }}/win-desktop-interactive/windows-desktop-file-send.png
             ${{ runner.temp }}/win-desktop-interactive/windows-desktop-control.png
             ${{ runner.temp }}/win-desktop-interactive/desktop-crash.log
           if-no-files-found: warn

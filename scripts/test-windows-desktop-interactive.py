@@ -2104,8 +2104,14 @@ def main() -> None:
                 user32.SetForegroundWindow(notepad_hwnd)
                 time.sleep(0.15)
                 err_t2, c_t2 = mcp.call_tool("desktop_type", type_args)
-                time.sleep(0.3)
-                notepad_text = read_edit_text(notepad_edit_hwnd) if notepad_edit_hwnd else ""
+                notepad_text = ""
+                if notepad_edit_hwnd:
+                    poll_deadline = time.monotonic() + 2.0
+                    while True:
+                        notepad_text = read_edit_text(notepad_edit_hwnd)
+                        if notepad_text == typed_phrase or err_t2 or time.monotonic() >= poll_deadline:
+                            break
+                        time.sleep(0.1)
                 dc_report["desktop_type"] = {
                     "ok": err_t1 and (not err_t2) and (typed_phrase in notepad_text),
                     "expected": typed_phrase,
@@ -2122,8 +2128,19 @@ def main() -> None:
                 user32.SetForegroundWindow(notepad_hwnd)
                 time.sleep(0.15)
                 err_k2, c_k2 = mcp.call_tool("desktop_key", key_args)
-                time.sleep(0.25)
-                notepad_text_after_enter = read_edit_text(notepad_edit_hwnd) if notepad_edit_hwnd else ""
+                notepad_text_after_enter = ""
+                if notepad_edit_hwnd:
+                    poll_deadline = time.monotonic() + 2.0
+                    while True:
+                        notepad_text_after_enter = read_edit_text(notepad_edit_hwnd)
+                        if (
+                            "\n" in notepad_text_after_enter
+                            or "\r" in notepad_text_after_enter
+                            or err_k2
+                            or time.monotonic() >= poll_deadline
+                        ):
+                            break
+                        time.sleep(0.1)
                 dc_report["desktop_key_enter"] = {
                     "ok": err_k1 and (not err_k2) and ("\n" in notepad_text_after_enter or "\r" in notepad_text_after_enter),
                     "observed_after_enter": notepad_text_after_enter,
