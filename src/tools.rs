@@ -1395,24 +1395,103 @@ fn extract_tar_zst_with(program: &str, archive: &Path, dest: &Path) -> Result<()
     Ok(())
 }
 
+fn safe_relative_symlink_target(dest: &Path, out_path: &Path, raw_target: &Path) -> Result<PathBuf> {
+    if raw_target.is_absolute() {
+        return Err(OsMiniError::Policy(format!(
+            "archive symlink target escapes destination: {}",
+            raw_target.display()
+        )));
+    }
+    let parent = out_path.parent().unwrap_or(dest);
+    let rel_parent = parent.strip_prefix(dest).unwrap_or_else(|_| Path::new(""));
+    let mut depth: i32 = 0;
+    for comp in rel_parent.components() {
+        if matches!(comp, std::path::Component::Normal(_)) {
+            depth += 1;
+        }
+    }
+    for comp in raw_target.components() {
+        match comp {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(OsMiniError::Policy(format!(
+                        "archive symlink target escapes destination: {}",
+                        raw_target.display()
+                    )));
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(OsMiniError::Policy(format!(
+                    "archive symlink target escapes destination: {}",
+                    raw_target.display()
+                )));
+            }
+        }
+    }
+    Ok(raw_target.to_path_buf())
+}
+
 fn extract_tar_reader<R: Read>(reader: R, dest: &Path) -> Result<()> {
     let mut tar = tar::Archive::new(reader);
+    let mut pending_hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     for entry in tar.entries()? {
         let mut entry = entry?;
+        let entry_type = entry.header().entry_type();
         let path = entry.path()?.to_string_lossy().replace('\\', "/");
-        if path.ends_with('/') {
-            fs::create_dir_all(safe_join(dest, path.trim_end_matches('/'))?)?;
+        if entry_type.is_dir() || path.ends_with('/') {
+            let trimmed = path.trim_end_matches('/');
+            if !trimmed.is_empty() {
+                fs::create_dir_all(safe_join(dest, trimmed)?)?;
+            }
             continue;
         }
         let out_path = safe_join(dest, &path)?;
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)?;
         }
+        if entry_type.is_symlink() {
+            if let Some(link_name) = entry.link_name()? {
+                let target = safe_relative_symlink_target(dest, &out_path, link_name.as_ref())?;
+                let _ = fs::remove_file(&out_path);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&target, &out_path)?;
+                #[cfg(not(unix))]
+                {
+                    let resolved = out_path.parent().unwrap_or(dest).join(&target);
+                    if resolved.is_file() {
+                        fs::copy(&resolved, &out_path)?;
+                    }
+                }
+            }
+            continue;
+        }
+        if entry_type.is_hard_link() {
+            if let Some(link_name) = entry.link_name()? {
+                let link_str = link_name.to_string_lossy().replace('\\', "/");
+                let target_path = safe_join(dest, &link_str)?;
+                pending_hardlinks.push((target_path, out_path));
+            }
+            continue;
+        }
+        if !entry_type.is_file() {
+            continue;
+        }
         let mut out = File::create(&out_path)?;
         std::io::copy(&mut entry, &mut out)?;
         #[cfg(unix)]
         if entry.header().mode().unwrap_or(0) & 0o111 != 0 {
             make_executable(&out_path)?;
+        }
+    }
+    for (target_path, out_path) in pending_hardlinks {
+        if target_path.exists() {
+            let _ = fs::remove_file(&out_path);
+            if fs::hard_link(&target_path, &out_path).is_err() && target_path.is_file() {
+                fs::copy(&target_path, &out_path)?;
+            }
         }
     }
     Ok(())

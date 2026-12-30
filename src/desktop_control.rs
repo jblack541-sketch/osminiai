@@ -13,6 +13,8 @@ use std::{
 };
 #[cfg(windows)]
 mod win;
+#[cfg(any(target_os = "linux", test))]
+mod linux;
 
 fn now() -> u64 {
     SystemTime::now()
@@ -90,19 +92,34 @@ fn forbidden(path: &Path) -> bool {
         .unwrap_or_default()
         .to_string_lossy()
         .to_ascii_lowercase();
-    let Some(stem) = name.strip_suffix(".exe") else {
-        return true;
+    let stem = if cfg!(windows) {
+        let Some(stem) = name.strip_suffix(".exe") else {
+            return true;
+        };
+        stem
+    } else {
+        if name.is_empty() {
+            return true;
+        }
+        name.strip_suffix(".exe").unwrap_or(&name)
     };
     const BLOCKED: &str =
         "cmd powershell powershell_ise pwsh windowsterminal wt conhost openconsole
-        wsl wslhost bash sh zsh wscript cscript mshta node nodejs perl ruby py mintty putty
+        wsl wslhost bash sh zsh dash fish csh tcsh ksh ash busybox tmux screen
+        wscript cscript mshta node nodejs perl ruby py mintty putty
         wezterm wezterm-gui alacritty conemu conemu64 hyper tabby kitty git-bash
-        chrome msedge msedgewebview2 firefox brave opera vivaldi iexplore chromium
+        xterm uxterm rxvt urxvt urxvtc gnome-terminal gnome-terminal-server konsole
+        xfce4-terminal lxterminal mate-terminal tilix terminator foot sakura qterminal
+        guake tilda terminology st ghostty rio
+        chrome google-chrome google-chrome-stable msedge msedgewebview2 firefox firefox-esr
+        firefox-bin brave opera vivaldi iexplore chromium chromium-browser epiphany librewolf waterfox
         explorer regedit taskmgr mmc systemsettings control consent runas
+        sudo su pkexec doas gksudo kdesudo ssh sshd xdg-open
         mstsc msrdc msra rdclient remotedesktop quickassist remoting_host parsecd parsec
+        remmina xfreerdp rdesktop x11vnc xvnc x0vncserver
         dwagent logmein remote_assistance_host rutview rutserv nxplayer rdcman mremoteng";
     const PREFIXES: &str =
-        "python teamviewer anydesk rustdesk vnc winvnc tvn tigervnc ultravnc realvnc
+        "python polkit teamviewer anydesk rustdesk vnc winvnc tvn tigervnc ultravnc realvnc
         splashtop screenconnect remotepc supremo ammyy aeroadmin radmin remoteutilities dwservice
         nomachine chromoting chrome_remote_desktop remoteviewer tightvnc";
     crate::native::self_named(path)
@@ -112,7 +129,7 @@ fn forbidden(path: &Path) -> bool {
             .any(|prefix| stem.starts_with(prefix))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn custom_allowed(image: &Path, apps: &[PathBuf]) -> bool {
     !forbidden(image) && apps.iter().any(|p| p == image)
 }
@@ -156,7 +173,7 @@ pub(crate) fn app(home: &Path, path: PathBuf, add: bool) -> Result<Value> {
 }
 
 pub(crate) fn configure(home: &Path, power: &str) -> Result<Value> {
-    if !cfg!(windows) && power != "off" {
+    if !cfg!(any(windows, target_os = "linux")) && power != "off" {
         return Err(unsupported());
     }
     locked(home, |s, path| {
@@ -206,12 +223,12 @@ pub(crate) fn decide(home: &Path, id: &str, decision: Mode) -> Result<Value> {
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn call(_: &Path, _: &str, _: Value) -> Result<Value> {
     Err(unsupported())
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod policy {
     use super::*;
     #[derive(Deserialize)]
@@ -283,6 +300,73 @@ mod policy {
             }
         }
     }
+    const BLOCKED_CLASSES: &[&str] = &[
+        "consolewindowclass",
+        "cascadia_hosting_window_class",
+        "xterm",
+        "uxterm",
+        "rxvt",
+        "urxvt",
+        "gnome-terminal",
+        "gnome-terminal-server",
+        "konsole",
+        "xfce4-terminal",
+        "lxterminal",
+        "mate-terminal",
+        "tilix",
+        "terminator",
+        "alacritty",
+        "kitty",
+        "wezterm",
+        "org.wezfurlong.wezterm",
+        "foot",
+        "sakura",
+        "qterminal",
+        "guake",
+        "tilda",
+        "st-256color",
+        "firefox",
+        "navigator",
+        "google-chrome",
+        "chromium",
+        "chromium-browser",
+        "brave-browser",
+        "opera",
+        "vivaldi-stable",
+        "microsoft-edge",
+        "epiphany",
+    ];
+    const LINUX_BUILTIN_EXES: &[&str] = &[
+        "gedit",
+        "gnome-text-editor",
+        "mousepad",
+        "leafpad",
+        "featherpad",
+        "kate",
+        "kwrite",
+        "pluma",
+        "xed",
+        "geany",
+        "xedit",
+        "gimp",
+        "kolourpaint",
+        "pinta",
+        "xpaint",
+        "drawing",
+        "krita",
+        "soffice.bin",
+        "galculator",
+        "gnome-calculator",
+        "kcalc",
+        "xcalc",
+    ];
+    pub(super) fn class_is_blocked(class: &str) -> bool {
+        let lower = class.to_ascii_lowercase();
+        BLOCKED_CLASSES.contains(&lower.as_str())
+    }
+    pub(super) fn is_linux_builtin(exe: &str) -> bool {
+        LINUX_BUILTIN_EXES.contains(&exe)
+    }
     // Positive identification only. Browser and terminal titles are mutable.
     pub(super) fn eligible(
         exe: &str,
@@ -299,15 +383,13 @@ mod policy {
             && !title.is_empty()
             && visible(title)
             && !title.to_ascii_lowercase().contains("osminiai")
-            && !matches!(
-                class,
-                "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS"
-            )
+            && !class_is_blocked(class)
             && (custom
                 || matches!(
                     (exe, class),
                     ("notepad.exe", "Notepad") | ("mspaint.exe", "MSPaintApp")
-                ))
+                )
+                || is_linux_builtin(exe))
     }
     impl State {
         pub(super) fn deadline(&self, op: &Operation) -> Result<u64> {
@@ -362,13 +444,13 @@ mod policy {
 
 // Recheck after potentially slow window operations. Turning off and back
 // on invalidates even a consumed grant whose worker is still running.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 struct Permit<'a> {
     home: &'a Path,
     generation: uuid::Uuid,
     expiry: u64,
 }
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 impl Permit<'_> {
     fn run<T>(&self, effect: impl FnOnce() -> Result<T>) -> Result<T> {
         locked(self.home, |s, _| {
@@ -382,7 +464,7 @@ impl Permit<'_> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn call(home: &Path, name: &str, args: Value) -> Result<Value> {
     use policy::Operation::*;
     let mut action = json!({"tool":name,"args":args});
@@ -391,10 +473,17 @@ pub(crate) fn call(home: &Path, name: &str, args: Value) -> Result<Value> {
         s.deadline(&op)?;
         Ok((s.generation, s.apps.clone()))
     })?;
+    #[cfg(windows)]
     let _dpi = win::PhysicalPixels::enter()?;
+    #[cfg(target_os = "linux")]
+    linux::preflight()?;
     match &op {
         Windows {} => {
-            let list = crate::secrets::scrub(home, json!(win::windows(&apps)?));
+            #[cfg(windows)]
+            let raw = win::windows(&apps)?;
+            #[cfg(target_os = "linux")]
+            let raw = linux::windows(&apps)?;
+            let list = crate::secrets::scrub(home, json!(raw));
             return locked(home, |s, _| {
                 if generation != s.generation {
                     return Err(E::Permission("desktop settings changed".into()));
@@ -405,7 +494,11 @@ pub(crate) fn call(home: &Path, name: &str, args: Value) -> Result<Value> {
         }
         Screenshot {} => action["capture"] = json!("Entire primary screen, unredacted pixels"),
         _ => {
-            action["window"] = json!(win::find(op.target().unwrap(), &apps)?);
+            #[cfg(windows)]
+            let target_window = win::find(op.target().unwrap(), &apps)?;
+            #[cfg(target_os = "linux")]
+            let target_window = linux::find(op.target().unwrap(), &apps)?;
+            action["window"] = json!(target_window);
             action["warning"]=json!("Ctrl+V pastes unknown clipboard content. Ctrl+S and file dialogs can read or write files.");
         }
     }
@@ -423,10 +516,22 @@ pub(crate) fn call(home: &Path, name: &str, args: Value) -> Result<Value> {
     };
     match op {
         Screenshot {} => {
+            #[cfg(windows)]
             let image = win::capture(&permit)?;
+            #[cfg(target_os = "linux")]
+            let image = linux::capture(&permit)?;
             permit.run(|| Ok(image))
         }
-        _ => win::input(&op, &apps, &permit),
+        _ => {
+            #[cfg(windows)]
+            {
+                win::input(&op, &apps, &permit)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                linux::input(&op, &apps, &permit)
+            }
+        }
     }
 }
 
@@ -698,11 +803,91 @@ mod tests {
         kernel.recorder().start();
         kernel.recorder().record("desktop_type", action("private"));
         assert!(kernel.recorder().export_skill("example", None).is_err());
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         assert!(call(home, "desktop_windows", json!({}))
             .unwrap_err()
             .to_string()
             .contains("not supported yet"));
+    }
+
+    #[test]
+    fn linux_targets_and_blocked_classes() {
+        assert!(eligible("gedit", false, "Gedit", "Notes", false, false, true));
+        assert!(eligible(
+            "mousepad",
+            false,
+            "Mousepad",
+            "Draft",
+            false,
+            false,
+            true
+        ));
+        assert!(!eligible("gedit", false, "Gedit", "Notes", false, true, true));
+        assert!(!eligible("gedit", false, "Gedit", "Notes", true, false, true));
+        assert!(!eligible(
+            "gedit",
+            false,
+            "Gedit",
+            "OSminiAI Dashboard",
+            false,
+            false,
+            true
+        ));
+        for (exe, class) in [
+            ("xterm", "XTerm"),
+            ("gnome-terminal-server", "Gnome-terminal"),
+            ("alacritty", "Alacritty"),
+            ("firefox", "Firefox"),
+            ("chromium", "Chromium"),
+            ("custom-app", "XTerm"),
+            ("custom-app", "Firefox"),
+        ] {
+            assert!(
+                !eligible(exe, true, class, "Window", false, false, true),
+                "{exe}/{class} must not be eligible"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path();
+            let custom = home.join("my-gui-editor");
+            fs::write(&custom, []).unwrap();
+            let real = custom.canonicalize().unwrap();
+            host::admin(home, host::Action::DesktopAdd { path: custom }).unwrap();
+            assert!(custom_allowed(&real, std::slice::from_ref(&real)));
+            for blocked_name in ["xterm", "gnome-terminal", "firefox", "sudo", "pkexec", "python3"]
+            {
+                let p = home.join(blocked_name);
+                fs::write(&p, []).unwrap();
+                assert!(app(home, p.clone(), true).is_err(), "{blocked_name}");
+            }
+            // Power configuration works on Linux and enforces disabled lease before X11 access.
+            assert!(call(home, "desktop_windows", json!({}))
+                .unwrap_err()
+                .to_string()
+                .contains("disabled or expired"));
+            assert!(call(home, "desktop_screenshot", json!({}))
+                .unwrap_err()
+                .to_string()
+                .contains("disabled or expired"));
+            assert!(call(
+                home,
+                "desktop_type",
+                json!({"target":"a","text":"hello"})
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("disabled or expired"));
+
+            let enabled = configure(home, "screenshot").unwrap();
+            assert!(enabled["screenshot_until"].as_u64().unwrap() > now());
+            let enabled_in = configure(home, "input").unwrap();
+            assert!(enabled_in["input_until"].as_u64().unwrap() > now());
+            let disabled = configure(home, "off").unwrap();
+            assert_eq!(disabled["screenshot_until"], 0);
+            assert_eq!(disabled["input_until"], 0);
+        }
     }
 }
 
