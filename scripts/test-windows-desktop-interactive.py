@@ -1163,11 +1163,11 @@ def main() -> None:
         user32.SetForegroundWindow(main_hwnd)
         time.sleep(2.5)
 
-        # Navigate to Agents panel via UIA click on "Agents" button (or tray MENU_AGENTS fallback)
+        # Navigate to Agents panel via UIA click on top-bar "Agents" tab button (or #open-agents / tray MENU_AGENTS fallback)
         nav_method = None
-        agents_btn = wait_uia_element(main_hwnd, automation_id="open-agents", timeout=8.0)
+        agents_btn = wait_uia_element(main_hwnd, name="Agents", control_type="Button", timeout=8.0)
         if not agents_btn.get("found"):
-            agents_btn = wait_uia_element(main_hwnd, name="Agents", control_type="Button", timeout=4.0)
+            agents_btn = wait_uia_element(main_hwnd, automation_id="open-agents", timeout=4.0)
         if agents_btn.get("found") and agents_btn.get("has_rect"):
             r = agents_btn["rect"]
             send_mouse_click((r[0] + r[2]) // 2, (r[1] + r[3]) // 2)
@@ -1180,7 +1180,9 @@ def main() -> None:
             time.sleep(1.5)
 
         # Ensure Agents panel input (#bot-input) and Send button (#bot-submit) are visible via UIA
-        chat_input = wait_uia_element(main_hwnd, automation_id="bot-input", timeout=10.0)
+        chat_input = wait_uia_element(main_hwnd, automation_id="bot-input", timeout=6.0)
+        if not chat_input.get("found"):
+            chat_input = wait_uia_element(main_hwnd, name="Message", control_type="Edit", timeout=4.0)
         if not chat_input.get("found") and mini_hwnd:
             user32.PostMessageW(mini_hwnd, WM_COMMAND, MENU_AGENTS, 0)
             time.sleep(1.5)

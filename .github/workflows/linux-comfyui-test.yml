@@ -62,6 +62,8 @@ jobs:
           git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "$COMFY_DIR"
           echo "ComfyUI commit: $(git -C "$COMFY_DIR" rev-parse HEAD)"
           "$VENV_DIR/bin/pip" install --no-cache-dir -r "$COMFY_DIR/requirements.txt"
+          "$VENV_DIR/bin/pip" install --no-cache-dir pillow
+          "$VENV_DIR/bin/python" -c "import PIL, torch; print('PIL:', PIL.__version__, 'torch:', torch.__version__)"
 
           # Tiny MIT-licensed neural autoencoder (madebyollin/taesd, ~4.9 MB each)
           # natively supported by ComfyUI's built-in VAELoader(vae_name="taesd").
