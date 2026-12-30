@@ -13,8 +13,9 @@ Verifies:
      the live ComfyUI server (saving free-stack-status.json with status 200).
   4. OSminiAI's skill engine (/v1/skills + /v1/skills/<name>/run using http_fetch)
      inspects ComfyUI /object_info, submits a real ComfyUI CPU workflow (using
-     the MIT-licensed madebyollin/taesd neural VAE encode->decode model when
-     present, or ComfyUI's built-in EmptyImage/ImageBlend CPU graph as fallback),
+     an available diffusion checkpoint, otherwise the MIT-licensed
+     madebyollin/taesd neural VAE encode->decode model, or ComfyUI's built-in
+     EmptyImage/ImageBlend CPU graph as fallback),
      polls /history/<prompt_id>, and saves the generated PNG directly into the
      OSminiAI session workspace via http_fetch save_to.
   5. Generated PNG is verified via OSminiAI's /v1/vfs/file API and raw bytes:
@@ -576,7 +577,40 @@ def main() -> None:
             pass
         has_taesd = "taesd" in vae_choices
 
-        if has_taesd:
+        checkpoints = sorted(
+            p.name for p in (comfy_dir / "models" / "checkpoints").glob("*")
+            if p.is_file() and p.suffix.lower() in (".safetensors", ".ckpt")
+        )
+        checkpoint = "segmind-vega.safetensors" if "segmind-vega.safetensors" in checkpoints else next(iter(checkpoints), None)
+        if checkpoint:
+            workflow_mode = "diffusion-checkpoint-cpu"
+            prompt_graph = {
+                "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": checkpoint}},
+                "2": {
+                    "class_type": "CLIPTextEncode",
+                    "inputs": {"text": "a red apple on a wooden table, crisp studio lighting", "clip": ["1", 1]},
+                },
+                "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "blurry", "clip": ["1", 1]}},
+                "4": {
+                    "class_type": "EmptyLatentImage",
+                    "inputs": {"width": 256, "height": 256, "batch_size": 1},
+                },
+                "5": {
+                    "class_type": "KSampler",
+                    "inputs": {
+                        "model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0],
+                        "latent_image": ["4", 0], "steps": 2, "cfg": 1.5,
+                        "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0, "seed": 42,
+                    },
+                },
+                "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}},
+                "7": {
+                    "class_type": "SaveImage",
+                    "inputs": {"filename_prefix": "osminiai_cpu_diffusion", "images": ["6", 0]},
+                },
+            }
+            save_node_id = "7"
+        elif has_taesd:
             workflow_mode = "taesd-neural-vae-cpu"
             prompt_graph = {
                 "1": {
@@ -632,6 +666,7 @@ def main() -> None:
             "ok": oi_code == 200 and oi_http == 200,
             "vae_choices": vae_choices[:20],
             "has_taesd": has_taesd,
+            "checkpoint": checkpoint,
             "workflow_mode": workflow_mode,
         }
 
@@ -649,7 +684,7 @@ def main() -> None:
 
         # 10. Poll history through OSminiAI skill comfyui-history
         image_entry = None
-        poll_deadline = time.time() + 240.0
+        poll_deadline = time.time() + 300.0
         history_status = None
         while time.time() < poll_deadline:
             if comfy_proc.poll() is not None:
@@ -724,6 +759,7 @@ def main() -> None:
             ),
             "workflow_mode": workflow_mode,
             "prompt_id": prompt_id,
+            "checkpoint": checkpoint,
             "generation_secs": gen_secs,
             "comfy_output": image_entry,
             "vfs_api_verified": vfs_hex_matches,

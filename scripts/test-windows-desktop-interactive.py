@@ -88,6 +88,8 @@ TOKEN_INTEGRITY_LEVEL_CLASS = 25
 SE_GROUP_INTEGRITY = 0x00000020
 DISABLE_MAX_PRIVILEGE = 0x1
 DESKTOP_READOBJECTS = 0x0001
+WINSTA_ALL_ACCESS = 0x37F
+DESKTOP_ALL_ACCESS = 0x000F01FF
 UOI_NAME = 2
 
 
@@ -265,6 +267,8 @@ if IS_WINDOWS:
     user32.OpenInputDesktop.restype = wt.HANDLE
     user32.GetThreadDesktop.argtypes = [wt.DWORD]
     user32.GetThreadDesktop.restype = wt.HANDLE
+    user32.GetProcessWindowStation.argtypes = []
+    user32.GetProcessWindowStation.restype = wt.HANDLE
     user32.GetUserObjectInformationW.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD)]
     user32.GetUserObjectInformationW.restype = wt.BOOL
     user32.CloseDesktop.argtypes = [wt.HANDLE]
@@ -657,7 +661,8 @@ def send_mouse_click(x: int, y: int) -> None:
     arr[0].u.mi.dwFlags = MOUSEEVENTF_LEFTDOWN
     arr[1].type = INPUT_MOUSE
     arr[1].u.mi.dwFlags = MOUSEEVENTF_LEFTUP
-    user32.SendInput(2, arr, ctypes.sizeof(INPUT))
+    if user32.SendInput(2, arr, ctypes.sizeof(INPUT)) != 2:
+        raise RuntimeError(f"SendInput mouse click failed (Win32 error {ctypes.get_last_error()})")
     time.sleep(0.1)
 
 
@@ -775,6 +780,15 @@ if ($DoInvoke -eq 1) {
     } catch {}
 }
 $hasRect = (-not $rect.IsEmpty) -and ($rect.Width -gt 0) -and ($rect.Height -gt 0) -and (-not [double]::IsInfinity($rect.X))
+$selectedNames = @()
+try {
+    $selection = $el.GetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern)
+    $selectedNames = @($selection.GetCurrentSelection() | ForEach-Object { $_.Current.Name })
+} catch {}
+$value = $null
+try {
+    $value = $el.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
+} catch {}
 @{
     found = $true
     name = $el.Current.Name
@@ -785,6 +799,8 @@ $hasRect = (-not $rect.IsEmpty) -and ($rect.Width -gt 0) -and ($rect.Height -gt 
     has_rect = $hasRect
     rect = if ($hasRect) { @([int]$rect.Left, [int]$rect.Top, [int]$rect.Right, [int]$rect.Bottom) } else { @() }
     invoked = $invoked
+    selected_names = $selectedNames
+    value = $value
 } | ConvertTo-Json -Compress
 """
     encoded_cmd = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
@@ -839,14 +855,16 @@ def token_is_elevated(token: wt.HANDLE) -> bool:
 
 def grant_desktop_access(resources: ExitStack, sid: int) -> None:
     """Grant only the temporary user access, restoring original DACLs at cleanup."""
-    for opener, closer, permissions in (
-        (lambda: user32.OpenWindowStationW("WinSta0", False, 0x60000), user32.CloseWindowStation, 0x37F),
-        (lambda: user32.OpenDesktopW("Default", 0, False, 0x60000), user32.CloseDesktop, 0x1FF),
+    # These borrowed handles are the objects used by the interactive runner.
+    # Do not close them; keep the saved descriptors alive until DACL restoration.
+    for handle, expected_name, permissions in (
+        (user32.GetProcessWindowStation(), "WinSta0", WINSTA_ALL_ACCESS),
+        (user32.GetThreadDesktop(kernel32.GetCurrentThreadId()), "Default", DESKTOP_ALL_ACCESS),
     ):
-        handle = opener()  # READ_CONTROL | WRITE_DAC
         if not handle:
             raise ctypes.WinError(ctypes.get_last_error())
-        resources.callback(closer, handle)
+        if (get_desktop_name(handle) or "").lower() != expected_name.lower():
+            raise RuntimeError(f"Notepad requires interactive {expected_name}, got {get_desktop_name(handle)!r}")
         old_acl, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
         error = advapi32.GetSecurityInfo(handle, 7, 4, None, None, ctypes.byref(old_acl), None, ctypes.byref(descriptor))
         if error:
@@ -1224,6 +1242,7 @@ def main() -> None:
                 "name": "WinDesktopBot",
                 "description": "Windows WebView2 Send click verification agent",
                 "base_url": mock_llm.base_url,
+                "api_key_env": "",
                 "model": "test-local",
                 "tool_mode": "off",
                 "system_prompt": "Reply concisely.",
@@ -1231,14 +1250,13 @@ def main() -> None:
         )
         agent_id = agent_resp.get("id") or (agent_resp.get("agent") or {}).get("id")
         if agent_code not in (200, 201) or not agent_id:
-            # Check /api/agents list in case response returns array or wrapper
-            _, ag_list = http_json(desktop_url + "/api/agents")
-            if isinstance(ag_list, list) and ag_list:
-                agent_id = ag_list[-1].get("id")
-            elif isinstance(ag_list, dict) and ag_list.get("agents"):
-                agent_id = ag_list["agents"][-1].get("id")
-        if not agent_id:
             raise RuntimeError(f"failed to create local test agent: {agent_code} {agent_resp}")
+        list_code, agents = http_json(desktop_url + "/api/agents")
+        if list_code != 200 or not isinstance(agents, list):
+            raise RuntimeError(f"failed to list test agents: {list_code} {agents}")
+        test_agent = next((a for a in agents if a.get("id") == agent_id), None)
+        if not test_agent or test_agent.get("base_url") != mock_llm.base_url or test_agent.get("model") != "test-local":
+            raise RuntimeError(f"test agent is not routed to the stub LLM: {test_agent}")
 
         # =====================================================================
         # #22: Real WebView2 Window + Real Send Click + Server Round-Trip
@@ -1293,6 +1311,8 @@ def main() -> None:
         user32.ShowWindow(main_hwnd, SW_RESTORE)
         user32.BringWindowToTop(main_hwnd)
         user32.SetForegroundWindow(main_hwnd)
+        # The WebView may have loaded its agent list before the API creation.
+        send_vk(0x74)  # F5: reload the real UI and its agent options.
         time.sleep(2.5)
 
         # Navigate to Agents panel via UIA click on top-bar "Agents" tab button (or #open-agents / tray MENU_AGENTS fallback)
@@ -1310,6 +1330,23 @@ def main() -> None:
             user32.PostMessageW(mini_hwnd, WM_COMMAND, MENU_AGENTS, 0)
             nav_method = "tray_wm_command_menu_agents"
             time.sleep(1.5)
+
+        # API creation does not change #bot-select. Select our stub-backed agent
+        # through the native select keyboard interaction, then verify UIA state.
+        agent_picker = wait_uia_element(main_hwnd, automation_id="bot-select", timeout=8.0)
+        if not agent_picker.get("has_rect") or agent_picker.get("offscreen"):
+            raise RuntimeError(f"Active agent selector unavailable: {agent_picker}")
+        r = agent_picker["rect"]
+        send_mouse_click((r[0] + r[2]) // 2, (r[1] + r[3]) // 2)
+        send_vk(0x24)  # Home: first option; UI preserves /api/agents order.
+        for _ in range(next(i for i, a in enumerate(agents) if a["id"] == agent_id)):
+            send_vk(0x28)  # Down
+        send_vk(VK_RETURN)
+        time.sleep(0.5)
+        agent_selection = uia_find_element(main_hwnd, automation_id="bot-select")
+        if ("WinDesktopBot" not in agent_selection.get("selected_names", [])
+                and agent_selection.get("value") != "WinDesktopBot"):
+            raise RuntimeError(f"UI did not select WinDesktopBot: {agent_selection}")
 
         # Ensure Agents panel input (#bot-input) and Send button (#bot-submit) are visible via UIA
         chat_input = wait_uia_element(main_hwnd, automation_id="bot-input", timeout=6.0)
@@ -1339,7 +1376,9 @@ def main() -> None:
             send_unicode_text(sent_text)
             time.sleep(0.3)
 
-            if send_btn.get("found") and send_btn.get("has_rect"):
+            # Re-query after typing: layout may move the submit button.
+            send_btn = wait_uia_element(main_hwnd, automation_id="bot-submit", timeout=4.0)
+            if send_btn.get("found") and send_btn.get("has_rect") and send_btn.get("enabled"):
                 sr = send_btn["rect"]
                 send_mouse_click((sr[0] + sr[2]) // 2, (sr[1] + sr[3]) // 2)
                 send_mechanism = "uia_rect_sendinput_click"
@@ -1371,9 +1410,16 @@ def main() -> None:
             m_code, m_data = http_json(f"{desktop_url}/api/agents/{agent_id}/messages")
             if m_code == 200:
                 msgs_snapshot = m_data if isinstance(m_data, list) else m_data.get("messages", [])
-                joined = json.dumps(msgs_snapshot)
-                persisted_user = sent_text in joined
-                persisted_reply = "Windows WebView2 round-trip confirmed" in joined
+                persisted_user = any(
+                    msg.get("role") == "user" and sent_text in str(msg.get("content", ""))
+                    for msg in msgs_snapshot
+                )
+                persisted_reply = any(
+                    msg.get("role") == "assistant"
+                    and "Windows WebView2 round-trip confirmed" in str(msg.get("content", ""))
+                    and sent_text in str(msg.get("content", ""))
+                    for msg in msgs_snapshot
+                )
                 if llm_hit and persisted_user and persisted_reply:
                     break
             time.sleep(0.4)
@@ -1396,6 +1442,9 @@ def main() -> None:
             "ok": bool(llm_hit and persisted_user and persisted_reply and send_png_info["non_blank"]),
             "navigation_method": nav_method,
             "send_mechanism": send_mechanism,
+            "agent_id": agent_id,
+            "agent_base_url": test_agent["base_url"],
+            "agent_selection_uia": agent_selection,
             "chat_input_uia": chat_input,
             "send_button_uia": send_btn,
             "llm_received_message": llm_hit,

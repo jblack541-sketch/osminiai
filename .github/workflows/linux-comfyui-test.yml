@@ -14,7 +14,7 @@ jobs:
   comfyui-linux-cpu:
     name: comfyui-${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 25
     continue-on-error: ${{ matrix.continue_on_error }}
     strategy:
       fail-fast: false
@@ -75,6 +75,14 @@ jobs:
             https://raw.githubusercontent.com/madebyollin/taesd/main/taesd_decoder.pth \
             -o "$COMFY_DIR/models/vae_approx/taesd_decoder.pth" || true
           ls -lh "$COMFY_DIR/models/vae_approx" || true
+
+          # Real Apache-2.0 text-to-image checkpoint (~3.1 GB) on x86_64.
+          if [ "$ARCH" = "x86_64" ]; then
+            mkdir -p "$COMFY_DIR/models/checkpoints"
+            curl -fSL --retry 3 \
+              https://huggingface.co/segmind/Segmind-Vega/resolve/main/segmind-vega.safetensors \
+              -o "$COMFY_DIR/models/checkpoints/segmind-vega.safetensors"
+          fi
 
       - name: Run ComfyUI through OSminiAI on Linux CPU
         shell: bash
