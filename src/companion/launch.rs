@@ -792,6 +792,7 @@ mod tests {
             kernel: crate::Kernel::boot(config).await.unwrap(),
             companion: hub.clone(),
             updater: crate::updater::UpdateHub::new(home, false),
+            signin: crate::signin_stream::SignInManager::new(),
         };
         let command = if cfg!(windows) {
             "cmd.exe /d /c 'echo first-%OSMINIAI_AGENT_COMMAND%& echo second>&2& ping -n 21 127.0.0.1'"
@@ -842,6 +843,7 @@ mod tests {
             kernel: crate::Kernel::boot(config).await.unwrap(),
             companion: hub.clone(),
             updater: crate::updater::UpdateHub::new(home, false),
+            signin: crate::signin_stream::SignInManager::new(),
         };
         #[cfg(unix)]
         let template_cmd = "/usr/bin/printf '[%s]' {task}".to_string();

@@ -770,3 +770,210 @@ async fn background_commands_are_capped() {
         call(&k, "native_stop", id).await;
     }
 }
+
+#[tokio::test]
+async fn signin_endpoints_enforce_owner_auth_and_security_headers() {
+    let (_t, h, _, k) = setup(false).await;
+    let key_resp = admin(&h, Action::Key).unwrap();
+    let key = key_resp["dashboard_key"].as_str().unwrap().to_string();
+    let app = osminiai::server::router(k.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Missing key -> 403 on all signin routes
+    for (method, path, body) in [
+        (
+            reqwest::Method::POST,
+            "/api/host/signin/start",
+            Some(json!({"session":"demo","url":"https://example.com"})),
+        ),
+        (
+            reqwest::Method::GET,
+            "/api/host/signin/frame?session_id=missing",
+            None,
+        ),
+        (
+            reqwest::Method::POST,
+            "/api/host/signin/input",
+            Some(json!({"session_id":"missing","kind":"reload"})),
+        ),
+        (
+            reqwest::Method::POST,
+            "/api/host/signin/close",
+            Some(json!({"session_id":"missing"})),
+        ),
+    ] {
+        let mut req = client.request(method, format!("{base}{path}")).header("Origin", &base);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 403, "missing key should fail on {path}");
+        assert_eq!(
+            resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            resp.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+    }
+
+    // Bad key -> 403
+    let resp = client
+        .post(format!("{base}/api/host/signin/start"))
+        .header("Origin", &base)
+        .header("X-Host-Key", "wrong-key")
+        .json(&json!({"session":"demo","url":"https://example.com"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+
+    // Missing Origin on POST -> 403
+    let resp = client
+        .post(format!("{base}/api/host/signin/start"))
+        .header("X-Host-Key", &key)
+        .json(&json!({"session":"demo","url":"https://example.com"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+
+    // Bad Origin on POST and GET -> 403
+    let resp = client
+        .post(format!("{base}/api/host/signin/start"))
+        .header("Origin", "http://evil.example")
+        .header("X-Host-Key", &key)
+        .json(&json!({"session":"demo","url":"https://example.com"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+
+    let resp = client
+        .get(format!("{base}/api/host/signin/frame?session_id=missing"))
+        .header("Origin", "http://evil.example")
+        .header("X-Host-Key", &key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+
+    // Agent headers blocked by exclude_agents even with valid key and Origin
+    for (hdr, val) in [
+        ("X-OSminiAI-Agent", "1"),
+        ("User-Agent", "Mozilla/5.0 OSminiAI-Agent"),
+    ] {
+        let resp = client
+            .get(format!("{base}/api/host/signin/frame?session_id=missing"))
+            .header("X-Host-Key", &key)
+            .header(hdr, val)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403, "agent header {hdr} must be blocked");
+    }
+
+    // Valid owner GET /frame returns active: false with no-store & DENY headers
+    let resp = client
+        .get(format!("{base}/api/host/signin/frame?session_id=missing"))
+        .header("X-Host-Key", &key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        resp.headers().get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["active"], false);
+
+    // Valid owner POST /start fails cleanly when keep_login is off
+    let resp = client
+        .post(format!("{base}/api/host/signin/start"))
+        .header("Origin", &base)
+        .header("X-Host-Key", &key)
+        .json(&json!({"session":"demo","url":"https://example.com"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+
+    // Valid owner POST /close returns ok when nothing is active
+    let resp = client
+        .post(format!("{base}/api/host/signin/close"))
+        .header("Origin", &base)
+        .header("X-Host-Key", &key)
+        .json(&json!({"session_id":"missing"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["closed"], false);
+
+    server.abort();
+}
+
+#[test]
+fn host_sign_in_cli_points_to_dashboard_and_refuses_agents() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    admin(&home, Action::KeepLogin { session: "demo".into() }).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .arg("--home")
+        .arg(&home)
+        .args(["--no-update-check", "host", "sign-in", "demo"])
+        .env_remove("OSMINIAI_AGENT_COMMAND")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["dashboard_path"], "/host");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Host settings"),
+        "{body}"
+    );
+
+    let denied = Command::new(env!("CARGO_BIN_EXE_osminiai"))
+        .arg("--home")
+        .arg(&home)
+        .args(["--no-update-check", "host", "sign-in", "demo"])
+        .env("OSMINIAI_AGENT_COMMAND", "1")
+        .output()
+        .unwrap();
+    assert!(!denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("unavailable to agent commands"),
+        "stderr: {}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+}

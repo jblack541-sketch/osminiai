@@ -53,6 +53,14 @@ pub enum Action {
     KeepLogin { session: String },
     /// Delete retained browser data and disable retention
     ForgetLogins { session: String },
+    /// Show instructions for signing in via the dashboard Host settings view
+    SignIn {
+        session: String,
+        /// Optional page URL (http or https)
+        #[arg(long)]
+        #[serde(default)]
+        url: Option<String>,
+    },
     /// List policy, pending host approvals and checkpoints
     Show,
     /// Bind an existing folder as writable at mounts/ALIAS
@@ -247,6 +255,36 @@ pub fn admin(home: &Path, action: Action) -> Result<Value> {
         Action::ForgetLogins { session } => {
             crate::adapters::profile::forget(home, &session)?;
             p.keep_login.remove(&session);
+        }
+        Action::SignIn { session, url } => {
+            if std::env::var_os(crate::native::AGENT_MARKER).is_some() {
+                return Err(E::Permission(
+                    "Only the owner can sign in to a browser session.".into(),
+                ));
+            }
+            if session.trim().is_empty() {
+                return Err(E::Invalid("missing session".into()));
+            }
+            if let Some(raw_url) = url.as_deref() {
+                crate::signin_stream::validate_http_url(raw_url)?;
+            }
+            let keep_enabled = p.keep_login.contains(&session);
+            let message = if keep_enabled {
+                format!(
+                    "Browser sign-in runs in the OSminiAI dashboard using the bundled OSminiBrowser. Open the dashboard (osminiai ui), go to Host settings (/host), unlock with your host key, and click Sign in next to session '{session}'."
+                )
+            } else {
+                format!(
+                    "Keep logins is off for session '{session}'. First enable it with `osminiai host keep-login {session}` (or in Host settings), then open the dashboard (osminiai ui) -> Host settings (/host) -> Sign in."
+                )
+            };
+            return Ok(json!({
+                "ok": true,
+                "session": session,
+                "keep_login": keep_enabled,
+                "dashboard_path": "/host",
+                "message": message,
+            }));
         }
         Action::Key => {
             let key = uuid::Uuid::new_v4().to_string();

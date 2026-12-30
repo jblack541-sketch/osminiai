@@ -1644,7 +1644,7 @@ fn spawn_stderr_drain(stderr: Option<tokio::process::ChildStderr>) {
     }
 }
 
-fn discover_browser(cfg: &AdapterFileConfig) -> Option<PathBuf> {
+pub(crate) fn discover_browser(cfg: &AdapterFileConfig) -> Option<PathBuf> {
     discover_browser_with(
         discover::browser_env_override().as_deref(),
         cfg,

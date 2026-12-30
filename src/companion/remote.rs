@@ -644,6 +644,7 @@ async fn remote_routes_without_sockets() {
         kernel,
         companion: hub.clone(),
         updater: crate::updater::UpdateHub::new(home, false),
+        signin: crate::signin_stream::SignInManager::new(),
     };
     let (_stop, rx) = watch::channel(false);
     let remote = router(state.clone(), rx);

@@ -23,6 +23,7 @@ pub struct DashboardState {
     pub kernel: Kernel,
     pub companion: CompanionHub,
     pub updater: UpdateHub,
+    pub signin: crate::signin_stream::SignInManager,
 }
 
 #[derive(Debug, Deserialize)]

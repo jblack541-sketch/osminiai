@@ -1586,6 +1586,7 @@ mod tests {
             kernel: crate::Kernel::boot(config).await.unwrap(),
             companion: crate::companion::CompanionHub::new(home.clone(), false).0,
             updater: crate::updater::UpdateHub::new(home.clone(), false),
+            signin: crate::signin_stream::SignInManager::new(),
         };
         use axum::response::IntoResponse;
         let rejected = control(
