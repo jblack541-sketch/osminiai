@@ -89,6 +89,7 @@ try {
   const loaded = await waitFor(`!!document.getElementById("servers-card") && document.readyState === "complete"`);
   if (!loaded) throw new Error("dashboard did not load");
   await evaluate(`document.querySelector('[data-panel="free-stack"]').click()`);
+  await evaluate(`(() => { const b = document.getElementById("shell-open-servers"); if (b && b.offsetParent !== null) b.click(); })()`);
   const visible = await waitFor(`document.getElementById("servers-card").offsetParent !== null`);
   record("Free AI Stack tab shows the Servers and your computers panel", visible);
   await shot("dashboard-servers.png");

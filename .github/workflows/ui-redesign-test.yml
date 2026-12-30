@@ -1,0 +1,45 @@
+name: ui-redesign-test
+
+on:
+  push:
+    branches:
+      - "wip/ui-redesign"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-and-browser-ui:
+    name: full-rust-tests-and-browser-ui
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run full Rust test suite with -D warnings
+        run: RUSTFLAGS="-D warnings" cargo test --locked --all-targets
+
+      - name: Build debug binary
+        run: cargo build --locked
+
+      - name: Install Playwright Python (uses system Chrome or Chromium)
+        run: |
+          python3 -m pip install --break-system-packages playwright
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            python3 -m playwright install chromium
+          fi
+
+      - name: Run Local Models API and Dashboard UI test
+        run: python3 scripts/test-local-models-ui.py target/debug/osminiai "$RUNNER_TEMP/ui-redesign-qa/local-models"
+
+      - name: Run UI Redesign live browser test (1440x900 + 1280x720 + Auto chat + saved keys + Connected agent)
+        run: node scripts/test-ui-redesign.mjs target/debug/osminiai "$RUNNER_TEMP/ui-redesign-qa/redesign-shots"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-redesign-qa
+          path: ${{ runner.temp }}/ui-redesign-qa
+          if-no-files-found: warn

@@ -363,7 +363,16 @@ def main() -> int:
 
                 # 5a. Actual host (CPU-only CI VM) layout -> local-models-panel-cpu.png
                 page.goto(f"{base_url}/ui", wait_until="domcontentloaded", timeout=20000)
-                page.locator('[data-panel="free-stack"]').click()
+                fs_nav = page.locator('[data-panel="free-stack"]')
+                if fs_nav.count() > 0 and fs_nav.first.is_visible():
+                    fs_nav.first.click()
+                elif page.locator('[data-shell-nav="ai-setup"]').count() > 0 and page.locator('[data-shell-nav="ai-setup"]').first.is_visible():
+                    page.locator('[data-shell-nav="ai-setup"]').first.click()
+                else:
+                    page.evaluate("() => { const b = document.querySelector('[data-panel=\"free-stack\"]'); if (b) b.click(); }")
+                open_pc = page.locator("#shell-open-pc")
+                if open_pc.count() > 0 and open_pc.first.is_visible():
+                    open_pc.first.click()
                 panel = page.locator("#local-models-panel")
                 panel.wait_for(state="visible", timeout=15000)
                 page.wait_for_function(
@@ -416,7 +425,16 @@ def main() -> int:
 
                 # 5b. Simulated 8 GB RTX 3050 GPU layout -> local-models-panel-8gb.png
                 page.goto(f"{base_url}/ui?{sim_query}", wait_until="domcontentloaded", timeout=20000)
-                page.locator('[data-panel="free-stack"]').click()
+                fs_nav = page.locator('[data-panel="free-stack"]')
+                if fs_nav.count() > 0 and fs_nav.first.is_visible():
+                    fs_nav.first.click()
+                elif page.locator('[data-shell-nav="ai-setup"]').count() > 0 and page.locator('[data-shell-nav="ai-setup"]').first.is_visible():
+                    page.locator('[data-shell-nav="ai-setup"]').first.click()
+                else:
+                    page.evaluate("() => { const b = document.querySelector('[data-panel=\"free-stack\"]'); if (b) b.click(); }")
+                open_pc = page.locator("#shell-open-pc")
+                if open_pc.count() > 0 and open_pc.first.is_visible():
+                    open_pc.first.click()
                 panel = page.locator("#local-models-panel")
                 panel.wait_for(state="visible", timeout=15000)
                 page.wait_for_function(
@@ -455,8 +473,16 @@ def main() -> int:
                 )
 
                 # 5c. Agents editor exposes Private and Auto (Local Models router) checkboxes
-                page.locator('[data-panel="bot-chat"]').click()
-                page.locator("#bot-add").click()
+                bot_nav = page.locator('[data-panel="bot-chat"]')
+                if bot_nav.count() > 0 and bot_nav.first.is_visible():
+                    bot_nav.first.click()
+                else:
+                    page.evaluate("() => { const b = document.querySelector('[data-panel=\"bot-chat\"]'); if (b) b.click(); }")
+                bot_add = page.locator("#bot-add")
+                if bot_add.count() > 0 and bot_add.first.is_visible():
+                    bot_add.first.click()
+                else:
+                    page.evaluate("() => { const b = document.getElementById('bot-add'); if (b) b.click(); }")
                 page.locator("#bot-form").wait_for(state="visible", timeout=10000)
                 has_priv = page.locator("#bot-private").is_visible()
                 has_router = page.locator("#bot-local-router").is_visible()
