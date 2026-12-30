@@ -198,14 +198,21 @@ pub async fn vfs_write(
     Json(body): Json<VfsWriteBody>,
 ) -> Response {
     let session = session_id(&state.kernel, body.session.as_deref());
-    match state
-        .kernel
-        .vfs_write(&session, &body.path, body.content.as_bytes())
-    {
-        Ok(()) => {
+    // The synchronous approval gate waits on a Condvar. Never occupy a runtime
+    // worker while the owner needs that runtime to list/decide the approval.
+    let kernel = state.kernel.clone();
+    let write_session = session.clone();
+    let path = body.path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        kernel.vfs_write(&write_session, &path, body.content.as_bytes())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => {
             Json(json!({ "ok": true, "session": session, "path": body.path })).into_response()
         }
-        Err(err) => api_error(err),
+        Ok(Err(err)) => api_error(err),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
 
@@ -217,9 +224,13 @@ pub async fn vfs_delete(
     let Some(path) = query.path.as_deref() else {
         return api_error(OsMiniError::Invalid("missing path".into()));
     };
-    match state.kernel.vfs_delete(&session, path) {
-        Ok(()) => Json(json!({ "ok": true, "session": session, "path": path })).into_response(),
-        Err(err) => api_error(err),
+    let kernel = state.kernel.clone();
+    let delete_session = session.clone();
+    let delete_path = path.to_owned();
+    match tokio::task::spawn_blocking(move || kernel.vfs_delete(&delete_session, &delete_path)).await {
+        Ok(Ok(())) => Json(json!({ "ok": true, "session": session, "path": path })).into_response(),
+        Ok(Err(err)) => api_error(err),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
 }
 

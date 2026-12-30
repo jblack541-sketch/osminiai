@@ -1539,3 +1539,77 @@ async fn owner_endpoints_serve_only_the_paired_phone() {
     assert_eq!(call(Method::GET, "/api/phone/approvals", &new_phone, None, Value::Null).await.0, 403);
     assert_eq!(call(Method::GET, "/api/phone/agents", &new_phone, None, Value::Null).await.0, 403);
 }
+
+// A single runtime worker makes an accidental blocking approval wait deterministic:
+// listing/deciding must finish while the VFS request is still pending.
+#[tokio::test(flavor = "current_thread")]
+async fn approvals_do_not_block_vfs_http_runtime() {
+    use axum::body::{to_bytes, Body};
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = super::team::tests::state(dir.path()).await;
+    super::team::settings(State(state.clone()), Json(json!({"action": "rotate_phone"})))
+        .await.unwrap();
+    crate::host::admin(dir.path(), crate::host::Action::PhoneControl {
+        state: crate::host::PhoneControl::Allow,
+    }).unwrap();
+    let phone = format!("Bearer {}", state.companion.team().phone_token().unwrap());
+    let gate = state.kernel.approvals();
+    gate.set_enabled(true).unwrap();
+    gate.set_timeout_ms(5_000).unwrap();
+    let (_stop, rx) = watch::channel(false);
+    let remote = router(state.clone(), rx);
+    let local = axum::Router::new()
+        .route("/v1/vfs/file", axum::routing::post(crate::dashboard::vfs_write)
+            .delete(crate::dashboard::vfs_delete))
+        .with_state(state);
+
+    for method in [Method::POST, Method::DELETE] {
+        for approve in [false, true] {
+            let request = Request::builder().method(method.clone())
+                .uri("/v1/vfs/file?path=../approval-regression.txt")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"path":"../approval-regression.txt","content":"x"}"#)).unwrap();
+            let writer = tokio::spawn(local.clone().oneshot(request));
+            let started = std::time::Instant::now();
+            let item = loop {
+                let response = remote.clone().oneshot(Request::builder()
+                    .uri("/api/phone/approvals")
+                    .header(header::AUTHORIZATION, &phone)
+                    .body(Body::empty()).unwrap()).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+                let data: Value = serde_json::from_slice(&bytes).unwrap();
+                if let Some(item) = data["approvals"].as_array().unwrap().first() {
+                    break item.clone();
+                }
+                assert!(started.elapsed() < std::time::Duration::from_secs(2), "runtime blocked waiting for approval");
+                assert!(!writer.is_finished(), "VFS request finished before owner decision");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            };
+            assert!(started.elapsed() < std::time::Duration::from_secs(2));
+            assert!(!writer.is_finished());
+            let id = item["id"].as_str().unwrap();
+            let decision = if approve { "approve" } else { "deny" };
+            let response = remote.clone().oneshot(Request::builder()
+                .method(Method::POST).uri(format!("/api/phone/approvals/{id}/decide"))
+                .header(header::AUTHORIZATION, &phone)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"decision": decision, "confirm": format!("{decision}:{id}")}).to_string())).unwrap())
+                .await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let response = tokio::time::timeout(std::time::Duration::from_secs(2), writer)
+                .await.unwrap().unwrap().unwrap();
+            // Approval does not override traversal validation.
+            assert!(response.status().is_client_error());
+            assert!(gate.pending().is_empty());
+            let decided = gate.list().into_iter().find(|a| a.id == id).unwrap();
+            assert_eq!(decided.state, if approve {
+                crate::approvals::ApprovalState::Allowed
+            } else {
+                crate::approvals::ApprovalState::Denied
+            });
+        }
+    }
+}

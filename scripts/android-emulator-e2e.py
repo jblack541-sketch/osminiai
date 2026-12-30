@@ -191,6 +191,9 @@ def make_helper_handler(state: HelperState):
                 http_call("POST", LOCAL_URL + "/api/approvals", {"enabled": False})
                 if not found or found.get("state") != "allowed":
                     return self.send_json(500, {"ok": False, "error": f"approval {appr_id} not allowed: {found}"})
+                if (state.approval_thread is None or state.approval_thread.is_alive()
+                        or state.approval_writer_status not in range(400, 500)):
+                    return self.send_json(500, {"ok": False, "error": "approved writer did not finish with traversal refused"})
                 with state.lock:
                     state.verifications["approval_decision"] = {
                         "ok": True,

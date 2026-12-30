@@ -12,6 +12,18 @@ use axum::{
 use serde_json::Value;
 use std::net::SocketAddr;
 
+#[test]
+fn host_page_exposes_phone_control_grant() {
+    let html = include_str!("host.html");
+    assert!(html.contains("<h2>Phone / Pairing</h2>"));
+    assert!(html.contains("type=\"checkbox\" id=\"phoneControl\""));
+    assert!(html.contains("Allow paired phone approvals and agent controls"));
+    assert!(html.contains("$('phoneControl').checked=Boolean(p.phone_control)"));
+    assert!(html.contains("$('phoneControl').onchange=e=>send({action:'phone_control',state:e.target.checked?'allow':'revoke'})"));
+    assert!(html.contains("fetch('/api/host',{method:'POST'"));
+    assert!(html.contains("'X-Host-Key':$('key').value.trim()"));
+}
+
 // Checked at the destination so redirects, DNS aliases and nonstandard ports
 // cannot turn the built-in fetcher or headless browser into dashboard clients.
 pub async fn exclude_agents(req: Request, next: Next) -> Result<Response, StatusCode> {

@@ -16,7 +16,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.FutureTask
 
 /**
  * JVM integration test of the phone's real [TeamApi] owner calls against a real local
@@ -120,17 +120,18 @@ class LiveServerIntegrationTest {
         assertEquals(200, call("POST", "$localUrl/api/approvals", null, """{"enabled":true,"timeout_ms":60000}""").first)
         try {
             for (approve in listOf(false, true)) {
-                val outcome = AtomicInteger(-1)
-                val writer = Thread {
+                val outcome = FutureTask {
                     // Writing outside the workspace blocks until the owner decides.
-                    outcome.set(call("POST", "$localUrl/v1/vfs/file", null,
-                        """{"path":"../e2e-outside-${approve}.txt","content":"x"}""").first)
+                    call("POST", "$localUrl/v1/vfs/file", null,
+                        """{"path":"../e2e-outside-${approve}.txt","content":"x"}""").first
                 }
+                val writer = Thread(outcome, "approval-vfs-writer")
                 writer.start()
                 var waiting: ApprovalItem? = null
                 for (attempt in 0 until 200) {
                     waiting = api().fetchApprovals().firstOrNull { it.summary.contains("e2e-outside-$approve") }
                     if (waiting != null) break
+                    if (outcome.isDone) error("write ended before approval: HTTP ${outcome.get()}")
                     delay(100)
                 }
                 val item = waiting ?: error("approval did not show up")
@@ -150,9 +151,9 @@ class LiveServerIntegrationTest {
                 // Explicit confirmation from the paired phone decides it.
                 val state = JSONObject(api().decideApproval(item.id, approve)).getString("state")
                 assertEquals(if (approve) "allowed" else "denied", state)
-                writer.join(30_000)
-                assertFalse(writer.isAlive)
-                if (!approve) assertTrue("denied write must not succeed", outcome.get() in 400..499)
+                val status = outcome.get(5, TimeUnit.SECONDS)
+                // Allowing the gate must still preserve VFS traversal validation.
+                assertTrue("outside write must be refused (approve=$approve): HTTP $status", status in 400..499)
                 assertTrue(api().fetchApprovals().none { it.id == item.id })
             }
         } finally {
