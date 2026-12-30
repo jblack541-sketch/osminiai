@@ -441,6 +441,7 @@ pub fn run(note: fn(&str)) -> osminiai::Result<()> {
     window.gtk_window().show_all();
 
     // Floating Desktop Mini window (frameless, always-on-top, animated sprite + status bubble).
+    // Build hidden first so we can request an RGBA visual and app-paintable surface before realization.
     let (mini_w, mini_h) = FrameRenderer::window_size(true);
     let mut mini_builder = WindowBuilder::new()
         .with_title(DESKTOP_MINI_TITLE)
@@ -449,25 +450,40 @@ pub fn run(note: fn(&str)) -> osminiai::Result<()> {
         .with_always_on_top(true)
         .with_resizable(false)
         .with_transparent(true)
-        .with_visible(!no_mini);
+        .with_visible(false);
     if let Some(icon) = load_window_icon() {
         mini_builder = mini_builder.with_window_icon(Some(icon));
     }
     let mini_window = mini_builder
         .build(&event_loop)
         .map_err(|e| osminiai::OsMiniError::Other(e.to_string()))?;
-    position_mini_window(&mini_window, &event_loop, mini_w as i32, mini_h as i32);
     configure_floating_gtk_window(&mini_window);
+    let mini_gtk_win = mini_window.gtk_window();
+    mini_gtk_win.connect_screen_changed(|win, _prev| {
+        apply_rgba_visual(win.upcast_ref());
+    });
+    mini_gtk_win.connect_draw(|win, cr| {
+        if gtk::prelude::WidgetExt::screen(win).is_some_and(|s| s.is_composited()) {
+            cr.set_operator(Operator::Source);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.0);
+            let _ = cr.paint();
+        }
+        glib::Propagation::Proceed
+    });
+    position_mini_window(&mini_window, &event_loop, mini_w as i32, mini_h as i32);
 
     let mini_vbox = mini_window
         .default_vbox()
         .ok_or_else(|| osminiai::OsMiniError::Other("missing Mini GTK vbox".into()))?;
     let mini_area = gtk::DrawingArea::new();
+    mini_area.set_app_paintable(true);
+    apply_rgba_visual(mini_area.upcast_ref());
     mini_area.set_size_request(mini_w as i32, mini_h as i32);
     mini_area.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
     mini_vbox.pack_start(&mini_area, true, true, 0);
     mini_area.show();
     if !no_mini {
+        mini_window.set_visible(true);
         mini_window.gtk_window().show_all();
         mini_area.queue_draw();
     }
@@ -482,8 +498,10 @@ pub fn run(note: fn(&str)) -> osminiai::Result<()> {
             let _ = cr.paint();
             cr.set_operator(Operator::Over);
         } else {
-            cr.set_source_rgb(0.043, 0.071, 0.125);
-            let _ = cr.paint();
+            let w = f64::from(widget.allocated_width().max(1));
+            let h = f64::from(widget.allocated_height().max(1));
+            draw_uncomposited_mini_card(cr, w, h);
+            cr.set_operator(Operator::Over);
         }
         let render = draw_render.borrow();
         if let Some(frame) = render.last_frame.as_ref() {
@@ -744,12 +762,57 @@ pub fn run(note: fn(&str)) -> osminiai::Result<()> {
     });
 }
 
+fn apply_rgba_visual(widget: &gtk::Widget) {
+    if widget.is_realized() {
+        return;
+    }
+    if let Some(screen) = widget.screen() {
+        if let Some(visual) = screen.rgba_visual() {
+            widget.set_visual(Some(&visual));
+        }
+    }
+}
+
+fn draw_uncomposited_mini_card(cr: &gtk::cairo::Context, width: f64, height: f64) {
+    // Dark canvas corners matching the OSminiAI dashboard background (#050608).
+    cr.set_operator(Operator::Source);
+    cr.set_source_rgb(0.020, 0.024, 0.031);
+    let _ = cr.paint();
+
+    // Inset rounded dark-navy card with a subtle teal outline when no compositor is active.
+    cr.set_operator(Operator::Over);
+    let inset = 2.0;
+    let w = (width - inset * 2.0).max(8.0);
+    let h = (height - inset * 2.0).max(8.0);
+    let r = 16.0_f64.min(w * 0.25).min(h * 0.25);
+    let x = inset;
+    let y = inset;
+    let right = x + w;
+    let bottom = y + h;
+    let pi = std::f64::consts::PI;
+    let half_pi = std::f64::consts::FRAC_PI_2;
+
+    cr.new_sub_path();
+    cr.arc(right - r, y + r, r, -half_pi, 0.0);
+    cr.arc(right - r, bottom - r, r, 0.0, half_pi);
+    cr.arc(x + r, bottom - r, r, half_pi, pi);
+    cr.arc(x + r, y + r, r, pi, pi + half_pi);
+    cr.close_path();
+
+    cr.set_source_rgb(0.051, 0.075, 0.125);
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(0.176, 0.831, 0.749, 0.55);
+    cr.set_line_width(1.5);
+    let _ = cr.stroke();
+}
+
 fn configure_floating_gtk_window(window: &Window) {
     let gtk_win = window.gtk_window();
     gtk_win.set_keep_above(true);
     gtk_win.set_skip_taskbar_hint(true);
     gtk_win.set_skip_pager_hint(true);
     gtk_win.set_app_paintable(true);
+    apply_rgba_visual(gtk_win.upcast_ref());
 }
 
 fn load_window_icon() -> Option<Icon> {

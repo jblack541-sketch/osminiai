@@ -6,6 +6,7 @@
   <title>OSminiAI dashboard</title>
   <style>
     :root {
+      color-scheme: dark;
       --bg: #050608;
       --surface: #0D1117;
       --surface-2: #111827;
@@ -112,7 +113,27 @@
     button.warn { background: rgba(245, 158, 11, 0.16); color: var(--amber); border-color: rgba(245, 158, 11, 0.35); }
     button.danger { background: rgba(248, 113, 113, 0.12); color: var(--danger); border-color: rgba(248, 113, 113, 0.3); }
     select, input, textarea {
-      background: var(--surface-2); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px;
+      color-scheme: dark;
+      background-color: var(--surface-2); color: #f3f4f6; border: 1px solid #374151; border-radius: 10px; padding: 8px 10px;
+    }
+    select {
+      appearance: none;
+      -webkit-appearance: none;
+      background-color: #111827;
+      color: #f3f4f6;
+      border: 1px solid #374151;
+      padding: 8px 30px 8px 12px;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%23d1d5db' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 10px center;
+      background-size: 12px 12px;
+      cursor: pointer;
+    }
+    select:hover { border-color: #4b5563; }
+    select:focus-visible { outline: 2px solid var(--emerald); outline-offset: 2px; border-color: var(--emerald); }
+    select option, select optgroup {
+      background-color: #111827;
+      color: #f3f4f6;
     }
     textarea { width: 100%; min-height: 220px; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
     #agent-task, #agent-command {

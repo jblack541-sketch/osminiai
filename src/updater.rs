@@ -310,10 +310,14 @@ impl UpdateHub {
     }
 
     pub async fn install_latest(&self) -> Result<UpdateStatus> {
+        self.install_latest_with_options(false).await
+    }
+
+    pub async fn install_latest_with_options(&self, force: bool) -> Result<UpdateStatus> {
         if !self.begin_work() {
             return Ok(self.snapshot());
         }
-        let outcome = self.install_latest_inner().await;
+        let outcome = self.install_latest_inner(force).await;
         self.end_work();
         match outcome {
             Ok(status) => Ok(status),
@@ -325,15 +329,38 @@ impl UpdateHub {
         }
     }
 
-    async fn install_latest_inner(&self) -> Result<UpdateStatus> {
+    async fn install_latest_inner(&self, force: bool) -> Result<UpdateStatus> {
+        let target = target_executable()?;
+        self.install_from_api_for_target(
+            &latest_release_url(),
+            &target,
+            force,
+            crate::desktop::linux_display_available(),
+        )
+        .await
+    }
+
+    async fn install_from_api_for_target(
+        &self,
+        api_url: &str,
+        target: &Path,
+        force: bool,
+        has_display: bool,
+    ) -> Result<UpdateStatus> {
         self.set_phase(
             UpdatePhase::Checking,
             "Checking for updates...".into(),
             None,
         );
-        let info = fetch_latest_release(&latest_release_url()).await?;
+        let info = fetch_latest_release(api_url).await?;
         self.apply_release(&info, UpdatePhase::Available);
-        if !info.newer {
+        let needs_desktop_repair = needs_linux_desktop_repair(target, has_display);
+        let same_or_newer = info.newer
+            || parse_version(&info.version)
+                .zip(parse_version(current_version()))
+                .is_some_and(|(latest, current)| latest >= current);
+        let repair_desktop = !info.newer && needs_desktop_repair && same_or_newer;
+        if !info.newer && !force && !repair_desktop {
             self.set_phase(
                 UpdatePhase::UpToDate,
                 format!(
@@ -345,13 +372,18 @@ impl UpdateHub {
             return Ok(self.snapshot());
         }
 
-        self.set_phase(
-            UpdatePhase::Downloading,
-            format!("Updating to v{}...", info.version),
-            None,
-        );
-        let target = target_executable()?;
-        let work = work_dir(&target)?;
+        let downloading_message = if repair_desktop {
+            format!(
+                "Installing missing desktop app for OSminiAI v{}...",
+                info.version
+            )
+        } else if !info.newer {
+            format!("Reinstalling OSminiAI v{}...", info.version)
+        } else {
+            format!("Updating to v{}...", info.version)
+        };
+        self.set_phase(UpdatePhase::Downloading, downloading_message, None);
+        let work = work_dir(target)?;
         let downloaded = download_verified_archive(&info, &work, |phase, message| {
             self.set_phase(phase, message, None);
         })
@@ -368,15 +400,15 @@ impl UpdateHub {
         let new_binary = extract_osminiai_binary(&downloaded.archive_path, &extract_dir)?;
         let relaunch = self.inner.relaunch_ui.load(Ordering::SeqCst);
         #[cfg(windows)]
-        let deferred = windows::bundle(&new_binary, &target, relaunch)?;
+        let deferred = windows::bundle(&new_binary, target, relaunch)?;
         #[cfg(not(windows))]
         let deferred = {
             if !crate::auto_update::install_managed_archive(
-                &target,
+                target,
                 &downloaded.archive_path,
                 &info.version,
             )? {
-                install_unix_release(&new_binary, &target)?;
+                install_unix_release(&new_binary, target)?;
             }
             false
         };
@@ -403,14 +435,23 @@ impl UpdateHub {
                 companion.request_shutdown();
             }
         } else {
-            self.set_phase(
-                UpdatePhase::UpToDate,
+            let done_message = if repair_desktop {
+                format!(
+                    "OSminiAI v{} desktop components installed. Start OSminiAI again to open the desktop app.",
+                    info.version
+                )
+            } else if !info.newer {
+                format!(
+                    "OSminiAI v{} reinstalled. Start OSminiAI again to use the refreshed installation.",
+                    info.version
+                )
+            } else {
                 format!(
                     "OSminiAI v{} is installed. Start OSminiAI again to use the new version.",
                     info.version
-                ),
-                None,
-            );
+                )
+            };
+            self.set_phase(UpdatePhase::UpToDate, done_message, None);
             let mut status = self.inner.status.lock();
             status.current_version = info.version.clone();
             status.latest_version = Some(info.version);
@@ -502,6 +543,17 @@ fn companion_bubble(status: &UpdateStatus) -> Option<String> {
 
 pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// True when running on a graphical Linux desktop and `osminiai-desktop` is missing beside
+/// the installed `osminiai` executable (for example after an unmanaged v1.9.17 -> v1.9.18
+/// single-binary update).
+pub fn needs_desktop_bundle_repair(is_linux: bool, target: &Path, has_display: bool) -> bool {
+    is_linux && has_display && crate::desktop::desktop_exe_beside(target).is_none()
+}
+
+pub fn needs_linux_desktop_repair(target: &Path, has_display: bool) -> bool {
+    needs_desktop_bundle_repair(cfg!(target_os = "linux"), target, has_display)
 }
 
 pub fn env_disables_update() -> bool {
@@ -1208,6 +1260,15 @@ pub(crate) fn install_unix_release(new_binary: &Path, target: &Path) -> Result<(
         if let Ok(meta) = fs::metadata(source) {
             let _ = fs::set_permissions(&stage, meta.permissions());
         }
+        #[cfg(unix)]
+        if dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| matches!(n, "osminiai" | "osminiai-desktop" | "osminiai-tailnet"))
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&stage, fs::Permissions::from_mode(0o755));
+        }
         staged.push((stage, dest.clone()));
     }
     let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -1424,6 +1485,10 @@ fn spawn_relaunch_windows(exe: &Path, args: &[OsString]) -> Result<()> {
 }
 
 pub async fn run_cli_update(home: &Path, check_only: bool) -> Result<()> {
+    run_cli_update_with_options(home, check_only, false).await
+}
+
+pub async fn run_cli_update_with_options(home: &Path, check_only: bool, force: bool) -> Result<()> {
     cleanup_leftover_old_binary();
     let hub = UpdateHub::new(home.to_path_buf(), false);
     if check_only {
@@ -1447,7 +1512,7 @@ pub async fn run_cli_update(home: &Path, check_only: bool) -> Result<()> {
         }
     } else {
         println!("Checking for the latest OSminiAI release...");
-        match hub.install_latest().await {
+        match hub.install_latest_with_options(force).await {
             Ok(status) => {
                 println!("{}", status.message);
                 Ok(())
@@ -1848,5 +1913,161 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *osminiai-v1.4.
             relaunch_exe_path(&v1.join("osminiai-desktop")),
             current.join("osminiai-desktop")
         );
+    }
+
+    #[test]
+    fn desktop_bundle_repair_detection_targets_graphical_linux_missing_desktop_binary() {
+        let dir = tempdir().unwrap();
+        let cli = dir.path().join("osminiai");
+        fs::write(&cli, b"cli").unwrap();
+        assert!(needs_desktop_bundle_repair(true, &cli, true));
+        assert!(!needs_desktop_bundle_repair(true, &cli, false));
+        assert!(!needs_desktop_bundle_repair(false, &cli, true));
+
+        let desktop = dir.path().join(crate::desktop::DESKTOP_EXE_NAME);
+        fs::write(&desktop, b"gui").unwrap();
+        assert!(!needs_desktop_bundle_repair(true, &cli, true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn upgrade_1_9_17_to_1_9_18_unmanaged_repairs_missing_desktop_binary() {
+        use axum::{routing::get, Router};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let version = current_version();
+        let asset_name = platform_asset_name(version).unwrap();
+        let archive_path = dir.path().join(&asset_name);
+        {
+            let file = File::create(&archive_path).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let top = format!("osminiai-v{version}-linux");
+            for (rel, data) in [
+                ("osminiai", b"cli-1.9.18".as_slice()),
+                ("osminiai-desktop", b"desktop-1.9.18".as_slice()),
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o755);
+                h.set_cksum();
+                tar.append_data(&mut h, format!("{top}/{rel}"), Cursor::new(data))
+                    .unwrap();
+            }
+            tar.finish().unwrap();
+        }
+        let archive_bytes = fs::read(&archive_path).unwrap();
+        let digest = sha256_hex(&archive_bytes);
+        let sums_body = format!("{digest}  {asset_name}\n");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let release_json = json!({
+            "tag_name": format!("v{version}"),
+            "assets": [
+                {
+                    "name": asset_name,
+                    "browser_download_url": format!("{base_url}/archive"),
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": format!("{base_url}/SHA256SUMS.txt"),
+                },
+            ]
+        });
+        let app = Router::new()
+            .route(
+                "/latest",
+                get({
+                    let body = release_json.clone();
+                    move || {
+                        let body = body.clone();
+                        async move { axum::Json(body) }
+                    }
+                }),
+            )
+            .route(
+                "/SHA256SUMS.txt",
+                get({
+                    let body = sums_body.clone();
+                    move || {
+                        let body = body.clone();
+                        async move { body }
+                    }
+                }),
+            )
+            .route(
+                "/archive",
+                get({
+                    let body = archive_bytes.clone();
+                    move || {
+                        let body = body.clone();
+                        async move { body }
+                    }
+                }),
+            );
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let api_url = format!("{base_url}/latest");
+        let home = dir.path().join("home");
+        let hub = UpdateHub::new(home, false);
+
+        // 1. Unmanaged 1.9.17 -> 1.9.18 install where 1.9.17 only replaced `osminiai`
+        //    and left no `osminiai-desktop` beside it. On a graphical desktop, `osminiai update --yes`
+        //    (force = false, has_display = true) detects the missing desktop binary and installs it.
+        let install_dir = dir.path().join("unmanaged-install");
+        fs::create_dir_all(&install_dir).unwrap();
+        let cli_path = install_dir.join("osminiai");
+        fs::write(&cli_path, b"cli-1.9.18").unwrap();
+        fs::set_permissions(&cli_path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(crate::desktop::desktop_exe_beside(&cli_path).is_none());
+
+        let status = hub
+            .install_from_api_for_target(&api_url, &cli_path, false, true)
+            .await
+            .unwrap();
+        assert_eq!(status.phase, UpdatePhase::UpToDate);
+        assert!(
+            status.message.contains("desktop components installed"),
+            "{}",
+            status.message
+        );
+        let desktop_path = crate::desktop::desktop_exe_beside(&cli_path)
+            .expect("osminiai-desktop must be installed beside osminiai after repair");
+        assert_eq!(fs::read(&desktop_path).unwrap(), b"desktop-1.9.18");
+        assert_eq!(
+            fs::metadata(&desktop_path).unwrap().permissions().mode() & 0o111,
+            0o111
+        );
+
+        // 2. Headless server (has_display = false): normal update stays UpToDate without
+        //    re-downloading, while `--force` (force = true) re-fetches and installs `osminiai-desktop`.
+        fs::remove_file(&desktop_path).unwrap();
+        let headless_status = hub
+            .install_from_api_for_target(&api_url, &cli_path, false, false)
+            .await
+            .unwrap();
+        assert_eq!(headless_status.phase, UpdatePhase::UpToDate);
+        assert!(crate::desktop::desktop_exe_beside(&cli_path).is_none());
+
+        let forced_status = hub
+            .install_from_api_for_target(&api_url, &cli_path, true, false)
+            .await
+            .unwrap();
+        assert_eq!(forced_status.phase, UpdatePhase::UpToDate);
+        assert!(forced_status.message.contains("reinstalled"), "{}", forced_status.message);
+        let repaired_desktop = crate::desktop::desktop_exe_beside(&cli_path)
+            .expect("--force must install osminiai-desktop even on headless hosts");
+        assert_eq!(fs::read(&repaired_desktop).unwrap(), b"desktop-1.9.18");
+        assert_eq!(
+            fs::metadata(&repaired_desktop).unwrap().permissions().mode() & 0o111,
+            0o111
+        );
+
+        server_task.abort();
     }
 }

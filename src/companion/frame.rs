@@ -6,8 +6,11 @@ use super::hub::CompanionStatus;
 use super::png_codec::RgbaImage;
 use crate::error::Result;
 
-pub const BUBBLE_HEIGHT: u32 = 34;
+pub const BUBBLE_HEIGHT: u32 = 36;
 pub const WINDOW_PAD: u32 = 8;
+const BUBBLE_PAD_X: u32 = 16;
+const BUBBLE_OUTER_MARGIN: u32 = 8;
+const CHAR_ADVANCE_SCALE2: u32 = 12;
 
 pub struct FrameRenderer {
     compositor: Compositor,
@@ -43,7 +46,7 @@ impl FrameRenderer {
 
     pub fn window_size(show_bubble: bool) -> (u32, u32) {
         let mini = DISPLAY_HEIGHT;
-        let width = mini.max(248) + WINDOW_PAD * 2;
+        let width = mini.max(264) + WINDOW_PAD * 2;
         let height = mini + WINDOW_PAD * 2 + if show_bubble { BUBBLE_HEIGHT + 6 } else { 0 };
         (width, height)
     }
@@ -77,6 +80,9 @@ impl FrameRenderer {
             ""
         };
         self.hits.clear();
+        let max_bubble_w = win_w.saturating_sub(BUBBLE_OUTER_MARGIN);
+        let max_text_w = max_bubble_w.saturating_sub(BUBBLE_PAD_X * 2);
+        let max_chars = ((max_text_w + 2) / CHAR_ADVANCE_SCALE2).max(1) as usize;
         let item = status.announcement.as_ref().filter(|_| speech);
         let mut media = 0;
         let lines = if let Some(item) = item {
@@ -87,10 +93,10 @@ impl FrameRenderer {
                 media += 16;
             }
             self.pager
-                .page_rows(agent, &item.line, ((win_w - 32) / 12) as usize, dt, 8)
-        } else if speech {
+                .page_rows(agent, &item.line, max_chars, dt, 8)
+        } else if speech || text_width(&status.bubble_text, 2) > max_text_w {
             self.pager
-                .page(agent, &status.bubble_text, ((win_w - 32) / 12) as usize, dt)
+                .page(agent, &status.bubble_text, max_chars, dt)
         } else {
             self.pager = Pager::default();
             std::slice::from_ref(&status.bubble_text)
@@ -289,7 +295,7 @@ fn draw_bubble(
     media: u32,
 ) {
     let scale = 2;
-    let pad_x = 12u32;
+    let pad_x = BUBBLE_PAD_X;
     let text_w = lines
         .iter()
         .map(|s| text_width(s, scale))
@@ -297,10 +303,10 @@ fn draw_bubble(
         .unwrap()
         .max(text_width(agent, 1));
     let bubble_w = if media > 0 {
-        frame.width - 8
+        frame.width - BUBBLE_OUTER_MARGIN
     } else {
         (text_w + pad_x * 2)
-            .min(frame.width.saturating_sub(8))
+            .min(frame.width.saturating_sub(BUBBLE_OUTER_MARGIN))
             .max(120)
     };
     let bubble_h = bubble_height(lines, agent) + media;
@@ -354,7 +360,7 @@ fn draw_bubble(
             }
         }
     }
-    let mut body_y = y0 + 10;
+    let mut body_y = y0 + 11;
     if !agent.is_empty() {
         let x = x0 + (bubble_w.saturating_sub(text_width(agent, 1)) / 2) as i32;
         draw_text(frame, agent, x, body_y, 1, [148, 199, 192, 255]);
@@ -431,4 +437,42 @@ fn mini_bubble() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn idle_ready_bubble_fits_with_clean_padding_and_no_clipping() {
+    let mut renderer = FrameRenderer::load().unwrap();
+    let (win_w, win_h) = FrameRenderer::window_size(true);
+    let max_text_w = win_w - BUBBLE_OUTER_MARGIN - BUBBLE_PAD_X * 2;
+    for sample in ["Ready · :41719", "Ready · :41719 · 1/3"] {
+        assert!(
+            text_width(sample, 2) <= max_text_w,
+            "{sample} ({}px) should fit inside {max_text_w}px without clipping",
+            text_width(sample, 2)
+        );
+    }
+    let status = CompanionStatus::idle(41719);
+    let frame = renderer.render(0.033, &status, true, false);
+    assert_eq!(frame.width, win_w);
+    assert_eq!(frame.height, win_h);
+    // Verify centered text pixels exist inside the bubble and never touch outer borders.
+    let mut text_min_x = frame.width;
+    let mut text_max_x = 0u32;
+    for y in 12..34 {
+        for x in 0..frame.width {
+            let idx = ((y * frame.width + x) * 4) as usize;
+            let px = &frame.pixels[idx..idx + 4];
+            if px[0] >= 200 && px[1] >= 240 && px[2] >= 230 && px[3] == 255 {
+                text_min_x = text_min_x.min(x);
+                text_max_x = text_max_x.max(x);
+            }
+        }
+    }
+    assert!(text_min_x < text_max_x, "expected rendered bubble text pixels");
+    assert!(text_min_x >= BUBBLE_PAD_X, "left text clipped at {text_min_x}");
+    assert!(
+        text_max_x + BUBBLE_PAD_X < frame.width,
+        "right text clipped at {text_max_x} (width={})",
+        frame.width
+    );
 }
