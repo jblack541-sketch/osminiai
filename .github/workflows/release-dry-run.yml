@@ -37,14 +37,14 @@ jobs:
       - name: Package
         run: |
           sudo apt-get update
-          sudo apt-get install -y zip blender
+          sudo apt-get install -y zip blender libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config
           bash scripts/package-release.sh
-      - name: Verify VROOOM and browser payload
+      - name: Verify VROOOM, desktop binary, and browser payload
         shell: bash
         run: |
           for archive in dist/releases/osminiai-v*-linux-x86_64.tar.gz; do
             base="$(basename "$archive" .tar.gz)"
-            tar -tzf "$archive" "$base/vrooom/libvulkan_vrooom.so" "$base/vrooom/vrooom_icd.json" "$base/vrooom/LICENSE-VROOOM.txt"
+            tar -tzf "$archive" "$base/osminiai" "$base/osminiai-desktop" "$base/vrooom/libvulkan_vrooom.so" "$base/vrooom/vrooom_icd.json" "$base/vrooom/LICENSE-VROOOM.txt"
           done
           python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-x86_64.tar.gz --required
       - name: Unpack packaged Linux binary
@@ -55,7 +55,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/linux-extract"
           tar -xzf "$archive" -C "$RUNNER_TEMP/linux-extract"
           bin="$(find "$RUNNER_TEMP/linux-extract" -maxdepth 2 -type f -name osminiai | head -n 1)"
+          desktop_bin="$(find "$RUNNER_TEMP/linux-extract" -maxdepth 2 -type f -name osminiai-desktop | head -n 1)"
           test -x "$bin"
+          test -x "$desktop_bin"
+          ! ldd "$bin" | grep -iE 'webkit2gtk|libgtk'
+          ! readelf -d "$bin" | grep '(NEEDED)' | grep -iE 'webkit2gtk|libgtk'
           echo "OSMINIAI_PACKAGED_BIN=$bin" >> "$GITHUB_ENV"
       - name: Test two-node Blender render routing (real Blender)
         if: ${{ !cancelled() }}
@@ -132,4 +136,54 @@ jobs:
         with:
           name: osminiai-win64
           path: dist/releases/osminiai-v*-win64.zip
+          if-no-files-found: error
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch pinned ARM64 OSminiBrowser and VROOOM
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fSL --retry 3 "$RUNTIME_BASE_URL/osminibrowser-linux-arm64.zip" -o osminibrowser-linux-arm64.zip
+          echo "0ef90175ac0175c91ea4a79d06a0d6f6158cb9ad726c0c1e84330050187bd438  osminibrowser-linux-arm64.zip" | sha256sum -c -
+          unzip -q osminibrowser-linux-arm64.zip -d osminibrowser-linux-arm64
+          curl -fSL --retry 3 "$RUNTIME_BASE_URL/vrooom-linux-arm64.zip" -o vrooom-linux-arm64.zip
+          echo "84199aadcf0bd62eb3c8625c217eb61e2ffc099438497aeec2378ec51a74ad78  vrooom-linux-arm64.zip" | sha256sum -c -
+          unzip -q vrooom-linux-arm64.zip -d vrooom-linux-arm64
+          chmod +x osminibrowser-linux-arm64/headless_shell
+          echo "OSMINIBROWSER_RUNTIME_DIR=$RUNNER_TEMP/osminibrowser-linux-arm64" >> "$GITHUB_ENV"
+          echo "VROOOM_ICD_DIR=$RUNNER_TEMP/vrooom-linux-arm64" >> "$GITHUB_ENV"
+      - name: Package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config
+          bash scripts/package-release-arm64.sh
+      - name: Verify ARM64 VROOOM, desktop binary, and browser payload
+        shell: bash
+        run: |
+          for archive in dist/releases/osminiai-v*-linux-arm64.tar.gz; do
+            base="$(basename "$archive" .tar.gz)"
+            tar -tzf "$archive" "$base/osminiai" "$base/osminiai-desktop" "$base/vrooom/libvulkan_vrooom.so" "$base/vrooom/vrooom_icd.json" "$base/vrooom/LICENSE-VROOOM.txt"
+          done
+          python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-arm64.tar.gz --required
+      - name: Verify ARM64 osminiai has zero GTK/WebKitGTK dependency
+        shell: bash
+        run: |
+          archive="$(ls dist/releases/osminiai-v*-linux-arm64.tar.gz | head -n 1)"
+          mkdir -p "$RUNNER_TEMP/arm64-extract"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/arm64-extract"
+          bin="$(find "$RUNNER_TEMP/arm64-extract" -maxdepth 2 -type f -name osminiai | head -n 1)"
+          desktop_bin="$(find "$RUNNER_TEMP/arm64-extract" -maxdepth 2 -type f -name osminiai-desktop | head -n 1)"
+          test -x "$bin"
+          test -x "$desktop_bin"
+          ! ldd "$bin" | grep -iE 'webkit2gtk|libgtk'
+          ! readelf -d "$bin" | grep '(NEEDED)' | grep -iE 'webkit2gtk|libgtk'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osminiai-linux-arm64
+          path: dist/releases/osminiai-v*-linux-arm64.tar.gz
           if-no-files-found: error

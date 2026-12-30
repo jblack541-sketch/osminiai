@@ -33,8 +33,8 @@ TARGET=aarch64-unknown-linux-gnu
 if [[ "$(uname -m)" != aarch64 && "$(uname -m)" != arm64 ]]; then
   export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-aarch64-linux-gnu-gcc}"
 fi
-echo "Building Linux ARM64 release binary"
-cargo build --release --locked --target "$TARGET"
+echo "Building Linux ARM64 release binary (osminiai, without desktop-gui)"
+cargo build --release --locked --bin osminiai --target "$TARGET"
 
 NAME="osminiai-v${VERSION}-linux-arm64"
 DIR="$STAGE/$NAME"
@@ -42,6 +42,21 @@ rm -rf "$DIR"
 mkdir -p "$DIR"
 cp "${CARGO_TARGET_DIR:-target}/$TARGET/release/osminiai" "$DIR/osminiai"
 chmod 755 "$DIR/osminiai"
+if command -v readelf >/dev/null 2>&1; then
+  if readelf -d "$DIR/osminiai" | grep '(NEEDED)' | grep -iE 'webkit2gtk|libgtk'; then
+    echo "ERROR: ARM64 osminiai binary unexpectedly has GTK/WebKitGTK DT_NEEDED entries" >&2
+    exit 1
+  fi
+fi
+
+if [[ "${OSMINIAI_SKIP_DESKTOP:-0}" != "1" ]]; then
+  echo "Building Linux ARM64 desktop GUI binary (osminiai-desktop)"
+  cargo build --release --locked --bin osminiai-desktop --features desktop-gui --target "$TARGET"
+  cp "${CARGO_TARGET_DIR:-target}/$TARGET/release/osminiai-desktop" "$DIR/osminiai-desktop"
+  chmod 755 "$DIR/osminiai-desktop"
+else
+  echo "OSMINIAI_SKIP_DESKTOP=1: skipping osminiai-desktop ARM64 build" >&2
+fi
 
 if [[ -n "${OSMINIAI_TAILNET_HELPER_DIR:-}" && -f "$OSMINIAI_TAILNET_HELPER_DIR/osminiai-tailnet" ]]; then
   cp "$OSMINIAI_TAILNET_HELPER_DIR/osminiai-tailnet" "$DIR/osminiai-tailnet"

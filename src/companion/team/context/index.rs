@@ -26,7 +26,12 @@ fn skipped_component(name: &str) -> bool {
         || name == "osminibrowser"
         || matches!(
             name.as_str(),
-            "ebwebview" | "osminiai.exe" | "osminiai-desktop.exe" | "osminiai-tailnet" | "osminiai-tailnet.exe"
+            "ebwebview"
+                | "osminiai.exe"
+                | "osminiai-desktop"
+                | "osminiai-desktop.exe"
+                | "osminiai-tailnet"
+                | "osminiai-tailnet.exe"
         )
 }
 

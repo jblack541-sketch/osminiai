@@ -46,9 +46,21 @@ jobs:
       - name: Package
         run: |
           sudo apt-get update
-          sudo apt-get install -y zip
+          sudo apt-get install -y zip libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config
           chmod +x scripts/package-release.sh
           scripts/package-release.sh
+      - name: Verify linux desktop payload and zero GTK/WebKitGTK in osminiai
+        shell: bash
+        run: |
+          for archive in dist/releases/osminiai-v*-linux-x86_64.tar.gz; do
+            base="$(basename "$archive" .tar.gz)"
+            tar -tzf "$archive" "$base/osminiai" "$base/osminiai-desktop"
+            mkdir -p "$RUNNER_TEMP/verify-x86_64"
+            tar -xzf "$archive" -C "$RUNNER_TEMP/verify-x86_64" "$base/osminiai" "$base/osminiai-desktop"
+            ! ldd "$RUNNER_TEMP/verify-x86_64/$base/osminiai" | grep -iE 'webkit2gtk|libgtk'
+            ! readelf -d "$RUNNER_TEMP/verify-x86_64/$base/osminiai" | grep '(NEEDED)' | grep -iE 'webkit2gtk|libgtk'
+            test -x "$RUNNER_TEMP/verify-x86_64/$base/osminiai-desktop"
+          done
       - name: Verify linux VROOOM
         shell: bash
         run: |
@@ -130,8 +142,17 @@ jobs:
           echo "VROOOM_ICD_DIR=$RUNNER_TEMP/vrooom-linux-arm64" >> "$GITHUB_ENV"
       - name: Package
         run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config
           chmod +x scripts/package-release-arm64.sh
           scripts/package-release-arm64.sh
+      - name: Verify linux-arm64 desktop payload
+        shell: bash
+        run: |
+          for archive in dist/releases/osminiai-v*-linux-arm64.tar.gz; do
+            base="$(basename "$archive" .tar.gz)"
+            tar -tzf "$archive" "$base/osminiai" "$base/osminiai-desktop"
+          done
       - name: Verify linux-arm64 VROOOM
         shell: bash
         run: |
@@ -152,7 +173,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/arm64" "$RUNNER_TEMP/arm-home"
           tar -xzf "$archive" -C "$RUNNER_TEMP/arm64"
           bin=$(echo "$RUNNER_TEMP"/arm64/osminiai-v*-linux-arm64/osminiai)
+          desktop_bin=$(echo "$RUNNER_TEMP"/arm64/osminiai-v*-linux-arm64/osminiai-desktop)
           file "$bin"
+          file "$desktop_bin"
+          test -x "$desktop_bin"
+          ! ldd "$bin" | grep -iE 'webkit2gtk|libgtk'
+          ! readelf -d "$bin" | grep '(NEEDED)' | grep -iE 'webkit2gtk|libgtk'
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
           reported=$("$bin" --version)
           echo "reported: $reported"

@@ -11,6 +11,8 @@ Runs under Xvfb + openbox + dbus-run-session and proves:
 import argparse
 import json
 import os
+import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -249,9 +251,102 @@ def extract_menu_labels(layout):
     return labels
 
 
+def default_arch_label() -> str:
+    machine = platform.machine().lower()
+    if machine in ("aarch64", "arm64"):
+        return "arm64"
+    if machine in ("x86_64", "amd64"):
+        return "x86_64"
+    return machine or "unknown"
+
+
+def verify_headless_fallback(
+    cli_bin: Path,
+    work_dir: Path,
+    label: str,
+    unset_keys: list[str],
+    env_overrides: dict[str, str],
+    expected_snippets: list[str],
+) -> dict:
+    home_dir = work_dir / f"fallback-home-{label}"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    stdout_path = work_dir / f"fallback-{label}.stdout.log"
+    stderr_path = work_dir / f"fallback-{label}.stderr.log"
+
+    env = os.environ.copy()
+    for key in unset_keys:
+        env.pop(key, None)
+    env["OSMINIAI_HOME"] = str(home_dir)
+    env["OSMINIAI_USER_DIR"] = str(home_dir / "user")
+    env["OSMINIAI_AUTOSTART_FREE_STACK"] = "0"
+    env["OSMINIAI_NO_UPDATE"] = "1"
+    env["OSMINIAI_NO_MINI"] = "1"
+    env["OSMINIAI_TTS"] = "off"
+    env.update(env_overrides)
+
+    with open(stdout_path, "w", encoding="utf-8") as out_fh, open(
+        stderr_path, "w", encoding="utf-8"
+    ) as err_fh:
+        proc = subprocess.Popen(
+            [str(cli_bin)],
+            env=env,
+            stdout=out_fh,
+            stderr=err_fh,
+        )
+        try:
+            def _ready():
+                if proc.poll() is not None:
+                    err_txt = stderr_path.read_text(encoding="utf-8", errors="replace")
+                    out_txt = stdout_path.read_text(encoding="utf-8", errors="replace")
+                    raise RuntimeError(
+                        f"osminiai exited early during {label} fallback (rc={proc.returncode})\n"
+                        f"stdout:\n{out_txt}\nstderr:\n{err_txt}"
+                    )
+                out_txt = stdout_path.read_text(encoding="utf-8", errors="replace")
+                err_txt = stderr_path.read_text(encoding="utf-8", errors="replace")
+                match = re.search(r"OSminiAI dashboard:\s*(http://127\.0\.0\.1:\d+/ui)", out_txt)
+                if match and "Desktop window unavailable" in err_txt:
+                    return match.group(1), err_txt
+                return None
+
+            dashboard_ui_url, err_txt = wait_for(
+                _ready,
+                timeout=25.0,
+                interval=0.2,
+                label=f"headless fallback ({label})",
+            )
+            for snippet in expected_snippets:
+                assert snippet in err_txt, (
+                    f"Expected {snippet!r} in fallback stderr for {label}, got:\n{err_txt}"
+                )
+            base_url = dashboard_ui_url.rsplit("/ui", 1)[0]
+            with urllib.request.urlopen(f"{base_url}/health", timeout=5) as resp:
+                health = json.loads(resp.read().decode("utf-8"))
+                assert health.get("ok") is True, f"unexpected fallback health: {health}"
+
+            fallback_line = next(
+                (line.strip() for line in err_txt.splitlines() if "Desktop window unavailable" in line),
+                "",
+            )
+            return {
+                "ok": True,
+                "dashboard_url": dashboard_ui_url,
+                "message": fallback_line,
+            }
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+
 def run_suite(args) -> int:
     import dbus
 
+    arch = args.arch or default_arch_label()
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     desktop_bin = Path(args.desktop_bin).resolve()
@@ -266,17 +361,47 @@ def run_suite(args) -> int:
     home_dir.mkdir(parents=True, exist_ok=True)
     state_file = tmp_dir / "desktop-state.json"
     watcher_ready = tmp_dir / "watcher-ready.json"
-    desktop_log = out_dir / "osminiai-desktop.log"
+    desktop_log = out_dir / f"osminiai-desktop-{arch}.log"
 
     procs = []
     report = {
         "ok": False,
+        "arch": arch,
+        "machine": platform.machine(),
         "desktop_bin": str(desktop_bin),
         "cli_bin": str(cli_bin),
         "checks": {},
     }
 
     try:
+        # 0. Verify osminiai binary has zero GTK / WebKitGTK shared-library dependencies.
+        ldd_res = run_cmd(["ldd", str(cli_bin)], check=True)
+        ldd_lines = [line.strip() for line in ldd_res.stdout.splitlines() if line.strip()]
+        forbidden_ldd = [
+            line for line in ldd_lines
+            if "webkit2gtk" in line.lower() or "libgtk" in line.lower()
+        ]
+        assert not forbidden_ldd, (
+            f"osminiai binary must not link GTK/WebKitGTK, found in ldd: {forbidden_ldd}"
+        )
+        needed_entries = []
+        if shutil.which("readelf"):
+            re_res = run_cmd(["readelf", "-d", str(cli_bin)], check=True)
+            needed_entries = [
+                line.strip() for line in re_res.stdout.splitlines() if "(NEEDED)" in line
+            ]
+            forbidden_needed = [
+                line for line in needed_entries
+                if "webkit2gtk" in line.lower() or "libgtk" in line.lower()
+            ]
+            assert not forbidden_needed, (
+                f"osminiai binary must have zero GTK/WebKitGTK DT_NEEDED entries, found: {forbidden_needed}"
+            )
+        report["checks"]["cli_no_gtk_webkit_dependency"] = {
+            "ok": True,
+            "ldd_count": len(ldd_lines),
+            "needed_entries": needed_entries,
+        }
         # 1. Start Openbox window manager on the Xvfb display.
         wm_proc = subprocess.Popen(
             ["openbox"],
@@ -396,8 +521,8 @@ def run_suite(args) -> int:
         assert mini_geom["width"] >= 200 and mini_geom["height"] >= 200, f"unexpected mini geom: {mini_geom}"
         assert "_NET_WM_STATE_ABOVE" in mini_states, f"Mini window is not always-on-top: {mini_states}"
 
-        # 6. Wait for WebKitGTK main window to paint non-blank content and capture desktop-window.png.
-        window_shot = out_dir / "desktop-window.png"
+        # 6. Wait for WebKitGTK main window to paint non-blank content and capture desktop-window-<arch>.png.
+        window_shot = out_dir / f"desktop-window-{arch}.png"
         window_stats = wait_for(
             lambda: (st := capture_root_and_crop(main_geom, window_shot)) and st["non_blank"] and st,
             timeout=20.0,
@@ -412,8 +537,8 @@ def run_suite(args) -> int:
             "image_stats": window_stats,
         }
 
-        # 7. Capture floating Desktop Mini window screenshot (desktop-mini.png) and verify non-blank.
-        mini_shot = out_dir / "desktop-mini.png"
+        # 7. Capture floating Desktop Mini window screenshot (desktop-mini-<arch>.png) and verify non-blank.
+        mini_shot = out_dir / f"desktop-mini-{arch}.png"
         mini_stats = wait_for(
             lambda: (st := capture_root_and_crop(mini_geom, mini_shot))
             and st["non_blank"]
@@ -549,6 +674,60 @@ def run_suite(args) -> int:
                 "quit_exit_code": exit_code,
             },
         }
+
+        # 9. Verify headless / missing-library fallback in osminiai when osminiai-desktop sits beside it.
+        fb_no_display = verify_headless_fallback(
+            staged_cli,
+            tmp_dir,
+            "no-display",
+            unset_keys=["DISPLAY", "WAYLAND_DISPLAY"],
+            env_overrides={},
+            expected_snippets=[
+                "Desktop window unavailable",
+                "DISPLAY",
+                "using the web dashboard instead",
+            ],
+        )
+        fb_missing_libs = verify_headless_fallback(
+            staged_cli,
+            tmp_dir,
+            "missing-libs",
+            unset_keys=[],
+            env_overrides={"OSMINIAI_DESKTOP_SIMULATE_MISSING_LIBS": "1"},
+            expected_snippets=[
+                "Desktop window unavailable",
+                "libwebkit2gtk-4.1.so.0",
+                "libgtk-3.so.0",
+                "using the web dashboard instead",
+            ],
+        )
+
+        broken_stage = tmp_dir / "broken-desktop-stage"
+        broken_stage.mkdir(parents=True, exist_ok=True)
+        broken_cli = broken_stage / "osminiai"
+        broken_desktop = broken_stage / "osminiai-desktop"
+        shutil.copy2(cli_bin, broken_cli)
+        broken_cli.chmod(0o755)
+        broken_desktop.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
+        broken_desktop.chmod(0o755)
+        fb_immediate_exit = verify_headless_fallback(
+            broken_cli,
+            tmp_dir,
+            "immediate-exit",
+            unset_keys=[],
+            env_overrides={},
+            expected_snippets=[
+                "Desktop window unavailable",
+                "could not start osminiai-desktop",
+                "using the web dashboard instead",
+            ],
+        )
+        report["checks"]["headless_fallback"] = {
+            "ok": True,
+            "no_display": fb_no_display,
+            "missing_libs": fb_missing_libs,
+            "immediate_exit": fb_immediate_exit,
+        }
         report["ok"] = True
     finally:
         for proc in reversed(procs):
@@ -560,13 +739,13 @@ def run_suite(args) -> int:
                     proc.kill()
         if "log_fh" in locals():
             log_fh.close()
-        report_path = out_dir / "linux-desktop-report.json"
+        report_path = out_dir / f"linux-desktop-report-{arch}.json"
         report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(report, indent=2))
         if desktop_log.is_file():
             log_text = desktop_log.read_text(encoding="utf-8", errors="replace").strip()
             if log_text:
-                print("--- osminiai-desktop.log ---")
+                print(f"--- osminiai-desktop-{arch}.log ---")
                 print(log_text)
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -580,6 +759,7 @@ def main() -> int:
     parser.add_argument("--desktop-bin", default="target/debug/osminiai-desktop")
     parser.add_argument("--cli-bin", default="target/debug/osminiai")
     parser.add_argument("--out-dir", default="linux-desktop-proof")
+    parser.add_argument("--arch", default="")
     args = parser.parse_args()
 
     if args.watcher_only:

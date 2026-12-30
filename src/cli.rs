@@ -1207,16 +1207,36 @@ fn maybe_handoff_to_desktop() -> osminiai::Result<bool> {
         return Ok(false);
     };
     let desktop = osminiai::desktop::desktop_exe_beside(&cli_exe);
-    if osminiai::desktop::should_handoff_to_desktop(args_len, desktop.as_deref()) {
-        if let Some(desktop) = desktop {
-            if desktop.file_name().unwrap().eq_ignore_ascii_case(cli_exe.file_name().unwrap()) {
+    match osminiai::desktop::desktop_handoff_decision(args_len, desktop.as_deref()) {
+        osminiai::desktop::DesktopHandoff::Skip => Ok(false),
+        osminiai::desktop::DesktopHandoff::Fallback(message) => {
+            eprintln!("{message}");
+            Ok(false)
+        }
+        osminiai::desktop::DesktopHandoff::Launch => {
+            let Some(desktop) = desktop else {
+                return Ok(false);
+            };
+            if desktop
+                .file_name()
+                .zip(cli_exe.file_name())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
                 return Ok(false);
             }
-            osminiai::desktop::launch_desktop_detached(&desktop)?;
-            return Ok(true);
+            match osminiai::desktop::launch_desktop_detached(&desktop) {
+                Ok(()) => Ok(true),
+                Err(err) if cfg!(target_os = "linux") => {
+                    eprintln!(
+                        "{}",
+                        osminiai::desktop::linux_desktop_launch_failed_message(&err)
+                    );
+                    Ok(false)
+                }
+                Err(err) => Err(err.into()),
+            }
         }
     }
-    Ok(false)
 }
 
 async fn boot(

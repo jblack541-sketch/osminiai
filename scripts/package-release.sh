@@ -70,15 +70,25 @@ copy_common() {
     -cf - . | tar -C "$dest/free-ai-stack" -xf -
 }
 
-echo "Building Linux x86_64 release binary"
-cargo build --release --locked --target x86_64-unknown-linux-gnu
+echo "Building Linux x86_64 release binary (osminiai, without desktop-gui)"
+cargo build --release --locked --bin osminiai --target x86_64-unknown-linux-gnu
 
 LINUX_NAME="osminiai-v${VERSION}-linux-x86_64"
 LINUX_DIR="$STAGE/$LINUX_NAME"
 rm -rf "$LINUX_DIR"
 mkdir -p "$LINUX_DIR"
-cp "target/x86_64-unknown-linux-gnu/release/osminiai" "$LINUX_DIR/osminiai"
+cp "${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-gnu/release/osminiai" "$LINUX_DIR/osminiai"
 chmod 755 "$LINUX_DIR/osminiai"
+if command -v readelf >/dev/null 2>&1; then
+  if readelf -d "$LINUX_DIR/osminiai" | grep '(NEEDED)' | grep -iE 'webkit2gtk|libgtk'; then
+    echo "ERROR: osminiai binary unexpectedly has GTK/WebKitGTK DT_NEEDED entries" >&2
+    exit 1
+  fi
+fi
+echo "Building Linux x86_64 desktop GUI binary (osminiai-desktop)"
+cargo build --release --locked --bin osminiai-desktop --features desktop-gui --target x86_64-unknown-linux-gnu
+cp "${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-gnu/release/osminiai-desktop" "$LINUX_DIR/osminiai-desktop"
+chmod 755 "$LINUX_DIR/osminiai-desktop"
 build_tailnet_helper linux osminiai-tailnet "$LINUX_DIR/osminiai-tailnet"
 copy_common "$LINUX_DIR"
 if [[ -n "${OSMINIBROWSER_RUNTIME_DIR:-}" ]]; then

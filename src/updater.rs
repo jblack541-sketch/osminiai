@@ -1018,7 +1018,12 @@ fn is_program_rel(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
     matches!(
         name.as_str(),
-        "osminiai" | "osminiai.exe" | "osminiai-desktop.exe" | "osminiai-tailnet" | "osminiai-tailnet.exe"
+        "osminiai"
+            | "osminiai.exe"
+            | "osminiai-desktop"
+            | "osminiai-desktop.exe"
+            | "osminiai-tailnet"
+            | "osminiai-tailnet.exe"
     ) || rel == "osminibrowser"
         || rel.starts_with("osminibrowser/")
         || rel == "vrooom"

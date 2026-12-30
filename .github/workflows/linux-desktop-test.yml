@@ -11,9 +11,17 @@ permissions:
 
 jobs:
   linux-desktop:
-    name: linux-desktop-x86_64
-    runs-on: ubuntu-24.04
+    name: linux-desktop-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     env:
       RUSTFLAGS: "-D warnings"
     steps:
@@ -41,13 +49,15 @@ jobs:
       - name: Run desktop and setup unit tests
         run: |
           cargo test --locked --lib -- desktop cli::setup
+          cargo test --locked --test desktop
 
-      - name: Build osminiai and osminiai-desktop with desktop-gui feature
+      - name: Build osminiai (without desktop-gui) and osminiai-desktop (with desktop-gui)
         run: |
-          cargo build --locked --bin osminiai --bin osminiai-desktop --features desktop-gui
+          cargo build --locked --bin osminiai
+          cargo build --locked --bin osminiai-desktop --features desktop-gui
           cargo check --locked --all-targets --features desktop-gui
 
-      - name: Run Linux native desktop, Desktop Mini, and SNI tray E2E test
+      - name: Run Linux native desktop, Desktop Mini, SNI tray, and headless fallback E2E test
         run: |
           mkdir -p "$RUNNER_TEMP/linux-desktop-proof"
           xvfb-run -a -s "-screen 0 1280x900x24" \
@@ -55,15 +65,16 @@ jobs:
             python3 scripts/test-linux-desktop.py \
               --cli-bin target/debug/osminiai \
               --desktop-bin target/debug/osminiai-desktop \
-              --out-dir "$RUNNER_TEMP/linux-desktop-proof"
+              --out-dir "$RUNNER_TEMP/linux-desktop-proof" \
+              --arch "${{ matrix.arch }}"
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: linux-desktop-proof
+          name: linux-desktop-proof-${{ matrix.arch }}
           path: |
-            ${{ runner.temp }}/linux-desktop-proof/desktop-window.png
-            ${{ runner.temp }}/linux-desktop-proof/desktop-mini.png
-            ${{ runner.temp }}/linux-desktop-proof/linux-desktop-report.json
-            ${{ runner.temp }}/linux-desktop-proof/osminiai-desktop.log
+            ${{ runner.temp }}/linux-desktop-proof/desktop-window-${{ matrix.arch }}.png
+            ${{ runner.temp }}/linux-desktop-proof/desktop-mini-${{ matrix.arch }}.png
+            ${{ runner.temp }}/linux-desktop-proof/linux-desktop-report-${{ matrix.arch }}.json
+            ${{ runner.temp }}/linux-desktop-proof/osminiai-desktop-${{ matrix.arch }}.log
           if-no-files-found: warn
