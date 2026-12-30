@@ -33,7 +33,7 @@ From a trusted checkout use `powershell.exe -NoProfile -NonInteractive -WindowSt
 **Returns:** Text status lines; exits `0` on success and nonzero on failure. With a shell pipeline, check `curl` exit status using `pipefail` where available.
 
 **Limits:**
-- Supported platforms: Windows x64 and Linux x86_64 only. macOS and ARM have no native release; on a Mac with an existing Linux x86_64 VM, run the Linux installer **inside that VM** (do not install the Linux archive as a native Mac binary). A macOS agent can still connect to a Team host over HTTP.
+- Supported platforms: Windows x64, Linux x86_64, and Linux ARM64 (Ubuntu 24.04 or newer, including bundled OSminiBrowser and VROOOM). macOS has no native release; on a Mac with an existing Linux VM, run the Linux installer **inside that VM** (do not install the Linux archive as a native Mac binary). A macOS agent can still connect to a Team host over HTTP.
 - Installers fetch the release's `SHA256SUMS.txt` and verify archive digests before extraction, aborting on missing checksums or mismatch. For independent verification compare with `Get-FileHash -Algorithm SHA256 FILE` or `sha256sum FILE`. Checksum checks do not authenticate a downloaded script; inspect or pin scripts separately if required.
 - Custom locations: `OSMINIAI_PREFIX=/opt/my-user-folder sh scripts/install.sh` or `$env:OSMINIAI_PREFIX='D:\Apps'; .\scripts\install.ps1`. Defaults are `~/.local` (uses `bin` and `share/osminiai`) and `%LOCALAPPDATA%` (appends `OSminiAI`). Keep the same prefix for future updates and removal.
 - Optional env vars: `OSMINIAI_NO_PATH=1` leaves `PATH` unchanged; `OSMINIAI_VERSION=1.9.16` pins a published version; `OSMINIAI_UNINSTALL=1` uninstalls when re-running the site installer (clear it before reinstalling).

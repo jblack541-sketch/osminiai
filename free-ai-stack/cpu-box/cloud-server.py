@@ -245,32 +245,72 @@ def kit_tar():
 
 
 RELEASE_DOWNLOADS = "https://github.com/jblack541-sketch/osminiai/releases/download"
+RELEASE_BUNDLE_ITEMS = (
+    "osminiai",
+    "osminiai-tailnet",
+    "osminibrowser",
+    "vrooom",
+    "skills",
+    "adapters.json",
+    "THIRD_PARTY_NOTICES",
+    "LICENSE",
+    "COMMERCIAL-LICENSE.md",
+    "README.md",
+    "BENCHMARKS.md",
+)
 
 
-def download_release_binary(arch, say):
-    """Download the official Linux release for this processor type and check its SHA-256.
+def _validate_release_archive(archive_path, expected_top=None):
+    """Ensure a release tar.gz is safe to extract and contains the osminiai program."""
+    with tarfile.open(archive_path, "r:gz") as tar:
+        members = tar.getmembers()
+        if not members:
+            raise tarfile.TarError("release archive is empty")
+        found_bin = False
+        for m in members:
+            p = Path(m.name)
+            if p.is_absolute() or ".." in p.parts:
+                raise tarfile.TarError(f"unsafe path in release archive: {m.name}")
+            if m.issym() or m.islnk():
+                link_p = Path(m.linkname)
+                if link_p.is_absolute() or ".." in link_p.parts:
+                    raise tarfile.TarError(f"unsafe link in release archive: {m.name} -> {m.linkname}")
+            parts = [part for part in p.parts if part not in ("", ".")]
+            if expected_top:
+                if parts == [expected_top, "osminiai"] and m.isfile():
+                    found_bin = True
+            else:
+                if ((len(parts) == 1 and parts[0] == "osminiai") or (len(parts) == 2 and parts[1] == "osminiai")) and m.isfile():
+                    found_bin = True
+        if not found_bin:
+            raise tarfile.TarError("release archive does not contain an osminiai executable")
 
-    Returns the path of the extracted program, or None if it could not be downloaded or verified.
-    The archive checksum comes from the release's SHA256SUMS.txt.
+
+def download_release_archive(arch, say):
+    """Download the full official Linux release archive for this processor type and check its SHA-256.
+
+    Returns (archive_path, sha256_hex) or (None, None) if it could not be downloaded or verified.
+    The archive includes osminiai, osminibrowser/, vrooom/, osminiai-tailnet, and bundled skills/.
     """
     import hashlib
     asset_arch = {"aarch64": "linux-arm64", "x86_64": "linux-x86_64"}.get(arch)
     if not asset_arch:
-        return None
+        return None, None
     version = os.environ.get("OSMINIAI_VERSION", "").strip().lstrip("vV")
+    release_base = os.environ.get("OSMINIAI_RELEASE_BASE", RELEASE_DOWNLOADS).rstrip("/")
     try:
         if not version:
             req = urllib.request.Request("https://github.com/jblack541-sketch/osminiai/releases/latest", method="HEAD")
             with urllib.request.urlopen(req, timeout=30) as resp:
                 final = resp.geturl()
             if "/tag/v" not in final:
-                return None
+                return None, None
             version = final.rsplit("/tag/v", 1)[1].strip("/")
         if not version or any(c not in "0123456789." for c in version):
-            return None
+            return None, None
         name = f"osminiai-v{version}-{asset_arch}"
         asset = name + ".tar.gz"
-        base = f"{RELEASE_DOWNLOADS}/v{version}"
+        base = f"{release_base}/v{version}"
         with urllib.request.urlopen(f"{base}/SHA256SUMS.txt", timeout=60) as resp:
             sums = resp.read().decode("utf-8", "replace")
         expected = ""
@@ -281,7 +321,7 @@ def download_release_binary(arch, say):
                 break
         if len(expected) != 64:
             say(f"NOTE: release v{version} has no checksum for {asset}.")
-            return None
+            return None, None
         folder = Path(tempfile.mkdtemp(prefix="osminiai-release-"))
         archive = folder / asset
         with urllib.request.urlopen(f"{base}/{asset}", timeout=300) as resp, open(archive, "wb") as out:
@@ -289,21 +329,69 @@ def download_release_binary(arch, say):
         actual = hashlib.sha256(archive.read_bytes()).hexdigest()
         if actual != expected:
             say(f"NOTE: {asset} did not match its published checksum; not using it.")
-            return None
+            return None, None
+        _validate_release_archive(archive, expected_top=name)
+        say(f"Downloaded the official OSminiAI v{version} release bundle for {asset_arch}; checksum matches SHA256SUMS.txt.")
+        return archive, actual
+    except (urllib.error.URLError, OSError, KeyError, tarfile.TarError) as e:
+        say(f"NOTE: could not download the official OSminiAI release bundle ({e}).")
+        return None, None
+
+
+def download_release_binary(arch, say):
+    """Compatibility wrapper: download the release archive and extract just the osminiai binary."""
+    archive, _ = download_release_archive(arch, say)
+    if not archive:
+        return None
+    try:
+        folder = archive.parent
+        top = archive.name.removesuffix(".tar.gz")
         with tarfile.open(archive, "r:gz") as tar:
-            member = tar.getmember(f"{name}/osminiai")
-            if not member.isfile():
-                return None
+            member = tar.getmember(f"{top}/osminiai")
             src = tar.extractfile(member)
             binary = folder / "osminiai"
             with open(binary, "wb") as out:
                 shutil.copyfileobj(src, out)
         binary.chmod(0o700)
-        say(f"Downloaded the official OSminiAI v{version} program for {asset_arch}; checksum matches SHA256SUMS.txt.")
         return binary
-    except (urllib.error.URLError, OSError, KeyError, tarfile.TarError) as e:
-        say(f"NOTE: could not download the official OSminiAI program ({e}).")
+    except (OSError, KeyError, tarfile.TarError):
         return None
+
+
+def find_release_archive(args, arch):
+    asset_arch = {"aarch64": "linux-arm64", "x86_64": "linux-x86_64"}.get(arch)
+    if getattr(args, "archive", None):
+        return Path(args.archive)
+    if args.binary and str(args.binary).endswith(".tar.gz"):
+        return Path(args.binary)
+    if not asset_arch:
+        return None
+    for folder in (KIT / "cpu-box" / "bin", KIT.parent):
+        if not folder.is_dir():
+            continue
+        matches = sorted(folder.glob(f"osminiai-v*-{asset_arch}.tar.gz"))
+        if matches:
+            return matches[-1]
+    return None
+
+
+def pack_release_dir_for_binary(binary_path):
+    """If binary_path lives inside an unpacked release directory, pack its bundle items into a tar.gz."""
+    parent = Path(binary_path).resolve().parent
+    sibling_markers = ("osminibrowser", "vrooom", "osminiai-tailnet", "skills", "adapters.json")
+    if not any((parent / m).exists() for m in sibling_markers):
+        return None
+    fd, name = tempfile.mkstemp(prefix="osminiai-bundle-", suffix=".tar.gz")
+    os.close(fd)
+    with tarfile.open(name, "w:gz") as t:
+        t.add(binary_path, arcname="osminiai-bundle/osminiai")
+        for item in RELEASE_BUNDLE_ITEMS:
+            if item == "osminiai":
+                continue
+            p = parent / item
+            if p.exists():
+                t.add(p, arcname=f"osminiai-bundle/{item}")
+    return Path(name)
 
 
 def find_binary(args, arch):
@@ -352,11 +440,37 @@ def cmd_install(args, home):
     finally:
         os.unlink(tar)
     say("Copied a clean kit to the server (no settings, keys or private files).")
-    binary = find_binary(args, arch)
-    if not (binary and binary.is_file()) and not args.binary and not args.no_download:
-        binary = download_release_binary(arch, say)
-    if binary and binary.is_file():
-        import hashlib
+    import hashlib
+    archive = None
+    temp_archive = False
+    if getattr(args, "archive", None) or (args.binary and str(args.binary).endswith(".tar.gz")):
+        archive = find_release_archive(args, arch)
+    elif not args.binary:
+        archive = find_release_archive(args, arch)
+        if not (archive and archive.is_file()) and not args.no_download:
+            archive, _ = download_release_archive(arch, say)
+            if archive:
+                temp_archive = True
+    binary = None if (archive and archive.is_file()) else find_binary(args, arch)
+    if not (archive and archive.is_file()) and binary and binary.is_file():
+        packed = pack_release_dir_for_binary(binary)
+        if packed:
+            archive = packed
+            temp_archive = True
+    if archive and archive.is_file():
+        try:
+            _validate_release_archive(archive)
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            r.upload_file(archive, "incoming/osminiai-release.tar.gz", "600")
+            with tempfile.NamedTemporaryFile("w", delete=False) as f:
+                f.write(f"{digest}  osminiai-release.tar.gz\n")
+            r.upload_file(f.name, "incoming/osminiai-release.tar.gz.sha256")
+            os.unlink(f.name)
+            say(f"Sent the full OSminiAI release bundle for {arch} (program, browser, VROOOM, Tailscale helper, and bundled skills).")
+        finally:
+            if temp_archive and archive.exists():
+                archive.unlink(missing_ok=True)
+    elif binary and binary.is_file():
         digest = hashlib.sha256(binary.read_bytes()).hexdigest()
         r.upload_file(binary, "incoming/osminiai", "700")
         with tempfile.NamedTemporaryFile("w", delete=False) as f:
@@ -365,9 +479,9 @@ def cmd_install(args, home):
         os.unlink(f.name)
         say(f"Sent the OSminiAI program for {arch}.")
     else:
-        say(f"NOTE: no OSminiAI program for {arch} was found, so only the switchboard will be installed.")
+        say(f"NOTE: no OSminiAI release bundle or program for {arch} was found, so only the switchboard will be installed.")
         if arch == "aarch64":
-            say("      Oracle's free Arm server needs the Linux Arm version of OSminiAI (osminiai-linux-arm64).")
+            say("      Oracle's free Arm server needs the Linux Arm release of OSminiAI (osminiai-v*-linux-arm64.tar.gz).")
     # Cloud keys: copy only cloud provider keys from this PC's kit .env, never private settings.
     local_env = KIT / ".env"
     if local_env.exists() and args.copy_keys:
@@ -668,7 +782,8 @@ def main():
     p = sub.add_parser("install")
     p.add_argument("--address")
     p.add_argument("--user")
-    p.add_argument("--binary", help="OSminiAI program for the server's processor type")
+    p.add_argument("--binary", help="OSminiAI program (or release .tar.gz) for the server's processor type")
+    p.add_argument("--archive", help="Full OSminiAI release .tar.gz archive for the server's processor type")
     p.add_argument("--no-download", action="store_true", help="do not download the official OSminiAI release when no program is found locally")
     p.add_argument("--local-root", help=argparse.SUPPRESS)
     p.add_argument("--no-systemd", action="store_true")

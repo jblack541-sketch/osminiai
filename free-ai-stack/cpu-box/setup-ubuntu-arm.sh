@@ -92,7 +92,48 @@ fi
 
 mkdir -p "$SERVER_ROOT/bin" "$SERVER_ROOT/home" "$SERVER_ROOT/logs" "$SERVER_ROOT/run"
 chmod 700 "$SERVER_ROOT/home"
-if [[ -f "$SERVER_ROOT/incoming/osminiai" ]]; then
+if [[ -f "$SERVER_ROOT/incoming/osminiai-release.tar.gz" ]]; then
+  if [[ -f "$SERVER_ROOT/incoming/osminiai-release.tar.gz.sha256" ]]; then
+    (cd "$SERVER_ROOT/incoming" && sha256sum -c --quiet osminiai-release.tar.gz.sha256) || { echo "The OSminiAI release bundle arrived damaged. Send it again."; exit 1; }
+  fi
+  STAGE="$SERVER_ROOT/incoming/release-stage"
+  rm -rf "$STAGE"
+  mkdir -p "$STAGE"
+  tar -xzf "$SERVER_ROOT/incoming/osminiai-release.tar.gz" -C "$STAGE"
+  SRC_DIR=""
+  if [[ -f "$STAGE/osminiai" ]]; then
+    SRC_DIR="$STAGE"
+  else
+    for candidate in "$STAGE"/*; do
+      if [[ -d "$candidate" && -f "$candidate/osminiai" ]]; then
+        SRC_DIR="$candidate"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$SRC_DIR" ]]; then
+    rm -rf "$STAGE"
+    echo "The OSminiAI release bundle did not contain the osminiai program." >&2
+    exit 1
+  fi
+  rm -rf "$SERVER_ROOT/bin/osminibrowser" "$SERVER_ROOT/bin/vrooom" "$SERVER_ROOT/bin/skills"
+  for item in "$SRC_DIR"/*; do
+    base="$(basename "$item")"
+    [[ "$base" == "free-ai-stack" ]] && continue
+    rm -rf "$SERVER_ROOT/bin/$base"
+    cp -a "$item" "$SERVER_ROOT/bin/$base"
+  done
+  chmod 755 "$SERVER_ROOT/bin/osminiai"
+  [[ -f "$SERVER_ROOT/bin/osminiai-tailnet" ]] && chmod 755 "$SERVER_ROOT/bin/osminiai-tailnet"
+  [[ -f "$SERVER_ROOT/bin/osminibrowser/headless_shell" ]] && chmod 755 "$SERVER_ROOT/bin/osminibrowser/headless_shell"
+  rm -rf "$STAGE" "$SERVER_ROOT/incoming/osminiai-release.tar.gz" "$SERVER_ROOT/incoming/osminiai-release.tar.gz.sha256"
+  parts=()
+  [[ -x "$SERVER_ROOT/bin/osminibrowser/headless_shell" ]] && parts+=("osminibrowser")
+  [[ -f "$SERVER_ROOT/bin/vrooom/libvulkan_vrooom.so" ]] && parts+=("vrooom")
+  [[ -x "$SERVER_ROOT/bin/osminiai-tailnet" ]] && parts+=("osminiai-tailnet")
+  [[ -d "$SERVER_ROOT/bin/skills" ]] && parts+=("skills")
+  echo "Installed the OSminiAI release bundle: $("$SERVER_ROOT/bin/osminiai" --version 2>/dev/null || echo unknown) (bundled: ${parts[*]:-none})"
+elif [[ -f "$SERVER_ROOT/incoming/osminiai" ]]; then
   if [[ -f "$SERVER_ROOT/incoming/osminiai.sha256" ]]; then
     (cd "$SERVER_ROOT/incoming" && sha256sum -c --quiet osminiai.sha256) || { echo "The OSminiAI program arrived damaged. Send it again."; exit 1; }
   fi

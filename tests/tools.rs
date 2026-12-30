@@ -534,8 +534,10 @@ async fn github_release_resolution_and_catalog_override() {
             "description": "Mock catalog tool",
             "github_repo": "example/demo",
             "asset_linux": "demo-linux.tar.gz",
+            "asset_linux_arm64": "demo-linux.tar.gz",
             "asset_windows": "demo-linux.tar.gz",
             "checksum_linux": "demo-linux.tar.gz.sha256",
+            "checksum_linux_arm64": "demo-linux.tar.gz.sha256",
             "checksum_windows": "demo-linux.tar.gz.sha256",
             "bin_linux": "demo-bin",
             "bin_windows": "demo-bin"
@@ -687,8 +689,10 @@ async fn cli_multi_tool_install_dry_run_and_execution() {
                 "name": "tool-a",
                 "github_repo": "example/tool-a",
                 "asset_linux": "tool-a.zip",
+                "asset_linux_arm64": "tool-a.zip",
                 "asset_windows": "tool-a.zip",
                 "checksum_linux": "tool-a.zip.sha256",
+                "checksum_linux_arm64": "tool-a.zip.sha256",
                 "checksum_windows": "tool-a.zip.sha256",
                 "bin_linux": "tool-a",
                 "bin_windows": "tool-a"
@@ -697,8 +701,10 @@ async fn cli_multi_tool_install_dry_run_and_execution() {
                 "name": "tool-b",
                 "github_repo": "example/tool-b",
                 "asset_linux": "tool-b.zip",
+                "asset_linux_arm64": "tool-b.zip",
                 "asset_windows": "tool-b.zip",
                 "checksum_linux": "tool-b.zip.sha256",
+                "checksum_linux_arm64": "tool-b.zip.sha256",
                 "checksum_windows": "tool-b.zip.sha256",
                 "bin_linux": "tool-b",
                 "bin_windows": "tool-b"
@@ -865,4 +871,132 @@ async fn http_and_mcp_tools_endpoints() {
         .await
         .unwrap();
     assert_eq!(catalog["result"]["isError"], false);
+}
+
+#[tokio::test]
+async fn linux_arm64_catalog_resolves_arm64_assets_and_refuses_blender() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let node_version = "v26.15.1";
+    let node_arm64 = format!("node-{node_version}-linux-arm64.tar.gz");
+    let ffmpeg_arm64 = "ffmpeg-master-latest-linuxarm64-gpl.tar.xz";
+    let uv_arm64 = "uv-aarch64-unknown-linux-gnu.tar.gz";
+    let jq_arm64 = "jq-linux-arm64";
+    let rg_arm64 = "ripgrep-16.0.0-aarch64-unknown-linux-musl.tar.gz";
+    let ytdlp_arm64 = "yt-dlp_linux_aarch64";
+    let im_arm64 = "ImageMagick-7.1.2-39-portable-Q16-HDRI-linux-arm64.tar.xz";
+
+    let mut file_routes = HashMap::new();
+    file_routes.insert(
+        "/index.json".into(),
+        serde_json::to_vec(&json!([
+            {"version": node_version, "lts": "Lithium", "files": ["linux-x64", "linux-arm64", "win-x64-zip"]}
+        ]))
+        .unwrap(),
+    );
+    file_routes.insert(
+        format!("/{node_version}/SHASUMS256.txt"),
+        format!("{}  {node_arm64}\n", "33".repeat(32)).into_bytes(),
+    );
+    file_routes.insert(
+        "/ffmpeg-checksums.sha256".into(),
+        format!("{}  {ffmpeg_arm64}\n", "44".repeat(32)).into_bytes(),
+    );
+    file_routes.insert(
+        "/uv.sha256".into(),
+        format!("{}  {uv_arm64}\n", "55".repeat(32)).into_bytes(),
+    );
+    file_routes.insert(
+        "/jq-sha256sum.txt".into(),
+        format!("{}  {jq_arm64}\n", "66".repeat(32)).into_bytes(),
+    );
+    file_routes.insert(
+        "/rg.sha256".into(),
+        format!("{}  {rg_arm64}\n", "77".repeat(32)).into_bytes(),
+    );
+    file_routes.insert(
+        "/ytdlp-SHA2-256SUMS".into(),
+        format!("{}  {ytdlp_arm64}\n", "88".repeat(32)).into_bytes(),
+    );
+    let files = serve_bytes(file_routes).await;
+
+    let mut api_routes = HashMap::new();
+    api_routes.insert(
+        "/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest".into(),
+        serde_json::to_vec(&json!({"assets": [
+            {"name": ffmpeg_arm64, "browser_download_url": format!("{files}/{ffmpeg_arm64}")},
+            {"name": "checksums.sha256", "browser_download_url": format!("{files}/ffmpeg-checksums.sha256")}
+        ]})).unwrap(),
+    );
+    api_routes.insert(
+        "/repos/astral-sh/uv/releases/latest".into(),
+        serde_json::to_vec(&json!({"assets": [
+            {"name": uv_arm64, "browser_download_url": format!("{files}/{uv_arm64}")},
+            {"name": format!("{uv_arm64}.sha256"), "browser_download_url": format!("{files}/uv.sha256")}
+        ]})).unwrap(),
+    );
+    api_routes.insert(
+        "/repos/jqlang/jq/releases/latest".into(),
+        serde_json::to_vec(&json!({"assets": [
+            {"name": jq_arm64, "browser_download_url": format!("{files}/{jq_arm64}")},
+            {"name": "sha256sum.txt", "browser_download_url": format!("{files}/jq-sha256sum.txt")}
+        ]})).unwrap(),
+    );
+    api_routes.insert(
+        "/repos/BurntSushi/ripgrep/releases/latest".into(),
+        serde_json::to_vec(&json!({"assets": [
+            {"name": rg_arm64, "browser_download_url": format!("{files}/{rg_arm64}")},
+            {"name": format!("{rg_arm64}.sha256"), "browser_download_url": format!("{files}/rg.sha256")}
+        ]})).unwrap(),
+    );
+    api_routes.insert(
+        "/repos/yt-dlp/yt-dlp/releases/latest".into(),
+        serde_json::to_vec(&json!({"assets": [
+            {"name": ytdlp_arm64, "browser_download_url": format!("{files}/{ytdlp_arm64}")},
+            {"name": "SHA2-256SUMS", "browser_download_url": format!("{files}/ytdlp-SHA2-256SUMS")}
+        ]})).unwrap(),
+    );
+    api_routes.insert(
+        "/repos/ImageMagick/ImageMagick/releases/latest".into(),
+        serde_json::to_vec(&json!({"assets": [
+            {"name": im_arm64, "browser_download_url": format!("{files}/{im_arm64}")}
+        ]})).unwrap(),
+    );
+    let api = serve_bytes(api_routes).await;
+
+    fs::write(
+        home.join("tools-policy.json"),
+        serde_json::to_vec_pretty(&ToolsPolicy {
+            allow_http: true,
+            github_api: Some(api),
+            nodejs_dist: Some(files),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    for (name, expected_asset) in [
+        ("ffmpeg", ffmpeg_arm64),
+        ("uv", uv_arm64),
+        ("node", node_arm64.as_str()),
+        ("jq", jq_arm64),
+        ("ripgrep", rg_arm64),
+        ("yt-dlp", ytdlp_arm64),
+        ("imagemagick", im_arm64),
+    ] {
+        let resolved = resolve_portable_download(&home, name, ToolOs::LinuxArm64)
+            .await
+            .unwrap_or_else(|e| panic!("resolve {name} on linux-arm64 failed: {e}"));
+        assert_eq!(resolved.os, "linux-arm64");
+        assert_eq!(resolved.asset, expected_asset);
+    }
+
+    let blender_err = resolve_portable_download(&home, "blender", ToolOs::LinuxArm64)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(blender_err.contains("Linux ARM64"), "unexpected error: {blender_err}");
 }

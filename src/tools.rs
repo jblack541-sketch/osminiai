@@ -26,13 +26,19 @@ pub struct ToolCatalogEntry {
     #[serde(default)]
     pub asset_linux: Option<String>,
     #[serde(default)]
+    pub asset_linux_arm64: Option<String>,
+    #[serde(default)]
     pub asset_windows: Option<String>,
     #[serde(default)]
     pub checksum_linux: Option<String>,
     #[serde(default)]
+    pub checksum_linux_arm64: Option<String>,
+    #[serde(default)]
     pub checksum_windows: Option<String>,
     #[serde(default)]
     pub bin_linux: Option<String>,
+    #[serde(default)]
+    pub bin_linux_arm64: Option<String>,
     #[serde(default)]
     pub bin_windows: Option<String>,
     #[serde(default)]
@@ -69,6 +75,7 @@ pub struct ToolsPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolOs {
     LinuxX86_64,
+    LinuxArm64,
     WindowsX86_64,
 }
 
@@ -76,6 +83,8 @@ impl ToolOs {
     pub fn host() -> Self {
         if cfg!(windows) {
             Self::WindowsX86_64
+        } else if cfg!(target_arch = "aarch64") {
+            Self::LinuxArm64
         } else {
             Self::LinuxX86_64
         }
@@ -84,6 +93,7 @@ impl ToolOs {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::LinuxX86_64 => "linux-x86_64",
+            Self::LinuxArm64 => "linux-arm64",
             Self::WindowsX86_64 => "windows-x86_64",
         }
     }
@@ -183,7 +193,9 @@ pub fn builtin_catalog() -> Vec<ToolCatalogEntry> {
             "Record, convert, and stream audio and video.",
             Some("FFmpeg-Builds/FFmpeg-Builds"),
             Some("ffmpeg-master-latest-linux64-gpl.tar.xz"),
+            Some("ffmpeg-master-latest-linuxarm64-gpl.tar.xz"),
             Some("ffmpeg-master-latest-win64-gpl.zip"),
+            Some("checksums.sha256"),
             Some("checksums.sha256"),
             Some("checksums.sha256"),
             Some("bin/ffmpeg"),
@@ -200,8 +212,10 @@ pub fn builtin_catalog() -> Vec<ToolCatalogEntry> {
             "Fast Python package and project manager.",
             Some("astral-sh/uv"),
             Some("uv-x86_64-unknown-linux-gnu.tar.gz"),
+            Some("uv-aarch64-unknown-linux-gnu.tar.gz"),
             Some("uv-x86_64-pc-windows-msvc.zip"),
             Some("uv-x86_64-unknown-linux-gnu.tar.gz.sha256"),
+            Some("uv-aarch64-unknown-linux-gnu.tar.gz.sha256"),
             Some("uv-x86_64-pc-windows-msvc.zip.sha256"),
             Some("uv"),
             Some("uv.exe"),
@@ -217,7 +231,9 @@ pub fn builtin_catalog() -> Vec<ToolCatalogEntry> {
             "JavaScript runtime for local tools and scripts.",
             None,
             Some("node-v*-linux-x64.tar.gz"),
+            Some("node-v*-linux-arm64.tar.gz"),
             Some("node-v*-win-x64.zip"),
+            Some("SHASUMS256.txt"),
             Some("SHASUMS256.txt"),
             Some("SHASUMS256.txt"),
             Some("bin/node"),
@@ -234,7 +250,9 @@ pub fn builtin_catalog() -> Vec<ToolCatalogEntry> {
             "Command-line JSON processor.",
             Some("jqlang/jq"),
             Some("jq-linux-amd64"),
+            Some("jq-linux-arm64"),
             Some("jq-windows-amd64.exe"),
+            Some("sha256sum.txt"),
             Some("sha256sum.txt"),
             Some("sha256sum.txt"),
             Some("jq"),
@@ -251,8 +269,10 @@ pub fn builtin_catalog() -> Vec<ToolCatalogEntry> {
             "Fast recursive text search.",
             Some("BurntSushi/ripgrep"),
             Some("ripgrep-*-x86_64-unknown-linux-musl.tar.gz"),
+            Some("ripgrep-*-aarch64-unknown-linux-musl.tar.gz"),
             Some("ripgrep-*-x86_64-pc-windows-msvc.zip"),
             None,
+            Some("ripgrep-*-aarch64-unknown-linux-musl.tar.gz.sha256"),
             None,
             Some("rg"),
             Some("rg.exe"),
@@ -268,7 +288,9 @@ pub fn builtin_catalog() -> Vec<ToolCatalogEntry> {
             "Download videos from supported sites.",
             Some("yt-dlp/yt-dlp"),
             Some("yt-dlp_linux"),
+            Some("yt-dlp_linux_aarch64"),
             Some("yt-dlp.exe"),
+            Some("SHA2-256SUMS"),
             Some("SHA2-256SUMS"),
             Some("SHA2-256SUMS"),
             Some("yt-dlp"),
@@ -285,7 +307,9 @@ pub fn builtin_catalog() -> Vec<ToolCatalogEntry> {
             "Convert and edit images.",
             Some("ImageMagick/ImageMagick"),
             Some("ImageMagick-*-portable-Q16-HDRI-linux-x64.tar.xz"),
+            Some("ImageMagick-*-portable-Q16-HDRI-linux-arm64.tar.xz"),
             Some("ImageMagick-*-portable-Q16-HDRI-x64.7z"),
+            None,
             None,
             None,
             Some("bin/magick"),
@@ -302,8 +326,10 @@ pub fn builtin_catalog() -> Vec<ToolCatalogEntry> {
             "Portable Blender for headless renders.",
             None,
             Some("blender-5.3.1-linux-x64.tar.xz"),
+            None,
             Some("blender-5.3.1-windows-x64.zip"),
             Some("32949925325bb85ee4273ea4c05841aa7abad81c5549c1543409f6824bc182fe"),
+            None,
             Some("7545c1e6e505297e8ba63d2cd6939daeba6c90c91946a8f6b7ef741e334b8005"),
             Some("blender-5.3.1-linux-x64/blender"),
             Some("blender-5.3.1-windows-x64/blender.exe"),
@@ -323,8 +349,10 @@ fn catalog_entry(
     description: &str,
     github_repo: Option<&str>,
     asset_linux: Option<&str>,
+    asset_linux_arm64: Option<&str>,
     asset_windows: Option<&str>,
     checksum_linux: Option<&str>,
+    checksum_linux_arm64: Option<&str>,
     checksum_windows: Option<&str>,
     bin_linux: Option<&str>,
     bin_windows: Option<&str>,
@@ -340,10 +368,13 @@ fn catalog_entry(
         description: description.into(),
         github_repo: github_repo.map(|s| s.to_string()),
         asset_linux: asset_linux.map(|s| s.to_string()),
+        asset_linux_arm64: asset_linux_arm64.map(|s| s.to_string()),
         asset_windows: asset_windows.map(|s| s.to_string()),
         checksum_linux: checksum_linux.map(|s| s.to_string()),
+        checksum_linux_arm64: checksum_linux_arm64.map(|s| s.to_string()),
         checksum_windows: checksum_windows.map(|s| s.to_string()),
         bin_linux: bin_linux.map(|s| s.to_string()),
+        bin_linux_arm64: None,
         bin_windows: bin_windows.map(|s| s.to_string()),
         adapter: adapter.map(|s| s.to_string()),
         allowed_flags: allowed_flags.iter().map(|s| s.to_string()).collect(),
@@ -478,6 +509,7 @@ fn current_os() -> &'static str {
 fn asset_for_os(entry: &ToolCatalogEntry, os: ToolOs) -> Option<String> {
     match os {
         ToolOs::WindowsX86_64 => entry.asset_windows.clone(),
+        ToolOs::LinuxArm64 => entry.asset_linux_arm64.clone(),
         ToolOs::LinuxX86_64 => entry.asset_linux.clone(),
     }
 }
@@ -485,6 +517,7 @@ fn asset_for_os(entry: &ToolCatalogEntry, os: ToolOs) -> Option<String> {
 fn checksum_for_os(entry: &ToolCatalogEntry, os: ToolOs) -> Option<String> {
     match os {
         ToolOs::WindowsX86_64 => entry.checksum_windows.clone(),
+        ToolOs::LinuxArm64 => entry.checksum_linux_arm64.clone(),
         ToolOs::LinuxX86_64 => entry.checksum_linux.clone(),
     }
 }
@@ -493,6 +526,10 @@ fn bin_for_os(entry: &ToolCatalogEntry, os: ToolOs) -> Option<String> {
     match os {
         ToolOs::WindowsX86_64 => entry
             .bin_windows
+            .clone()
+            .or_else(|| entry.bin_linux.clone()),
+        ToolOs::LinuxArm64 => entry
+            .bin_linux_arm64
             .clone()
             .or_else(|| entry.bin_linux.clone()),
         ToolOs::LinuxX86_64 => entry.bin_linux.clone(),
@@ -639,6 +676,7 @@ pub fn pick_latest_node_lts(index: &Value) -> Result<String> {
 pub fn node_archive_name(version: &str, os: ToolOs) -> String {
     match os {
         ToolOs::LinuxX86_64 => format!("node-{version}-linux-x64.tar.gz"),
+        ToolOs::LinuxArm64 => format!("node-{version}-linux-arm64.tar.gz"),
         ToolOs::WindowsX86_64 => format!("node-{version}-win-x64.zip"),
     }
 }
@@ -686,8 +724,9 @@ async fn resolve_github_asset(
     })?;
     let pattern = asset_for_os(entry, os).ok_or_else(|| {
         OsMiniError::Invalid(format!(
-            "catalog tool '{}' has no portable asset for this OS; use --system if policy allows",
-            entry.name
+            "catalog tool '{}' does not have an official portable build for {}; use --system if policy allows",
+            entry.name,
+            os.as_str()
         ))
     })?;
     let api = format!("{}/repos/{repo}/releases/latest", github_api_base(policy));
@@ -717,8 +756,18 @@ async fn resolve_catalog_asset(
     allow_http: bool,
 ) -> Result<(String, String, Option<String>)> {
     if entry.resolver.as_deref() == Some("blender-dist") {
-        let asset = asset_for_os(entry, os)
-            .ok_or_else(|| OsMiniError::Invalid("missing Blender asset".into()))?;
+        let asset = asset_for_os(entry, os).ok_or_else(|| {
+            if os == ToolOs::LinuxArm64 {
+                OsMiniError::Invalid(
+                    "Blender does not publish an official Linux ARM64 portable build yet. On Linux ARM64, install Blender with your system package manager (--system, if policy allows) or run Blender renders on an x86_64 Linux or Windows computer.".into(),
+                )
+            } else {
+                OsMiniError::Invalid(format!(
+                    "Blender has no official portable build for {}",
+                    os.as_str()
+                ))
+            }
+        })?;
         let digest = checksum_for_os(entry, os)
             .filter(|s| is_sha256(s))
             .ok_or_else(|| OsMiniError::Invalid("missing Blender checksum".into()))?;
@@ -1471,9 +1520,44 @@ mod tests {
             "node-v26.15.1-linux-x64.tar.gz"
         );
         assert_eq!(
+            node_archive_name("v26.15.1", ToolOs::LinuxArm64),
+            "node-v26.15.1-linux-arm64.tar.gz"
+        );
+        assert_eq!(
             node_archive_name("v26.15.1", ToolOs::WindowsX86_64),
             "node-v26.15.1-win-x64.zip"
         );
+    }
+
+    #[tokio::test]
+    async fn blender_refuses_linux_arm64_with_plain_message() {
+        let entry = builtin_catalog()
+            .into_iter()
+            .find(|e| e.name == "blender")
+            .unwrap();
+        assert!(asset_for_os(&entry, ToolOs::LinuxArm64).is_none());
+        let err = resolve_catalog_asset(&ToolsPolicy::default(), &entry, ToolOs::LinuxArm64, false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Linux ARM64"), "unexpected error: {err}");
+        assert!(err.contains("--system"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn builtin_catalog_patterns_cover_linux_arm64_and_refuse_blender() {
+        let catalog = builtin_catalog();
+        for name in ["ffmpeg", "uv", "node", "jq", "ripgrep", "yt-dlp", "imagemagick"] {
+            let entry = catalog.iter().find(|item| item.name == name).unwrap();
+            let asset = asset_for_os(entry, ToolOs::LinuxArm64)
+                .unwrap_or_else(|| panic!("{name} missing linux-arm64 asset"));
+            assert!(
+                asset.contains("arm64") || asset.contains("aarch64"),
+                "{name} linux-arm64 asset should target arm64/aarch64, got {asset}"
+            );
+        }
+        let blender = catalog.iter().find(|item| item.name == "blender").unwrap();
+        assert!(asset_for_os(blender, ToolOs::LinuxArm64).is_none());
     }
 
     #[test]

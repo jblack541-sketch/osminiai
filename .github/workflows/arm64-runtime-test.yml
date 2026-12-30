@@ -50,6 +50,8 @@ jobs:
           echo "VROOOM_ICD_DIR=$RUNNER_TEMP/arm64-runtimes/vrooom-linux-arm64" >> "$GITHUB_ENV"
       - name: Rust unit and integration tests
         run: RUSTFLAGS="-D warnings" cargo test --locked --all-targets
+      - name: Cloud server full-bundle tests
+        run: python3 -m unittest -v tests/test_cloud_server.py
       - name: Package ARM64 release archive with OSminiBrowser and VROOOM
         run: |
           chmod +x scripts/package-release-arm64.sh

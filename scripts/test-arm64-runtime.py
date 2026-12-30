@@ -206,7 +206,7 @@ def main():
             # Capture DOM to verify rendered text / WebGL renderer string
             cmd_dom = [
                 str(osminiai_bin), "--home", str(home_dir),
-                "adapters", "run", "headless_browser_dom",
+                "adapters", "run", "headless_browser_dump_dom",
                 "--url", f"http://127.0.0.1:{port}{path}",
                 "--output", dom_vfs,
                 "--wait-ms", "600",
@@ -219,13 +219,12 @@ def main():
                 raise SystemExit(f"{name} dom failed (rc={rc2}):\nSTDOUT:{out2}\nSTDERR:{err2}")
 
             dom_host = out_dir / f"{name}.html"
-            rc_dexp, dom_text, err_dexp, _ = run_cmd([
-                str(osminiai_bin), "--home", str(home_dir),
-                "vfs", "read", dom_vfs,
-            ])
-            if rc_dexp != 0:
-                raise SystemExit(f"{name} vfs read failed: {err_dexp}")
-            dom_host.write_text(dom_text)
+            dom_matches = list(home_dir.rglob(dom_vfs))
+            if dom_matches:
+                dom_text = dom_matches[0].read_text(encoding="utf-8", errors="replace")
+            else:
+                dom_text = out2
+            dom_host.write_text(dom_text, encoding="utf-8")
 
             unmasked = ""
             m = re.search(r"UNMASKED_RENDERER:\s*([^<\n]+)", dom_text)
@@ -259,6 +258,41 @@ def main():
         capture("webgl-swiftshader", "/webgl.html", "swiftshader", "SwiftShader")
     finally:
         httpd.shutdown()
+        httpd.server_close()
+
+    # 2. Verify Linux ARM64 portable tools catalog & Blender refusal on real aarch64
+    rc_cat, cat_out, cat_err, dt_cat = run_cmd([str(osminiai_bin), "--home", str(home_dir), "tools", "catalog"])
+    if rc_cat != 0:
+        raise SystemExit(f"tools catalog failed (rc={rc_cat}): {cat_err}")
+    catalog = json.loads(cat_out)
+    by_name = {item["name"]: item for item in catalog}
+    expected_arm_tools = ["ffmpeg", "uv", "node", "jq", "ripgrep", "yt-dlp", "imagemagick"]
+    for tname in expected_arm_tools:
+        item = by_name.get(tname)
+        assert item is not None, f"missing tool {tname} in catalog"
+        assert item["os"] == "linux-arm64", f"{tname}: expected linux-arm64, got {item['os']}"
+        asset = item.get("asset") or ""
+        assert ("arm64" in asset.lower() or "aarch64" in asset.lower()), f"{tname}: expected arm64/aarch64 asset, got {asset!r}"
+    blender_item = by_name["blender"]
+    assert blender_item["os"] == "linux-arm64"
+    assert blender_item.get("asset") is None, f"blender should have no linux-arm64 asset, got {blender_item.get('asset')!r}"
+
+    rc_bl, bl_out, bl_err, dt_bl = run_cmd([
+        str(osminiai_bin), "--home", str(home_dir), "tools", "install", "blender", "--dry-run"
+    ])
+    if rc_bl == 0:
+        raise SystemExit(f"blender --dry-run unexpectedly succeeded on linux-arm64: {bl_out}")
+    bl_msg = (bl_out + " " + bl_err).strip()
+    assert "Linux ARM64" in bl_msg, f"blender refusal missing plain Linux ARM64 message: {bl_msg!r}"
+    report["checks"]["tools_catalog_arm64"] = {
+        "pass": True,
+        "elapsed_s": dt_cat,
+        "arm64_tools": {t: by_name[t]["asset"] for t in expected_arm_tools},
+        "blender_asset": blender_item.get("asset"),
+        "blender_refusal_elapsed_s": dt_bl,
+        "blender_refusal_message": bl_msg[:240],
+    }
+    print(f"[PASS] tools_catalog_arm64: 7 ARM64 tools verified, blender refused cleanly")
 
     (out_dir / "test-report.json").write_text(json.dumps(report, indent=2) + "\n")
     print("=== ALL ARM64 RUNTIME QA CHECKS PASSED ===")
