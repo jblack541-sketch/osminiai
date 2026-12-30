@@ -11,10 +11,13 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_LARGE_DOWNLOAD_BYTES: u64 = 3 * 1024 * 1024 * 1024;
 const MAX_NAME_LEN: usize = 64;
 const MANIFEST_NAME: &str = "osminiai-tool.json";
 const DOWNLOAD_TIMEOUT_SECS: u64 = 300;
+const STREAM_DOWNLOAD_TIMEOUT_SECS: u64 = 900;
 const NODEJS_RESOLVER: &str = "nodejs-dist";
+const GITHUB_DIRECT_LATEST_RESOLVER: &str = "github-direct-latest";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCatalogEntry {
@@ -53,7 +56,8 @@ pub struct ToolCatalogEntry {
     pub brew_pkg: Option<String>,
     #[serde(default)]
     pub apt_pkg: Option<String>,
-    /// Optional resolver override. `nodejs-dist` uses https://nodejs.org/dist.
+    /// Optional resolver override. `nodejs-dist` uses https://nodejs.org/dist;
+    /// `github-direct-latest` downloads from https://github.com/<repo>/releases/latest/download/.
     #[serde(default)]
     pub resolver: Option<String>,
 }
@@ -405,6 +409,8 @@ fn catalog_entry(
             Some(NODEJS_RESOLVER.into())
         } else if name == "blender" {
             Some("blender-dist".into())
+        } else if name == "ollama" {
+            Some(GITHUB_DIRECT_LATEST_RESOLVER.into())
         } else {
             None
         },
@@ -572,7 +578,19 @@ pub fn match_release_asset(release: &Value, pattern: &str) -> Option<(String, St
     None
 }
 
+fn normalize_checksum_filename(raw: &str) -> &str {
+    let mut name = raw.trim().trim_start_matches('*');
+    while let Some(rest) = name
+        .strip_prefix("./")
+        .or_else(|| name.strip_prefix(".\\"))
+    {
+        name = rest;
+    }
+    name
+}
+
 pub fn parse_checksum_text(text: &str, asset_name: &str) -> Option<String> {
+    let target = normalize_checksum_filename(asset_name);
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -586,12 +604,15 @@ pub fn parse_checksum_text(text: &str, asset_name: &str) -> Option<String> {
             return Some(parts[0].to_ascii_lowercase());
         }
         if parts.len() >= 2 && is_sha256(parts[0]) {
-            let file = parts[1].trim_start_matches('*');
-            if file.ends_with(asset_name) || asset_name.ends_with(file) {
+            let file = normalize_checksum_filename(parts[1]);
+            if file == target || file.rsplit(['/', '\\']).next() == Some(target) {
                 return Some(parts[0].to_ascii_lowercase());
             }
         }
-        if parts.len() >= 2 && is_sha256(parts[parts.len() - 1]) && parts[0].contains(asset_name) {
+        if parts.len() >= 2
+            && is_sha256(parts[parts.len() - 1])
+            && (parts[0].contains(target) || parts.get(1).is_some_and(|p| p.contains(target)))
+        {
             return Some(parts[parts.len() - 1].to_ascii_lowercase());
         }
     }
@@ -612,6 +633,15 @@ fn github_api_base(policy: &ToolsPolicy) -> String {
         .to_string()
 }
 
+fn github_web_base() -> String {
+    std::env::var("OSMINIAI_GITHUB_WEB")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "https://github.com".into())
+        .trim_end_matches('/')
+        .to_string()
+}
+
 fn nodejs_dist_base(policy: &ToolsPolicy) -> String {
     policy
         .nodejs_dist
@@ -620,6 +650,14 @@ fn nodejs_dist_base(policy: &ToolsPolicy) -> String {
         .unwrap_or_else(|| "https://nodejs.org/dist".into())
         .trim_end_matches('/')
         .to_string()
+}
+
+fn max_download_bytes_for(name: &str) -> u64 {
+    if name == "ollama" {
+        MAX_LARGE_DOWNLOAD_BYTES
+    } else {
+        MAX_DOWNLOAD_BYTES
+    }
 }
 
 async fn fetch_bytes(url: &str, allow_http: bool) -> Result<Vec<u8>> {
@@ -644,6 +682,57 @@ async fn fetch_bytes(url: &str, allow_http: bool) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 
+async fn download_to_file(
+    url: &str,
+    dest: &Path,
+    allow_http: bool,
+    max_bytes: u64,
+) -> Result<(u64, String)> {
+    use tokio::io::AsyncWriteExt;
+
+    check_download_url(url, allow_http)?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(STREAM_DOWNLOAD_TIMEOUT_SECS))
+        .user_agent("osminiai-tools")
+        .build()?;
+    let mut response = client.get(url).send().await?;
+    if !response.status().is_success() {
+        return Err(OsMiniError::Other(format!(
+            "download failed with status {}",
+            response.status()
+        )));
+    }
+    if let Some(content_len) = response.content_length() {
+        if content_len > max_bytes {
+            return Err(OsMiniError::Limit(
+                "download is larger than the tool install limit".into(),
+            ));
+        }
+    }
+    let file = tokio::fs::File::create(dest).await?;
+    let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    while let Some(chunk) = response.chunk().await? {
+        total = total.saturating_add(chunk.len() as u64);
+        if total > max_bytes {
+            drop(writer);
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(OsMiniError::Limit(
+                "download is larger than the tool install limit".into(),
+            ));
+        }
+        hasher.update(&chunk);
+        writer.write_all(&chunk).await?;
+    }
+    writer.flush().await?;
+    let file = writer.into_inner();
+    file.sync_all().await?;
+    drop(file);
+    Ok((total, hex::encode(hasher.finalize())))
+}
+
 fn check_download_url(url: &str, allow_http: bool) -> Result<()> {
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("https://") {
@@ -659,6 +748,79 @@ fn check_download_url(url: &str, allow_http: bool) -> Result<()> {
 
 fn uses_nodejs_dist(entry: &ToolCatalogEntry) -> bool {
     entry.resolver.as_deref() == Some(NODEJS_RESOLVER) || entry.name == "node"
+}
+
+fn uses_github_direct_latest(entry: &ToolCatalogEntry) -> bool {
+    entry.resolver.as_deref() == Some(GITHUB_DIRECT_LATEST_RESOLVER) || entry.name == "ollama"
+}
+
+fn direct_latest_urls(
+    base: &str,
+    repo: &str,
+    asset: &str,
+    checksum: Option<&str>,
+) -> (String, Option<String>) {
+    let base = base.trim_end_matches('/');
+    let archive_url = format!("{base}/{repo}/releases/latest/download/{asset}");
+    let checksum_url = checksum
+        .filter(|s| !s.is_empty())
+        .map(|file| format!("{base}/{repo}/releases/latest/download/{file}"));
+    (archive_url, checksum_url)
+}
+
+async fn resolve_github_direct_latest(
+    entry: &ToolCatalogEntry,
+    os: ToolOs,
+    allow_http: bool,
+) -> Result<(String, String, Option<String>)> {
+    resolve_github_direct_latest_from(&github_web_base(), entry, os, allow_http).await
+}
+
+async fn resolve_github_direct_latest_from(
+    base: &str,
+    entry: &ToolCatalogEntry,
+    os: ToolOs,
+    allow_http: bool,
+) -> Result<(String, String, Option<String>)> {
+    let repo = entry.github_repo.as_deref().ok_or_else(|| {
+        OsMiniError::Invalid(format!(
+            "catalog tool '{}' has no GitHub repo or portable asset for this OS",
+            entry.name
+        ))
+    })?;
+    let asset_name = asset_for_os(entry, os).ok_or_else(|| {
+        OsMiniError::Invalid(format!(
+            "catalog tool '{}' does not have an official portable build for {}; use --system if policy allows",
+            entry.name,
+            os.as_str()
+        ))
+    })?;
+    if asset_name.contains('*') || asset_name.contains('?') || asset_name.contains('[') {
+        return Err(OsMiniError::Invalid(format!(
+            "catalog tool '{}' uses {GITHUB_DIRECT_LATEST_RESOLVER} and requires an exact asset filename, got '{asset_name}'",
+            entry.name
+        )));
+    }
+    let checksum_file = checksum_for_os(entry, os);
+    let (url, checksum_url) =
+        direct_latest_urls(base, repo, &asset_name, checksum_file.as_deref());
+    let mut sha = None;
+    if let Some(checksum_url) = checksum_url {
+        let checksum_bytes = fetch_bytes(
+            &checksum_url,
+            allow_http || checksum_url.starts_with("http://"),
+        )
+        .await?;
+        let text = String::from_utf8_lossy(&checksum_bytes);
+        sha = parse_checksum_text(&text, &asset_name);
+        if sha.is_none() {
+            return Err(OsMiniError::NotFound(format!(
+                "{} did not list {asset_name}",
+                checksum_file.as_deref().unwrap_or("checksum file")
+            )));
+        }
+    }
+    Ok((asset_name, url, sha))
 }
 
 pub fn pick_latest_node_lts(index: &Value) -> Result<String> {
@@ -795,6 +957,8 @@ async fn resolve_catalog_asset(
     }
     if uses_nodejs_dist(entry) {
         resolve_nodejs_asset(policy, os, allow_http).await
+    } else if uses_github_direct_latest(entry) {
+        resolve_github_direct_latest(entry, os, allow_http).await
     } else {
         resolve_github_asset(policy, entry, os, allow_http).await
     }
@@ -874,25 +1038,37 @@ pub async fn preview_or_install(home: &Path, req: InstallRequest) -> Result<Inst
         });
     }
 
-    let bytes = fetch_bytes(&url, allow_http).await?;
-    let actual = hex::encode(Sha256::digest(&bytes));
-    if let Some(expected) = &sha256 {
-        if actual != expected.to_ascii_lowercase() {
-            return Err(OsMiniError::Policy(format!(
-                "SHA-256 mismatch for {}: expected {expected}, got {actual}",
-                req.name
-            )));
+    let tools_root = home.join("tools");
+    fs::create_dir_all(&tools_root)?;
+    let staging = tools_root.join(format!(".staging-{}-{}", req.name, uuid::Uuid::new_v4()));
+    fs::create_dir_all(&staging)?;
+    let install_result: Result<InstalledTool> = async {
+        let archive_name = archive_name_from_url(&url);
+        let archive_path = staging.join(&archive_name);
+        let max_bytes = max_download_bytes_for(&req.name);
+        let (_downloaded_bytes, actual) =
+            download_to_file(&url, &archive_path, allow_http, max_bytes).await?;
+        if let Some(expected) = &sha256 {
+            if actual != expected.to_ascii_lowercase() {
+                return Err(OsMiniError::Policy(format!(
+                    "SHA-256 mismatch for {}: expected {expected}, got {actual}",
+                    req.name
+                )));
+            }
         }
+        install_staged_archive(
+            &tools_root,
+            &staging,
+            &archive_path,
+            &req.name,
+            &url,
+            bin_hint.as_deref(),
+            sha256.clone().or(Some(actual)),
+        )
     }
-
-    let installed = install_portable_bytes(
-        home,
-        &req.name,
-        &bytes,
-        &url,
-        bin_hint.as_deref(),
-        sha256.clone().or(Some(actual)),
-    )?;
+    .await;
+    let _ = fs::remove_dir_all(&staging);
+    let installed = install_result?;
     register_adapter(home, &installed, entry.as_ref())?;
     Ok(InstallPreview {
         ok: true,
@@ -1041,50 +1217,40 @@ fn command_exists(name: &str) -> bool {
     false
 }
 
-fn install_portable_bytes(
-    home: &Path,
+fn install_staged_archive(
+    tools_root: &Path,
+    staging: &Path,
+    archive_path: &Path,
     name: &str,
-    bytes: &[u8],
     source: &str,
     bin_hint: Option<&str>,
     sha256: Option<String>,
 ) -> Result<InstalledTool> {
-    let tools_root = home.join("tools");
-    fs::create_dir_all(&tools_root)?;
-    let staging = tools_root.join(format!(".staging-{name}-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&staging)?;
-    let result = (|| {
-        let archive_name = archive_name_from_url(source);
-        let archive_path = staging.join(&archive_name);
-        fs::write(&archive_path, bytes)?;
-        let extract_dir = staging.join("root");
-        fs::create_dir_all(&extract_dir)?;
-        extract_archive(&archive_path, &extract_dir, name)?;
-        let binary = find_installed_binary(&extract_dir, name, bin_hint)?;
-        make_executable(&binary)?;
-        let dest = tools_root.join(name);
-        if dest.exists() {
-            fs::remove_dir_all(&dest)?;
-        }
-        fs::rename(&extract_dir, &dest)?;
-        let relative = binary
-            .strip_prefix(&extract_dir)
-            .unwrap_or(binary.as_path())
-            .to_path_buf();
-        let final_binary = dest.join(relative);
-        let tool = InstalledTool {
-            name: name.to_string(),
-            path: dest.display().to_string(),
-            binary: final_binary.display().to_string(),
-            sha256,
-            source: source.to_string(),
-            adapter: None,
-        };
-        fs::write(dest.join(MANIFEST_NAME), serde_json::to_vec_pretty(&tool)?)?;
-        Ok(tool)
-    })();
-    let _ = fs::remove_dir_all(&staging);
-    result
+    let extract_dir = staging.join("root");
+    fs::create_dir_all(&extract_dir)?;
+    extract_archive(archive_path, &extract_dir, name)?;
+    let binary = find_installed_binary(&extract_dir, name, bin_hint)?;
+    make_executable(&binary)?;
+    let dest = tools_root.join(name);
+    if dest.exists() {
+        fs::remove_dir_all(&dest)?;
+    }
+    fs::rename(&extract_dir, &dest)?;
+    let relative = binary
+        .strip_prefix(&extract_dir)
+        .unwrap_or(binary.as_path())
+        .to_path_buf();
+    let final_binary = dest.join(relative);
+    let tool = InstalledTool {
+        name: name.to_string(),
+        path: dest.display().to_string(),
+        binary: final_binary.display().to_string(),
+        sha256,
+        source: source.to_string(),
+        adapter: None,
+    };
+    fs::write(dest.join(MANIFEST_NAME), serde_json::to_vec_pretty(&tool)?)?;
+    Ok(tool)
 }
 
 fn archive_name_from_url(url: &str) -> String {
@@ -1669,6 +1835,10 @@ mod tests {
         let ollama = catalog.iter().find(|item| item.name == "ollama").unwrap();
         assert_eq!(ollama.github_repo.as_deref(), Some("ollama/ollama"));
         assert_eq!(
+            ollama.resolver.as_deref(),
+            Some(GITHUB_DIRECT_LATEST_RESOLVER)
+        );
+        assert_eq!(
             asset_for_os(ollama, ToolOs::LinuxX86_64).as_deref(),
             Some("ollama-linux-amd64.tar.zst")
         );
@@ -1746,5 +1916,181 @@ mod tests {
         let extracted = dest.join("bin/ollama");
         assert!(extracted.is_file());
         assert_eq!(fs::read(&extracted).unwrap(), b"#!/bin/sh\necho ollama\n");
+    }
+
+    async fn spawn_mock_http(
+        routes: Vec<(String, Vec<u8>, bool)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let routes = routes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    if let Some((_, body, send_content_length)) =
+                        routes.iter().find(|(p, _, _)| p == path)
+                    {
+                        let header = if *send_content_length {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                        } else {
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string()
+                        };
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(body).await;
+                    } else {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn parses_dot_slash_checksum_filenames() {
+        let amd64 = "af4d3fd0123456789abcdef0123456789abcdef0123456789abcdef012345678";
+        let rocm = "1111111111111111111111111111111111111111111111111111111111111111";
+        let arm64 = "2222222222222222222222222222222222222222222222222222222222222222";
+        let text = format!(
+            "{rocm}  ./ollama-linux-amd64-rocm.tar.zst\n\
+             {amd64}  ./ollama-linux-amd64.tar.zst\n\
+             {arm64}  *./ollama-linux-arm64.tar.zst\n"
+        );
+        assert_eq!(
+            parse_checksum_text(&text, "ollama-linux-amd64.tar.zst").as_deref(),
+            Some(amd64)
+        );
+        assert_eq!(
+            parse_checksum_text(&text, "ollama-linux-arm64.tar.zst").as_deref(),
+            Some(arm64)
+        );
+        assert_eq!(
+            parse_checksum_text(&text, "ollama-darwin.tgz"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn github_direct_latest_resolves_without_api() {
+        let ollama = builtin_catalog()
+            .into_iter()
+            .find(|e| e.name == "ollama")
+            .unwrap();
+        assert!(uses_github_direct_latest(&ollama));
+        let (archive_url, checksum_url) = direct_latest_urls(
+            "https://github.com",
+            "ollama/ollama",
+            "ollama-linux-amd64.tar.zst",
+            Some("sha256sum.txt"),
+        );
+        assert_eq!(
+            archive_url,
+            "https://github.com/ollama/ollama/releases/latest/download/ollama-linux-amd64.tar.zst"
+        );
+        assert_eq!(
+            checksum_url.as_deref(),
+            Some("https://github.com/ollama/ollama/releases/latest/download/sha256sum.txt")
+        );
+
+        let amd64_sha = "af4d3fd0123456789abcdef0123456789abcdef0123456789abcdef012345678";
+        let arm64_sha = "bcde0123456789abcdef0123456789abcdef0123456789abcdef0123456789ab";
+        let sha_body = format!(
+            "{amd64_sha}  ./ollama-linux-amd64.tar.zst\n\
+             {arm64_sha}  ./ollama-linux-arm64.tar.zst\n"
+        );
+        let (base, server) = spawn_mock_http(vec![(
+            "/ollama/ollama/releases/latest/download/sha256sum.txt".into(),
+            sha_body.into_bytes(),
+            true,
+        )])
+        .await;
+
+        let (asset, url, sha) =
+            resolve_github_direct_latest_from(&base, &ollama, ToolOs::LinuxX86_64, true)
+                .await
+                .unwrap();
+        assert_eq!(asset, "ollama-linux-amd64.tar.zst");
+        assert_eq!(
+            url,
+            format!("{base}/ollama/ollama/releases/latest/download/ollama-linux-amd64.tar.zst")
+        );
+        assert_eq!(sha.as_deref(), Some(amd64_sha));
+
+        let (asset_arm, url_arm, sha_arm) =
+            resolve_github_direct_latest_from(&base, &ollama, ToolOs::LinuxArm64, true)
+                .await
+                .unwrap();
+        assert_eq!(asset_arm, "ollama-linux-arm64.tar.zst");
+        assert_eq!(
+            url_arm,
+            format!("{base}/ollama/ollama/releases/latest/download/ollama-linux-arm64.tar.zst")
+        );
+        assert_eq!(sha_arm.as_deref(), Some(arm64_sha));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_to_file_streams_hash_and_enforces_limit() {
+        assert_eq!(max_download_bytes_for("ollama"), 3 * 1024 * 1024 * 1024);
+        assert_eq!(max_download_bytes_for("jq"), MAX_DOWNLOAD_BYTES);
+
+        let payload = b"streamed-tool-archive-bytes-0123456789".to_vec();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let (base, server) = spawn_mock_http(vec![
+            ("/archive.bin".into(), payload.clone(), true),
+            ("/stream.bin".into(), payload.clone(), false),
+        ])
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ok_path = dir.path().join("archive.bin");
+        let (written, sha) = download_to_file(
+            &format!("{base}/archive.bin"),
+            &ok_path,
+            true,
+            MAX_DOWNLOAD_BYTES,
+        )
+        .await
+        .unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(sha, expected_sha);
+        assert_eq!(fs::read(&ok_path).unwrap(), payload);
+
+        // Content-Length limit rejection.
+        let limited_cl = dir.path().join("limited-cl.bin");
+        let err = download_to_file(&format!("{base}/archive.bin"), &limited_cl, true, 8)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OsMiniError::Limit(_)));
+        assert!(!limited_cl.exists());
+
+        // Streamed (no Content-Length) limit rejection removes partial file.
+        let limited_stream = dir.path().join("limited-stream.bin");
+        let err = download_to_file(&format!("{base}/stream.bin"), &limited_stream, true, 8)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OsMiniError::Limit(_)));
+        assert!(!limited_stream.exists());
+
+        server.abort();
     }
 }

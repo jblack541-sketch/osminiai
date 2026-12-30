@@ -155,17 +155,18 @@ def run_linux_e2e(exe, out_dir):
     after_un = {'app': f_app.exists(), 'desktop': f_desk.exists(), 'autostart': f_auto.exists()}
     report['linux_shortcuts'] = {'install_exit': p1.returncode, 'created': created, 'uninstall_exit': p2.returncode, 'after_uninstall': after_un}
 
-    # #16: Real Linux portable Node & Ollama installs (checksum-verified, no sudo)
+    # #16: Real Linux portable Node & Ollama installs (checksum-verified, no sudo, no GitHub token)
     tools_home = out / 'tools_home'; tools_home.mkdir(exist_ok=True)
-    p_node = subprocess.run([str(exe_path), '--home', str(tools_home), '--no-update-check', 'tools', 'install', 'node'], text=True, capture_output=True, timeout=180)
+    env_tools = {k: v for k, v in os.environ.items() if k not in ('GITHUB_TOKEN', 'GH_TOKEN')}
+    p_node = subprocess.run([str(exe_path), '--home', str(tools_home), '--no-update-check', 'tools', 'install', 'node'], env=env_tools, text=True, capture_output=True, timeout=180)
     node_bin = next((p for p in (tools_home / 'tools' / 'node').rglob('node') if p.is_file() and os.access(p, os.X_OK)), None) if (tools_home / 'tools' / 'node').exists() else None
     node_ver = subprocess.check_output([str(node_bin), '--version'], text=True).strip() if node_bin else ''
-    p_oll = subprocess.run([str(exe_path), '--home', str(tools_home), '--no-update-check', 'tools', 'install', 'ollama'], text=True, capture_output=True, timeout=300)
+    p_oll = subprocess.run([str(exe_path), '--home', str(tools_home), '--no-update-check', 'tools', 'install', 'ollama'], env=env_tools, text=True, capture_output=True, timeout=480)
     oll_bin = next((p for p in (tools_home / 'tools' / 'ollama').rglob('ollama') if p.is_file() and os.access(p, os.X_OK)), None) if (tools_home / 'tools' / 'ollama').exists() else None
     oll_ver = subprocess.check_output([str(oll_bin), '--version'], text=True, stderr=subprocess.STDOUT).strip() if oll_bin else ''
     report['linux_installers'] = {
-        'node_exit': p_node.returncode, 'node_version': node_ver, 'node_err': p_node.stderr[-300:],
-        'ollama_exit': p_oll.returncode, 'ollama_version': oll_ver, 'ollama_err': p_oll.stderr[-300:],
+        'node_exit': p_node.returncode, 'node_version': node_ver, 'node_err': p_node.stderr[-800:],
+        'ollama_exit': p_oll.returncode, 'ollama_version': oll_ver, 'ollama_err': p_oll.stderr[-800:],
     }
 
     # #19: Real manual `osminiai update --yes` -> `update --rollback` on managed layout with fixed binary
@@ -213,6 +214,68 @@ def run_linux_e2e(exe, out_dir):
         'switched_to_new': after_upd_target.endswith('1.9.99'),
         'rolled_back_to_old': after_rb_target.endswith('1.9.18'),
     }
+
+    # #33: Real active UFW check via `osminiai doctor --json` (wifi_firewall::check(7429))
+    ufw_home = out / 'ufw_home'; ufw_home.mkdir(exist_ok=True)
+    def probe_doctor(use_sudo=False):
+        cmd = (['sudo'] if use_sudo else []) + [str(exe_path), '--home', str(ufw_home), '--no-update-check', 'doctor', '--json']
+        proc = subprocess.run(cmd, text=True, capture_output=True, timeout=30)
+        warning = None
+        parse_err = None
+        try:
+            warning = json.loads(proc.stdout).get('wifi_firewall_warning')
+        except Exception as exc:
+            parse_err = f'{exc}: {(proc.stdout + proc.stderr)[-300:]}'
+        return proc.returncode, warning, parse_err
+
+    ufw_report = {}
+    try:
+        p_ufw_en = subprocess.run(['sudo', 'ufw', '--force', 'enable'], text=True, capture_output=True, timeout=30)
+        ufw_report['enable_exit'] = p_ufw_en.returncode
+        ufw_report['enable_out'] = (p_ufw_en.stdout + p_ufw_en.stderr).strip()[-300:]
+
+        rc_nr, warn_nr, err_nr = probe_doctor(use_sudo=False)
+        rc_r, warn_r, err_r = probe_doctor(use_sudo=True)
+        ufw_report['blocked_nonroot'] = {'exit': rc_nr, 'warning': warn_nr, 'error': err_nr}
+        ufw_report['blocked_root'] = {'exit': rc_r, 'warning': warn_r, 'error': err_r}
+
+        p_ufw_allow = subprocess.run(['sudo', 'ufw', 'allow', '7429/tcp'], text=True, capture_output=True, timeout=30)
+        ufw_report['allow_exit'] = p_ufw_allow.returncode
+        ufw_report['allow_out'] = (p_ufw_allow.stdout + p_ufw_allow.stderr).strip()[-300:]
+
+        rc_al, warn_al, err_al = probe_doctor(use_sudo=True)
+        ufw_report['allowed_root'] = {'exit': rc_al, 'warning': warn_al, 'error': err_al}
+    finally:
+        subprocess.run(['sudo', 'ufw', '--force', 'delete', 'allow', '7429/tcp'], text=True, capture_output=True, timeout=30)
+        p_ufw_dis = subprocess.run(['sudo', 'ufw', '--force', 'disable'], text=True, capture_output=True, timeout=30)
+        ufw_report['disable_exit'] = p_ufw_dis.returncode
+        ufw_report['disable_out'] = (p_ufw_dis.stdout + p_ufw_dis.stderr).strip()[-300:]
+
+    rc_dis, warn_dis, err_dis = probe_doctor(use_sudo=False)
+    ufw_report['disabled_nonroot'] = {'exit': rc_dis, 'warning': warn_dis, 'error': err_dis}
+    ufw_report['detected_blocked'] = (
+        ufw_report.get('enable_exit') == 0
+        and isinstance(ufw_report.get('blocked_nonroot', {}).get('warning'), str)
+        and '7429' in ufw_report['blocked_nonroot']['warning']
+        and 'UFW' in ufw_report['blocked_nonroot']['warning']
+        and isinstance(ufw_report.get('blocked_root', {}).get('warning'), str)
+        and '7429' in ufw_report['blocked_root']['warning']
+        and 'UFW' in ufw_report['blocked_root']['warning']
+    )
+    ufw_report['cleared_after_allow'] = (
+        ufw_report.get('allow_exit') == 0
+        and ufw_report.get('allowed_root', {}).get('exit') == 0
+        and ufw_report.get('allowed_root', {}).get('error') is None
+        and ufw_report.get('allowed_root', {}).get('warning') is None
+    )
+    ufw_report['cleared_after_disable'] = (
+        ufw_report.get('disable_exit') == 0
+        and rc_dis == 0
+        and err_dis is None
+        and warn_dis is None
+    )
+    report['linux_ufw'] = ufw_report
+
     (out / 'linux-e2e-report.json').write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
     ok = (
@@ -221,6 +284,9 @@ def run_linux_e2e(exe, out_dir):
         and p_oll.returncode == 0 and bool(oll_ver)
         and report['manual_update_rollback']['switched_to_new']
         and report['manual_update_rollback']['rolled_back_to_old']
+        and ufw_report['detected_blocked']
+        and ufw_report['cleared_after_allow']
+        and ufw_report['cleared_after_disable']
     )
     sys.exit(0 if ok else 1)
 

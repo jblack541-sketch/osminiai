@@ -403,7 +403,7 @@ mod tests {
         assert!(app_text.contains("Name=OSminiAI"));
         assert!(app_text.contains(&format!(
             "Exec=/opt/osminiai/osminiai --home {}",
-            desktop_exec_arg(&osminiai_home.display().to_string())
+            desktop_exec_arg(&osminiai_home)
         )));
         assert!(!app_text.contains("X-GNOME-Autostart-enabled=true"));
 
