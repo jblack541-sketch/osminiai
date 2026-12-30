@@ -162,7 +162,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           ls -la /dev/kvm
-      - name: Run real Android emulator E2E test with screenshots
+      - name: Run pairing, Team chat, message diff and owner emulator E2E with screenshots
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -174,7 +174,8 @@ jobs:
           script: |
             chmod +x rust-out/osminiai
             python3 scripts/android-emulator-e2e.py --bin rust-out/osminiai --work-dir "$RUNNER_TEMP/emulator-e2e" --android-dir android --out-dir emulator-evidence
-      - uses: actions/upload-artifact@v4
+      - name: Upload all emulator screenshots, JSON report and diagnostics
+        uses: actions/upload-artifact@v4
         if: always()
         with:
           name: android-emulator-evidence-not-physical-phone

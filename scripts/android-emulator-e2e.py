@@ -21,6 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -29,15 +30,20 @@ HELPER_PORT = 17445
 LOCAL_URL = f"http://127.0.0.1:{LOCAL_PORT}"
 ALLOWED_SCREENSHOTS = {
     "emulator-pairing.png",
-    "emulator-files.png",
-    "emulator-approvals.png",
-    "emulator-agents.png",
+    "files-tab.png",
+    "approvals-tab.png",
+    "agents-tab.png",
+    "team-chat.png",
 }
-REQUIRED_SCREENSHOTS = [
-    "emulator-files.png",
-    "emulator-approvals.png",
-    "emulator-agents.png",
-]
+REQUIRED_SCREENSHOTS = sorted(ALLOWED_SCREENSHOTS)
+REQUIRED_TESTS = {
+    "pairing": "test01_pairAndConnectToRealServer",
+    "files": "test02_ownerFilesTabUploadsAndListsGeneralFile",
+    "approvals_explicit_confirmation": "test03_ownerApprovalsTabApprovesPendingRequest",
+    "agents_explicit_confirmation": "test04_ownerAgentsTabStartsAndStopsAgentWithConfirmation",
+    "team_chat_send_receive": "test05_teamChatSendsAndReceives",
+    "notifications_new_message_diff": "test06_newTeamMessageDiffDetection",
+}
 
 
 def http_call(method, url, body=None, token=None, timeout=30):
@@ -127,6 +133,22 @@ def make_helper_handler(state: HelperState):
         def do_GET(self):
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/verify-team-message":
+                text = (qs.get("text") or [""])[0]
+                if not text:
+                    return self.send_json(400, {"ok": False, "error": "missing message text"})
+                for _ in range(60):
+                    code, body = http_call("GET", state.phone_local_url + "/api/team/chat", token=state.phone_token)
+                    if code == 200 and isinstance(body, dict):
+                        match = next((m for m in body.get("messages", [])
+                                      if m.get("bot") == "e2e-bot" and m.get("text") == text), None)
+                        if match:
+                            with state.lock:
+                                state.verifications["team_chat_send"] = {"ok": True, "id": match["id"], "text": text}
+                            return self.send_json(200, {"ok": True, "id": match["id"]})
+                    time.sleep(0.25)
+                return self.send_json(500, {"ok": False, "error": "UI message did not reach Team chat"})
+
             if parsed.path == "/screencap":
                 name = (qs.get("name") or [""])[0]
                 if name not in ALLOWED_SCREENSHOTS:
@@ -227,6 +249,12 @@ def make_helper_handler(state: HelperState):
 
         def do_POST(self):
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/trigger-team-post":
+                text = f"emulator-receive-{uuid.uuid4()}"
+                code, body = http_call("POST", LOCAL_URL + "/api/team/post", {"bot": "e2e-bot", "doing": text})
+                if code != 200 or not isinstance(body, dict) or not body.get("ok"):
+                    return self.send_json(500, {"ok": False, "error": f"Team post failed ({code}): {body}"})
+                return self.send_json(200, {"ok": True, "text": text})
             if parsed.path == "/trigger-approval":
                 marker = "emulator-approval-test.txt"
                 code, body = http_call("POST", LOCAL_URL + "/api/approvals", {"enabled": True, "timeout_ms": 120000})
@@ -415,6 +443,8 @@ def main():
         gradle_rc = res.returncode
         if gradle_rc != 0:
             problems.append(f"connectedDebugAndroidTest exited with code {gradle_rc}")
+    except (Exception, SystemExit) as exc:
+        problems.append(f"emulator E2E runner failed: {exc}")
     finally:
         if helper_server is not None:
             helper_server.shutdown()
@@ -442,12 +472,19 @@ def main():
                 f"suite {s['suite']}: tests={s['tests']} failures={s['failures']} errors={s['errors']} skipped={s['skipped']}"
             )
     screenshots = helper_state.screenshots if helper_state else {}
+    coverage = emulator_coverage(suites)
+    for name, evidence in coverage.items():
+        if not evidence["ok"]:
+            problems.append(f"required emulator coverage did not pass: {name}")
     for req_shot in REQUIRED_SCREENSHOTS:
         if req_shot not in screenshots or not (out_dir / req_shot).is_file():
             problems.append(f"missing required emulator screenshot: {req_shot}")
 
     report = {
+        "emulator_evidence_not_physical_phone": True,
         "evidence_kind": "android_emulator_only_not_physical_phone",
+        "coverage": coverage,
+        "notification_coverage_method": "MessageDiffTracker with live Team posts: baseline suppression, new post detection, repeat-poll deduplication",
         "disclaimer": (
             "These screenshots and instrumented test results were produced on a headless x86_64 "
             "Android emulator (Google-free AOSP default image) in CI, NOT a real physical phone."
@@ -463,6 +500,19 @@ def main():
     (out_dir / "emulator-e2e-report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({"evidence_kind": report["evidence_kind"], "screenshots": list(screenshots.keys()), "problems": problems}, indent=2))
     sys.exit(1 if problems else 0)
+
+
+def emulator_coverage(suites):
+    cases = [case for suite in suites for case in suite["cases"]
+             if case["classname"] == "org.osminiai.mini.OwnerEmulatorE2eTest"]
+    return {
+        feature: {
+            "test": test,
+            "ok": any(case["name"] == test and case["result"] == "passed" for case in cases)
+                and not any(case["name"] == test and case["result"] != "passed" for case in cases),
+        }
+        for feature, test in REQUIRED_TESTS.items()
+    }
 
 
 if __name__ == "__main__":

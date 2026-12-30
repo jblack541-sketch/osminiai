@@ -9,6 +9,7 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -38,10 +39,13 @@ import org.junit.runners.MethodSorters
 import java.io.File
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.util.UUID
+import kotlinx.coroutines.runBlocking
 
 /**
  * Real Android emulator end-to-end test exercising MainActivity pairing and OwnerActivity
- * (Files, Approvals, Agents) against a real osminiai server running on the CI runner at 10.0.2.2.
+ * (Files, Approvals, Agents), Team chat and new-message diff detection against a real
+ * osminiai server running on the CI runner at 10.0.2.2. Emulator evidence only.
  *
  * Instrumentation arguments (passed by scripts/android-emulator-e2e.py):
  *  - phone_url:   http://10.0.2.2:<phone_port>
@@ -109,6 +113,7 @@ class OwnerEmulatorE2eTest {
 
     @Test
     fun test01_pairAndConnectToRealServer() {
+        assertTrue("runner must supply a phone invite", inviteCode.startsWith("osmphone1."))
         val store = PairingStore(targetContext)
         store.clear()
         ActivityScenario.launch(MainActivity::class.java).use {
@@ -178,7 +183,7 @@ class OwnerEmulatorE2eTest {
                         composeRule.onAllNodesWithText("emulator-report.pdf").fetchSemanticsNodes().isNotEmpty()
                 }
                 composeRule.waitForIdle()
-                val snap = helperGet("/screencap?name=emulator-files.png")
+                val snap = helperGet("/screencap?name=files-tab.png")
                 assertTrue("files screenshot must succeed", snap.optBoolean("ok", false))
 
                 val verified = helperGet("/verify-file?name=${encode("emulator-report.pdf")}")
@@ -212,7 +217,7 @@ class OwnerEmulatorE2eTest {
                     composeRule.onAllNodesWithText("Yes, approve").fetchSemanticsNodes().isNotEmpty()
             }
             composeRule.waitForIdle()
-            val snap = helperGet("/screencap?name=emulator-approvals.png")
+            val snap = helperGet("/screencap?name=approvals-tab.png")
             assertTrue("approvals screenshot must succeed", snap.optBoolean("ok", false))
 
             composeRule.onNodeWithText("Yes, approve").performClick()
@@ -253,7 +258,7 @@ class OwnerEmulatorE2eTest {
                     composeRule.onAllNodesWithTag("stop_run_DemoAgent").fetchSemanticsNodes().isNotEmpty()
             }
             composeRule.waitForIdle()
-            val snap = helperGet("/screencap?name=emulator-agents.png")
+            val snap = helperGet("/screencap?name=agents-tab.png")
             assertTrue("agents screenshot must succeed", snap.optBoolean("ok", false))
 
             composeRule.onNodeWithTag("stop_run_DemoAgent").performClick()
@@ -270,5 +275,54 @@ class OwnerEmulatorE2eTest {
             val verified = helperGet("/verify-agent-stopped?agent=${encode("DemoAgent")}")
             assertTrue("server must record DemoAgent run as stopped", verified.optBoolean("ok", false))
         }
+    }
+
+    private fun fetchChat(): TeamChat = runBlocking {
+        TeamApi(PairingConfig(phoneUrl, phoneToken, worked = true)).fetchChat()
+    }
+
+    @Test
+    fun test05_teamChatSendsAndReceives() {
+        ensurePaired()
+        val outgoing = "emulator-send-${UUID.randomUUID()}"
+        val intent = Intent(targetContext, MiniChatActivity::class.java)
+            .putExtra(MiniChatActivity.EXTRA_BOT, "e2e-bot")
+        ActivityScenario.launch<MiniChatActivity>(intent).use {
+            composeRule.waitUntil(25_000) {
+                composeRule.onAllNodesWithText("Message e2e-bot…").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Message e2e-bot…").performTextInput(outgoing)
+            Espresso.closeSoftKeyboard()
+            composeRule.onNodeWithContentDescription("Send").assertIsEnabled().performClick()
+            val verified = helperGet("/verify-team-message?text=${encode(outgoing)}")
+            assertTrue("UI message must reach server", verified.getBoolean("ok"))
+            composeRule.waitUntil(25_000) {
+                composeRule.onAllNodesWithText(outgoing).fetchSemanticsNodes().isNotEmpty() &&
+                    composeRule.onAllNodesWithText("Message e2e-bot…").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText(outgoing).assertIsDisplayed()
+            val incoming = helperPost("/trigger-team-post").getString("text")
+            composeRule.waitUntil(25_000) {
+                composeRule.onAllNodesWithText(incoming).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText(incoming).assertIsDisplayed()
+            composeRule.waitForIdle()
+            assertTrue(helperGet("/screencap?name=team-chat.png").getBoolean("ok"))
+        }
+    }
+
+    @Test
+    fun test06_newTeamMessageDiffDetection() {
+        ensurePaired()
+        val tracker = MessageDiffTracker()
+        val baseline = fetchChat().posts
+        assertTrue("first poll must suppress historical notifications", tracker.update(baseline).isEmpty())
+        assertTrue("unchanged poll must not notify", tracker.update(baseline).isEmpty())
+        val incoming = helperPost("/trigger-team-post").getString("text")
+        val updated = fetchChat().posts
+        val expected = updated.single { it.bot == "e2e-bot" && it.text == incoming }
+        val fresh = tracker.update(updated)
+        assertEquals("new live Team post must be detected exactly once", listOf(expected), fresh)
+        assertTrue("repeat poll must not duplicate notifications", tracker.update(updated).isEmpty())
     }
 }
