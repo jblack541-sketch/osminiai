@@ -7,7 +7,9 @@
 - The Tools page offers Linux ARM64 builds of ffmpeg, uv, node, jq, ripgrep, yt-dlp and ImageMagick. For Blender it shows a plain message explaining that there is no official Linux ARM64 build.
 - On Linux computers without a graphics card, the default CPU renderer is now auto. It uses VROOOM when usable and SwiftShader otherwise. Computers with a graphics card keep SwiftShader for CPU rendering. OSminiAI respects explicit choices.
 - The guides now tell AI agents to use OSminiAI's own features first whenever they can do the job.
-- Not yet tested: setup on a real Oracle cloud server, real installs of the ARM64 portable tools and automatic updates on ARM64. Windows still has no VROOOM.
+- Fixed `OSMINIAI_BROWSER`: OSminiAI checks this manual override first, then `overrides.browser` in `adapters.json`, then bundled OSminiBrowser, then system Chrome, Chromium or Edge.
+- Future in-place updates upgrade `vrooom/` and recognize all unmodified Free AI Stack guides. Updating from v1.9.16 uses v1.9.16's own updater, which can leave some old Free AI Stack guides behind.
+- GitHub's native ARM64 workflow now tests real portable tool installs and automatic updates. Setup on a real Oracle cloud server remains untested. Windows still has no VROOOM because Google's upstream VROOOM supports only Linux and Android.
 
 ## v1.9.16
 

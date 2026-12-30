@@ -929,6 +929,8 @@ When VROOOM is selected, the browser launch swaps the SwiftShader flags for the 
 
 The bundled VROOOM files live in a `vrooom/` folder next to the `osminiai` executable (alongside `osminibrowser/`): `libvulkan_vrooom.so`, `vrooom_icd.json` (the manifest stores the relative library path), and `LICENSE-VROOOM.txt`. VROOOM is Apache-2.0 licensed; the license file ships in the tarball. For testing or custom layouts, `OSMINIAI_VROOOM_DIR` points OSminiAI at a different directory containing those files. Library resolution checks `/lib`, `/usr/lib`, `/lib/x86_64-linux-gnu`, `/usr/lib/x86_64-linux-gnu`, `/lib/aarch64-linux-gnu`, `/usr/lib/aarch64-linux-gnu`, `/usr/lib64`, and `LD_LIBRARY_PATH` entries, then the `ldconfig` cache.
 
+Set `OSMINIAI_BROWSER=/path/to/headless_shell` to override browser discovery. An executable path takes priority over `adapters.json`'s `overrides.browser`, bundled OSminiBrowser, and system browsers. Blank or non-executable paths are ignored.
+
 ### osminiai doctor
 
 `osminiai doctor` prints a short human report of the rendering environment: the OS and arch, whether a hardware GPU was detected (on Linux, by looking for `/dev/dri/renderD*` render nodes), the bundled browser path, and SwiftShader/VROOOM readiness. `osminiai doctor --json` emits a stable JSON schema that AI agents can read:
