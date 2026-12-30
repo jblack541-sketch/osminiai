@@ -12,7 +12,8 @@ fail=0
 pass() { echo "[PASS] $*"; }
 bad() { echo "[FAIL] $*"; fail=1; }
 cleanup() { docker rm -f "$NAME" "$PEER" >/dev/null 2>&1; docker network rm "$NET" >/dev/null 2>&1; }
-trap cleanup EXIT
+dump_logs() { docker logs "$NAME" > "$OUT/container.log" 2>&1; for f in router agents worker tailnet; do docker exec "$NAME" sh -c "tail -n 60 /data/logs/$f.log" > "$OUT/svc-$f.log" 2>&1; done; sudo chmod -R a+rX "$OUT" 2>/dev/null || chmod -R a+rX "$OUT" 2>/dev/null || true; }
+trap 'dump_logs; cleanup' EXIT
 cleanup
 
 echo "image arch: $(docker image inspect "$IMG" --format '{{.Architecture}}') (expected $ARCH)"
@@ -119,7 +120,7 @@ ls -la "$OUT"/*.png 2>/dev/null
 docker exec "$NAME" sh -c 'osminiai --home /data/home servers link-code --json' > "$OUT/link-code.json" 2>&1
 docker run -d --name "$PEER" --network "$NET" --entrypoint sleep "$IMG" infinity >/dev/null
 docker exec "$PEER" sh -c 'mkdir -p /data/home /peer && osminiai --home /data/home servers name --name peer --json' >/dev/null
-docker cp "$VOL/home/servers/link-code.txt" "$OUT/link-code.txt" >/dev/null
+docker exec "$NAME" sh -c 'cat /data/home/servers/link-code.txt' > "$OUT/link-code.txt" 2>"$OUT/link-code.err"
 docker cp "$OUT/link-code.txt" "$PEER:/peer/link-code.txt" >/dev/null
 docker exec "$PEER" sh -c "osminiai --home /data/home servers add --name container --code-file /peer/link-code.txt --url http://$NAME:7429 --kind altare --json" > "$OUT/peer-add.json" 2>&1
 grep -q '"ok": true' "$OUT/peer-add.json" && pass "peer connects to the container over the private link (no SSH)" || { bad "peer pairing"; cat "$OUT/peer-add.json"; }
