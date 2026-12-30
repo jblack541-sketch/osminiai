@@ -72,8 +72,8 @@ const WRITE: &[(&str, &str, &str)] = &[
     ),
     (
         "media_generate",
-        "Generate an image or short video locally through ComfyUI and save it into the workspace",
-        "category prompt negative_prompt? width? height? steps? length? custom_workflow?",
+        "Create, draw, or generate a picture, image, or short video from a plain-language request (for example: 'make me a picture of a blue mug' or 'generate a video of ocean waves') and save it into the workspace. Automatically starts local ComfyUI if installed or falls back to configured cloud media providers for non-private requests.",
+        "category prompt negative_prompt? width? height? steps? length? custom_workflow? cloud_provider? approval_token?",
     ),
 ];
 
@@ -551,6 +551,16 @@ pub(super) async fn execute(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let cloud_provider = v["cloud_provider"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let approval_token = v["approval_token"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             let session_obj = run!(k.session(id));
             let workspace = session_obj.vfs.workspace().to_path_buf();
             let effective_private = is_effective_private(agent);
@@ -583,6 +593,8 @@ pub(super) async fn execute(
                 negative_input_key: None,
                 seed_node_id: None,
                 seed_input_key: None,
+                cloud_provider,
+                approval_token,
             };
             crate::local_models::run_media_generate_sync(s, req, workspace).await?
         }

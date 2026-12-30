@@ -261,6 +261,14 @@ pub fn router_with_signin(
             "/api/local-models/workflows/sample",
             get(crate::local_models::api_sample_workflows),
         )
+        .route(
+            "/api/local-models/cloud-media/providers",
+            get(crate::local_models::api_cloud_media_providers),
+        )
+        .route(
+            "/api/local-models/cloud-media/config",
+            post(crate::local_models::api_cloud_media_config),
+        )
         .route("/v1/browser/page-map", post(dashboard::browser_page_map))
         .with_state(dashboard_state);
 
@@ -396,6 +404,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
         shutdown_signin.close_all().await;
         shutdown_kernel.processes().stop_all();
         crate::modal_jobs::cancel_all_for_shutdown();
+        crate::comfy_launcher::stop_managed_comfyui();
     };
     let result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown)

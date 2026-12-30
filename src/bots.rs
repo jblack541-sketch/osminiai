@@ -1311,7 +1311,7 @@ fn local_capabilities(a: &Agent) -> &'static str {
     if a.tool_mode == "off" {
         "Your tools are off. Plan in short steps and keep replies concise."
     } else {
-        "Check recorded skills first (skill_run) when a skill fits. Use project_search for targeted snippets instead of reading whole files. Prefer browser page maps over full screenshots. Plan in short steps and keep replies concise. Only say something is done if a tool result shows it."
+        "Check recorded skills first (skill_run) when a skill fits. Use project_search for targeted snippets instead of reading whole files. Prefer browser page maps over full screenshots. When the user asks to create, draw, make, or generate a picture, image, or video, call media_generate directly with category \"image\" or \"video\" and a clear prompt. Plan in short steps and keep replies concise. Only say something is done if a tool result shows it."
     }
 }
 fn capabilities(a: &Agent, home: &Dir) -> String {
@@ -3715,11 +3715,26 @@ mod local_models_run_tests {
         assert_eq!(tools::allowed(&local_auto, "media_generate"), Some(true));
         assert!(tools::allowed(&local_ro, "media_generate").is_none());
         let local_schemas = tools::schemas_for(&local_auto, true);
+        let media_schema = local_schemas
+            .iter()
+            .find(|t| t["function"]["name"] == "media_generate")
+            .expect("media_generate must be in LOCAL_CORE_TOOLS schemas for auto agents");
+        let desc = media_schema["function"]["description"]
+            .as_str()
+            .unwrap_or("");
         assert!(
-            local_schemas
-                .iter()
-                .any(|t| t["function"]["name"] == "media_generate"),
-            "media_generate must be in LOCAL_CORE_TOOLS schemas for auto agents"
+            desc.contains("picture") && desc.contains("video"),
+            "media_generate description must include plain-language guidance: {desc}"
+        );
+        let props = &media_schema["function"]["parameters"]["properties"];
+        assert!(props.get("cloud_provider").is_some());
+        assert!(props.get("approval_token").is_some());
+        let cap_prompt = local_capabilities(&local_auto);
+        assert!(
+            cap_prompt.contains("media_generate")
+                && cap_prompt.contains("picture")
+                && cap_prompt.contains("video"),
+            "local_capabilities prompt must guide small local models to call media_generate: {cap_prompt}"
         );
 
         let mut saw_active_during_send = false;
