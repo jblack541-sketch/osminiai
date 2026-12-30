@@ -280,6 +280,13 @@ fn walk(base: &Path, out: &mut Vec<Value>, prefix: &str, hashes: bool) -> std::i
         if name.ends_with(PART_SUFFIX) || name.contains(".osmlink-") {
             continue;
         }
+        // Runtime lock files (for example team/history.lock, team/owner.lock) are held
+        // open and byte-range locked by the running OSminiAI. On Windows reading them
+        // fails with "locked a portion of the file" (os error 33). They hold no user
+        // data, so transfers, sync and backups skip them.
+        if name.ends_with(".lock") {
+            continue;
+        }
         let meta = fs::symlink_metadata(e.path())?;
         if meta.file_type().is_symlink() {
             continue;

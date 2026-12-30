@@ -31,18 +31,22 @@ ROLE=$(python3 -c 'import json;print(json.load(open("'"$OSMINIAI_HOME"'/servers/
 echo "== dashboard panel screenshot"
 PORT=$(python3 -c 'import json;print(7791)')
 URL="http://127.0.0.1:$PORT/#free-stack"
-if "$BIN" skills run page-snapshot --var url="$URL" --var output="$OUT/dashboard-servers.png" > "$OUT/snapshot.txt" 2>&1; then :; fi
+timeout 90 "$BIN" skills run page-snapshot --var url="$URL" --var output="$OUT/dashboard-servers.png" > "$OUT/snapshot.txt" 2>&1 || true
 SHOT=$(find "$OSMINIAI_HOME" "$OUT" -name 'dashboard-servers.png' 2>/dev/null | head -1)
 if [ -z "$SHOT" ]; then
-  "$BIN" adapters run headless_browser_screenshot --url "$URL" --output "$OUT/dashboard-servers.png" > "$OUT/snapshot2.txt" 2>&1 || true
+  timeout 90 "$BIN" adapters run headless_browser_screenshot --url "$URL" --output "$OUT/dashboard-servers.png" > "$OUT/snapshot2.txt" 2>&1 || true
   SHOT=$(find "$OSMINIAI_HOME" "$OUT" -name 'dashboard-servers.png' 2>/dev/null | head -1)
 fi
 [ -n "$SHOT" ] && cp "$SHOT" "$OUT/dashboard-servers.png" 2>/dev/null
 if [ ! -s "$OUT/dashboard-servers.png" ]; then
   CHROME=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)
-  [ -n "$CHROME" ] && "$CHROME" --headless=new --no-sandbox --disable-gpu --hide-scrollbars --window-size=1280,2400 --virtual-time-budget=8000 --screenshot="$OUT/dashboard-servers.png" "$URL" > "$OUT/chrome.txt" 2>&1 || true
+  # OSminiAI's own browser cannot open the dashboard: the dashboard refuses requests
+  # carrying the OSminiAI-Agent user agent (host_ui::exclude_agents, HTTP 403), so an
+  # agent cannot drive the dashboard. Plain Chrome is used for this picture only.
+  echo "OSminiAI browser result: $(grep -o 'navigation failed[^"]*' "$OUT/snapshot.txt" | head -1)" > "$OUT/screenshot-note.txt"
+  [ -n "$CHROME" ] && timeout 60 "$CHROME" --headless=new --no-sandbox --disable-gpu --hide-scrollbars --window-size=1280,2400 --virtual-time-budget=8000 --screenshot="$OUT/dashboard-servers.png" "$URL" > "$OUT/chrome.txt" 2>&1 || true
 fi
-[ -s "$OUT/dashboard-servers.png" ] && pass "dashboard screenshot saved ($(stat -c %s "$OUT/dashboard-servers.png") bytes)" || { bad "no dashboard screenshot"; cat "$OUT/snapshot.txt" "$OUT/snapshot2.txt" 2>/dev/null | tail -20; }
+[ -s "$OUT/dashboard-servers.png" ] && pass "dashboard screenshot saved with plain Chrome (OSminiAI browser is refused by the dashboard on purpose) ($(stat -c %s "$OUT/dashboard-servers.png") bytes)" || { bad "no dashboard screenshot"; cat "$OUT/snapshot.txt" "$OUT/snapshot2.txt" 2>/dev/null | tail -20; }
 for path in / /ui; do echo "$path: $(curl -s -o /dev/null -w %{http_code} http://127.0.0.1:$PORT$path)"; done | tee "$OUT/ui-codes.txt"
 curl -sS "http://127.0.0.1:$PORT/" -o "$OUT/dashboard.html"; wc -c "$OUT/dashboard.html"; grep -q 'Servers and your computers' "$OUT/dashboard.html" && pass "dashboard page contains the Servers and your computers panel" || bad "panel missing from dashboard HTML"
 curl -fsS "http://127.0.0.1:$PORT/api/servers" > "$OUT/api-servers.json" && grep -q '"options"' "$OUT/api-servers.json" && pass "dashboard /api/servers answers" || { bad "/api/servers"; cat "$OUT/api-servers.json"; }

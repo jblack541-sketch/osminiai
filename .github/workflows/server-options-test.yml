@@ -13,6 +13,7 @@ jobs:
   rust:
     name: rust-tests-and-windows-check
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -27,6 +28,7 @@ jobs:
   transfer:
     name: server-link-transfer-two-nodes
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -37,6 +39,7 @@ jobs:
   image:
     name: altare-image-${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -61,12 +64,13 @@ jobs:
   setup-linux:
     name: spare-pc-setup-linux-systemd
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --locked
       - name: Real systemd user service, guide refresh, cloud setup guides, bootstrap, dashboard panel
-        run: bash scripts/test-server-setup-linux.sh target/debug/osminiai "$RUNNER_TEMP/setup-linux"
+        run: timeout 15m bash scripts/test-server-setup-linux.sh target/debug/osminiai "$RUNNER_TEMP/setup-linux"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -77,6 +81,7 @@ jobs:
   setup-windows:
     name: spare-pc-setup-windows-and-transfer
     runs-on: windows-2022
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

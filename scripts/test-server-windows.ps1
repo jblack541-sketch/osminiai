@@ -59,5 +59,9 @@ Stop-Process -Id $pb.Id -Force -ErrorAction SilentlyContinue
 Get-Content (Join-Path $Out "remove.json")
 $q2 = schtasks /Query /TN "OSminiAI Server" 2>&1 | Out-String
 if ($q2 -match "OSminiAI Server" -and $q2 -notmatch "cannot find|ERROR") { Bad "startup task still present after remove-setup" } else { Pass "remove-setup removed the startup task" }
+# Stop every server this test started so no file in the output folder stays locked
+# (artifact upload failed with EBUSY while a server still held its files open).
+Get-Process -Name osminiai -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Bin } | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep 2
 Write-Output "RESULT fail=$fail"
 exit $fail
