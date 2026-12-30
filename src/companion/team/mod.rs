@@ -3,7 +3,7 @@
 pub(crate) mod archive;
 mod client;
 pub(crate) mod context;
-pub(crate) mod voice;
+pub mod voice;
 pub(crate) mod wake;
 use super::{discovery::now, launch};
 use crate::{dashboard::DashboardState, host, secrets, transfer, usage_log};
