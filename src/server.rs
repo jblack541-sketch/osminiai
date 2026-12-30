@@ -239,6 +239,7 @@ pub async fn serve(kernel: Kernel, bind: &str) -> crate::error::Result<()> {
 }
 
 pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Result<()> {
+    kernel.enable_background_ai_summary();
     let home = kernel.config().home.clone();
     let (hub, mut shutdown_rx) = CompanionHub::new(home.clone(), opts.launch_mini);
     let updater = UpdateHub::new(home, opts.dashboard_banner || opts.launch_mini);

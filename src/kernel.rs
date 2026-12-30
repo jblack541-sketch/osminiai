@@ -54,6 +54,7 @@ struct KernelInner {
     local_ai: crate::local_ai::LocalAiClient,
     ai_summary: parking_lot::Mutex<Option<String>>,
     ai_summary_in_flight: std::sync::atomic::AtomicBool,
+    background_ai_summary: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +104,7 @@ impl Kernel {
                 local_ai: crate::local_ai::LocalAiClient::new(config.home.clone()),
                 ai_summary: parking_lot::Mutex::new(None),
                 ai_summary_in_flight: std::sync::atomic::AtomicBool::new(false),
+                background_ai_summary: std::sync::atomic::AtomicBool::new(false),
                 config,
             }),
         };
@@ -160,7 +162,20 @@ impl Kernel {
         self.inner.ai_summary.lock().clone()
     }
 
+    pub fn enable_background_ai_summary(&self) {
+        self.inner
+            .background_ai_summary
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     fn maybe_refresh_ai_summary(&self) {
+        if !self
+            .inner
+            .background_ai_summary
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         if !self.inner.local_ai.config().enabled {
             return;
         }
