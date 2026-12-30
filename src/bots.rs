@@ -231,8 +231,8 @@ impl Agent {
         }
         stack_auth_key(home)
     }
-    fn stack_key(mut dirs: impl Iterator<Item = std::path::PathBuf>) -> Option<String> {
-        dirs.find_map(|dir| {
+    fn stack_key(dirs: impl Iterator<Item = std::path::PathBuf>) -> Option<String> {
+        let read_key = |dir: &Dir| {
             fs::read_to_string(dir.join(".env"))
                 .ok()?
                 .lines()
@@ -241,7 +241,11 @@ impl Agent {
                     (name.trim() == "LITELLM_MASTER_KEY")
                         .then(|| val.trim().trim_matches(['"', '\'']).to_owned())
                 })
-        })
+        };
+        let dirs: Vec<std::path::PathBuf> = dirs.collect();
+        stack::discover_dir(dirs.iter().cloned())
+            .and_then(|dir| read_key(&dir))
+            .or_else(|| dirs.iter().find_map(|dir| read_key(dir)))
     }
     fn lane(&self) -> &str {
         if self.base_url != STACK {
@@ -3417,5 +3421,31 @@ mod local_models_run_tests {
         .0;
         assert_eq!(res["context"]["feed"], 0);
         assert!(!system_prompt_seen.contains("team_canary_message_123"));
+    }
+
+    #[test]
+    fn stack_key_prefers_discovered_stack_over_stray_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stray = tmp.path().join("stray");
+        let real = tmp.path().join("real");
+        fs::create_dir_all(&stray).unwrap();
+        fs::write(stray.join(".env"), "LITELLM_MASTER_KEY=stray-key\n").unwrap();
+
+        let (script, venv) = if cfg!(windows) {
+            ("router/start-local.ps1", ".venv/Scripts/litellm.exe")
+        } else {
+            ("router/start-local.sh", ".venv/bin/litellm")
+        };
+        for file in [script, venv] {
+            let p = real.join(file);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "").unwrap();
+        }
+        fs::write(real.join(".env"), "LITELLM_MASTER_KEY=real-key\n").unwrap();
+
+        assert_eq!(
+            Agent::stack_key([stray, real].into_iter()),
+            Some("real-key".to_string())
+        );
     }
 }

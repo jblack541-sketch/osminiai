@@ -36,14 +36,21 @@ fn candidates(
     .filter(|p| !p.as_os_str().is_empty())
 }
 
-fn discover(mut dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+pub(crate) fn discover_dir(mut dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
     dirs.find_map(|dir| {
-        if !dir.join(".env").is_file() || !dir.join(VENV).is_file() {
+        if !dir.join(".env").is_file()
+            || !dir.join(VENV).is_file()
+            || !SCRIPTS.iter().any(|s| dir.join(s).is_file())
+        {
             return None;
         }
-        let root = std::path::absolute(dir).ok()?;
-        SCRIPTS.iter().map(|s| root.join(s)).find(|s| s.is_file())
+        std::path::absolute(dir).ok()
     })
+}
+
+fn discover(dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    let root = discover_dir(dirs)?;
+    SCRIPTS.iter().map(|s| root.join(s)).find(|s| s.is_file())
 }
 
 pub(crate) fn directories(home: &Path) -> impl Iterator<Item = PathBuf> {
@@ -66,7 +73,10 @@ pub(super) fn launcher(home: &Path) -> Option<PathBuf> {
 }
 
 pub(super) fn saved(dirs: impl Iterator<Item = PathBuf>) -> Option<Value> {
-    let path = dirs.map(|dir| dir.join(".env")).find(|p| p.is_file())?;
+    let dirs: Vec<PathBuf> = dirs.collect();
+    let path = discover_dir(dirs.iter().cloned())
+        .map(|d| d.join(".env"))
+        .or_else(|| dirs.into_iter().map(|d| d.join(".env")).find(|p| p.is_file()))?;
     let text = std::fs::read_to_string(path).ok()?;
     let has = |key: &str| {
         text.trim_start_matches('\u{feff}')
@@ -530,6 +540,35 @@ mod tests {
             "OpenRouter": false
         });
         assert_eq!(check(), Some(expected));
+    }
+    #[test]
+    fn saved_prefers_discovered_stack_over_stray_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stray = tmp.path().join("stray");
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(&stray).unwrap();
+        std::fs::write(stray.join(".env"), "OPENROUTER_API_KEY=stray-key\n").unwrap();
+
+        for file in [SCRIPTS[0], VENV] {
+            let p = real.join(file);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+        std::fs::write(
+            real.join(".env"),
+            "GEMINI_API_KEY=real-gemini\nGROQ_API_KEY=real-groq\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            saved([stray, real].into_iter()),
+            Some(json!({
+                "Gemini": true,
+                "Groq": true,
+                "NVIDIA NIM": false,
+                "OpenRouter": false,
+            }))
+        );
     }
     #[test]
     fn discovery_requires_config_and_prefers_override() {

@@ -1051,12 +1051,13 @@
 
     const bots = (() => {
       const lanes = ["reason-fast","reason-smart","reason-deep","local-private"];
-      const labels = ["Free cloud AI for quick answers","Free cloud AI for writing and planning","Free cloud AI for writing and planning (same choice)","Private chat on this PC"];
-      const hints = ["Free online AI for short questions; the service may save your messages.","Free online AI for longer tasks; the service may save your messages.","Uses the same free online AI as the previous choice, kept for existing agents.","Runs only on this PC with Ollama; if Ollama is off, the message fails and is never sent online."];
+      const labels = ["Free cloud · Quick answers","Free cloud · Writing and planning","Free cloud · Writing and planning","Private · this PC"];
+      const hints = ["Short questions and simple tasks, usually faster. Online, so the service may save your messages.","Longer tasks, writing and planning, using the stronger free online models. Online, so the service may save your messages.","Existing agents on reason-deep keep working using the same free online models.","Runs on this PC with Ollama. Free, and never sent online. If Ollama is off, it fails instead of going online."];
       const retiredModel = "Rented cloud GPU · only for jobs you approve. Choose another AI for this agent.";
       $("agent-words").append(document.querySelector("#free-stack .stack-words").cloneNode(true));
       document.querySelector("#bot-info-note").after($("bot-info"));
       lanes.forEach((id,i) => {
+        if (id === "reason-deep") return;
         const item = document.createElement("div"), name = document.createElement("strong"), code = document.createElement("small"), help = document.createElement("div");
         name.textContent = labels[i];
         code.textContent = id;
@@ -1152,7 +1153,9 @@
       model.onchange = toggleCustom;
       customModel.oninput = toggleCustom;
       function choices(value = selectedModel()) {
-        const models = new Set(provider.selectedIndex === 1 ? installed : [...lanes,...installed]);
+        const includeDeep = value === "reason-deep" || (editing && active()?.model === "reason-deep");
+        const visibleLanes = lanes.filter(m => m !== "reason-deep" || includeDeep);
+        const models = new Set(provider.selectedIndex === 1 ? installed : [...visibleLanes,...installed]);
         model.replaceChildren(...Array.from(models, m => {
           const lane=lanes.indexOf(m);
           let label=m;

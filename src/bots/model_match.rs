@@ -15,10 +15,10 @@ pub const STACK: &str = "http://127.0.0.1:4000/v1";
 /// Plain names, matching the labels used in the Agents model picker.
 pub fn label(model: &str) -> &'static str {
     match model {
+        "auto" => "Auto",
         "reason-fast" => "Free cloud · Quick answers",
-        "reason-smart" => "Free cloud · Reasoning",
-        "reason-deep" => "Free cloud · Same reasoning AI",
-        "local-private" => "Private local AI · Ollama",
+        "reason-smart" | "reason-deep" => "Free cloud · Writing and planning",
+        "local-private" => "Private · this PC",
         _ => "Custom model",
     }
 }
@@ -230,7 +230,7 @@ pub fn recommend(job: &Job, setup: &Setup) -> Recommendation {
     let mut notes = vec![
         "Rule of thumb, not a ranking: these are simple rules run on this PC, with no AI call."
             .to_string(),
-        "Free cloud · Reasoning (reason-smart) and Free cloud · Same reasoning AI (reason-deep) currently use the same group of online models, so they behave the same.".to_string(),
+        "Existing agents saved on reason-deep continue to work using Free cloud · Writing and planning.".to_string(),
         MEASURED.to_string(),
     ];
     let question = "Could this agent's job, or the files and Team chat it can read, include adult, private or personal material?";

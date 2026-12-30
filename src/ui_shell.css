@@ -1,0 +1,1308 @@
+/* OSminiAI Stage 1 UI Shell — Dark Theme & Layout */
+
+body.shell-ready {
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+}
+
+/* Hide legacy header and nav visually while keeping all controls in the DOM */
+body.shell-ready > header,
+body.shell-ready > .layout > nav,
+.shell-hidden-legacy {
+  display: none !important;
+}
+
+body.shell-ready > .layout {
+  display: grid;
+  grid-template-columns: 264px minmax(0, 1fr);
+  height: 100vh;
+  min-height: 100vh;
+  width: 100%;
+  overflow: hidden;
+}
+
+/* ==================== Left Sidebar ==================== */
+#shell-sidebar {
+  display: flex;
+  flex-direction: column;
+  width: 264px;
+  min-width: 0;
+  height: 100vh;
+  background: #080b10;
+  border-right: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.shell-brand {
+  height: 52px;
+  min-height: 52px;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.shell-brand-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.shell-brand-name {
+  font-weight: 700;
+  font-size: 15px;
+  color: var(--text);
+  line-height: 1.15;
+}
+
+.shell-brand-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.2;
+}
+
+.shell-sidebar-top {
+  padding: 12px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+#shell-btn-new-agent {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 9px 12px;
+  font-size: 14px;
+  font-weight: 650;
+  border-radius: 10px;
+}
+
+#shell-sidebar-search {
+  width: 100%;
+  padding: 7px 10px;
+  font-size: 13px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  color: var(--text);
+}
+
+#shell-sidebar-search:focus {
+  outline: none;
+  border-color: var(--emerald);
+}
+
+.shell-sidebar-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 10px 12px;
+}
+
+.shell-nav-section {
+  margin-bottom: 14px;
+}
+
+.shell-nav-section[hidden] {
+  display: none !important;
+}
+
+.shell-nav-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 6px 6px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.shell-nav-count {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(156, 163, 175, 0.12);
+  color: var(--muted);
+}
+
+.shell-agent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.shell-agent-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 9px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease, border-color 0.12s ease;
+  min-width: 0;
+}
+
+.shell-agent-item:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.shell-agent-item.active {
+  background: var(--emerald-dim);
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #ecfdf5;
+}
+
+.shell-avatar {
+  width: 30px;
+  height: 30px;
+  min-width: 30px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: #a7f3d0;
+  letter-spacing: 0.02em;
+}
+
+.shell-avatar.external {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+.shell-avatar.run {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.12);
+  border-color: rgba(59, 130, 246, 0.28);
+}
+
+.shell-agent-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.shell-agent-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shell-agent-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shell-agent-item.active .shell-agent-sub {
+  color: #a7f3d0;
+}
+
+.shell-status-dot {
+  width: 8px;
+  height: 8px;
+  min-width: 8px;
+  border-radius: 999px;
+  background: var(--emerald);
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.45);
+}
+
+.shell-status-dot.warn {
+  background: var(--amber);
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.45);
+}
+
+.shell-status-dot.off {
+  background: #4b5563;
+  box-shadow: none;
+}
+
+.shell-empty-hint {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 6px 8px;
+}
+
+.shell-sidebar-footer {
+  border-top: 1px solid var(--line);
+  padding: 8px 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  background: #070a0f;
+  flex-shrink: 0;
+}
+
+.shell-footer-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 550;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.shell-footer-btn:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.shell-footer-btn.active {
+  background: var(--emerald-dim);
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #d1fae5;
+}
+
+/* ==================== Main Column & Topbar ==================== */
+#shell-main {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+#shell-topbar {
+  height: 52px;
+  min-height: 52px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 18px;
+  background: rgba(13, 17, 23, 0.96);
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+}
+
+.shell-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+#shell-mobile-menu {
+  display: none;
+  padding: 6px 10px;
+  font-size: 14px;
+  border-radius: 8px;
+}
+
+#shell-topbar-title {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+#shell-topbar-badge {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+#shell-topbar-badge:empty {
+  display: none;
+}
+
+.shell-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.shell-ws-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.shell-ws-wrap label {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+#shell-topbar #session {
+  padding: 5px 28px 5px 10px;
+  font-size: 13px;
+  max-width: 150px;
+  border-radius: 8px;
+}
+
+#shell-topbar .pill {
+  white-space: nowrap;
+  font-size: 12px;
+  padding: 3px 9px;
+}
+
+#shell-toggle-details {
+  padding: 6px 11px;
+  font-size: 13px;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+
+#shell-toggle-details[hidden] {
+  display: none !important;
+}
+
+#shell-toggle-details[aria-expanded="true"] {
+  background: var(--emerald-dim);
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #d1fae5;
+}
+
+/* ==================== Workspace Container ==================== */
+#shell-workspace {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+body.shell-ready main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 20px 24px 32px;
+}
+
+body.shell-ready #approval-banner {
+  margin: 0 0 14px;
+  border-radius: 12px;
+}
+
+/* ==================== Sub-tab Bars (Files & Settings) ==================== */
+#shell-files-bar,
+#shell-settings-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 0 0 18px;
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+#shell-files-bar[hidden],
+#shell-settings-bar[hidden] {
+  display: none !important;
+}
+
+.shell-subtab {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 7px 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.shell-subtab:hover {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.shell-subtab.active {
+  background: var(--emerald-dim);
+  color: #d1fae5;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+/* ==================== Chat Home View ==================== */
+body.shell-ready.view-chat main {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+
+body.shell-ready.view-chat #approval-banner {
+  margin: 12px 18px 0;
+  flex-shrink: 0;
+}
+
+body.shell-ready.view-chat #bot-chat.active {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0;
+}
+
+#shell-no-ai-guide {
+  margin: 14px 18px 0;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: rgba(245, 158, 11, 0.08);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+#shell-no-ai-guide[hidden] {
+  display: none !important;
+}
+
+.shell-no-ai-copy {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.shell-no-ai-copy strong {
+  display: block;
+  font-size: 14.5px;
+  color: #fde68a;
+  margin-bottom: 2px;
+}
+
+.shell-no-ai-copy p {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--text);
+}
+
+body.shell-ready.view-chat #agent-proposals,
+body.shell-ready.view-chat #share-offers-card {
+  margin: 12px 18px 0;
+  flex-shrink: 0;
+  max-height: 28vh;
+  overflow-y: auto;
+}
+
+body.shell-ready.view-chat .shell-chat-card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
+}
+
+body.shell-ready.view-chat .shell-chat-card > .row:first-child {
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(13, 17, 23, 0.55);
+  justify-content: space-between;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 10px;
+}
+
+body.shell-ready.view-chat .shell-chat-card > .row:first-child h2 {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--muted);
+  margin: 0;
+}
+
+body.shell-ready.view-chat .shell-chat-card > .row:first-child button {
+  padding: 6px 11px;
+  font-size: 12.5px;
+}
+
+body.shell-ready.view-chat #bot-thread {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+body.shell-ready.view-chat #bot-thread article {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+body.shell-ready.view-chat #bot-thread > button.ghost {
+  align-self: flex-start;
+  text-align: left;
+  background: var(--surface);
+  border-color: var(--line);
+  font-size: 13.5px;
+  font-weight: 500;
+  padding: 9px 13px;
+}
+
+body.shell-ready.view-chat #bot-thread > button.ghost:hover {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: var(--emerald-dim);
+}
+
+body.shell-ready.view-chat #bot-status {
+  margin: 0;
+  padding: 6px 20px;
+  font-size: 13px;
+  color: var(--muted);
+  flex-shrink: 0;
+  background: rgba(13, 17, 23, 0.7);
+}
+
+body.shell-ready.view-chat #bot-status:empty {
+  display: none;
+}
+
+body.shell-ready.view-chat #bot-send {
+  position: sticky;
+  bottom: 0;
+  flex-shrink: 0;
+  padding: 12px 18px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  gap: 10px;
+  flex-wrap: nowrap;
+  align-items: center;
+}
+
+body.shell-ready.view-chat #bot-input {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 14px;
+  font-size: 14.5px;
+  background: var(--surface-2);
+  border: 1px solid #374151;
+  border-radius: 10px;
+}
+
+body.shell-ready.view-chat #bot-input:focus {
+  outline: none;
+  border-color: var(--emerald);
+}
+
+body.shell-ready.view-chat #bot-submit {
+  flex-shrink: 0;
+  padding: 10px 18px;
+  font-size: 14px;
+}
+
+/* ==================== Right Agent Side Panel ==================== */
+#shell-agent-panel {
+  width: 330px;
+  min-width: 330px;
+  max-width: 330px;
+  flex-shrink: 0;
+  height: 100%;
+  border-left: 1px solid var(--line);
+  background: #0a0e14;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#shell-agent-panel[hidden] {
+  display: none !important;
+}
+
+.shell-panel-head {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.shell-panel-head-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.shell-panel-head-info h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shell-panel-head-sub {
+  margin-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.shell-panel-close {
+  padding: 4px 8px;
+  font-size: 14px;
+  line-height: 1;
+  border-radius: 8px;
+  flex-shrink: 0;
+}
+
+.shell-panel-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 8px 0;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+  overflow-x: auto;
+}
+
+.shell-panel-tab {
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  padding: 7px 8px 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.12s ease, border-color 0.12s ease;
+}
+
+.shell-panel-tab:hover {
+  color: var(--text);
+}
+
+.shell-panel-tab.active {
+  color: #ecfdf5;
+  border-bottom-color: var(--emerald);
+}
+
+.shell-panel-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 14px;
+}
+
+.shell-panel-pane[hidden] {
+  display: none !important;
+}
+
+.shell-kv {
+  margin-bottom: 14px;
+}
+
+.shell-kv-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.shell-kv-value {
+  font-size: 13.5px;
+  color: var(--text);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.shell-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.shell-panel-actions button {
+  padding: 7px 11px;
+  font-size: 12.5px;
+}
+
+#shell-agent-advanced {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+#shell-agent-advanced > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+#shell-agent-advanced #bot-form {
+  margin: 12px 0 0;
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+}
+
+#shell-agent-advanced #bot-form > .row:nth-of-type(2) {
+  grid-template-columns: minmax(0, 1fr) !important;
+  gap: 10px;
+}
+
+#shell-agent-advanced #bot-form small {
+  max-width: 100%;
+}
+
+#shell-agent-advanced #bot-presets {
+  font-size: 12px;
+  color: var(--muted);
+  gap: 6px;
+}
+
+#shell-agent-advanced #bot-presets button {
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+#shell-agent-advanced #bot-model-match {
+  padding: 10px;
+  background: var(--surface-2);
+  box-shadow: none;
+}
+
+#shell-agent-advanced #agent-words-wrap {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+
+.shell-access-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.shell-access-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.shell-access-field label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.shell-access-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.shell-access-toggle input {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.shell-access-toggle span {
+  display: block;
+}
+
+.shell-access-toggle small {
+  display: block;
+  color: var(--muted);
+  font-size: 11.5px;
+  margin-top: 2px;
+}
+
+.shell-mini-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.shell-mini-item {
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.shell-mini-item-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.shell-mini-item-title {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.shell-mini-item-desc {
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.shell-mini-item button {
+  padding: 5px 9px;
+  font-size: 12px;
+  align-self: flex-start;
+}
+
+/* ==================== AI Setup (#free-stack) ==================== */
+body.shell-ready #free-stack .flow,
+body.shell-ready #free-stack .flow-down,
+body.shell-ready #free-stack .workstation,
+body.shell-ready #free-stack .places {
+  display: none !important;
+}
+
+#shell-ai-boxes {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  margin: 14px 0 12px;
+}
+
+.shell-ai-box {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.shell-ai-box.box-pc {
+  border-top: 3px solid var(--emerald);
+}
+
+.shell-ai-box.box-gpu {
+  border-top: 3px solid var(--amber);
+}
+
+.shell-ai-box-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.shell-ai-box-head h3 {
+  margin: 0 !important;
+  font-size: 15px !important;
+  font-weight: 650;
+  color: var(--text);
+  line-height: 1.25;
+}
+
+.shell-ai-box-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.shell-ai-box-body p {
+  margin: 0 !important;
+}
+
+.shell-ai-stat {
+  color: var(--text);
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.shell-service-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 2px 0;
+}
+
+.shell-service-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: rgba(5, 6, 8, 0.55);
+  border: 1px solid rgba(31, 41, 55, 0.85);
+  font-size: 12.5px;
+}
+
+.shell-service-name {
+  color: var(--text);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shell-service-state {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.shell-service-state.saved {
+  color: var(--emerald);
+  font-weight: 600;
+}
+
+.shell-service-state.off {
+  color: var(--muted);
+}
+
+.shell-gpu-facts {
+  margin: 0 !important;
+  padding-left: 16px !important;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.shell-ai-box-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.shell-ai-box-actions button {
+  padding: 7px 11px;
+  font-size: 12.5px;
+}
+
+.shell-modal-costs-box {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(5, 6, 8, 0.6);
+  border: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.shell-modal-costs-box[hidden] {
+  display: none !important;
+}
+
+.shell-privacy-callout {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  color: var(--text);
+  font-size: 13.5px;
+  margin: 10px 0 12px !important;
+}
+
+/* ==================== Rented GPU Jobs Sub-View ==================== */
+#shell-gpu-view[hidden] {
+  display: none !important;
+}
+
+body.shell-ready #free-stack.gpu-mode > *:not(#shell-gpu-view) {
+  display: none !important;
+}
+
+.shell-gpu-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.shell-gpu-header h1 {
+  margin: 0;
+  font-size: 22px;
+}
+
+#shell-gpu-view #modal-jobs {
+  margin-top: 0 !important;
+  padding: 18px !important;
+  background: var(--surface);
+  border: 1px solid var(--line) !important;
+  border-top: 3px solid var(--amber) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--shadow);
+}
+
+/* ==================== Simple New Agent Modal ==================== */
+#shell-new-agent-dialog {
+  width: min(490px, 94vw);
+  max-height: 90vh;
+  overflow: auto;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+}
+
+#shell-new-agent-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.72);
+}
+
+.shell-modal-head {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.shell-modal-head h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+}
+
+.shell-modal-body {
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.shell-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shell-field label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.shell-field input,
+.shell-field textarea {
+  width: 100%;
+  background: var(--surface-2);
+  border: 1px solid #374151;
+  border-radius: 10px;
+  padding: 9px 12px;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 14px;
+}
+
+.shell-field textarea {
+  min-height: 88px;
+  resize: vertical;
+}
+
+.shell-field input:focus,
+.shell-field textarea:focus {
+  outline: none;
+  border-color: var(--emerald);
+}
+
+.shell-auto-callout {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(16, 185, 129, 0.1);
+  border: 1px solid rgba(16, 185, 129, 0.3);
+  color: #d1fae5;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.shell-modal-advanced {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #0a0e14;
+  border: 1px solid var(--line);
+}
+
+.shell-modal-advanced summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.shell-modal-advanced-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.shell-modal-advanced-actions button {
+  width: 100%;
+  text-align: left;
+  padding: 8px 12px;
+  font-size: 13px;
+}
+
+#shell-new-status {
+  margin: 0;
+  font-size: 13px;
+  color: var(--amber);
+}
+
+#shell-new-status:empty {
+  display: none;
+}
+
+.shell-modal-foot {
+  padding: 14px 20px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  background: #0a0e14;
+}
+
+/* ==================== Responsive Breakpoints ==================== */
+@media (max-width: 1220px) {
+  #shell-ai-boxes {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #shell-agent-panel {
+    width: 300px;
+    min-width: 300px;
+    max-width: 300px;
+  }
+}
+
+@media (max-width: 960px) {
+  body.shell-ready > .layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #shell-mobile-menu {
+    display: inline-flex;
+  }
+  #shell-sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: 40;
+    transform: translateX(-100%);
+    transition: transform 0.18s ease;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.7);
+  }
+  body.shell-ready.sidebar-open #shell-sidebar {
+    transform: translateX(0);
+  }
+  #shell-agent-panel {
+    position: fixed;
+    top: 52px;
+    right: 0;
+    bottom: 0;
+    z-index: 30;
+    height: auto;
+    box-shadow: -16px 0 40px rgba(0, 0, 0, 0.6);
+  }
+}
+
+@media (max-width: 680px) {
+  #shell-ai-boxes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #shell-topbar .shell-ws-wrap label,
+  #shell-topbar #version-pill,
+  #shell-topbar #update-pill {
+    display: none;
+  }
+}
+
+/* Keep status badges on a single line inside AI setup boxes */
+#shell-ai-boxes .pill { white-space: nowrap; flex-shrink: 0; }

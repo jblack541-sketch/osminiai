@@ -92,6 +92,10 @@ pub struct SkillExportQuery {
 pub async fn ui_page() -> Response {
     let mut response = Html(
         DASHBOARD_HTML
+            .replace(
+                "</head>",
+                concat!("<style>\n", include_str!("ui_shell.css"), "\n</style></head>"),
+            )
             .replace("/* picture picker */", include_str!("chat_pictures.js"))
             .replace("/* share actions */", include_str!("share_actions.js"))
             .replace(
@@ -102,7 +106,13 @@ pub async fn ui_page() -> Response {
             )
             .replace(
                 "</body>",
-                concat!("<script>\n", include_str!("modal_jobs_ui.js"), "\n</script></body>"),
+                concat!(
+                    "<script>\n",
+                    include_str!("modal_jobs_ui.js"),
+                    "\n</script><script>\n",
+                    include_str!("ui_shell.js"),
+                    "\n</script></body>"
+                ),
             ),
     )
     .into_response();
