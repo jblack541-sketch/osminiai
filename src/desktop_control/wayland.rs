@@ -34,7 +34,7 @@ use std::{
     io::ErrorKind,
     process::{Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub(super) const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
@@ -223,8 +223,16 @@ const STATE_RELEASED: u32 = 0;
 #[cfg(target_os = "linux")]
 const STATE_PRESSED: u32 = 1;
 
+#[cfg(target_os = "linux")]
+const POST_START_SETTLE: Duration = Duration::from_millis(80);
+#[cfg(target_os = "linux")]
+const INTER_KEY_DELAY: Duration = Duration::from_millis(10);
+#[cfg(target_os = "linux")]
+const POST_INPUT_SETTLE: Duration = Duration::from_millis(120);
+
 const XK_CONTROL_L: i32 = 0xffe3;
 const KEY_LEFTCTRL: i32 = 29;
+const KEY_LEFTSHIFT: i32 = 42;
 
 pub(super) fn wayland_window_listing_unsupported_msg() -> String {
     "Wayland desktop window listing and focus are not supported on this compositor: xdg-desktop-portal intentionally does not expose global window listing or focus on Wayland. Run under Sway (with SWAYSOCK and swaymsg) for per-window listing and focus, or switch to an X11 session; screenshot and RemoteDesktop portal input remain available on Wayland (use target \"wayland-portal\" for portal-session input).".into()
@@ -575,6 +583,114 @@ pub(super) fn char_to_keysym(ch: char) -> Option<i32> {
     } else {
         None
     }
+}
+
+/// Maps printable US-ASCII characters to Linux evdev keycode sequence(s) for
+/// `org.freedesktop.portal.RemoteDesktop.NotifyKeyboardKeycode` fallback.
+pub(super) fn char_to_keycode_sequence(ch: char) -> Option<Vec<i32>> {
+    let (shifted, code) = match ch {
+        ' ' => (false, 57),
+        '1' => (false, 2),
+        '!' => (true, 2),
+        '2' => (false, 3),
+        '@' => (true, 3),
+        '3' => (false, 4),
+        '#' => (true, 4),
+        '4' => (false, 5),
+        '$' => (true, 5),
+        '5' => (false, 6),
+        '%' => (true, 6),
+        '6' => (false, 7),
+        '^' => (true, 7),
+        '7' => (false, 8),
+        '&' => (true, 8),
+        '8' => (false, 9),
+        '*' => (true, 9),
+        '9' => (false, 10),
+        '(' => (true, 10),
+        '0' => (false, 11),
+        ')' => (true, 11),
+        '-' => (false, 12),
+        '_' => (true, 12),
+        '=' => (false, 13),
+        '+' => (true, 13),
+        'q' => (false, 16),
+        'Q' => (true, 16),
+        'w' => (false, 17),
+        'W' => (true, 17),
+        'e' => (false, 18),
+        'E' => (true, 18),
+        'r' => (false, 19),
+        'R' => (true, 19),
+        't' => (false, 20),
+        'T' => (true, 20),
+        'y' => (false, 21),
+        'Y' => (true, 21),
+        'u' => (false, 22),
+        'U' => (true, 22),
+        'i' => (false, 23),
+        'I' => (true, 23),
+        'o' => (false, 24),
+        'O' => (true, 24),
+        'p' => (false, 25),
+        'P' => (true, 25),
+        '[' => (false, 26),
+        '{' => (true, 26),
+        ']' => (false, 27),
+        '}' => (true, 27),
+        'a' => (false, 30),
+        'A' => (true, 30),
+        's' => (false, 31),
+        'S' => (true, 31),
+        'd' => (false, 32),
+        'D' => (true, 32),
+        'f' => (false, 33),
+        'F' => (true, 33),
+        'g' => (false, 34),
+        'G' => (true, 34),
+        'h' => (false, 35),
+        'H' => (true, 35),
+        'j' => (false, 36),
+        'J' => (true, 36),
+        'k' => (false, 37),
+        'K' => (true, 37),
+        'l' => (false, 38),
+        'L' => (true, 38),
+        ';' => (false, 39),
+        ':' => (true, 39),
+        '\'' => (false, 40),
+        '"' => (true, 40),
+        '`' => (false, 41),
+        '~' => (true, 41),
+        '\\' => (false, 43),
+        '|' => (true, 43),
+        'z' => (false, 44),
+        'Z' => (true, 44),
+        'x' => (false, 45),
+        'X' => (true, 45),
+        'c' => (false, 46),
+        'C' => (true, 46),
+        'v' => (false, 47),
+        'V' => (true, 47),
+        'b' => (false, 48),
+        'B' => (true, 48),
+        'n' => (false, 49),
+        'N' => (true, 49),
+        'm' => (false, 50),
+        'M' => (true, 50),
+        ',' => (false, 51),
+        '<' => (true, 51),
+        '.' => (false, 52),
+        '>' => (true, 52),
+        '/' => (false, 53),
+        '?' => (true, 53),
+        _ => return None,
+    };
+    Some(if shifted {
+        vec![KEY_LEFTSHIFT, code]
+    } else {
+        vec![code]
+    })
 }
 
 /// Maps pointer click operations to Linux evdev button codes.
@@ -1084,6 +1200,7 @@ struct CachedRemoteDesktop {
     closed_rule: String,
     streams: Vec<PortalStream>,
     last_pointer: Option<(f64, f64)>,
+    last_input_at: Option<Instant>,
     closed: bool,
 }
 
@@ -1094,6 +1211,11 @@ impl CachedRemoteDesktop {
             return;
         }
         self.closed = true;
+        if let Some(last) = self.last_input_at {
+            if let Some(rem) = POST_INPUT_SETTLE.checked_sub(last.elapsed()) {
+                thread::sleep(rem);
+            }
+        }
         let _ = self.conn.call_method_raw(
             PORTAL_BUS,
             &self.session_handle,
@@ -1311,6 +1433,10 @@ fn open_remote_desktop_session(
         save_restore_token(home, None);
     }
 
+    // Give the compositor/portal backend a brief moment to finish initializing
+    // its virtual keyboard/pointer devices before sending Notify* calls.
+    thread::sleep(POST_START_SETTLE);
+
     let home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
     Ok(CachedRemoteDesktop {
         home: home_canon,
@@ -1322,6 +1448,7 @@ fn open_remote_desktop_session(
         closed_rule,
         streams: start_info.streams,
         last_pointer: None,
+        last_input_at: None,
         closed: false,
     })
 }
@@ -1364,8 +1491,45 @@ fn notify_call(
             args,
             Duration::from_secs(5),
         )
-        .map(|_| ())
+        .map(|_| {
+            session.last_input_at = Some(Instant::now());
+        })
         .map_err(classify_notify_err)
+}
+
+#[cfg(target_os = "linux")]
+fn move_pointer_relative(
+    session: &mut CachedRemoteDesktop,
+    xf: f64,
+    yf: f64,
+) -> std::result::Result<(), NotifyError> {
+    let (px, py) = match session.last_pointer {
+        Some(pos) => pos,
+        None => {
+            // Anchor an unknown virtual cursor position to logical (0, 0)
+            // before applying the first relative offset when no ScreenCast
+            // stream is available for NotifyPointerMotionAbsolute.
+            let anchor_args = vec![
+                DbusValue::ObjectPath(session.session_handle.clone()),
+                DbusValue::dict_sv(vec![]),
+                DbusValue::Double(-10_000.0),
+                DbusValue::Double(-10_000.0),
+            ];
+            notify_call(session, "NotifyPointerMotion", &anchor_args)?;
+            thread::sleep(INTER_KEY_DELAY);
+            (0.0, 0.0)
+        }
+    };
+    let rel_args = vec![
+        DbusValue::ObjectPath(session.session_handle.clone()),
+        DbusValue::dict_sv(vec![]),
+        DbusValue::Double(xf - px),
+        DbusValue::Double(yf - py),
+    ];
+    notify_call(session, "NotifyPointerMotion", &rel_args)?;
+    session.last_pointer = Some((xf, yf));
+    thread::sleep(INTER_KEY_DELAY);
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1392,35 +1556,16 @@ fn move_pointer(
             match notify_call(session, "NotifyPointerMotionAbsolute", &abs_args) {
                 Ok(()) => {
                     session.last_pointer = Some((xf, yf));
+                    thread::sleep(INTER_KEY_DELAY);
                     Ok(())
                 }
                 Err(NotifyError::SessionClosed(e)) => Err(NotifyError::SessionClosed(e)),
-                Err(NotifyError::Other(_)) => {
-                    let (px, py) = session.last_pointer.unwrap_or((0.0, 0.0));
-                    let rel_args = vec![
-                        DbusValue::ObjectPath(session.session_handle.clone()),
-                        DbusValue::dict_sv(vec![]),
-                        DbusValue::Double(xf - px),
-                        DbusValue::Double(yf - py),
-                    ];
-                    notify_call(session, "NotifyPointerMotion", &rel_args)?;
-                    session.last_pointer = Some((xf, yf));
-                    Ok(())
-                }
+                Err(NotifyError::Other(_)) => move_pointer_relative(session, xf, yf),
             }
         }
         Ok(None) => {
             // Portal returned no ScreenCast streams: never fabricate stream id 0.
-            let (px, py) = session.last_pointer.unwrap_or((0.0, 0.0));
-            let rel_args = vec![
-                DbusValue::ObjectPath(session.session_handle.clone()),
-                DbusValue::dict_sv(vec![]),
-                DbusValue::Double(xf - px),
-                DbusValue::Double(yf - py),
-            ];
-            notify_call(session, "NotifyPointerMotion", &rel_args)?;
-            session.last_pointer = Some((xf, yf));
-            Ok(())
+            move_pointer_relative(session, xf, yf)
         }
     }
 }
@@ -1443,6 +1588,7 @@ fn press_and_release_button(
         DbusValue::Uint32(STATE_RELEASED),
     ];
     notify_call(session, "NotifyPointerButton", &down)?;
+    thread::sleep(INTER_KEY_DELAY);
     notify_call(session, "NotifyPointerButton", &up)
 }
 
@@ -1473,6 +1619,7 @@ fn send_key_sequence(
             return Err(e);
         }
         pressed.push(code);
+        thread::sleep(INTER_KEY_DELAY);
     }
     for &code in pressed.iter().rev() {
         let up = vec![
@@ -1482,6 +1629,7 @@ fn send_key_sequence(
             DbusValue::Uint32(STATE_RELEASED),
         ];
         notify_call(session, member, &up)?;
+        thread::sleep(INTER_KEY_DELAY);
     }
     Ok(())
 }
@@ -1678,7 +1826,29 @@ pub(super) fn input(op: &Operation, apps: &[PathBuf], permit: &super::Permit<'_>
                                     message: "input failed or only partially delivered".into(),
                                 }));
                             };
-                            send_key_sequence(session, "NotifyKeyboardKeysym", &[sym])?;
+                            match send_key_sequence(session, "NotifyKeyboardKeysym", &[sym]) {
+                                Ok(()) => {}
+                                Err(NotifyError::SessionClosed(e)) => {
+                                    return Err(NotifyError::SessionClosed(e))
+                                }
+                                Err(NotifyError::Other(orig_err)) => {
+                                    if let Some(codes) = char_to_keycode_sequence(ch) {
+                                        send_key_sequence(
+                                            session,
+                                            "NotifyKeyboardKeycode",
+                                            &codes,
+                                        )
+                                        .map_err(|fallback_err| match fallback_err {
+                                            NotifyError::SessionClosed(e) => {
+                                                NotifyError::SessionClosed(e)
+                                            }
+                                            NotifyError::Other(_) => NotifyError::Other(orig_err),
+                                        })?;
+                                    } else {
+                                        return Err(NotifyError::Other(orig_err));
+                                    }
+                                }
+                            }
                         }
                     }
                     Ok(())
@@ -1688,7 +1858,13 @@ pub(super) fn input(op: &Operation, apps: &[PathBuf], permit: &super::Permit<'_>
         })();
 
         match exec_res {
-            Ok(()) => return Ok(json!({"type": "text", "text": "Input submitted"})),
+            Ok(()) => {
+                // Allow xdg-desktop-portal and the compositor (e.g. Mutter) to
+                // flush queued virtual keyboard/pointer events to the focused
+                // Wayland client before returning or closing the session.
+                thread::sleep(POST_INPUT_SETTLE);
+                return Ok(json!({"type": "text", "text": "Input submitted"}));
+            }
             Err(NotifyError::SessionClosed(reason)) => {
                 if let Some(mut dead) = guard.take() {
                     dead.close();
@@ -1989,6 +2165,19 @@ mod tests {
         assert_eq!(char_to_keysym('é'), Some(0xe9));
         assert_eq!(char_to_keysym('€'), Some(0x0100_20ac));
         assert_eq!(char_to_keysym('\n'), None);
+
+        assert_eq!(char_to_keycode_sequence('a'), Some(vec![30]));
+        assert_eq!(char_to_keycode_sequence('A'), Some(vec![KEY_LEFTSHIFT, 30]));
+        assert_eq!(char_to_keycode_sequence('R'), Some(vec![KEY_LEFTSHIFT, 19]));
+        assert_eq!(char_to_keycode_sequence(' '), Some(vec![57]));
+        assert_eq!(char_to_keycode_sequence('\n'), None);
+        assert_eq!(char_to_keycode_sequence('€'), None);
+        for cp in 0x20u8..=0x7eu8 {
+            assert!(
+                char_to_keycode_sequence(cp as char).is_some(),
+                "missing evdev keycode mapping for ASCII 0x{cp:02x}"
+            );
+        }
 
         assert_eq!(
             evdev_button(&Operation::Click {
