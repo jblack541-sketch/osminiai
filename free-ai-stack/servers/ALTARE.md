@@ -5,9 +5,9 @@ Altare can run a Docker image as a **Docker App**. This image holds OSminiAI, th
 ## Image
 The image is published to GitHub Container Registry by the `publish-altare-image` workflow, only for a release tag or when started by hand:
 
-`ghcr.io/jblack541-sketch/osminiai-altare:latest` (or a version tag such as `:v1.9.17`)
+`ghcr.io/jblack541-sketch/osminiai-altare:latest` (or a version tag such as `:v1.9.18`)
 
-It has not been published yet. Until it is, Altare cannot pull it.
+`:latest` is moved only by a release tag. A test image `ghcr.io/jblack541-sketch/osminiai-altare:1.9.18-test` (linux/amd64) is built from the `wip/publish-test` branch. A new GitHub package is private until its owner makes it public, and Altare can pull a private image only with a registry login.
 
 ## What Altare's docs say (checked Dec 30, 2026)
 - Docker Apps run images for **linux/amd64**. A multi-platform image uses its amd64 build. The Docker Apps page says Docker Apps are available on all plans.
@@ -36,7 +36,7 @@ It has not been published yet. Until it is, Altare cannot pull it.
 4. `osminiai servers control --on altare status`, `logs`, `restart`. Restart works only if remote control was allowed.
 5. Move files with `osminiai servers send`, `pull`, `sync`; back up with `osminiai servers backup --from altare`.
 
-The link code and the sign-in link are private. They are saved only in `/data` files that only the container user can read, and are never written to the app logs or `/health`.
+The link code and the sign-in link are private to you. They are saved only in `/data/LINK-CODE.txt` and `/data/TAILSCALE-SIGN-IN.txt`, and are never written to the app logs or `/health`. Those two files are readable by any user that can read the app's data folder (mode 0644), so Altare's file view or SFTP can open them even if it reads files as a different user than the container. The other secrets, such as the link key in `/data/home` and the switchboard password in `.env`, stay readable only by the container user. Anyone who can open your Altare app's files can read the pairing files, so keep your Altare account private.
 
 ## Not tested yet
 No Altare account was created and nothing was deployed to Altare. The image was built and tested on GitHub runners only. The ready link code was tested with a simulated Tailscale status, not a real Tailscale sign-in.

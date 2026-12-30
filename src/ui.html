@@ -3779,7 +3779,7 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
   };
   $("servers-refresh").onclick = refresh;
   $("servers-setup").onclick = async () => {
-    const plan = await act({action: "setup"});
+    const plan = await act({action: "setup", port: Number(location.port) || 7777});
     const pre = plan.preflight || {}, sl = plan.sleep || {};
     let text = "Check of this computer: " + (pre.memory || "?") + " memory, " + (pre.disk_free || "?") + " disk free, " + pre.os + " " + pre.arch + ".\n";
     (pre.warnings || []).forEach(w => text += "Warning: " + w + "\n");
@@ -3787,7 +3787,7 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
     if (sl.sleep_may_be_on !== false) (sl.how_to_turn_off || []).forEach(h => text += "  - " + h + "\n");
     (plan.steps || []).forEach(s => text += s + "\n");
     if (!confirm(text + "\nSet up this computer as an always-on server now?")) { $("servers-setup-out").textContent = text; return; }
-    const done = await act({action: "setup", yes: true});
+    const done = await act({action: "setup", yes: true, port: Number(location.port) || 7777});
     $("servers-setup-out").textContent = text + "\n" + (done.steps || []).join("\n") + "\n" + ((done.team || {}).tailscale_note || "");
   };
   $("servers-linkcode").onclick = async () => {

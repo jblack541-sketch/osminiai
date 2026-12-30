@@ -204,9 +204,16 @@ def write_status():
 
 
 def private_write(path, text):
+    """Write a pairing file the app owner can read through the host's file view or SFTP.
+
+    The host may read /data as a different user than the container's osminiai user
+    (uid 10001), and a 0600 file would then be unreadable. 0644 lets any reader of
+    the app's own data folder read it. The folder is not served over the network:
+    the public port answers only /health. Other secrets (/data/home, .env) stay 0600/0700.
+    """
     tmp = path.with_name("." + path.name + ".tmp")
     tmp.write_text(text)
-    os.chmod(tmp, 0o600)
+    os.chmod(tmp, 0o644)
     tmp.replace(path)
 
 
@@ -231,7 +238,7 @@ def update_pairing_files():
     signin = DATA / "TAILSCALE-SIGN-IN.txt"
     if not tailnet_enabled():
         text = ("The private Tailscale link is turned off.\n"
-                "To turn it on, set the variable OSMINIAI_TAILNET_LOGIN=1 for this app and restart it.\n")
+                "To turn it on, remove the variable OSMINIAI_TAILNET=off from this app (or set OSMINIAI_TAILNET=on) and restart it.\n")
     elif auth:
         text = ("Sign in to Tailscale for this server:\n\n" + auth + "\n\n"
                 "Open that link in your browser and sign in to your own Tailscale account.\n"

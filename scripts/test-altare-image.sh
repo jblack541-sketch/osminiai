@@ -162,7 +162,10 @@ key=$(docker exec "$NAME" sh -c 'cat /data/home/servers/node.json' | python3 -c 
 docker logs "$NAME" > "$OUT/container-logs.txt" 2>&1
 curl -s http://127.0.0.1:18080/health > "$OUT/health2.json"
 if [ -n "$key" ] && ! grep -q "$key" "$OUT/container-logs.txt" && ! grep -q "$key" "$OUT/health2.json"; then pass "link key is not in container logs or /health"; else bad "link key leaked to logs or health"; fi
-if docker exec "$NAME" sh -c 'stat -c %a /data/LINK-CODE.txt /data/TAILSCALE-SIGN-IN.txt' | grep -vq 600; then bad "pairing files are not private (0600)"; else pass "pairing files are private (0600)"; fi
+if docker exec "$NAME" sh -c 'stat -c %a /data/LINK-CODE.txt /data/TAILSCALE-SIGN-IN.txt' | grep -vq 644; then bad "pairing files are not 0644 (readable by the host file view/SFTP)"; else pass "pairing files are 0644 so the host file view or SFTP can read them"; fi
+# A reader that is not uid 10001 (as a host file view or SFTP may be) can read the pairing files.
+if docker exec -u 65534 "$NAME" sh -c 'test -r /data/LINK-CODE.txt && test -r /data/TAILSCALE-SIGN-IN.txt && test -x /data'; then pass "pairing files readable by another uid (65534)"; else bad "pairing files not readable by another uid"; fi
+if docker exec -u 65534 "$NAME" sh -c 'cat /data/home/servers/node.json >/dev/null 2>&1 || cat /data/free-ai-stack/.env >/dev/null 2>&1'; then bad "other secrets readable by another uid"; else pass "link key file and switchboard .env stay unreadable to another uid"; fi
 # Simulated Tailscale status (no real tailnet), in a second container with the tailnet helper off.
 SIM="osminiai-altare-sim"; docker rm -f "$SIM" >/dev/null 2>&1
 docker run -d --name "$SIM" -e OSMINIAI_TAILNET=off "$IMG" >/dev/null

@@ -28,28 +28,29 @@ ss -ltnp 2>/dev/null | grep -E ':7429 ' || true
 ROLE=$(python3 -c 'import json;print(json.load(open("'"$OSMINIAI_HOME"'/servers/node.json"))["role"])' 2>/dev/null)
 [ "$ROLE" = "spare-server" ] && pass "role is spare-server" || bad "role is $ROLE"
 
-echo "== dashboard panel screenshot"
-PORT=$(python3 -c 'import json;print(7791)')
-URL="http://127.0.0.1:$PORT/#free-stack"
-timeout 90 "$BIN" skills run page-snapshot --var url="$URL" --var output="$OUT/dashboard-servers.png" > "$OUT/snapshot.txt" 2>&1 || true
-SHOT=$(find "$OSMINIAI_HOME" "$OUT" -name 'dashboard-servers.png' 2>/dev/null | head -1)
-if [ -z "$SHOT" ]; then
-  timeout 90 "$BIN" adapters run headless_browser_screenshot --url "$URL" --output "$OUT/dashboard-servers.png" > "$OUT/snapshot2.txt" 2>&1 || true
-  SHOT=$(find "$OSMINIAI_HOME" "$OUT" -name 'dashboard-servers.png' 2>/dev/null | head -1)
-fi
-[ -n "$SHOT" ] && cp "$SHOT" "$OUT/dashboard-servers.png" 2>/dev/null
-if [ ! -s "$OUT/dashboard-servers.png" ]; then
-  CHROME=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)
-  # OSminiAI's own browser cannot open the dashboard: the dashboard refuses requests
-  # carrying the OSminiAI-Agent user agent (host_ui::exclude_agents, HTTP 403), so an
-  # agent cannot drive the dashboard. Plain Chrome is used for this picture only.
-  # No --virtual-time-budget: with it, headless Chrome never finishes on the dashboard.
-  echo "OSminiAI browser result: $(grep -o 'navigation failed[^"]*' "$OUT/snapshot.txt" | head -1)" > "$OUT/screenshot-note.txt"
-  [ -n "$CHROME" ] && timeout 60 "$CHROME" --headless=new --no-sandbox --disable-gpu --hide-scrollbars --user-data-dir="$OUT/chrome-profile" --window-size=1280,2400 --screenshot="$OUT/dashboard-servers.png" "$URL" > "$OUT/chrome.txt" 2>&1 || true
-fi
-[ -s "$OUT/dashboard-servers.png" ] && pass "dashboard screenshot saved with plain Chrome (OSminiAI browser is refused by the dashboard on purpose) ($(stat -c %s "$OUT/dashboard-servers.png") bytes)" || { bad "no dashboard screenshot"; cat "$OUT/snapshot.txt" "$OUT/snapshot2.txt" 2>/dev/null | tail -20; }
-for path in / /ui; do echo "$path: $(curl -s -o /dev/null -w %{http_code} http://127.0.0.1:$PORT$path)"; done | tee "$OUT/ui-codes.txt"
-curl -sS "http://127.0.0.1:$PORT/" -o "$OUT/dashboard.html"; wc -c "$OUT/dashboard.html"; grep -q 'Servers and your computers' "$OUT/dashboard.html" && pass "dashboard page contains the Servers and your computers panel" || bad "panel missing from dashboard HTML"
+echo "== dashboard panel screenshot and click-through (plain Chrome)"
+PORT=7791
+URL="http://127.0.0.1:$PORT/"
+# OSminiAI's own browser cannot open the dashboard: the dashboard refuses requests
+# carrying the OSminiAI-Agent user agent (host_ui::exclude_agents, HTTP 403), so an
+# agent cannot drive the dashboard. Plain Chrome is used for this check.
+timeout 60 "$BIN" skills run page-snapshot --var url="$URL" --var output="$OUT/osmini-browser-try.png" > "$OUT/snapshot.txt" 2>&1 || true
+echo "OSminiAI browser result: $(grep -o 'navigation failed[^"]*' "$OUT/snapshot.txt" | head -1)" > "$OUT/screenshot-note.txt"
+# Second node on this runner, so the panel's Connect, Send, Sync and Backup buttons have a target.
+HB="$OUT/homeB"; mkdir -p "$HB"
+echo '{"remote_enabled": true, "remote_port": 7439}' > "$HB/companion.json"
+OSMINIAI_FEED_BIND=127.0.0.1 "$BIN" --home "$HB" servers link-code --json > "$OUT/b-link.json" 2>&1
+OSMINIAI_FEED_BIND=127.0.0.1 "$BIN" --home "$HB" --no-mini --no-update-check ui --port 7793 > "$OUT/nodeB.log" 2>&1 &
+PB=$!
+for i in $(seq 1 30); do curl -fsS http://127.0.0.1:7793/health >/dev/null 2>&1 && break; sleep 1; done
+mkdir -p "$OSMINIAI_HOME/agents/panel-demo"; echo "hello from the dashboard panel" > "$OSMINIAI_HOME/agents/panel-demo/hello.txt"
+timeout 240 node "$ROOT/scripts/dashboard-panel-check.mjs" "$URL" "$OUT" "$HB/servers/link-code.txt" "http://127.0.0.1:7439" || fail=1
+[ -s "$OUT/dashboard-servers.png" ] && pass "dashboard screenshot saved with plain Chrome, Free AI Stack tab ($(stat -c %s "$OUT/dashboard-servers.png") bytes)" || bad "no dashboard screenshot"
+grep -q -- "--port 7791" "$REAL_HOME/.config/systemd/user/osminiai-server.service" && pass "setup from the dashboard kept port 7791" || bad "setup from the dashboard changed the service port"
+[ -f "$HB/received/panel-demo/hello.txt" ] && pass "file sent with the panel's Send button arrived on node B" || bad "panel send did not arrive on node B"
+[ -d "$OSMINIAI_HOME/server-backups/node-b" ] && pass "panel Backup saved node B data" || bad "panel backup folder missing"
+kill $PB 2>/dev/null; wait $PB 2>/dev/null
+curl -sS "http://127.0.0.1:$PORT/" -o "$OUT/dashboard.html"; grep -q 'Servers and your computers' "$OUT/dashboard.html" && pass "dashboard page contains the Servers and your computers panel" || bad "panel missing from dashboard HTML"
 curl -fsS "http://127.0.0.1:$PORT/api/servers" > "$OUT/api-servers.json" && grep -q '"options"' "$OUT/api-servers.json" && pass "dashboard /api/servers answers" || { bad "/api/servers"; cat "$OUT/api-servers.json"; }
 
 echo "== guide refresh after a simulated update"

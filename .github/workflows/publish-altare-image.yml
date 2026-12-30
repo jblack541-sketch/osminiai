@@ -1,17 +1,29 @@
 name: publish-altare-image
 
 # Publishes the Altare/container image to GitHub Container Registry.
-# Runs only for a release tag (v*) or when started by hand. Never on a branch push.
+# - Release tag v*: builds linux/amd64 and linux/arm64 and tags the image with the
+#   release tag and :latest.
+# - Started by hand (only offered once this workflow is on the default branch):
+#   builds both arches with the tag given. :latest moves only if "latest" is ticked.
+# - Push to wip/publish-test: builds linux/amd64 only and tags it 1.9.18-test, for a
+#   test deploy. Never moves :latest.
+# Never runs on other branch pushes.
 on:
   push:
     tags:
       - "v*"
+    branches:
+      - "wip/publish-test"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Image tag to publish (for example v1.9.17)"
+        description: "Image tag to publish (for example v1.9.18)"
         required: true
         default: "manual"
+      latest:
+        description: "Also move :latest to this image"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,6 +32,7 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
@@ -29,13 +42,28 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push amd64 and arm64
+      - name: Work out platforms and tags
+        id: meta
+        run: |
+          img="ghcr.io/${GITHUB_REPOSITORY_OWNER}/osminiai-altare"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "platforms=linux/amd64,linux/arm64" >> "$GITHUB_OUTPUT"
+            { echo "tags<<EOF_TAGS"; echo "$img:$GITHUB_REF_NAME"; echo "$img:latest"; echo "EOF_TAGS"; } >> "$GITHUB_OUTPUT"
+          elif [ "${GITHUB_REF_NAME}" = "wip/publish-test" ] && [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
+            echo "tags=$img:1.9.18-test" >> "$GITHUB_OUTPUT"
+          else
+            echo "platforms=linux/amd64,linux/arm64" >> "$GITHUB_OUTPUT"
+            tags="$img:${{ github.event.inputs.tag }}"
+            if [ "${{ github.event.inputs.latest }}" = "true" ]; then tags="$tags"$'\n'"$img:latest"; fi
+            { echo "tags<<EOF_TAGS"; echo "$tags"; echo "EOF_TAGS"; } >> "$GITHUB_OUTPUT"
+          fi
+          echo "platforms and tags:"; cat "$GITHUB_OUTPUT"
+      - name: Build and push
         uses: docker/build-push-action@v6
         with:
           context: .
           file: containers/altare/Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ steps.meta.outputs.platforms }}
           push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/osminiai-altare:${{ github.event.inputs.tag || github.ref_name }}
-            ghcr.io/${{ github.repository_owner }}/osminiai-altare:latest
+          tags: ${{ steps.meta.outputs.tags }}
