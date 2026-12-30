@@ -10,18 +10,26 @@ permissions:
   contents: read
 
 jobs:
-  arm64-local-ai:
-    name: linux-arm64-local-ai-e2e
-    runs-on: ubuntu-24.04-arm
+  linux-local-ai:
+    name: linux-local-ai-e2e (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Verify aarch64 runner and install zstd
+      - name: Verify arch and install zstd
         shell: bash
         run: |
           uname -m
-          test "$(uname -m)" = aarch64
+          test "$(uname -m)" = "${{ matrix.arch }}"
           . /etc/os-release
           echo "$PRETTY_NAME"
           sudo apt-get update
@@ -29,16 +37,16 @@ jobs:
           zstd --version
       - name: Build osminiai binary
         run: cargo build --locked --bin osminiai
-      - name: Run ARM64 portable installs, local AI, and file send e2e test
+      - name: Run portable installs, through-OSminiAI local AI, and file send e2e test
         shell: bash
         run: |
           unset GITHUB_TOKEN GH_TOKEN
           python3 scripts/test-arm64-local-ai.py \
             target/debug/osminiai \
-            "$RUNNER_TEMP/arm64-local-ai"
+            "$RUNNER_TEMP/local-ai-${{ matrix.arch }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: arm64-local-ai-report
-          path: ${{ runner.temp }}/arm64-local-ai/arm64-local-ai-report.json
+          name: linux-local-ai-report-${{ matrix.arch }}
+          path: ${{ runner.temp }}/local-ai-${{ matrix.arch }}/arm64-local-ai-report.json
           if-no-files-found: warn
