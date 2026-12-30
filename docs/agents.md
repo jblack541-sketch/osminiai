@@ -110,6 +110,7 @@ Read only the page you need:
 - [Browser, adapters and automation](agent-automation.md): browser, Blender, custom adapters, skills, recording, portable tools, host permissions, secrets, desktop control, Mini and local AI.
 - [Team](agent-team.md): pairing, posts, inbox, routing, outbox, wake, remote access, context box (in v1.9.15) and phone.
 - [Install and maintain](agent-setup.md): installation, connecting clients, servers, updates, rollback, uninstall and usage logging.
+- [Servers and file transfer](agent-servers.md): spare-PC server setup, connecting servers, send, pull, sync, backup, remote control and guides for AI tools.
 
 The complete reference for **your installed version** is `osminiai guide --format json`, or the MCP resource `osminiai://guide`. It is long; prefer `osminiai COMMAND --help` or the relevant MCP `tools/list` entry.
 

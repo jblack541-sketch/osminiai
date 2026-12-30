@@ -31,12 +31,13 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip && rm -rf /var/lib/apt/lists/*
 ARG RUNTIME_BASE_URL=https://github.com/jblack541-sketch/osminiai/releases/download/osminibrowser-runtime-2026-12-28
 RUN set -eu; cd /tmp; \
+  RT=$TARGETARCH; [ "$RT" = amd64 ] && RT=x86_64; \
   case "$TARGETARCH" in \
     amd64) B=cfe8058338b74ab19228c5c9f55aaa1844c2644dc1ecf3e1aa79ff1dbff6349e; V=0084d4208d8449df4e1ea243f556e736aa30b849ddd1a071eb901dcd7037f4d1 ;; \
     arm64) B=0ef90175ac0175c91ea4a79d06a0d6f6158cb9ad726c0c1e84330050187bd438; V=84199aadcf0bd62eb3c8625c217eb61e2ffc099438497aeec2378ec51a74ad78 ;; \
     *) echo unsupported arch; exit 1 ;; esac; \
-  curl -fsSL --retry 3 "$RUNTIME_BASE_URL/osminibrowser-linux-${TARGETARCH}.zip" -o b.zip; echo "$B  b.zip" | sha256sum -c -; \
-  curl -fsSL --retry 3 "$RUNTIME_BASE_URL/vrooom-linux-${TARGETARCH}.zip" -o v.zip; echo "$V  v.zip" | sha256sum -c -; \
+  curl -fsSL --retry 3 "$RUNTIME_BASE_URL/osminibrowser-linux-${RT}.zip" -o b.zip; echo "$B  b.zip" | sha256sum -c -; \
+  curl -fsSL --retry 3 "$RUNTIME_BASE_URL/vrooom-linux-${RT}.zip" -o v.zip; echo "$V  v.zip" | sha256sum -c -; \
   mkdir -p /rt/osminibrowser /rt/vrooom; unzip -q b.zip -d /rt/osminibrowser; unzip -q v.zip -d /rt/vrooom; \
   chmod +x /rt/osminibrowser/headless_shell || true; \
   if [ -f /rt/vrooom/libvulkan_vrooom.stripped.so ]; then mv /rt/vrooom/libvulkan_vrooom.stripped.so /rt/vrooom/libvulkan_vrooom.so; fi; \
@@ -67,5 +68,5 @@ ENV OSMINIAI_APP=/opt/osminiai OSMINIAI_DATA=/data PATH=/opt/osminiai/bin:$PATH
 # Altare replaces files outside the data folder on redeploy; keep everything important in /data.
 VOLUME ["/data"]
 EXPOSE 8080
-USER osminiai
+# Runs as root so the /data volume is writable whoever owns it (Altare mounts it).
 ENTRYPOINT ["/usr/bin/tini", "--", "/opt/osminiai/venv/bin/python", "/opt/osminiai/supervise.py"]

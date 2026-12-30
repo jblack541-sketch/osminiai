@@ -545,7 +545,7 @@ fn link_routes() -> Router<DashboardState> {
 
 /// Routes on the Team feed listener (reached over Tailscale). The caller checks
 /// the link key; the feed's own token check is skipped for these paths only.
-pub(crate) fn remote_routes() -> Router<DashboardState> {
+pub(crate) fn link_routes_for_feed() -> Router<DashboardState> {
     link_routes()
 }
 

@@ -160,7 +160,7 @@ mod agent_docs_tests {
 
     const CORE: &str = include_str!("../docs/agents.md");
     const INDEX: &str = include_str!("../docs/llms.txt");
-    const DETAILS: [(&str, &str); 4] = [
+    const DETAILS: [(&str, &str); 5] = [
         (
             "agent-workspaces.md",
             include_str!("../docs/agent-workspaces.md"),
@@ -171,6 +171,10 @@ mod agent_docs_tests {
         ),
         ("agent-team.md", include_str!("../docs/agent-team.md")),
         ("agent-setup.md", include_str!("../docs/agent-setup.md")),
+        (
+            "agent-servers.md",
+            include_str!("../docs/agent-servers.md"),
+        ),
     ];
 
     fn mentioned(docs: &str, name: &str) -> bool {

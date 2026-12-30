@@ -408,13 +408,13 @@ fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
                 .post(super::team::inbox)
                 .layer(DefaultBodyLimit::max(16384)),
         )
+        // Server-to-server links use their own link key (checked inside each handler).
+        .merge(crate::servers::link_routes_for_feed())
         .layer(middleware::from_fn_with_state(
             (state.companion.clone(), rx),
             authorize,
         ))
-        .with_state(state.clone())
-        // Server-to-server links use their own link key (checked inside each handler).
-        .merge(crate::servers::remote_routes().with_state(state))
+        .with_state(state)
 }
 
 /// Which credential a remote path accepts. Each token works only on its own
@@ -457,6 +457,10 @@ async fn authorize(
     request: Request,
     next: Next,
 ) -> Response {
+    // Server link paths check their own link key inside the handler.
+    if request.uri().path().starts_with("/api/servers/link/") {
+        return next.run(request).await;
+    }
     let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
     let given = headers
         .next()

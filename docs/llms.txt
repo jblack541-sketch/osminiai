@@ -18,6 +18,7 @@ Start with the core guide and read only the detail pages needed for the task. Th
 - [Browser, adapters and automation](agent-automation.md): browser, Blender, custom adapters, skills and workflow packs, recording, portable tools, permissions, secrets, desktop control, Mini and local AI.
 - [Team](agent-team.md): pairing, posts, inbox, routing, outbox, wake, remote access, context box (in v1.9.15) and phone.
 - [Install and maintain](agent-setup.md): installation, connecting clients, servers, updates, rollback, uninstall and usage logging.
+- [Servers and file transfer](agent-servers.md): spare-PC server setup, connecting servers, send, pull, sync, backup, remote control and guides for AI tools.
 
 ## Other resources
 
