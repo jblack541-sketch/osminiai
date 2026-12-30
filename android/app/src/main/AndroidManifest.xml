@@ -67,6 +67,23 @@
             android:windowSoftInputMode="adjustResize" />
 
         <activity
+            android:name=".OwnerActivity"
+            android:exported="false"
+            android:label="Files, approvals and agents"
+            android:theme="@style/Theme.Mini.Chat"
+            android:windowSoftInputMode="adjustResize" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <activity
             android:name=".PortraitCaptureActivity"
             android:exported="false"
             android:stateNotNeeded="true"

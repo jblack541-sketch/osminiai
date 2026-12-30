@@ -142,6 +142,7 @@ struct Pending {
     created: Instant,
     payload: Value,
     estimate: f64,
+    metered_usd: f64,
 }
 
 #[derive(Default)]
@@ -517,7 +518,7 @@ async fn preview(State(s): State<DashboardState>, Json(q): Json<PreviewReq>) -> 
         })?;
         let set = settings(&home);
         let estimate = kind.estimate_minutes() / 60.0 * L40S_USD_PER_HOUR;
-        if billing.metered_usd + estimate > set.monthly_limit_usd {
+        if spend_blocks(billing.metered_usd, estimate, set.monthly_limit_usd) {
             return Err("This month's Modal spending plus this job would pass the monthly limit, so the job will not start.");
         }
         let running = {
@@ -535,6 +536,7 @@ async fn preview(State(s): State<DashboardState>, Json(q): Json<PreviewReq>) -> 
                 created: Instant::now(),
                 payload,
                 estimate,
+                metered_usd: billing.metered_usd,
             },
         );
         let credit_left = (set.monthly_credit_usd - billing.credits_used_usd).max(0.0);
@@ -600,6 +602,15 @@ async fn start(
         return Err(err(StatusCode::FORBIDDEN, "That approval expired. Preview the job again."));
     }
     let home = s.kernel.config().home.clone();
+    launch_pending(home, p)
+}
+
+/// Starts an approved job. `run_job` re-reads Modal billing and re-applies the monthly
+/// limit before anything runs, so every approval path ends in the same spend guard.
+fn launch_pending(home: PathBuf, p: Pending) -> Result<Json<Value>, Error> {
+    if let Some(reason) = minor_sexual_reason(&p.payload) {
+        return Err(err(StatusCode::FORBIDDEN, reason));
+    }
     let id = new_id();
     let view = JobView {
         id: id.clone(),
@@ -633,6 +644,197 @@ async fn start(
     let job_id = id.clone();
     std::thread::spawn(move || run_job(home, job_id, p));
     Ok(Json(json!({"job": view})))
+}
+
+/// True when this job would push the month past the owner's spending limit.
+/// Fails closed on non-finite, negative, or zero-limit inputs.
+fn spend_blocks(metered_usd: f64, estimate_usd: f64, limit_usd: f64) -> bool {
+    !metered_usd.is_finite()
+        || !estimate_usd.is_finite()
+        || !limit_usd.is_finite()
+        || metered_usd < 0.0
+        || estimate_usd < 0.0
+        || limit_usd <= 0.0
+        || metered_usd + estimate_usd > limit_usd
+}
+
+/// Paid cloud GPU jobs that are waiting for the owner, shaped for the paired phone.
+pub(crate) fn phone_pending(home: &Path) -> Vec<Value> {
+    let set = settings(home);
+    let r = registry().lock().unwrap();
+    let mut rows: Vec<(Instant, Value)> = r
+        .pending
+        .iter()
+        .filter(|(_, p)| p.created.elapsed() <= APPROVAL_TTL)
+        .map(|(id, p)| {
+            (
+                p.created,
+                json!({
+                    "id": id,
+                    "source": "modal",
+                    "kind": "cloud_gpu_job",
+                    "summary": p.kind.label(),
+                    "paid": true,
+                    "estimated_cost_usd": (p.estimate * 100.0).round() / 100.0,
+                    "monthly_limit_usd": set.monthly_limit_usd,
+                    "over_limit": spend_blocks(p.metered_usd, p.estimate, set.monthly_limit_usd),
+                    "expires_in_secs": APPROVAL_TTL.saturating_sub(p.created.elapsed()).as_secs(),
+                    "warning": "This job costs real money on your Modal account and its files leave this PC. The monthly spending limit is checked again before it starts.",
+                }),
+            )
+        })
+        .collect();
+    rows.sort_by_key(|(created, _)| *created);
+    rows.into_iter().map(|(_, v)| v).collect()
+}
+
+pub(crate) fn phone_has_pending(id: &str) -> bool {
+    registry().lock().unwrap().pending.contains_key(id)
+}
+
+/// Owner decision from the paired phone. Approving keeps every spend check: the limit is
+/// compared with preview metered spend plus estimate, live billing is re-read before
+/// starting, and `run_job` compares live billing again right before spawning `modal run`.
+pub(crate) fn phone_decide(
+    home: &Path,
+    id: &str,
+    approve: bool,
+) -> std::result::Result<Value, (StatusCode, String)> {
+    let pending = registry().lock().unwrap().pending.remove(id);
+    let Some(p) = pending else {
+        return Err((StatusCode::NOT_FOUND, "No matching paid approval.".into()));
+    };
+    if !approve {
+        return Ok(json!({"ok": true, "state": "denied"}));
+    }
+    if p.created.elapsed() > APPROVAL_TTL {
+        return Err((StatusCode::GONE, "That approval expired. Preview the job again.".into()));
+    }
+    if let Some(reason) = minor_sexual_reason(&p.payload) {
+        return Err((StatusCode::FORBIDDEN, reason.into()));
+    }
+    let set = settings(home);
+    if spend_blocks(p.metered_usd, p.estimate, set.monthly_limit_usd) {
+        return Err((
+            StatusCode::CONFLICT,
+            "This month's Modal spending plus this job would pass the monthly spending limit, so it will not start.".into(),
+        ));
+    }
+    let cli = modal_cli(home).ok_or_else(|| {
+        (
+            StatusCode::CONFLICT,
+            "The Modal command was not found, so this paid job cannot verify billing or start.".into(),
+        )
+    })?;
+    let billing = read_billing(&cli).map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "Could not read this month's Modal spending, so the job will not start.".into(),
+        )
+    })?;
+    if spend_blocks(billing.metered_usd, p.estimate, set.monthly_limit_usd) {
+        return Err((
+            StatusCode::CONFLICT,
+            "This month's Modal spending plus this job would pass the monthly spending limit, so it will not start.".into(),
+        ));
+    }
+    match launch_pending(home.to_path_buf(), p) {
+        Ok(Json(v)) => Ok(json!({"ok": true, "state": "approved", "job": v["job"]})),
+        Err((code, Json(v))) => Err((
+            code,
+            v["error"].as_str().unwrap_or("Could not start the job.").to_string(),
+        )),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_add_pending(id: &str, estimate: f64) {
+    test_add_pending_with_metered(id, estimate, 0.0);
+}
+
+#[cfg(test)]
+pub(crate) fn test_add_pending_with_metered(id: &str, estimate: f64, metered_usd: f64) {
+    registry().lock().unwrap().pending.insert(
+        id.to_string(),
+        Pending {
+            kind: Kind::Chat,
+            created: Instant::now(),
+            payload: json!({"prompt": "test"}),
+            estimate,
+            metered_usd,
+        },
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_limit(home: &Path, limit: f64) {
+    let dir = jobs_dir(home);
+    fs::create_dir_all(&dir).unwrap();
+    let set = Settings {
+        monthly_limit_usd: limit,
+        monthly_credit_usd: 0.0,
+    };
+    fs::write(dir.join("settings.json"), serde_json::to_string(&set).unwrap()).unwrap();
+}
+
+#[cfg(test)]
+mod phone_spend_tests {
+    use super::*;
+
+    #[test]
+    fn spend_guard_blocks_over_limit_only() {
+        assert!(spend_blocks(19.5, 1.0, 20.0));
+        assert!(!spend_blocks(10.0, 1.0, 20.0));
+        assert!(!spend_blocks(19.0, 1.0, 20.0));
+        // Fails closed on NaN, infinity, negative values, or a zero spending limit.
+        assert!(spend_blocks(f64::NAN, 1.0, 20.0));
+        assert!(spend_blocks(0.0, f64::NAN, 20.0));
+        assert!(spend_blocks(0.0, 1.0, f64::NAN));
+        assert!(spend_blocks(f64::INFINITY, 0.0, 20.0));
+        assert!(spend_blocks(-1.0, 1.0, 20.0));
+        assert!(spend_blocks(0.0, -1.0, 20.0));
+        assert!(spend_blocks(0.0, 0.1, 0.0));
+        assert!(spend_blocks(0.0, 0.1, -5.0));
+    }
+
+    #[test]
+    fn phone_denial_removes_pending_and_over_limit_never_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        test_set_limit(dir.path(), 0.5);
+        test_add_pending("phone-test-deny", 2.0);
+        test_add_pending("phone-test-over", 2.0);
+        let rows = phone_pending(dir.path());
+        let row = rows.iter().find(|r| r["id"] == "phone-test-over").unwrap();
+        assert_eq!(row["paid"], true);
+        assert_eq!(row["over_limit"], true);
+        let denied = phone_decide(dir.path(), "phone-test-deny", false).unwrap();
+        assert_eq!(denied["state"], "denied");
+        assert!(!phone_has_pending("phone-test-deny"));
+        let (code, _) = phone_decide(dir.path(), "phone-test-over", true).unwrap_err();
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert!(!phone_has_pending("phone-test-over"));
+        let (code, _) = phone_decide(dir.path(), "phone-test-over", true).unwrap_err();
+        assert_eq!(code, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn phone_spend_guard_enforces_cumulative_spend_and_missing_billing() {
+        let dir = tempfile::tempdir().unwrap();
+        test_set_limit(dir.path(), 20.0);
+        // Estimate alone ($1) is under $20, but metered ($19.50) + $1 exceeds $20.
+        test_add_pending_with_metered("phone-test-cumul", 1.0, 19.5);
+        let rows = phone_pending(dir.path());
+        let row = rows.iter().find(|r| r["id"] == "phone-test-cumul").unwrap();
+        assert_eq!(row["over_limit"], true);
+        let (code, _) = phone_decide(dir.path(), "phone-test-cumul", true).unwrap_err();
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert!(!phone_has_pending("phone-test-cumul"));
+        // Even under-limit jobs fail closed when Modal billing cannot be verified.
+        test_add_pending_with_metered("phone-test-nocli", 0.1, 0.0);
+        let (code, _) = phone_decide(dir.path(), "phone-test-nocli", true).unwrap_err();
+        assert_eq!(code, StatusCode::CONFLICT);
+        assert!(!phone_has_pending("phone-test-nocli"));
+    }
 }
 
 fn update(id: &str, f: impl FnOnce(&mut Job)) {
@@ -685,7 +887,7 @@ fn run_job(home: PathBuf, id: String, p: Pending) {
             "Could not read this month's Modal spending, so the job did not start.".to_string()
         })?;
         let set = settings(&home);
-        if billing.metered_usd + p.estimate > set.monthly_limit_usd {
+        if spend_blocks(billing.metered_usd, p.estimate, set.monthly_limit_usd) {
             return Err("The monthly Modal limit is reached, so the job did not start.".into());
         }
         let script = scripts.join(p.kind.script());

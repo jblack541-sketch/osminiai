@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Mini phone: **general files** (#24). The phone can pick any document with the system file picker, send it to a bot, list every file in Team and download or share it (PDF, text, zip, Office files and pictures). The PC refuses programs and scripts, files whose content does not match their extension, empty files and uploads over 8 MB.
+- Mini phone: **approvals and agents** (#25). New owner-only `/api/phone/*` endpoints list waiting approvals (including paid cloud GPU jobs with cost and the monthly limit), approve or deny them, list launchable agents and runs, and start or stop an agent. They accept only the paired phone's token; agents, the bot token, the Remote Agent Feed token and unpaired callers get 403. Every decision needs an explicit `confirm` string (`approve:<id>`, `deny:<id>`, `start:<agent>`, `stop:<run>`) sent after the owner taps Confirm on the phone, otherwise 428. Paid approvals keep the monthly spend guard: an over-limit job is refused and billing is checked again before it starts. Raw `command` launches are never accepted from the phone.
+
 ## v1.9.18
 
 - New server choices: **Use this computer as my server** (CLI `osminiai servers setup` and a dashboard button) sets up the current computer as an always-on OSminiAI server and Team hub. It uses a systemd user service on Linux or a startup task on Windows, checks memory, disk and processor type (warning below 2 GB memory), and warns when sleep or hibernate may be on, with plain steps to turn it off. `osminiai servers options` lists your own computers first, then Oracle, with card, billing and duration.

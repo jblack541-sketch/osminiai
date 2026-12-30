@@ -84,7 +84,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -136,9 +138,11 @@ private fun SetupScreen(initialInvite: String?) {
         scope.launch {
             try {
                 var usedHost = cfg.host
-                val chat = TeamApi(cfg).withFallback(cfg, store) { api, host ->
-                    usedHost = host
-                    api.fetchChat()
+                val chat = withContext(Dispatchers.Main.immediate) {
+                    TeamApi(cfg).withFallback(cfg, store) { api, host ->
+                        usedHost = host
+                        api.fetchChat()
+                    }
                 }
                 config = store.load()
                 MiniState.latestChat.value = chat

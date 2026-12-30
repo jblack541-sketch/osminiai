@@ -3,6 +3,7 @@
 pub(crate) mod archive;
 mod client;
 pub(crate) mod context;
+pub(crate) mod phone;
 pub mod voice;
 pub(crate) mod wake;
 use super::{discovery::now, launch};
@@ -524,6 +525,9 @@ impl Team {
         self.refresh();
         self.log.lock().as_ref()?.phone_token.clone()
     }
+    pub(crate) fn home(&self) -> &std::path::Path {
+        &self.home
+    }
     fn dir(&self) -> PathBuf {
         self.home.join("team")
     }
@@ -581,6 +585,7 @@ impl Team {
         decoded: Vec<(String, Vec<u8>)>,
         store: &secrets::Store,
     ) -> Result<Vec<Attachment>> {
+        let root = self.dir().canonicalize().map_err(|_| IO)?;
         let mut files = vec![];
         for (name, data) in decoded {
             let file = Attachment {
@@ -589,7 +594,13 @@ impl Team {
                 size: data.len(),
                 image: image(&data).is_some(),
             };
-            fs::write(self.dir().join(&file.id), data).map_err(|_| IO)?;
+            let dest = host::checked(&root, std::path::Path::new(&file.id)).map_err(|_| IO)?;
+            let mut f = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(dest)
+                .map_err(|_| IO)?;
+            std::io::Write::write_all(&mut f, &data).map_err(|_| IO)?;
             files.push(file);
         }
         Ok(files)
@@ -1148,6 +1159,7 @@ fn valid_reply_to(id: &str) -> bool {
 }
 pub(crate) async fn settings(State(s): State<DashboardState>, Json(v): Json<Value>) -> Reply {
     let team = s.companion.team();
+    let rotated_phone = v["action"].as_str() == Some("rotate_phone");
     team.write(move |log| {
         match v["action"].as_str() {
             Some("rotate") => log.token = Some(new_token()?),
@@ -1164,6 +1176,9 @@ pub(crate) async fn settings(State(s): State<DashboardState>, Json(v): Json<Valu
         Ok(())
     })
     .await?;
+    if rotated_phone {
+        host::revoke_phone_control(&team.home);
+    }
     team.changed.send_replace(());
     view(State(s)).await
 }
@@ -1179,6 +1194,11 @@ pub(crate) struct SendMessage {
     reply_to: Option<String>,
 }
 pub(crate) async fn send(State(s): State<DashboardState>, Json(input): Json<SendMessage>) -> Reply {
+    send_inner(s, input, false).await
+}
+/// `general` lets the paired phone send documents and archives, which are vetted by
+/// `phone::vet_upload`; otherwise only pictures are accepted.
+async fn send_inner(s: DashboardState, input: SendMessage, general: bool) -> Reply {
     if (input.text.trim().is_empty() && input.files.is_empty())
         || input.files.len() > 4
         || (input.run.is_some() && !input.files.is_empty())
@@ -1215,7 +1235,11 @@ pub(crate) async fn send(State(s): State<DashboardState>, Json(input): Json<Send
         let bytes = STANDARD.decode(upload.data).map_err(|_| BAD)?;
         total += bytes.len();
         transfer::check(total, MAX).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-        image(&bytes).ok_or(BAD)?;
+        if general {
+            phone::vet_upload(&upload.name, &bytes)?;
+        } else {
+            image(&bytes).ok_or(BAD)?;
+        }
         decoded.push((safe_name(&upload.name), bytes));
     }
     if let Some(run) = input.run {
@@ -1268,6 +1292,9 @@ pub(crate) async fn file(
     State(s): State<DashboardState>,
     Path(id): Path<String>,
 ) -> Result<Response> {
+    if Uuid::parse_str(&id).is_err() {
+        return Err(StatusCode::NOT_FOUND);
+    }
     let team = s.companion.team();
     team.refresh();
     let file = team
@@ -1279,13 +1306,21 @@ pub(crate) async fn file(
         .find(|a| a.id == id)
         .cloned()
         .ok_or(StatusCode::NOT_FOUND)?;
-    let data = tokio::fs::read(team.dir().join(id)).await.map_err(|_| IO)?;
+    let root = team.dir().canonicalize().map_err(|_| StatusCode::NOT_FOUND)?;
+    let path = host::checked(&root, std::path::Path::new(&id)).map_err(|_| StatusCode::FORBIDDEN)?;
+    transfer::reject_hardlinks(&path).map_err(|_| StatusCode::FORBIDDEN)?;
+    let meta = fs::symlink_metadata(&path).map_err(|_| StatusCode::NOT_FOUND)?;
+    if !meta.is_file() || meta.len() > MAX as u64 {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let data = tokio::fs::read(&path).await.map_err(|_| IO)?;
     let mime = image(&data);
     let disposition = if mime.is_some() {
         "inline"
     } else {
         "attachment"
     };
+    let clean_name = safe_name(&file.name);
     Ok((
         [
             (
@@ -1294,7 +1329,7 @@ pub(crate) async fn file(
             ),
             (
                 header::CONTENT_DISPOSITION,
-                format!("{disposition}; filename=\"{}\"", file.name),
+                format!("{disposition}; filename=\"{clean_name}\""),
             ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
             (

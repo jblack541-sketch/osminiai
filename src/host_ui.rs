@@ -19,6 +19,18 @@ const SECURITY_HEADERS: [(&str, &str); 2] = [
     ("cache-control", "no-store"),
 ];
 
+#[test]
+fn host_page_exposes_phone_control_grant() {
+    let html = include_str!("host.html");
+    assert!(html.contains("<h2>Phone / Pairing</h2>"));
+    assert!(html.contains("type=\"checkbox\" id=\"phoneControl\""));
+    assert!(html.contains("Allow paired phone approvals and agent controls"));
+    assert!(html.contains("$('phoneControl').checked=Boolean(p.phone_control)"));
+    assert!(html.contains("$('phoneControl').onchange=e=>send({action:'phone_control',state:e.target.checked?'allow':'revoke'})"));
+    assert!(html.contains("fetch('/api/host',{method:'POST'"));
+    assert!(html.contains("'X-Host-Key':$('key').value.trim()"));
+}
+
 // Checked at the destination so redirects, DNS aliases and nonstandard ports
 // cannot turn the built-in fetcher or headless browser into dashboard clients.
 pub async fn exclude_agents(req: Request, next: Next) -> Result<Response, StatusCode> {
@@ -26,7 +38,7 @@ pub async fn exclude_agents(req: Request, next: Next) -> Result<Response, Status
     if h.contains_key("x-osminiai-agent")
         || h.get_all("user-agent")
             .iter()
-            .any(|v| v.to_str().unwrap_or_default().contains("OSminiAI-Agent"))
+            .any(|v| v.to_str().unwrap_or_default().to_ascii_lowercase().contains("osminiai-agent"))
     {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -66,6 +78,9 @@ fn authorize_host_request(
             "Local access and current dashboard key required".into(),
         )
     };
+    if std::env::var_os(crate::native::AGENT_MARKER).is_some() {
+        return Err(forbidden());
+    }
     local(peer, h).map_err(|_| forbidden())?;
     let key = h.get("x-host-key").ok_or_else(forbidden)?;
     let host_header = h

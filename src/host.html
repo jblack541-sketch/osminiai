@@ -44,6 +44,9 @@ Run <code>osminiai host key</code> with the same home to generate a new key. Kee
 <section><h2>Remote MCP</h2><strong>Plain HTTP shares the Remote Agent Feed token. UPnP/PCP may forward this port to the internet. Disable forwarding and prefer Tailscale.</strong>
 <p>Requires Remote Agent Feed. Private and loopback sources only. Token holders can run tools with your command and project permissions.</p>
 <label><input type="checkbox" id="remote">Allow remote MCP</label></section>
+<section id="phone-pairing"><h2>Phone / Pairing</h2><strong>Phone control is off by default for existing and newly paired phones.</strong>
+<p>Allows your paired Mini phone to review/decide approvals and start/stop agents on this computer (with explicit confirmation in the app). Never callable by agents.</p>
+<label><input type="checkbox" id="phoneControl">Allow paired phone approvals and agent controls</label></section>
 <section><h2>Named secrets</h2>Private files, stored in plaintext. Allowed programs can copy or transform secrets.
 <form id="secret" autocomplete="off"><input name="name" required placeholder="Secret name"><select name="kind"><option value="env">Command environment</option><option value="header">HTTP header</option></select>
 <input name="target" required placeholder="Command or https://host"><input name="key" required placeholder="Variable or header"><input name="value" type="password" required placeholder="Secret value"><button>Set secret</button></form><div id="secrets"></div></section>
@@ -113,6 +116,7 @@ async function send(payload){
  }
  const p=data.policy
  $('remote').checked=p.remote_mcp
+ $('phoneControl').checked=Boolean(p.phone_control)
  $('secrets').replaceChildren()
  for(const name of data.secrets)row('secrets',name,{Remove:{action:'remove_secret',name}})
  $('logins').replaceChildren()
@@ -136,6 +140,7 @@ for(const [button,power] of [['screen','screenshot'],['inputPower','input']]){
  $(button).onclick=()=>{if(confirm('Enable desktop '+power+' for ten minutes and cancel previous desktop approvals?'))send({action:'desktop',power})}
 }
 $('remote').onchange=e=>send({action:'remote_mcp',enabled:e.target.checked})
+$('phoneControl').onchange=e=>send({action:'phone_control',state:e.target.checked?'allow':'revoke'})
 $('secret').onsubmit=e=>{e.preventDefault();send({action:'secret',...Object.fromEntries(new FormData(e.target))});e.target.reset()}
 $('login').onsubmit=e=>{e.preventDefault();send({action:'keep_login',session:e.target.elements.session.value})}
 $('refresh').onclick=()=>send({action:'show'})
