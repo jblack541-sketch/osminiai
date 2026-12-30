@@ -1,12 +1,11 @@
 # VD-110 spec: OSminiAI easy install, connect, guide, headless auto-update
 
-You are working in the git worktree /workspace/osminiai-easy-install (branch wip/vfx/easy-install, based on v1.8.6 = 011adfc).
-Build with: export PATH=$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH ; export CARGO_TARGET_DIR=/var/tmp/osminiai-easy-install-target
-(If HOME is not /home/box, use /home/box/.rustup/...)
+You are working in a feature git worktree (branch `wip/vfx/easy-install`, based on v1.8.6 = 011adfc).
+Build with the stable Rust toolchain on `PATH` and an optional separate `CARGO_TARGET_DIR` (for example `/path/to/cargo-target`).
 Windows cross target x86_64-pc-windows-gnu is installed (linker x86_64-w64-mingw32-gcc). Cross-compile check with it.
-Do NOT commit, push, tag, release, deploy, or touch anything outside this worktree, /var/tmp/osminiai-easy-install-target and /var/tmp/osminiai-easy-install-home.
-Never read or write the real agent configs on this machine (~/.claude*, ~/.codex, ~/.gemini, ~/.config/opencode, ~/.cursor, ~/.config/Code). In tests always set HOME/USERPROFILE and the agent env overrides to temp dirs under /var/tmp/osminiai-easy-install-home.
-Do not touch /workspace/osminiai-agent-feed or /workspace/osminiai-qa-gaps or /var/tmp/rcwt.
+Do NOT commit, push, tag, release, deploy, or touch anything outside this worktree and temporary build/test directories.
+Never read or write the real agent configs on this machine (~/.claude*, ~/.codex, ~/.gemini, ~/.config/opencode, ~/.cursor, ~/.config/Code). In tests always set HOME/USERPROFILE and the agent env overrides to isolated temp directories.
+Do not touch other checkouts or worktrees.
 OSminiAI is a product for all users: nothing may be tied to our own machines, paths, Tailscale, etc.
 
 Release facts (v1.8.6, GitHub jblack541-sketch/osminiai):
@@ -81,4 +80,4 @@ Expose via MCP: resource uri "osminiai://guide" (resources/list + resources/read
 
 ## Tests
 Add unit tests (config merge idempotency, backup creation, instructions block insert/update/remove, guide generation contains commands and tools, MCP resource/prompt, auto-update state, sha parsing). Run cargo test (full suite) and cargo build --target x86_64-pc-windows-gnu. Fix warnings you introduce.
-Write a short summary at /workspace/osminiai-easy-install/EASY-INSTALL-NOTES.md of what you built, commands, and anything incomplete.
+Write a short summary at `EASY-INSTALL-NOTES.md` of what you built, commands, and anything incomplete.

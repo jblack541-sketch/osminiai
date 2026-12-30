@@ -1,8 +1,8 @@
 # Review fixes for VD-110 (easy install / connect / guide / auto-update)
 
-Worktree: /workspace/osminiai-easy-install. Spec: SPEC-easy-install.md (read it for context).
-Build env: export HOME=/home/box PATH=/home/box/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH CARGO_TARGET_DIR=/var/tmp/osminiai-easy-install-target
-Do not commit or push. Never read or write real agent configs in /home/box (~/.claude*, ~/.codex, ~/.gemini, ~/.config/opencode, ~/.cursor, ~/.config/Code). For any manual run, use a temp HOME under /var/tmp/osminiai-easy-install-home and set HOME, USERPROFILE, XDG_CONFIG_HOME, CODEX_HOME, CLAUDE_CONFIG_DIR, GEMINI_CLI_HOME, APPDATA, LOCALAPPDATA to it. Do not touch other worktrees or /var/tmp/rcwt.
+Worktree: `<repo-checkout>`. Spec: SPEC-easy-install.md (read it for context).
+Build env: use the local stable Rust toolchain on `PATH` and an optional separate `CARGO_TARGET_DIR` (for example `/path/to/cargo-target`).
+Do not commit or push. Never read or write real agent configs in `$HOME` (`~/.claude*`, `~/.codex`, `~/.gemini`, `~/.config/opencode`, `~/.cursor`, `~/.config/Code`). For any manual run, use an isolated temp `HOME` directory and set `HOME`, `USERPROFILE`, `XDG_CONFIG_HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GEMINI_CLI_HOME`, `APPDATA`, `LOCALAPPDATA` to it. Do not touch other worktrees.
 
 Fix these review findings:
 

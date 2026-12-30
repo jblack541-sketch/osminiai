@@ -47,12 +47,12 @@
 ## Verification Performed
 - `cargo test` (full test suite: 266 lib unit tests + all integration tests in `tests/`) — **all passed**, zero warnings.
 - `cargo build --target x86_64-pc-windows-gnu --bins` — **succeeded**, zero warnings.
-- `sh -n scripts/install.sh` and isolated temp-HOME test under `/var/tmp/osminiai-easy-install-home` exercising:
+- `sh -n scripts/install.sh` and isolated temp-HOME test exercising:
   - `--version` missing-value error handling
   - `SHA256SUMS.txt` with `*` binary marker and CRLF line endings
   - Piped execution (`cat scripts/install.sh | sh -s -- ...` and `sh < scripts/install.sh`)
   - Pre-existing launcher backup, idempotent re-run, and symlink-safe `.bashrc` uninstall
-- Isolated temp-HOME CLI smoke test under `/var/tmp/osminiai-easy-install-home` exercising `osminiai guide`, `osminiai connect --list`, `osminiai connect opencode --instructions`, `osminiai disconnect opencode --instructions` (verifying JSONC comments/trailing commas preserved), and `osminiai update --auto status`.
+- Isolated temp-HOME CLI smoke test exercising `osminiai guide`, `osminiai connect --list`, `osminiai connect opencode --instructions`, `osminiai disconnect opencode --instructions` (verifying JSONC comments/trailing commas preserved), and `osminiai update --auto status`.
 
 ## Incomplete / Not Executed on This Host
 - **Live Windows execution**: `scripts/install.ps1` (PS 5.1 runtime, junction creation, registry `Path` editing, Start Menu shortcut removal) and the Windows `auto_update.rs` process-detection / junction-switching paths were verified via static inspection and `x86_64-pc-windows-gnu` cross-compilation, not executed on a live Windows machine (`pwsh` is not installed on this Linux host).
@@ -76,6 +76,6 @@
   - Left `scripts/install.ps1` unchanged because Windows puts the `current` directory junction directly on `PATH` without a generated launcher script; adding a wrapper shim there would not be simple or safe, and `auto_update.rs` already protects Windows via the pre-switch health check and post-switch launch-failure rollback.
 
 ### Test Results
-- `cargo test` (via `/workspace/shared/heavy-job.sh`): **all passed** (269 lib unit tests + all integration tests), zero warnings.
-- `cargo build --release --target x86_64-pc-windows-gnu` (via `/workspace/shared/heavy-job.sh`): **succeeded**, zero warnings.
-- `sh -n scripts/install.sh` and isolated temp-HOME tests under `/workspace/vd110-finish/agy-home`: **passed**, verifying resilient launcher fallback (bad interpreter, non-executable, semver ordering, exit-code propagation, healthy exit-127 pass-through, marker-based uninstall), `connect --instructions` / `disconnect --instructions`, and real-binary end-to-end rejection of a broken staged release plus `osminiai update --rollback` recovery through a broken `current` symlink.
+- `cargo test`: **all passed** (269 lib unit tests + all integration tests), zero warnings.
+- `cargo build --release --target x86_64-pc-windows-gnu`: **succeeded**, zero warnings.
+- `sh -n scripts/install.sh` and isolated temp-HOME tests: **passed**, verifying resilient launcher fallback (bad interpreter, non-executable, semver ordering, exit-code propagation, healthy exit-127 pass-through, marker-based uninstall), `connect --instructions` / `disconnect --instructions`, and real-binary end-to-end rejection of a broken staged release plus `osminiai update --rollback` recovery through a broken `current` symlink.

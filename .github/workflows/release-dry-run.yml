@@ -251,3 +251,262 @@ jobs:
           name: mini-unsigned-release-apk
           path: out/
           if-no-files-found: error
+
+  release-apk-emulator-smoke:
+    name: Mini release APK emulator smoke test (disposable test key)
+    needs: [unsigned-release-apk]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mini-unsigned-release-apk
+          path: apk-in
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Android SDK packages for emulator smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$(find "$SDK/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)"
+          if [ -z "$SDKMGR" ]; then
+            echo "sdkmanager not found under $SDK/cmdline-tools" >&2
+            exit 1
+          fi
+          echo "$(dirname "$SDKMGR")" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          set +o pipefail
+          yes | "$SDKMGR" --sdk_root="$SDK" --licenses >/dev/null || true
+          set -o pipefail
+          "$SDKMGR" --sdk_root="$SDK" "build-tools;35.0.0"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+      - name: Sign temporary copy of release APK with disposable test-only key
+        shell: bash
+        run: |
+          set -euo pipefail
+          UNSIGNED="apk-in/Mini-OSminiAI-companion-unsigned.apk"
+          if [ ! -s "$UNSIGNED" ]; then
+            echo "Missing unsigned release APK: $UNSIGNED" >&2
+            exit 1
+          fi
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          if "$BT/apksigner" verify "$UNSIGNED" >/dev/null 2>&1; then
+            echo "Expected an unsigned release APK from mini-unsigned-release-apk artifact." >&2
+            exit 1
+          fi
+          OUT_DIR="emulator-release-smoke"
+          mkdir -p "$OUT_DIR"
+          TEST_DIR="$(mktemp -d "$RUNNER_TEMP/mini-emulator-test-sign.XXXXXX")"
+          chmod 700 "$TEST_DIR"
+          TEST_KS="$TEST_DIR/disposable-test-only.p12"
+          trap 'rm -f "$TEST_KS" "$TEST_DIR/aligned.apk"' EXIT
+          TEST_PASS="disposable-ci-smoke-test-only"
+          keytool -genkeypair \
+            -keystore "$TEST_KS" \
+            -storetype PKCS12 \
+            -alias disposable-test \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 2 \
+            -dname "CN=OSminiAI CI Smoke Test Only, OU=DryRun, O=OSminiAI, C=US" \
+            -storepass "$TEST_PASS" \
+            -keypass "$TEST_PASS" >/dev/null 2>&1
+          "$BT/zipalign" -p -f 4 "$UNSIGNED" "$TEST_DIR/aligned.apk"
+          SIGNED_APK="$TEST_DIR/Mini-OSminiAI-companion-test-signed.apk"
+          "$BT/apksigner" sign \
+            --ks "$TEST_KS" \
+            --ks-type PKCS12 \
+            --ks-key-alias disposable-test \
+            --ks-pass "pass:$TEST_PASS" \
+            --key-pass "pass:$TEST_PASS" \
+            --out "$SIGNED_APK" \
+            "$TEST_DIR/aligned.apk"
+          rm -f "$TEST_KS" "$TEST_DIR/aligned.apk"
+          "$BT/apksigner" verify --verbose --print-certs "$SIGNED_APK" > "$OUT_DIR/apksigner-verify.txt"
+          "$BT/aapt2" dump badging "$SIGNED_APK" > "$OUT_DIR/aapt2-badging.txt"
+          awk '/^package:/ { print; exit }' "$OUT_DIR/aapt2-badging.txt"
+          echo "TEST_SIGNED_APK=$SIGNED_APK" >> "$GITHUB_ENV"
+          echo "TEST_SIGN_DIR=$TEST_DIR" >> "$GITHUB_ENV"
+      - name: Enable KVM permissions for Android emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+      - name: Prepare emulator smoke test script
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/emulator-smoke.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          OUT_DIR="emulator-release-smoke"
+          mkdir -p "$OUT_DIR"
+
+          collect_diagnostics() {
+            local rc=$?
+            adb logcat -d > "$OUT_DIR/logcat.txt" 2>&1 || true
+            adb shell dumpsys activity activities > "$OUT_DIR/dumpsys-activities.txt" 2>&1 || true
+            adb shell dumpsys window windows > "$OUT_DIR/dumpsys-window.txt" 2>&1 || true
+            adb shell pidof org.osminiai.mini > "$OUT_DIR/pidof-final.txt" 2>&1 || true
+            if [ ! -s "$OUT_DIR/launch-screen.png" ]; then
+              adb exec-out screencap -p > "$OUT_DIR/launch-screen.png" 2>/dev/null || true
+            fi
+            exit "$rc"
+          }
+          trap collect_diagnostics EXIT
+
+          adb wait-for-device
+          booted=0
+          for _ in $(seq 1 120); do
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
+              booted=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$booted" != "1" ]; then
+            echo "Android emulator did not finish booting." >&2
+            exit 1
+          fi
+          adb shell input keyevent 82 || true
+          adb shell wm dismiss-keyguard || true
+
+          {
+            echo "android_release=$(adb shell getprop ro.build.version.release | tr -d '\r')"
+            echo "api_level=$(adb shell getprop ro.build.version.sdk | tr -d '\r')"
+            echo "model=$(adb shell getprop ro.product.model | tr -d '\r')"
+            echo "abi=$(adb shell getprop ro.product.cpu.abi | tr -d '\r')"
+            echo "abi_list=$(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
+          } | tee "$OUT_DIR/emulator-props.txt"
+
+          adb logcat -c || true
+
+          echo "Installing test-signed release APK..."
+          adb install -r "$TEST_SIGNED_APK" 2>&1 | tr -d '\r' | tee "$OUT_DIR/adb-install.txt"
+          if ! grep -qx 'Success' "$OUT_DIR/adb-install.txt"; then
+            echo "adb install did not report Success." >&2
+            exit 1
+          fi
+          adb shell pm path org.osminiai.mini | tr -d '\r' | tee "$OUT_DIR/pm-path.txt"
+          grep -q '^package:' "$OUT_DIR/pm-path.txt"
+
+          echo "Launching org.osminiai.mini/.MainActivity..."
+          adb shell am start -W -n org.osminiai.mini/.MainActivity 2>&1 | tr -d '\r' | tee "$OUT_DIR/am-start.txt"
+          if ! grep -q '^Status: ok' "$OUT_DIR/am-start.txt"; then
+            echo "am start did not report Status: ok." >&2
+            exit 1
+          fi
+
+          PID_START=""
+          for _ in $(seq 1 10); do
+            PID_START="$(adb shell pidof -s org.osminiai.mini 2>/dev/null | tr -d '\r[:space:]' || true)"
+            if [ -n "$PID_START" ]; then
+              break
+            fi
+            sleep 0.5
+          done
+          if [ -z "$PID_START" ]; then
+            echo "org.osminiai.mini process did not start after am start." >&2
+            exit 1
+          fi
+          echo "initial_pid=$PID_START" | tee "$OUT_DIR/pid-check.txt"
+
+          sleep 8
+
+          adb exec-out screencap -p > "$OUT_DIR/launch-screen.png"
+          python3 - "$OUT_DIR/launch-screen.png" <<'PY'
+          import sys
+          from pathlib import Path
+
+          data = Path(sys.argv[1]).read_bytes()
+          if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 1024:
+              raise SystemExit(f"Invalid launch screenshot PNG ({len(data)} bytes)")
+          print(f"Captured valid launch screenshot ({len(data)} bytes)")
+          PY
+
+          PID_AFTER="$(adb shell pidof -s org.osminiai.mini 2>/dev/null | tr -d '\r[:space:]' || true)"
+          echo "after_8s_pid=$PID_AFTER" | tee -a "$OUT_DIR/pid-check.txt"
+          if [ -z "$PID_AFTER" ]; then
+            echo "org.osminiai.mini is no longer running after 8 seconds." >&2
+            exit 1
+          fi
+          if [ "$PID_AFTER" != "$PID_START" ]; then
+            echo "org.osminiai.mini PID changed from $PID_START to $PID_AFTER (possible crash/restart)." >&2
+            exit 1
+          fi
+
+          adb shell dumpsys activity activities > "$OUT_DIR/dumpsys-activities.txt"
+          adb shell dumpsys window windows > "$OUT_DIR/dumpsys-window.txt"
+          grep -E '(topResumedActivity|mResumedActivity|ResumedActivity:|mCurrentFocus|mFocusedApp)' \
+            "$OUT_DIR/dumpsys-activities.txt" "$OUT_DIR/dumpsys-window.txt" \
+            > "$OUT_DIR/foreground-check.txt" || true
+          cat "$OUT_DIR/foreground-check.txt"
+          if ! grep -Eq '(topResumedActivity|mResumedActivity|ResumedActivity:|mCurrentFocus|mFocusedApp).*org\.osminiai\.mini' "$OUT_DIR/foreground-check.txt"; then
+            echo "org.osminiai.mini is not in the foreground after 8 seconds." >&2
+            exit 1
+          fi
+
+          adb logcat -d > "$OUT_DIR/logcat.txt"
+          python3 - "$OUT_DIR/logcat.txt" "$OUT_DIR/crash-check.txt" "$PID_START" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          log_text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          out_path = Path(sys.argv[2])
+          pid = sys.argv[3]
+          lines = log_text.splitlines()
+          problems = []
+          fatal_blocks = []
+
+          for i, line in enumerate(lines):
+              if "FATAL EXCEPTION" in line:
+                  block = "\n".join(lines[i:i + 12])
+                  fatal_blocks.append(block)
+                  if "org.osminiai.mini" in block or f"PID: {pid}" in block:
+                      problems.append("App FATAL EXCEPTION:\n" + block)
+              if re.search(
+                  r"(ANR in org\.osminiai\.mini|Fatal signal .*org\.osminiai\.mini|Force finishing activity .*org\.osminiai\.mini|Process org\.osminiai\.mini .* has died|WIN DEATH:.*org\.osminiai\.mini)",
+                  line,
+              ):
+                  problems.append(f"App crash/ANR line {i + 1}: {line}")
+
+          out_path.write_text(
+              "\n\n".join(fatal_blocks) + ("\n" if fatal_blocks else "no FATAL EXCEPTION entries\n"),
+              encoding="utf-8",
+          )
+          if problems:
+              sys.stderr.write("\n---\n".join(problems) + "\n")
+              raise SystemExit("Fatal crash or ANR detected for org.osminiai.mini")
+          print("No fatal crash or ANR detected for org.osminiai.mini.")
+          PY
+          EOF
+          chmod +x "$RUNNER_TEMP/emulator-smoke.sh"
+      - name: Install and launch release APK on Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: bash "$RUNNER_TEMP/emulator-smoke.sh"
+      - name: Remove temporary test-signed APK
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${TEST_SIGN_DIR:-}" ]; then
+            rm -rf "$TEST_SIGN_DIR"
+          fi
+      - name: Upload emulator smoke test screenshot and diagnostics
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mini-release-apk-emulator-smoke
+          path: emulator-release-smoke/
+          if-no-files-found: warn

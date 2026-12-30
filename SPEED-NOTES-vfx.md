@@ -10,7 +10,7 @@ Goal: make OSminiAI's headless browser faster than plain headless Chrome (Playwr
 ### A. Linux software rendering (`--disable-gpu` forcing `swiftshader-webgl`)
 - **Source**: `src/adapters/browser.rs` (`gpu_launch_flags`) passed `--disable-gpu --enable-unsafe-swiftshader` by default on Linux, and `--ignore-gpu-blocklist --enable-webgl` (with no ANGLE SwiftShader flags) under `--gpu`.
 - **Evidence**:
-  - In v1.7.1 Linux logs (`/workspace/qa/osmini-v171/linux/results.jsonl`), Chrome's GPU process ran with `--use-angle=swiftshader-webgl` and `--disable-gpu` software compositing in both default and `--gpu` modes (this Linux box has no `/dev/dri`).
+  - In v1.7.1 Linux benchmark logs, Chrome's GPU process ran with `--use-angle=swiftshader-webgl` and `--disable-gpu` software compositing in both default and `--gpu` modes (this Linux box has no `/dev/dri`).
   - Controlled A/B test on the same `/usr/bin/google-chrome` (157.0.8103.78) and heavy WebGL page:
     - `--disable-gpu --enable-unsafe-swiftshader`: **25.20 s** first load, **11.80 s** kept-tab repeat (`hide2 + cam = 0.90 s`, `apply = 3.09 s`, `shot = 2.36 s`).
     - `--use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --enable-webgl --ignore-gpu-blocklist` (without `--disable-gpu`): **19.30 s** first load (**-5.9 s**), **7.47-7.67 s** kept-tab repeat (**-4.2 s**; `hide2 + cam = 0.007 s`, `apply = 1.49 s`, `shot = 1.31 s`).
@@ -35,7 +35,7 @@ Goal: make OSminiAI's headless browser faster than plain headless Chrome (Playwr
 
 ### D. Windows first-shot WARP penalty, double cold-start, and kept-tab WARP trap
 - **Source**: `src/adapters/site_profiles.rs` (`decide_auto_launch`, `detect_hardware_gpu`) and `src/adapters/profile.rs` (`profile_mode_key`).
-- **Evidence**: In v1.7.1 Windows PC logs (`/workspace/qa/osmini-v171/pc/bot/same/results.jsonl`):
+- **Evidence**: In v1.7.1 Windows benchmark logs:
   - Shot 1 (`cli_171_def_1`) ran on **WARP** (`--disable-gpu`, `browser-profiles/software`): **26.68 s**.
   - Shot 1 telemetry learned `webgl2: true`, so Shot 2 (`cli_171_def_2`) switched to D3D11 GPU (`--use-angle=d3d11`) — which opened a **brand-new empty `browser-profiles/gpu`** directory (empty HTTP cache, empty V8 code cache, empty GPU shader cache), so Shot 2 was **still 24.93 s**! Only Shot 3 hit the warm GPU profile (**14.22-14.84 s**).
   - For default `--tab` / `--reuse-tab` on Windows, Shot 1 launched on WARP, and `live_tab_launch_state` kept the live tab pinned on WARP for the entire session (repeats **6.8 s** with wait / **2.1 s** without wait, vs **6.0 s** / **1.5 s** on D3D11 GPU).
@@ -47,7 +47,7 @@ Goal: make OSminiAI's headless browser faster than plain headless Chrome (Playwr
 - **`--daemon` 120 s hardcoded HTTP timeout** (`src/adapters/daemon.rs`): `forward_adapter_run` ignored `args.timeout_ms` when longer than 120 s.
 - **`--gpu --daemon` slower than plain `--daemon` on Windows**: In the v1.7.1 `results_daemon_png.jsonl` test, earlier daemon runs (`cli_tab_daemonpng`, `cli_reuse_daemonpng`) were left alive with active WARP WebGL pages (`gpu_flags_seen` showed both `d3d11` and `d3d11-warp-webgl` running concurrently during `cli_daemonpng_gpu`), AND `reset_warm_page()` wiped `shader_cache` via `Storage.clearDataForOrigin("all")` between every warm shot.
 - **`--reuse-tab` reapply without `navigate` timed out (60-180 s)** (`src/adapters/pool.rs`, `src/adapters/live_tabs.rs`, `src/adapters/mod.rs`): When `--reuse-tab` was called without a `navigate` step (e.g., `reapply`), `tab_name_from_args` returned `"reuse"` instead of reusing the already-open live tab, opening a blank `about:blank` tab that timed out.
-- **Linux `serve` 15-second crash on `--home` paths > ~45 chars** (`src/adapters/pool.rs`, `src/adapters/mod.rs`): `BrowserPool::launch_locked` set `cwd`/`TMPDIR` to `home/browser-profiles`, causing Chrome's `SingletonSocket` path (`$TMPDIR/com.google.Chrome.XXXXXX/SingletonSocket`) to exceed Linux's 108-byte `AF_UNIX` `sun_path` limit and abort with `SIGABRT`. Because `wait_for_browser_ready` did not check `child.try_wait()`, it hung for 15,000 ms before returning a generic timeout error. (This caused `scripts/browser-bench.py`'s `batch` scenario to fail on baseline v1.7.1 when `TMPDIR` was `/workspace/osminiai-speed/scratch`.)
+- **Linux `serve` 15-second crash on `--home` paths > ~45 chars** (`src/adapters/pool.rs`, `src/adapters/mod.rs`): `BrowserPool::launch_locked` set `cwd`/`TMPDIR` to `home/browser-profiles`, causing Chrome's `SingletonSocket` path (`$TMPDIR/com.google.Chrome.XXXXXX/SingletonSocket`) to exceed Linux's 108-byte `AF_UNIX` `sun_path` limit and abort with `SIGABRT`. Because `wait_for_browser_ready` did not check `child.try_wait()`, it hung for 15,000 ms before returning a generic timeout error. (This caused `scripts/browser-bench.py`'s `batch` scenario to fail on baseline v1.7.1 when `TMPDIR` was a long directory path.)
 
 ---
 
@@ -109,7 +109,7 @@ Goal: make OSminiAI's headless browser faster than plain headless Chrome (Playwr
 
 ### B. Repo general-purpose suite (`scripts/browser-bench.py`, 5 runs, `800x600`)
 
-- **v1.7.1 baseline** (failed on `batch` with `timeout after 15000 ms` under `/workspace/osminiai-speed/scratch` due to `SingletonSocket`; ran with short `TMPDIR` below):
+- **v1.7.1 baseline** (failed on `batch` with `timeout after 15000 ms` under a long `TMPDIR` path due to `SingletonSocket`; ran with short `TMPDIR` below):
   - Static: 333 ms vs Playwright 645 ms; Busy: 347 ms vs 638 ms; Storage: 342 ms vs 686 ms; Batch (5 shots): **988 ms** vs Playwright 774 ms.
 - **This branch** (works cleanly with long `TMPDIR` paths):
   - First run (with `optimizeForSpeed`): Static **637.9 ms** vs Playwright 646.4 ms; Busy **614.7 ms** vs 646.9 ms; Storage **631.3 ms** vs 641.9 ms; Batch (5 shots) **827.7 ms** vs Playwright 817.4 ms (**-160 ms faster than v1.7.1**).
@@ -134,10 +134,10 @@ All **216 tests passed** (0 failed, 0 ignored, 0 compiler warnings):
 Linux:
 ```bash
 export PATH=$HOME/.cargo/bin:$PATH
-export CARGO_TARGET_DIR=/workspace/osminiai-speed/cargo-target
+export CARGO_TARGET_DIR=/path/to/cargo-target
 cargo test
 cargo build --release
-# Binary: /workspace/osminiai-speed/cargo-target/release/osminiai
+# Binary: $CARGO_TARGET_DIR/release/osminiai
 ```
 
 Windows (MSVC / PowerShell):
@@ -231,7 +231,7 @@ Base commit: `7ec1288` on branch `wip/vfx/osminiai-speed`.
 | `localStorage` before load (CLI, uses `wait_for`) | 667.83 ms | **627.26 ms** (614–663 ms) | 654.77 ms | **-40.6 ms** (faster than Playwright) |
 | Batch of 5 screenshots (`serve`) | 908.53 ms | **877.25 ms** (852–890 ms) | 849.09 ms | **-31.3 ms** |
 
-#### 2. Heavy WebGL SPA (`640x480`, `/workspace/ob`, interleaved runs)
+#### 2. Heavy WebGL SPA (`640x480`, local WebGL SPA fixture, interleaved runs)
 
 ##### `wait_for` + `wait_ms 4500` (3 interleaved runs each, cold CLI):
 | Driver / Mode | Run 1 | Run 2 | Run 3 | Median | `wait_for` / ready | `non_step_ms` | `cdp_connect_ms` |
@@ -360,7 +360,7 @@ All WebGL SPA benchmarks ran interleaved (`R1: 7ec -> r2 -> r3`, `R2: r3 -> r2 -
 ## 8. Round 4
 
 Base commit: `0962131` (Round 3) on branch `wip/vfx/osminiai-speed`.  
-**Decision: No code changes.** Independent Windows/Linux profiling (`/workspace/osminiai-speed/bench-r4/`) and a full end-to-end audit of OSminiAI's cold CLI first-shot path show that OSminiAI's remaining non-step overhead is already ~305–355 ms on Windows (~350 ms *less* than Playwright on the same D3D11 GPU) and ~250–280 ms on Linux (~850 ms *less* than Playwright), with no remaining safe, general-purpose optimization that yields a meaningful, verifiable speedup.
+**Decision: No code changes.** Independent Windows/Linux profiling (Round 4 profiling logs) and a full end-to-end audit of OSminiAI's cold CLI first-shot path show that OSminiAI's remaining non-step overhead is already ~305–355 ms on Windows (~350 ms *less* than Playwright on the same D3D11 GPU) and ~250–280 ms on Linux (~850 ms *less* than Playwright), with no remaining safe, general-purpose optimization that yields a meaningful, verifiable speedup.
 
 ### A. Cold CLI Non-Step Overhead Breakdown (`0962131`)
 

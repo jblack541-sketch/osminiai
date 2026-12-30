@@ -7,24 +7,94 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing tag to build and publish, for example v1.9.16
+        description: Existing tag to build and publish, for example v1.9.18
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   RUNTIME_BASE_URL: https://github.com/jblack541-sketch/osminiai/releases/download/osminibrowser-runtime-2026-12-28
 
 jobs:
+  validate:
+    name: validate-release-trigger
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Validate repository, trigger ref, and release tag
+        id: check
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$REPO" != "jblack541-sketch/osminiai" ]; then
+            echo "Release workflow is restricted to jblack541-sketch/osminiai (got: $REPO)." >&2
+            exit 1
+          fi
+          case "$EVENT_NAME" in
+            push)
+              if [[ "$REF" != refs/tags/v* ]]; then
+                echo "Release push trigger requires a v* tag (got ref: $REF)." >&2
+                exit 1
+              fi
+              TAG="$REF_NAME"
+              ;;
+            workflow_dispatch)
+              if [ "$REF" != "refs/heads/main" ] && [[ "$REF" != refs/tags/v* ]]; then
+                echo "Manual release workflow_dispatch is only allowed from branch 'main' or an existing 'v*' tag (got ref: $REF). Refusing to run." >&2
+                exit 1
+              fi
+              TAG="$INPUT_TAG"
+              ;;
+            *)
+              echo "Unsupported event for release workflow: $EVENT_NAME." >&2
+              exit 1
+              ;;
+          esac
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Not a valid release tag (expected vX.Y.Z): '$TAG'." >&2
+            exit 1
+          fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if ! git ls-remote --exit-code --tags "https://github.com/${REPO}.git" "refs/tags/${TAG}" >/dev/null; then
+              echo "Requested release tag does not exist on ${REPO}: ${TAG}." >&2
+              exit 1
+            fi
+          fi
+          VERSION="${TAG#v}"
+          echo "Validated release trigger: event=${EVENT_NAME} ref=${REF} tag=${TAG} version=${VERSION}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
   linux:
     name: linux-x86_64
+    needs: [validate]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+      - name: Verify Cargo.toml version matches release tag
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [ "$CARGO_VER" != "$RELEASE_VERSION" ]; then
+            echo "Cargo.toml version ('$CARGO_VER') does not match release tag version ('$RELEASE_VERSION')." >&2
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - name: Test
         run: |
@@ -80,11 +150,23 @@ jobs:
 
   windows:
     name: windows-x86_64
+    needs: [validate]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+      - name: Verify Cargo.toml version matches release tag
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [ "$CARGO_VER" != "$RELEASE_VERSION" ]; then
+            echo "Cargo.toml version ('$CARGO_VER') does not match release tag version ('$RELEASE_VERSION')." >&2
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - name: Cross-platform check
         run: cargo check --locked --all-targets --features desktop-gui
@@ -121,11 +203,23 @@ jobs:
 
   linux-arm64:
     name: linux-arm64
+    needs: [validate]
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+      - name: Verify Cargo.toml version matches release tag
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [ "$CARGO_VER" != "$RELEASE_VERSION" ]; then
+            echo "Cargo.toml version ('$CARGO_VER') does not match release tag version ('$RELEASE_VERSION')." >&2
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - name: Fetch pinned ARM64 OSminiBrowser and VROOOM
         shell: bash
@@ -179,7 +273,7 @@ jobs:
           test -x "$desktop_bin"
           ! ldd "$bin" | grep -iE 'webkit2gtk|libgtk'
           ! readelf -d "$bin" | grep '(NEEDED)' | grep -iE 'webkit2gtk|libgtk'
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          version=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
           reported=$("$bin" --version)
           echo "reported: $reported"
           test "$reported" = "osminiai $version"
@@ -200,8 +294,14 @@ jobs:
           if-no-files-found: error
 
   android-mini:
-    name: Mini Android APK (signed, release tags only)
-    if: github.repository == 'jblack541-sketch/osminiai' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    name: Mini Android APK (signed, release tags and main dispatch)
+    needs: [validate]
+    if: >-
+      github.repository == 'jblack541-sketch/osminiai' &&
+      (
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+        (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
+      )
     environment: mini-release
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -210,11 +310,134 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+      - name: Verify checked-out Android version and pinned certificate file
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ ! -f android/app/build.gradle.kts ]; then
+            echo "Missing android/app/build.gradle.kts in checked-out tag ${RELEASE_TAG}." >&2
+            exit 1
+          fi
+          APP_ID="$(awk -F'"' '/^[[:space:]]*applicationId[[:space:]]*=/ { print $2; exit }' android/app/build.gradle.kts)"
+          ANDROID_VER="$(awk -F'"' '/^[[:space:]]*versionName[[:space:]]*=/ { print $2; exit }' android/app/build.gradle.kts)"
+          if [ "$APP_ID" != "org.osminiai.mini" ]; then
+            echo "Unexpected Android applicationId: '${APP_ID}' (expected 'org.osminiai.mini')." >&2
+            exit 1
+          fi
+          if [ "$ANDROID_VER" != "$RELEASE_VERSION" ]; then
+            echo "Android versionName ('${ANDROID_VER}') in ${RELEASE_TAG} does not match release tag version ('${RELEASE_VERSION}')." >&2
+            exit 1
+          fi
+          if [ ! -f android/mini-release-cert-sha256.txt ]; then
+            echo "Missing android/mini-release-cert-sha256.txt in checked-out tag ${RELEASE_TAG}." >&2
+            exit 1
+          fi
+          PIN="$(tr -d '[:space:]:' < android/mini-release-cert-sha256.txt | tr 'A-F' 'a-f')"
+          if ! printf '%s\n' "$PIN" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "Invalid pinned certificate SHA-256 in android/mini-release-cert-sha256.txt." >&2
+            exit 1
+          fi
+          echo "Verified Android manifest config: applicationId=${APP_ID} versionName=${ANDROID_VER} pinned_cert=${PIN}"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
+      - name: Preflight Mini release signing secrets and keystore
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.OSMINIAI_MINI_KEYSTORE_BASE64 }}
+          OSMINIAI_MINI_STORE_PASSWORD: ${{ secrets.OSMINIAI_MINI_STORE_PASSWORD }}
+          OSMINIAI_MINI_KEY_ALIAS: ${{ secrets.OSMINIAI_MINI_KEY_ALIAS }}
+          OSMINIAI_MINI_KEY_PASSWORD: ${{ secrets.OSMINIAI_MINI_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=0
+          if [ -z "$KS_B64" ]; then echo "Missing Mini signing secret: OSMINIAI_MINI_KEYSTORE_BASE64" >&2; missing=1; fi
+          if [ -z "$OSMINIAI_MINI_STORE_PASSWORD" ]; then echo "Missing Mini signing secret: OSMINIAI_MINI_STORE_PASSWORD" >&2; missing=1; fi
+          if [ -z "$OSMINIAI_MINI_KEY_ALIAS" ]; then echo "Missing Mini signing secret: OSMINIAI_MINI_KEY_ALIAS" >&2; missing=1; fi
+          if [ -z "$OSMINIAI_MINI_KEY_PASSWORD" ]; then echo "Missing Mini signing secret: OSMINIAI_MINI_KEY_PASSWORD" >&2; missing=1; fi
+          if [ "$missing" -ne 0 ]; then
+            echo "Refusing to start build with missing Mini signing secrets." >&2
+            exit 1
+          fi
+          KS_DIR="$(mktemp -d "$RUNNER_TEMP/mini-ks-preflight.XXXXXX")"
+          chmod 700 "$KS_DIR"
+          trap 'rm -rf "$KS_DIR"' EXIT
+          KS="$KS_DIR/mini-release.p12"
+          printf '%s' "$KS_B64" | tr -d '[:space:]' | base64 -d > "$KS"
+          chmod 600 "$KS"
+          cat > "$KS_DIR/Preflight.java" <<'JAVA'
+          import java.io.FileInputStream;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.security.Key;
+          import java.security.KeyStore;
+          import java.security.MessageDigest;
+          import java.security.PrivateKey;
+          import java.security.cert.Certificate;
+          import java.util.Locale;
+
+          public class Preflight {
+              public static void main(String[] args) {
+                  try {
+                      String ksPath = System.getenv("KS_PATH");
+                      String storePass = System.getenv("OSMINIAI_MINI_STORE_PASSWORD");
+                      String alias = System.getenv("OSMINIAI_MINI_KEY_ALIAS");
+                      String keyPass = System.getenv("OSMINIAI_MINI_KEY_PASSWORD");
+                      String pinPath = System.getenv("PIN_FILE");
+
+                      KeyStore ks = KeyStore.getInstance("PKCS12");
+                      try (FileInputStream in = new FileInputStream(ksPath)) {
+                          ks.load(in, storePass.toCharArray());
+                      }
+                      if (!ks.containsAlias(alias)) {
+                          System.err.println("Signing key alias does not exist in PKCS12 keystore.");
+                          System.exit(1);
+                      }
+                      if (!ks.isKeyEntry(alias)) {
+                          System.err.println("Signing alias is not a private key entry in PKCS12 keystore.");
+                          System.exit(1);
+                      }
+                      Key key = ks.getKey(alias, keyPass.toCharArray());
+                      if (!(key instanceof PrivateKey)) {
+                          System.err.println("Signing key password did not unlock a PrivateKey.");
+                          System.exit(1);
+                      }
+                      Certificate cert = ks.getCertificate(alias);
+                      if (cert == null) {
+                          System.err.println("Signing alias has no certificate in PKCS12 keystore.");
+                          System.exit(1);
+                      }
+                      byte[] digest = MessageDigest.getInstance("SHA-256").digest(cert.getEncoded());
+                      StringBuilder sb = new StringBuilder(digest.length * 2);
+                      for (byte b : digest) {
+                          sb.append(String.format("%02x", b & 0xff));
+                      }
+                      String got = sb.toString();
+                      String pin = Files.readString(Path.of(pinPath), StandardCharsets.UTF_8)
+                              .replaceAll("[\\s:]", "")
+                              .toLowerCase(Locale.ROOT);
+                      System.out.println("Preflight certificate SHA-256: " + got);
+                      System.out.println("Pinned certificate SHA-256:    " + pin);
+                      if (pin.length() != 64 || !got.equals(pin)) {
+                          System.err.println("Signing keystore certificate does not match android/mini-release-cert-sha256.txt.");
+                          System.exit(1);
+                      }
+                      System.out.println("Mini release signing keystore preflight passed.");
+                  } catch (Exception e) {
+                      System.err.println("Mini release signing keystore preflight failed (" + e.getClass().getSimpleName() + "): " + e.getMessage());
+                      System.exit(1);
+                  }
+              }
+          }
+          JAVA
+          KS_PATH="$KS" PIN_FILE="android/mini-release-cert-sha256.txt" java "$KS_DIR/Preflight.java"
+          rm -rf "$KS_DIR"
       - name: Set up Android SDK packages
         run: |
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
@@ -247,83 +470,146 @@ jobs:
         run: |
           unset OSMINIAI_MINI_KEYSTORE OSMINIAI_MINI_STORE_PASSWORD OSMINIAI_MINI_KEY_ALIAS OSMINIAI_MINI_KEY_PASSWORD OSMINIAI_MINI_SIGNING_PROPS
           ./gradlew --no-daemon --stacktrace assembleRelease
-      - name: Sign with the Mini release key and check the pinned certificate
+      - name: Sign with the Mini release key
+        shell: bash
         env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           KS_B64: ${{ secrets.OSMINIAI_MINI_KEYSTORE_BASE64 }}
           OSMINIAI_MINI_STORE_PASSWORD: ${{ secrets.OSMINIAI_MINI_STORE_PASSWORD }}
           OSMINIAI_MINI_KEY_ALIAS: ${{ secrets.OSMINIAI_MINI_KEY_ALIAS }}
           OSMINIAI_MINI_KEY_PASSWORD: ${{ secrets.OSMINIAI_MINI_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          for v in KS_B64 OSMINIAI_MINI_STORE_PASSWORD OSMINIAI_MINI_KEY_ALIAS OSMINIAI_MINI_KEY_PASSWORD; do
-            if [ -z "${!v}" ]; then echo "Missing Mini signing secret ($v); refusing to release an unsigned or wrongly signed APK." >&2; exit 1; fi
-          done
-          KS="$RUNNER_TEMP/mini-release.p12"
-          printf '%s' "$KS_B64" | base64 -d > "$KS"
-          chmod 600 "$KS"
-          APK=$(ls android/app/build/outputs/apk/release/*unsigned*.apk | head -n 1)
+          if [ -z "$KS_B64" ] || [ -z "$OSMINIAI_MINI_STORE_PASSWORD" ] || [ -z "$OSMINIAI_MINI_KEY_ALIAS" ] || [ -z "$OSMINIAI_MINI_KEY_PASSWORD" ]; then
+            echo "Missing Mini signing secret; refusing to release an unsigned or wrongly signed APK." >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          unsigned_apks=(android/app/build/outputs/apk/release/*unsigned*.apk)
+          if [ "${#unsigned_apks[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 unsigned release APK, found ${#unsigned_apks[@]}." >&2
+            exit 1
+          fi
+          APK="${unsigned_apks[0]}"
           BT="$ANDROID_HOME/build-tools/35.0.0"
-          TAG="${GITHUB_REF_NAME}"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then TAG="${{ inputs.tag }}"; fi
-          VER="${TAG#v}"
-          OUT="Mini-OSminiAI-companion-v${VER}.apk"
-          "$BT/zipalign" -p -f 4 "$APK" "$RUNNER_TEMP/aligned.apk"
-          "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$OSMINIAI_MINI_KEY_ALIAS" \
-            --ks-pass env:OSMINIAI_MINI_STORE_PASSWORD --key-pass env:OSMINIAI_MINI_KEY_PASSWORD \
-            --out "$OUT" "$RUNNER_TEMP/aligned.apk"
-          rm -f "$KS"
+          OUT="Mini-OSminiAI-companion-v${RELEASE_VERSION}.apk"
+          KS_DIR="$(mktemp -d "$RUNNER_TEMP/mini-ks-sign.XXXXXX")"
+          chmod 700 "$KS_DIR"
+          trap 'rm -rf "$KS_DIR"' EXIT
+          KS="$KS_DIR/mini-release.p12"
+          printf '%s' "$KS_B64" | tr -d '[:space:]' | base64 -d > "$KS"
+          chmod 600 "$KS"
+          "$BT/zipalign" -p -f 4 "$APK" "$KS_DIR/aligned.apk"
+          "$BT/apksigner" sign \
+            --ks "$KS" \
+            --ks-type PKCS12 \
+            --ks-key-alias "$OSMINIAI_MINI_KEY_ALIAS" \
+            --ks-pass env:OSMINIAI_MINI_STORE_PASSWORD \
+            --key-pass env:OSMINIAI_MINI_KEY_PASSWORD \
+            --out "$OUT" "$KS_DIR/aligned.apk"
+          rm -rf "$KS_DIR"
+      - name: Verify signed APK certificate, package, and version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          OUT="Mini-OSminiAI-companion-v${RELEASE_VERSION}.apk"
+          if [ ! -s "$OUT" ]; then
+            echo "Expected signed APK not found or empty: $OUT" >&2
+            exit 1
+          fi
           "$BT/apksigner" verify --verbose --print-certs "$OUT" > "$RUNNER_TEMP/verify.txt"
-          GOT=$(grep -i "SHA-256 digest" "$RUNNER_TEMP/verify.txt" | head -n 1 | awk '{print tolower($NF)}')
-          PIN=$(tr -d '[:space:]:' < android/mini-release-cert-sha256.txt | tr 'A-F' 'a-f')
+          GOT="$(awk 'tolower($0) ~ /sha-256 digest/ { print tolower($NF); exit }' "$RUNNER_TEMP/verify.txt")"
+          PIN="$(tr -d '[:space:]:' < android/mini-release-cert-sha256.txt | tr 'A-F' 'a-f')"
           echo "Signed certificate SHA-256: $GOT"
           echo "Pinned certificate SHA-256: $PIN"
           if [ -z "$GOT" ] || [ "$GOT" != "$PIN" ]; then
             echo "Signing certificate does not match the pinned fingerprint; failing the release." >&2
             exit 1
           fi
-          "$BT/aapt2" dump badging "$OUT" | head -n 1
+          "$BT/aapt2" dump badging "$OUT" > "$RUNNER_TEMP/badging.txt"
+          PKG_LINE="$(awk '/^package:/ { print; exit }' "$RUNNER_TEMP/badging.txt")"
+          echo "$PKG_LINE"
+          APK_PKG="$(printf '%s\n' "$PKG_LINE" | sed -n "s/.*name='\([^']*\)'.*/\1/p")"
+          APK_VER="$(printf '%s\n' "$PKG_LINE" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
+          if [ "$APK_PKG" != "org.osminiai.mini" ]; then
+            echo "Unexpected APK package name: '${APK_PKG}' (expected 'org.osminiai.mini')." >&2
+            exit 1
+          fi
+          if [ "$APK_VER" != "$RELEASE_VERSION" ]; then
+            echo "Unexpected APK versionName: '${APK_VER}' (expected '${RELEASE_VERSION}' for tag '${RELEASE_TAG}')." >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: mini-signed-release-apk
-          path: Mini-OSminiAI-companion-v*.apk
+          path: Mini-OSminiAI-companion-v${{ needs.validate.outputs.version }}.apk
           if-no-files-found: error
 
   publish:
     name: publish
-    needs: [linux, windows, linux-arm64, android-mini]
+    needs: [validate, linux, windows, linux-arm64, android-mini]
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
-    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    if: >-
+      github.repository == 'jblack541-sketch/osminiai' &&
+      needs.validate.result == 'success' &&
+      needs.linux.result == 'success' &&
+      needs.windows.result == 'success' &&
+      needs.linux-arm64.result == 'success' &&
+      needs.android-mini.result == 'success'
     steps:
-      - name: Check the requested tag
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          TAG: ${{ inputs.tag }}
-        run: |
-          echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "Not a release tag: $TAG"; exit 1; }
-          git ls-remote --exit-code --tags https://github.com/${{ github.repository }} "refs/tags/$TAG" >/dev/null || { echo "Tag $TAG does not exist"; exit 1; }
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Collect archives and checksums
+      - name: Collect archives, signed APK, and checksums
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
+          set -euo pipefail
           mkdir -p dist/releases
-          find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} dist/releases/ \;
-          python3 scripts/check-browser-payload.py windows dist/releases/osminiai-v*-win64.zip --required
-          python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-x86_64.tar.gz --required
-          python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-arm64.tar.gz --required
-          (cd dist/releases && sha256sum osminiai-v*-linux-x86_64.tar.gz osminiai-v*-linux-arm64.tar.gz osminiai-v*-win64.zip > SHA256SUMS.txt)
+          LINUX_X64="osminiai-v${RELEASE_VERSION}-linux-x86_64.tar.gz"
+          LINUX_ARM64="osminiai-v${RELEASE_VERSION}-linux-arm64.tar.gz"
+          WIN64="osminiai-v${RELEASE_VERSION}-win64.zip"
+          MINI_APK="Mini-OSminiAI-companion-v${RELEASE_VERSION}.apk"
+
+          cp "artifacts/osminiai-linux-x86_64/${LINUX_X64}" "dist/releases/${LINUX_X64}"
+          cp "artifacts/osminiai-linux-arm64/${LINUX_ARM64}" "dist/releases/${LINUX_ARM64}"
+          cp "artifacts/osminiai-win64/${WIN64}" "dist/releases/${WIN64}"
+          cp "artifacts/mini-signed-release-apk/${MINI_APK}" "dist/releases/${MINI_APK}"
+
+          for asset in "$LINUX_X64" "$LINUX_ARM64" "$WIN64" "$MINI_APK"; do
+            if [ ! -s "dist/releases/${asset}" ]; then
+              echo "Missing or empty required release asset: ${asset}" >&2
+              exit 1
+            fi
+          done
+
+          python3 scripts/check-browser-payload.py windows "dist/releases/${WIN64}" --required
+          python3 scripts/check-browser-payload.py linux "dist/releases/${LINUX_X64}" --required
+          python3 scripts/check-browser-payload.py linux "dist/releases/${LINUX_ARM64}" --required
+          (
+            cd dist/releases
+            sha256sum "$LINUX_X64" "$LINUX_ARM64" "$WIN64" "$MINI_APK" > SHA256SUMS.txt
+          )
           cat dist/releases/SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          tag_name: ${{ needs.validate.outputs.tag }}
+          fail_on_unmatched_files: true
           files: |
-            dist/releases/osminiai-v*-linux-x86_64.tar.gz
-            dist/releases/osminiai-v*-linux-arm64.tar.gz
-            dist/releases/osminiai-v*-win64.zip
+            dist/releases/osminiai-v${{ needs.validate.outputs.version }}-linux-x86_64.tar.gz
+            dist/releases/osminiai-v${{ needs.validate.outputs.version }}-linux-arm64.tar.gz
+            dist/releases/osminiai-v${{ needs.validate.outputs.version }}-win64.zip
+            dist/releases/Mini-OSminiAI-companion-v${{ needs.validate.outputs.version }}.apk
             dist/releases/SHA256SUMS.txt
-            artifacts/mini-signed-release-apk/Mini-OSminiAI-companion-v*.apk
           body_path: RELEASE_NOTES.md
           generate_release_notes: true
