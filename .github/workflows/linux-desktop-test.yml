@@ -46,9 +46,9 @@ jobs:
             python3-gi \
             python3-pil
 
-      - name: Run desktop and setup unit tests
+      - name: Run desktop, setup, and updater unit tests
         run: |
-          cargo test --locked --lib -- desktop cli::setup
+          cargo test --locked --lib -- desktop cli::setup updater auto_update
           cargo test --locked --test desktop
 
       - name: Build osminiai (without desktop-gui) and osminiai-desktop (with desktop-gui)
@@ -60,7 +60,7 @@ jobs:
       - name: Run Linux native desktop, Desktop Mini, SNI tray, and headless fallback E2E test
         run: |
           mkdir -p "$RUNNER_TEMP/linux-desktop-proof"
-          xvfb-run -a -s "-screen 0 1280x900x24" \
+          xvfb-run -a -s "-screen 0 1600x1000x24" \
             dbus-run-session -- \
             python3 scripts/test-linux-desktop.py \
               --cli-bin target/debug/osminiai \

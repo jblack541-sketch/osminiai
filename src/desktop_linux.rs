@@ -42,6 +42,38 @@ const MENU_ID_TOGGLE_MINI: i32 = 2;
 const MENU_ID_SEPARATOR: i32 = 3;
 const MENU_ID_QUIT: i32 = 4;
 
+const DASHBOARD_LOAD_NOTIFY_SCRIPT: &str = r#"
+(function() {
+  var sent = false;
+  function notifyLoaded() {
+    if (sent) return;
+    if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+    var text = (document.body && document.body.textContent) || '';
+    if (text.indexOf('OSminiAI') === -1) return;
+    try {
+      if (window.ipc && typeof window.ipc.postMessage === 'function') {
+        sent = true;
+        window.ipc.postMessage('osminiai:dashboard-loaded');
+      }
+    } catch (_) {}
+  }
+  function scheduleNotify() {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(function() {
+        requestAnimationFrame(notifyLoaded);
+      });
+    } else {
+      setTimeout(notifyLoaded, 50);
+    }
+  }
+  if (document.readyState === 'complete') {
+    scheduleNotify();
+  } else {
+    window.addEventListener('load', scheduleNotify, { once: true });
+  }
+})();
+"#;
+
 const SNI_INTROSPECTION_XML: &str = r#"
 <node>
   <interface name="org.kde.StatusNotifierItem">
@@ -153,6 +185,7 @@ enum UserEvent {
     ToggleMini,
     ToggleChat,
     HideChat,
+    DashboardLoaded,
     TrayRegistered,
     Quit,
 }
@@ -161,6 +194,7 @@ struct DesktopState {
     dashboard_url: String,
     tray_service: String,
     dashboard_visible: AtomicBool,
+    dashboard_loaded: AtomicBool,
     mini_visible: AtomicBool,
     chat_visible: AtomicBool,
     tray_registered: AtomicBool,
@@ -181,6 +215,7 @@ impl DesktopState {
             dashboard_url,
             tray_service,
             dashboard_visible: AtomicBool::new(true),
+            dashboard_loaded: AtomicBool::new(false),
             mini_visible: AtomicBool::new(mini_visible),
             chat_visible: AtomicBool::new(false),
             tray_registered: AtomicBool::new(false),
@@ -208,6 +243,7 @@ impl DesktopState {
             "pid": std::process::id(),
             "dashboard_url": self.dashboard_url,
             "dashboard_visible": self.dashboard_visible.load(Ordering::SeqCst),
+            "dashboard_loaded": self.dashboard_loaded.load(Ordering::SeqCst),
             "mini_visible": self.mini_visible.load(Ordering::SeqCst),
             "chat_visible": self.chat_visible.load(Ordering::SeqCst),
             "tray_service": self.tray_service,
@@ -215,6 +251,8 @@ impl DesktopState {
             "menu_revision": self.menu_revision.load(Ordering::SeqCst),
             "actions_handled": self.actions_handled.load(Ordering::SeqCst),
             "last_action": self.last_action.lock().clone(),
+            "webkit_disable_dmabuf_renderer": std::env::var(osminiai::desktop::WEBKIT_DISABLE_DMABUF_RENDERER_ENV).ok(),
+            "webkit_disable_compositing_mode": std::env::var(osminiai::desktop::WEBKIT_DISABLE_COMPOSITING_MODE_ENV).ok(),
         });
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, payload.to_string() + "\n").is_ok() {
@@ -258,6 +296,7 @@ impl MiniRenderState {
 }
 
 pub fn run(note: fn(&str)) -> osminiai::Result<()> {
+    osminiai::desktop::configure_linux_webkit_env();
     osminiai::updater::cleanup_leftover_old_binary();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let no_mini = args
@@ -375,16 +414,31 @@ pub fn run(note: fn(&str)) -> osminiai::Result<()> {
     let window = window_builder
         .build(&event_loop)
         .map_err(|e| osminiai::OsMiniError::Other(e.to_string()))?;
-    center_window(&window, &event_loop);
+    center_window(
+        &window,
+        &event_loop,
+        DESKTOP_WINDOW_WIDTH,
+        DESKTOP_WINDOW_HEIGHT,
+    );
 
     let main_vbox = window
         .default_vbox()
         .ok_or_else(|| osminiai::OsMiniError::Other("missing default GTK vbox".into()))?;
+    let loaded_proxy = proxy.clone();
+    let main_init_script = format!("{owner_script}\n{DASHBOARD_LOAD_NOTIFY_SCRIPT}");
     let webview = WebViewBuilder::new()
-        .with_initialization_script(&owner_script)
+        .with_background_color((5, 6, 8, 255))
+        .with_initialization_script(&main_init_script)
+        .with_ipc_handler(move |req| {
+            if req.body() == "osminiai:dashboard-loaded" {
+                let _ = loaded_proxy.send_event(UserEvent::DashboardLoaded);
+            }
+        })
         .with_url(&url)
         .build_gtk(main_vbox)
         .map_err(|e| osminiai::OsMiniError::Other(e.to_string()))?;
+    main_vbox.show_all();
+    window.gtk_window().show_all();
 
     // Floating Desktop Mini window (frameless, always-on-top, animated sprite + status bubble).
     let (mini_w, mini_h) = FrameRenderer::window_size(true);
@@ -413,6 +467,10 @@ pub fn run(note: fn(&str)) -> osminiai::Result<()> {
     mini_area.add_events(gdk::EventMask::BUTTON_PRESS_MASK);
     mini_vbox.pack_start(&mini_area, true, true, 0);
     mini_area.show();
+    if !no_mini {
+        mini_window.gtk_window().show_all();
+        mini_area.queue_draw();
+    }
 
     let mini_render = Rc::new(RefCell::new(MiniRenderState::new(addr.port())?));
     let draw_render = mini_render.clone();
@@ -541,6 +599,11 @@ pub fn run(note: fn(&str)) -> osminiai::Result<()> {
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
+            Event::UserEvent(UserEvent::DashboardLoaded) => {
+                state.dashboard_loaded.store(true, Ordering::SeqCst);
+                window.gtk_window().queue_draw();
+                state.write_snapshot();
+            }
             Event::UserEvent(UserEvent::TrayRegistered) => {
                 state.tray_registered.store(true, Ordering::SeqCst);
                 state.write_snapshot();
@@ -709,13 +772,25 @@ fn load_sni_icon_pixmap() -> Vec<(i32, i32, Vec<u8>)> {
     vec![(image.width as i32, image.height as i32, argb)]
 }
 
-fn center_window(window: &Window, event_loop: &EventLoop<UserEvent>) {
+fn center_window(
+    window: &Window,
+    event_loop: &EventLoop<UserEvent>,
+    target_w: f64,
+    target_h: f64,
+) {
+    window
+        .gtk_window()
+        .set_position(gtk::WindowPosition::Center);
     if let Some(monitor) = event_loop.primary_monitor() {
+        let pos = monitor.position();
         let screen = monitor.size();
+        let scale = monitor.scale_factor();
         let outer = window.outer_size();
-        let x = ((screen.width as i32) - (outer.width as i32)) / 2;
-        let y = ((screen.height as i32) - (outer.height as i32)) / 2;
-        window.set_outer_position(PhysicalPosition::new(x.max(0), y.max(0)));
+        let eff_w = (outer.width as i32).max((target_w * scale).round() as i32);
+        let eff_h = (outer.height as i32).max((target_h * scale).round() as i32);
+        let x = pos.x + ((screen.width as i32) - eff_w).max(0) / 2;
+        let y = pos.y + ((screen.height as i32) - eff_h).max(0) / 2;
+        window.set_outer_position(PhysicalPosition::new(x, y));
     }
 }
 

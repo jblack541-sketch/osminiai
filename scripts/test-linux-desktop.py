@@ -195,7 +195,26 @@ def window_wm_states(win_id: str):
     return [tok.strip() for tok in rhs.split(",") if tok.strip()]
 
 
-def capture_root_and_crop(geom: dict, out_path: Path):
+def screen_dimensions():
+    res = run_cmd(["xwininfo", "-root"], check=True)
+    w = h = 0
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("Width:"):
+            w = int(line.split(":", 1)[1].strip())
+        elif line.startswith("Height:"):
+            h = int(line.split(":", 1)[1].strip())
+    return w, h
+
+
+def move_and_focus_window(win_id: str, x: int, y: int):
+    run_cmd(["xdotool", "windowmove", win_id, str(x), str(y)], check=True)
+    run_cmd(["xdotool", "windowraise", win_id], check=False)
+    run_cmd(["xdotool", "windowactivate", win_id], check=False)
+    time.sleep(0.3)
+
+
+def capture_root_and_crop(geom: dict, out_path: Path, kind: str = "main_window"):
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
         raw_path = Path(tmp.name)
     try:
@@ -208,26 +227,83 @@ def capture_root_and_crop(geom: dict, out_path: Path):
         bottom = max(top + 1, min(sh, geom["y"] + geom["height"]))
         cropped = img.crop((left, top, right, bottom))
         cropped.save(out_path)
-        return analyze_image(cropped)
+        return analyze_image(cropped, kind=kind)
     finally:
         raw_path.unlink(missing_ok=True)
 
 
-def analyze_image(img: Image.Image) -> dict:
+def analyze_image(img: Image.Image, kind: str = "main_window") -> dict:
     stat = ImageStat.Stat(img)
     stddev = [round(v, 2) for v in stat.stddev]
     mean = [round(v, 2) for v in stat.mean]
-    small = img.resize((min(img.width, 256), min(img.height, 256)))
-    colors = small.getcolors(maxcolors=65536)
-    unique_colors = len(colors) if colors is not None else 65536
+    mean_luma = round(sum(mean) / 3.0, 2)
+
+    # Analyze an inset interior crop without resizing so 1-2px window borders and
+    # interpolation artifacts can never mask a solid black/white/blank canvas.
+    margin_x = min(12, max(0, img.width // 10))
+    margin_y = min(12, max(0, img.height // 10))
+    interior = img.crop(
+        (margin_x, margin_y, max(margin_x + 1, img.width - margin_x), max(margin_y + 1, img.height - margin_y))
+    )
+    int_stat = ImageStat.Stat(interior)
+    int_stddev = [round(v, 2) for v in int_stat.stddev]
+    int_mean = [round(v, 2) for v in int_stat.mean]
+    int_mean_luma = round(sum(int_mean) / 3.0, 2)
+    int_max_stddev = max(int_stddev)
+
+    total_pixels = max(1, interior.width * interior.height)
+    colors = interior.getcolors(maxcolors=max(65536, total_pixels))
+    if colors is not None:
+        unique_colors = len(colors)
+        dominant_count, dominant_rgb = max(colors, key=lambda pair: pair[0])
+        dominant_ratio = round(dominant_count / total_pixels, 4)
+        dominant_color = list(dominant_rgb)
+    else:
+        unique_colors = total_pixels
+        dominant_ratio = 0.0
+        dominant_color = []
+
+    blank_reasons = []
+    if dominant_ratio > 0.90:
+        blank_reasons.append(
+            f"single solid color {dominant_color} covers {dominant_ratio * 100:.1f}% of interior (>90%)"
+        )
+    if mean_luma < 5.0 or int_mean_luma < 5.0:
+        blank_reasons.append(
+            f"near-black canvas (mean_luma={mean_luma}, interior_mean_luma={int_mean_luma})"
+        )
+    if mean_luma > 250.0 or int_mean_luma > 250.0:
+        blank_reasons.append(
+            f"near-white canvas (mean_luma={mean_luma}, interior_mean_luma={int_mean_luma})"
+        )
+    if int_max_stddev < 8.0:
+        blank_reasons.append(f"low interior variance (interior_max_stddev={int_max_stddev})")
+
+    if kind == "main_window":
+        if unique_colors < 200:
+            blank_reasons.append(f"main_window unique_colors={unique_colors} (<200)")
+        if img.width < 1000 or img.height < 650:
+            blank_reasons.append(f"main_window clipped/undersized ({img.width}x{img.height})")
+    elif kind == "desktop_mini":
+        if unique_colors < 100:
+            blank_reasons.append(f"desktop_mini unique_colors={unique_colors} (<100)")
+
     return {
         "width": img.width,
         "height": img.height,
         "mean_rgb": mean,
+        "mean_luma": mean_luma,
         "stddev_rgb": stddev,
         "max_stddev": max(stddev),
+        "interior_mean_rgb": int_mean,
+        "interior_mean_luma": int_mean_luma,
+        "interior_stddev_rgb": int_stddev,
+        "interior_max_stddev": int_max_stddev,
         "unique_colors": unique_colors,
-        "non_blank": max(stddev) > 5.0 and unique_colors >= 10,
+        "dominant_color_rgb": dominant_color,
+        "dominant_color_ratio": dominant_ratio,
+        "blank_reasons": blank_reasons,
+        "non_blank": len(blank_reasons) == 0,
     }
 
 
@@ -460,11 +536,13 @@ def run_suite(args) -> int:
             "autostart_path": setup_json["autostart_path"],
         }
 
-        # 4. Launch osminiai-desktop.
+        # 4. Launch osminiai-desktop. Leave WEBKIT_DISABLE_* unset so we prove
+        # osminiai-desktop auto-configures WebKitGTK safely under Xvfb/software GL.
         env = os.environ.copy()
+        env.pop("WEBKIT_DISABLE_DMABUF_RENDERER", None)
+        env.pop("WEBKIT_DISABLE_COMPOSITING_MODE", None)
         env["OSMINIAI_AUTOSTART_FREE_STACK"] = "0"
         env["OSMINIAI_DESKTOP_STATE_FILE"] = str(state_file)
-        env["WEBKIT_DISABLE_DMABUF_RENDERER"] = "1"
         env["LIBGL_ALWAYS_SOFTWARE"] = "1"
         env["GDK_BACKEND"] = "x11"
 
@@ -485,9 +563,18 @@ def run_suite(args) -> int:
         procs.append(app_proc)
 
         state = wait_for(
-            lambda: (s := read_state(state_file)) and s.get("tray_registered") and s,
+            lambda: (s := read_state(state_file))
+            and s.get("tray_registered")
+            and s.get("dashboard_loaded")
+            and s,
             timeout=45.0,
-            label="osminiai-desktop boot and SNI tray registration",
+            label="osminiai-desktop boot, SNI tray registration, and dashboard load",
+        )
+        assert state.get("webkit_disable_dmabuf_renderer") == "1", (
+            f"Expected osminiai-desktop to auto-set WEBKIT_DISABLE_DMABUF_RENDERER=1, got {state}"
+        )
+        assert state.get("webkit_disable_compositing_mode") == "1", (
+            f"Expected osminiai-desktop to auto-set WEBKIT_DISABLE_COMPOSITING_MODE=1 under software GL, got {state}"
         )
         dashboard_url = state["dashboard_url"]
         tray_service = state["tray_service"]
@@ -499,9 +586,19 @@ def run_suite(args) -> int:
         with urllib.request.urlopen(dashboard_url, timeout=5) as resp:
             html = resp.read().decode("utf-8")
             assert "OSminiAI" in html, "dashboard HTML missing OSminiAI"
-        report["checks"]["dashboard_http"] = {"ok": True, "url": dashboard_url}
+        report["checks"]["dashboard_http"] = {
+            "ok": True,
+            "url": dashboard_url,
+            "dashboard_loaded": True,
+            "webkit_disable_dmabuf_renderer": state.get("webkit_disable_dmabuf_renderer"),
+            "webkit_disable_compositing_mode": state.get("webkit_disable_compositing_mode"),
+        }
 
         # 5. Locate both main dashboard window and floating Desktop Mini window.
+        screen_w, screen_h = screen_dimensions()
+        assert screen_w >= 1400 and screen_h >= 900, (
+            f"Xvfb screen {screen_w}x{screen_h} is too small to capture the full 1180x780 main window"
+        )
         main_win = wait_for(
             lambda: (ids := find_windows_by_title("OSminiAI")) and ids[0],
             timeout=25.0,
@@ -514,40 +611,40 @@ def run_suite(args) -> int:
         )
         assert main_win != mini_win, "Main window and Mini window must be separate X11 windows"
 
-        main_geom = window_geometry(main_win)
+        initial_main_geom = window_geometry(main_win)
         mini_geom = window_geometry(mini_win)
         mini_states = window_wm_states(mini_win)
-        assert main_geom["width"] >= 600 and main_geom["height"] >= 400, f"unexpected main geom: {main_geom}"
+        assert initial_main_geom["width"] >= 1100 and initial_main_geom["height"] >= 700, (
+            f"unexpected main geom: {initial_main_geom}"
+        )
+        assert (
+            initial_main_geom["x"] + initial_main_geom["width"] <= screen_w
+            and initial_main_geom["y"] + initial_main_geom["height"] <= screen_h
+        ), (
+            f"Initial centered main window is clipped off {screen_w}x{screen_h} screen: {initial_main_geom}"
+        )
         assert mini_geom["width"] >= 200 and mini_geom["height"] >= 200, f"unexpected mini geom: {mini_geom}"
         assert "_NET_WM_STATE_ABOVE" in mini_states, f"Mini window is not always-on-top: {mini_states}"
 
-        # 6. Wait for WebKitGTK main window to paint non-blank content and capture desktop-window-<arch>.png.
-        window_shot = out_dir / f"desktop-window-{arch}.png"
-        window_stats = wait_for(
-            lambda: (st := capture_root_and_crop(main_geom, window_shot)) and st["non_blank"] and st,
-            timeout=20.0,
-            interval=0.75,
-            label="non-blank main desktop window render",
-        )
-        report["checks"]["main_window"] = {
-            "ok": True,
-            "window_id": main_win,
-            "geometry": main_geom,
-            "screenshot": str(window_shot),
-            "image_stats": window_stats,
-        }
-
-        # 7. Capture floating Desktop Mini window screenshot (desktop-mini-<arch>.png) and verify non-blank.
+        # 6. Capture floating Desktop Mini FIRST (desktop-mini-<arch>.png) and verify non-blank content.
         mini_shot = out_dir / f"desktop-mini-{arch}.png"
-        mini_stats = wait_for(
-            lambda: (st := capture_root_and_crop(mini_geom, mini_shot))
-            and st["non_blank"]
-            and st["unique_colors"] >= 15
-            and st,
-            timeout=15.0,
-            interval=0.5,
-            label="non-blank floating Desktop Mini render",
-        )
+        last_mini_stats = {}
+
+        def _capture_mini():
+            nonlocal last_mini_stats
+            st = capture_root_and_crop(mini_geom, mini_shot, kind="desktop_mini")
+            last_mini_stats = st
+            return st if st["non_blank"] else None
+
+        try:
+            mini_stats = wait_for(
+                _capture_mini,
+                timeout=20.0,
+                interval=0.5,
+                label="non-blank floating Desktop Mini render",
+            )
+        except RuntimeError as exc:
+            raise RuntimeError(f"{exc}; last_mini_stats={json.dumps(last_mini_stats)}") from exc
         report["checks"]["desktop_mini"] = {
             "ok": True,
             "window_id": mini_win,
@@ -557,7 +654,8 @@ def run_suite(args) -> int:
             "image_stats": mini_stats,
         }
 
-        # 8. Verify StatusNotifierWatcher registration, SNI properties, DBusMenu layout, and menu actions.
+        # 7. Connect to StatusNotifierWatcher, verify SNI + DBusMenu, and HIDE Mini BEFORE capturing
+        # the main dashboard window so Mini can NEVER sit on top of and mask a blank main window.
         bus = dbus.SessionBus()
         watcher_obj = bus.get_object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
         watcher_props = dbus.Interface(watcher_obj, "org.freedesktop.DBus.Properties")
@@ -615,6 +713,44 @@ def run_suite(args) -> int:
         labels1 = extract_menu_labels(layout1)
         assert int(rev1) > int(rev0), f"expected revision increment: {rev0} -> {rev1}"
         assert labels1[2]["label"] == "Show Mini", f"expected Show Mini after hide: {labels1}"
+
+        # 8. Move and focus the main window to (40, 40) with Mini hidden, then capture the full
+        # unclipped dashboard window (desktop-window-<arch>.png) and strictly verify real content.
+        move_and_focus_window(main_win, 40, 40)
+        main_geom = window_geometry(main_win)
+        assert (
+            main_geom["x"] + main_geom["width"] <= screen_w
+            and main_geom["y"] + main_geom["height"] <= screen_h
+        ), f"Moved main window still clipped on {screen_w}x{screen_h}: {main_geom}"
+
+        window_shot = out_dir / f"desktop-window-{arch}.png"
+        last_window_stats = {}
+
+        def _capture_main():
+            nonlocal last_window_stats
+            st = capture_root_and_crop(main_geom, window_shot, kind="main_window")
+            last_window_stats = st
+            return st if st["non_blank"] else None
+
+        try:
+            window_stats = wait_for(
+                _capture_main,
+                timeout=25.0,
+                interval=0.5,
+                label="non-blank main desktop window render (Mini hidden)",
+            )
+        except RuntimeError as exc:
+            raise RuntimeError(f"{exc}; last_window_stats={json.dumps(last_window_stats)}") from exc
+        report["checks"]["main_window"] = {
+            "ok": True,
+            "window_id": main_win,
+            "screen": {"width": screen_w, "height": screen_h},
+            "initial_geometry": initial_main_geom,
+            "geometry": main_geom,
+            "mini_hidden_during_capture": True,
+            "screenshot": str(window_shot),
+            "image_stats": window_stats,
+        }
 
         # Action B: Toggle Mini back on via SNI SecondaryActivate.
         sni_iface.SecondaryActivate(dbus.Int32(0), dbus.Int32(0))

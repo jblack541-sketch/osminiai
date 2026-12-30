@@ -129,7 +129,7 @@ fn dir_name_eq(path: &Path, expected: &str) -> bool {
         })
 }
 
-fn detect_managed_root(exe: &Path) -> Option<PathBuf> {
+pub(crate) fn detect_managed_root(exe: &Path) -> Option<PathBuf> {
     let parent = exe.parent()?;
     if !parent.join(".osminiai-version").exists() {
         return None;
@@ -352,41 +352,32 @@ impl Install {
             return Err(Invalid("Empty update".into()));
         }
         let stage = self.dir.join("staged");
-        if self.managed || cfg!(windows) {
-            let bundle = binary
-                .parent()
-                .ok_or_else(|| Invalid("Invalid release bundle layout".into()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+        let bundle = binary
+            .parent()
+            .ok_or_else(|| Invalid("Invalid release bundle layout".into()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+            for sibling in [crate::desktop::DESKTOP_EXE_NAME, "osminiai-tailnet"] {
+                let candidate = bundle.join(sibling);
+                if candidate.is_file() {
+                    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755))?;
+                }
             }
-            fs::write(bundle.join(".osminiai-version"), version)?;
-            if cfg!(windows) && stage.is_file() {
-                fs::remove_file(&stage)?;
-            } else if stage.exists() {
-                fs::remove_dir_all(&stage)?;
-            }
-            fs::rename(bundle, &stage)?;
-        } else {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
-            }
-            if stage.is_dir() {
-                fs::remove_dir_all(&stage)?;
-            }
-            fs::rename(binary, &stage)?;
         }
+        fs::write(bundle.join(".osminiai-version"), version)?;
+        if stage.is_dir() {
+            fs::remove_dir_all(&stage)?;
+        } else if stage.exists() || stage.is_symlink() {
+            fs::remove_file(&stage)?;
+        }
+        fs::rename(bundle, &stage)?;
         Ok(())
     }
 
     fn staged_binary_path(&self) -> PathBuf {
         let stage = self.dir.join("staged");
-        if cfg!(windows) && !self.managed {
-            return stage.join("osminiai.exe");
-        }
         if self.managed {
             let name = self.exe.file_name().unwrap_or_else(|| {
                 std::ffi::OsStr::new(if cfg!(windows) {
@@ -395,10 +386,16 @@ impl Install {
                     "osminiai"
                 })
             });
-            stage.join(name)
-        } else {
-            stage
+            return stage.join(name);
         }
+        if stage.is_dir() || cfg!(windows) {
+            return stage.join(if cfg!(windows) {
+                "osminiai.exe"
+            } else {
+                "osminiai"
+            });
+        }
+        stage
     }
 
     fn discard_staged(&self) {
@@ -458,6 +455,47 @@ impl Install {
             if version.is_some() {
                 let deferred = replace_windows_bundle(&source, &self.exe, true)?;
                 return Ok((self.exe.clone(), deferred));
+            }
+            #[cfg(not(windows))]
+            {
+                let sibling_desktop = self
+                    .exe
+                    .parent()
+                    .map(|dir| dir.join(crate::desktop::DESKTOP_EXE_NAME))
+                    .filter(|path| path != &self.exe);
+                if version.is_some() {
+                    if let Some(ref desktop_target) = sibling_desktop {
+                        if desktop_target.is_file() {
+                            let mut prev_name = desktop_target.as_os_str().to_owned();
+                            prev_name.push(".previous");
+                            let desktop_previous = PathBuf::from(prev_name);
+                            let mut dtmp =
+                                tempfile::NamedTempFile::new_in(desktop_target.parent().unwrap())?;
+                            fs::copy(desktop_target, dtmp.path())?;
+                            dtmp.flush()?;
+                            dtmp.persist(&desktop_previous).map_err(|e| e.error)?;
+                        }
+                    }
+                    if self.dir.join("staged").is_dir() {
+                        install_unix_release(&source, &self.exe)?;
+                        return Ok((self.exe.clone(), false));
+                    }
+                } else if let Some(ref desktop_target) = sibling_desktop {
+                    let mut prev_name = desktop_target.as_os_str().to_owned();
+                    prev_name.push(".previous");
+                    let desktop_previous = PathBuf::from(prev_name);
+                    if desktop_previous.is_file() {
+                        let desktop_bytes = fs::read(&desktop_previous)?;
+                        if desktop_target.is_file() {
+                            let mut dtmp =
+                                tempfile::NamedTempFile::new_in(desktop_target.parent().unwrap())?;
+                            fs::copy(desktop_target, dtmp.path())?;
+                            dtmp.flush()?;
+                            dtmp.persist(&desktop_previous).map_err(|e| e.error)?;
+                        }
+                        replace_for_update(desktop_target, &desktop_bytes, false)?;
+                    }
+                }
             }
             let deferred = replace_for_update(&self.exe, &bytes, version.is_some())?;
             return Ok((self.exe.clone(), deferred));
@@ -875,6 +913,7 @@ mod tests {
             let top = "osminiai-v2.0.0-linux-x86_64";
             for (rel, data, mode) in [
                 ("osminiai", b"2.0.0-bin".as_slice(), 0o755),
+                ("osminiai-desktop", b"2.0.0-desktop".as_slice(), 0o755),
                 ("osminibrowser/headless_shell", b"browser-bin".as_slice(), 0o755),
                 ("osminibrowser/libdemo.so.1", b"so-bytes".as_slice(), 0o644),
                 ("skills/page-snapshot.json", b"{}".as_slice(), 0o644),
@@ -917,6 +956,18 @@ mod tests {
         state.staged = None;
         assert_eq!(state.previous.as_deref(), Some("1.0.0"));
         assert_eq!(fs::read(current.join("osminiai")).unwrap(), b"2.0.0-bin");
+        assert_eq!(
+            fs::read(current.join("osminiai-desktop")).unwrap(),
+            b"2.0.0-desktop"
+        );
+        assert_eq!(
+            fs::metadata(current.join("osminiai-desktop"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0o111
+        );
         assert_eq!(
             fs::read(current.join("osminibrowser/headless_shell")).unwrap(),
             b"browser-bin"
@@ -1158,5 +1209,66 @@ mod tests {
         );
         assert!(!staged_u.exists());
         assert!(iu.state().unwrap().staged.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unmanaged_unix_update_and_rollback_switches_desktop_binary_alongside_cli() {
+        use std::io::Cursor;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let install_dir = tmp.path().join("install");
+        let meta_dir = tmp.path().join("updates");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&meta_dir).unwrap();
+
+        let cli_path = install_dir.join("osminiai");
+        let desktop_path = install_dir.join("osminiai-desktop");
+        fs::write(&cli_path, b"1.0.0-cli").unwrap();
+        fs::write(&desktop_path, b"1.0.0-desktop").unwrap();
+        fs::set_permissions(&cli_path, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&desktop_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let archive = tmp.path().join("osminiai-v2.0.0-linux-x86_64.tar.gz");
+        {
+            let file = fs::File::create(&archive).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let top = "osminiai-v2.0.0-linux-x86_64";
+            for (rel, data) in [
+                ("osminiai", b"2.0.0-cli".as_slice()),
+                ("osminiai-desktop", b"2.0.0-desktop".as_slice()),
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o755);
+                h.set_cksum();
+                tar.append_data(&mut h, format!("{top}/{rel}"), Cursor::new(data))
+                    .unwrap();
+            }
+            tar.finish().unwrap();
+        }
+
+        let install = Install {
+            dir: meta_dir,
+            exe: cli_path.clone(),
+            managed: false,
+        };
+        install.stage_bundle_from_archive(&archive, "2.0.0").unwrap();
+        let mut state = State {
+            enabled: true,
+            last_check: 0,
+            staged: Some("2.0.0".into()),
+            previous: None,
+        };
+        install.switch(Some("2.0.0"), &mut state).unwrap();
+        assert_eq!(fs::read(&cli_path).unwrap(), b"2.0.0-cli");
+        assert_eq!(fs::read(&desktop_path).unwrap(), b"2.0.0-desktop");
+        assert!(!install_dir.join(".osminiai-version").exists());
+
+        install.switch(None, &mut state).unwrap();
+        assert_eq!(fs::read(&cli_path).unwrap(), b"1.0.0-cli");
+        assert_eq!(fs::read(&desktop_path).unwrap(), b"1.0.0-desktop");
     }
 }

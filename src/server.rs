@@ -241,7 +241,10 @@ pub async fn serve(kernel: Kernel, bind: &str) -> crate::error::Result<()> {
 pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Result<()> {
     let home = kernel.config().home.clone();
     let (hub, mut shutdown_rx) = CompanionHub::new(home.clone(), opts.launch_mini);
-    let updater = UpdateHub::new(home, opts.dashboard_banner || opts.launch_mini);
+    let updater = UpdateHub::new(
+        home,
+        opts.dashboard_banner || opts.launch_mini || opts.native_focus.is_some(),
+    );
     updater.attach_companion(hub.clone());
     updater.set_runtime(tokio::runtime::Handle::current());
     let app = router_with(kernel.clone(), hub.clone(), updater.clone());

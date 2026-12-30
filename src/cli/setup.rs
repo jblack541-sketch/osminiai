@@ -114,7 +114,7 @@ pub(super) async fn run(
     #[cfg(target_os = "linux")]
     if shortcut || autostart || uninstall {
         let exe = env::current_exe()?;
-        let target_exe = crate::desktop::desktop_exe_beside(&exe).unwrap_or(exe);
+        let target_exe = crate::desktop::preferred_desktop_launch_exe(&exe);
         let abs_home = std::path::absolute(home)?;
         let user_home = env::var_os("HOME")
             .filter(|v| !v.is_empty())

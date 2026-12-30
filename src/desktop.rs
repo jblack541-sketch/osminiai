@@ -16,6 +16,8 @@ pub const LINUX_DESKTOP_REQUIRED_LIBS: &[&str] = &[
 ];
 
 pub const LINUX_DESKTOP_SIMULATE_MISSING_LIBS_ENV: &str = "OSMINIAI_DESKTOP_SIMULATE_MISSING_LIBS";
+pub const WEBKIT_DISABLE_DMABUF_RENDERER_ENV: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+pub const WEBKIT_DISABLE_COMPOSITING_MODE_ENV: &str = "WEBKIT_DISABLE_COMPOSITING_MODE";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopHandoff {
@@ -42,6 +44,99 @@ pub fn desktop_exe_beside(cli_exe: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Resolve the stable executable path to record in desktop shortcuts / autostart entries.
+/// For managed installs (`<root>/versions/<ver>/osminiai` with `<root>/current`), prefer
+/// `<root>/current/osminiai-desktop` (falling back to `<root>/current/osminiai`) so entries
+/// keep working after future self-updates prune older version directories.
+pub fn preferred_desktop_launch_exe(cli_exe: &Path) -> PathBuf {
+    if let Some(root) = crate::auto_update::detect_managed_root(cli_exe) {
+        let current = root.join("current");
+        let current_cli = current.join(
+            cli_exe
+                .file_name()
+                .unwrap_or_else(|| OsStr::new(if cfg!(windows) { "osminiai.exe" } else { "osminiai" })),
+        );
+        if let Some(desktop) = desktop_exe_beside(&current_cli) {
+            return desktop;
+        }
+        if current_cli.is_file() {
+            return current_cli;
+        }
+    }
+    desktop_exe_beside(cli_exe).unwrap_or_else(|| cli_exe.to_path_buf())
+}
+
+fn env_is_truthy(val: Option<&OsStr>) -> bool {
+    val.and_then(|v| v.to_str()).is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+pub fn linux_software_rendering_from(
+    libgl_software: Option<&OsStr>,
+    gallium_driver: Option<&OsStr>,
+    mesa_loader: Option<&OsStr>,
+    has_dri_render_node: bool,
+) -> bool {
+    if env_is_truthy(libgl_software) || !has_dri_render_node {
+        return true;
+    }
+    if gallium_driver.and_then(|v| v.to_str()).is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "llvmpipe" | "softpipe" | "swr"
+        )
+    }) {
+        return true;
+    }
+    mesa_loader.and_then(|v| v.to_str()).is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "swrast" | "llvmpipe"
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_has_dri_render_node() -> bool {
+    let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("renderD"))
+            && std::fs::OpenOptions::new()
+                .read(true)
+                .open(entry.path())
+                .is_ok()
+    })
+}
+
+/// Configure WebKitGTK environment variables before GTK / WebKitGTK initialization so
+/// `osminiai-desktop` does not paint blank white/black surfaces under Xvfb, software GL,
+/// VMs, containers, or NVIDIA/Wayland DMABUF bugs. Respects explicit user overrides.
+#[cfg(target_os = "linux")]
+pub fn configure_linux_webkit_env() {
+    if std::env::var_os(WEBKIT_DISABLE_DMABUF_RENDERER_ENV).is_none() {
+        std::env::set_var(WEBKIT_DISABLE_DMABUF_RENDERER_ENV, "1");
+    }
+    if std::env::var_os(WEBKIT_DISABLE_COMPOSITING_MODE_ENV).is_none()
+        && linux_software_rendering_from(
+            std::env::var_os("LIBGL_ALWAYS_SOFTWARE").as_deref(),
+            std::env::var_os("GALLIUM_DRIVER").as_deref(),
+            std::env::var_os("MESA_LOADER_DRIVER_OVERRIDE").as_deref(),
+            linux_has_dri_render_node(),
+        )
+    {
+        std::env::set_var(WEBKIT_DISABLE_COMPOSITING_MODE_ENV, "1");
+    }
 }
 
 pub fn linux_display_available_from(
@@ -590,5 +685,47 @@ mod tests {
         fs::write(&ok_script, b"#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o755)).unwrap();
         launch_desktop_detached(&ok_script).unwrap();
+    }
+
+    #[test]
+    fn linux_software_rendering_detection_covers_xvfb_and_mesa_envs() {
+        assert!(!linux_software_rendering_from(None, None, None, true));
+        assert!(linux_software_rendering_from(None, None, None, false));
+        assert!(linux_software_rendering_from(
+            Some(OsStr::new("1")),
+            None,
+            None,
+            true
+        ));
+        assert!(linux_software_rendering_from(
+            None,
+            Some(OsStr::new("llvmpipe")),
+            None,
+            true
+        ));
+        assert!(linux_software_rendering_from(
+            None,
+            None,
+            Some(OsStr::new("swrast")),
+            true
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preferred_desktop_launch_exe_uses_stable_current_symlink_for_managed_installs() {
+        let dir = tempdir().unwrap();
+        let v1 = dir.path().join("versions/1.9.18");
+        fs::create_dir_all(&v1).unwrap();
+        fs::write(v1.join(".osminiai-version"), "1.9.18").unwrap();
+        fs::write(v1.join("osminiai"), b"cli").unwrap();
+        fs::write(v1.join("osminiai-desktop"), b"gui").unwrap();
+        let current = dir.path().join("current");
+        std::os::unix::fs::symlink(&v1, &current).unwrap();
+
+        assert_eq!(
+            preferred_desktop_launch_exe(&v1.join("osminiai")),
+            current.join("osminiai-desktop")
+        );
     }
 }
