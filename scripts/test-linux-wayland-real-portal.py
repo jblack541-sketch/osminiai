@@ -66,6 +66,7 @@ WAYLAND_INPUT_TARGET_C = r"""
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -77,12 +78,14 @@ static void on_sig(int sig) {
 static void draw_ui(SDL_Window *win) {
     SDL_Surface *surf = SDL_GetWindowSurface(win);
     if (!surf) return;
+    int w = surf->w > 0 ? surf->w : 600;
+    int h = surf->h > 0 ? surf->h : 300;
     SDL_FillRect(surf, NULL, SDL_MapRGB(surf->format, 0x16, 0x2f, 0x4f));
-    SDL_Rect header = {24, 24, 552, 54};
+    SDL_Rect header = {w / 25, h / 12, w - (2 * w / 25), h / 6};
     SDL_FillRect(surf, &header, SDL_MapRGB(surf->format, 0x4f, 0xd1, 0xc5));
-    SDL_Rect entry = {36, 110, 528, 72};
+    SDL_Rect entry = {w / 16, h / 3, w - (2 * w / 16), h / 3};
     SDL_FillRect(surf, &entry, SDL_MapRGB(surf->format, 0xff, 0xff, 0xff));
-    SDL_Rect accent = {36, 206, 528, 44};
+    SDL_Rect accent = {w / 16, (3 * h) / 4, w - (2 * w / 16), h / 7};
     SDL_FillRect(surf, &accent, SDL_MapRGB(surf->format, 0xf6, 0xad, 0x55));
     SDL_UpdateWindowSurface(win);
 }
@@ -91,9 +94,19 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sig);
     signal(SIGINT, on_sig);
 
+    const char *log_path = NULL;
+    int maximize = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--maximize") == 0) {
+            maximize = 1;
+        } else if (!log_path) {
+            log_path = argv[i];
+        }
+    }
+
     FILE *logf = NULL;
-    if (argc >= 2) {
-        logf = fopen(argv[1], "a");
+    if (log_path) {
+        logf = fopen(log_path, "a");
         if (logf) {
             setvbuf(logf, NULL, _IOLBF, 0);
         }
@@ -106,13 +119,22 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    Uint32 flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
+    int init_w = 600;
+    int init_h = 300;
+    if (maximize) {
+        flags |= SDL_WINDOW_BORDERLESS | SDL_WINDOW_MAXIMIZED;
+        init_w = 1280;
+        init_h = 800;
+    }
+
     SDL_Window *win = SDL_CreateWindow(
         "Linux Wayland Real Portal Target",
         SDL_WINDOWPOS_UNDEFINED,
         SDL_WINDOWPOS_UNDEFINED,
-        600,
-        300,
-        SDL_WINDOW_SHOWN
+        init_w,
+        init_h,
+        flags
     );
     if (!win) {
         fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -120,10 +142,17 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (maximize) {
+        SDL_MaximizeWindow(win);
+    }
     SDL_RaiseWindow(win);
     SDL_StartTextInput();
     draw_ui(win);
+    if (logf) {
+        fprintf(logf, "READY:sdl2\n");
+    }
 
+    int motion_logs = 0;
     SDL_Event ev;
     while (g_running) {
         while (SDL_PollEvent(&ev)) {
@@ -131,11 +160,16 @@ int main(int argc, char **argv) {
                 g_running = 0;
             } else if (ev.type == SDL_WINDOWEVENT) {
                 draw_ui(win);
+                if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+                    SDL_StartTextInput();
+                }
                 if (logf) {
                     if (ev.window.event == SDL_WINDOWEVENT_SHOWN) {
                         fprintf(logf, "WINDOW:SHOWN\n");
                     } else if (ev.window.event == SDL_WINDOWEVENT_EXPOSED) {
                         fprintf(logf, "WINDOW:EXPOSED\n");
+                    } else if (ev.window.event == SDL_WINDOWEVENT_ENTER) {
+                        fprintf(logf, "WINDOW:ENTER\n");
                     } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
                         fprintf(logf, "WINDOW:FOCUS_GAINED\n");
                     } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
@@ -150,9 +184,12 @@ int main(int argc, char **argv) {
                 fprintf(logf, "KEYUP:%d\n", (int)ev.key.keysym.sym);
             } else if (logf && ev.type == SDL_MOUSEBUTTONDOWN) {
                 fprintf(logf, "MOUSEDOWN:%d:%d:%d\n", (int)ev.button.button, ev.button.x, ev.button.y);
+            } else if (logf && ev.type == SDL_MOUSEMOTION && motion_logs < 5) {
+                motion_logs++;
+                fprintf(logf, "MOUSEMOTION:%d:%d\n", ev.motion.x, ev.motion.y);
             }
         }
-        SDL_Delay(20);
+        SDL_Delay(15);
     }
 
     if (logf) fclose(logf);
@@ -160,6 +197,118 @@ int main(int argc, char **argv) {
     SDL_Quit();
     return 0;
 }
+"""
+
+GTK3_WAYLAND_TARGET_PY = r"""#!/usr/bin/env python3
+import signal
+import sys
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+
+def main() -> int:
+    log_path = sys.argv[1] if len(sys.argv) >= 2 else None
+    logf = open(log_path, "a", encoding="utf-8", buffering=1) if log_path else None
+
+    def emit(line: str) -> None:
+        if logf is not None:
+            logf.write(line + "\n")
+            logf.flush()
+
+    win = Gtk.Window(title="Linux Wayland Real Portal Target")
+    win.set_default_size(1280, 800)
+    win.set_decorated(False)
+    win.maximize()
+    win.set_accept_focus(True)
+    win.set_focus_on_map(True)
+
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    entry = Gtk.Entry()
+    entry.set_hexpand(True)
+    entry.set_vexpand(True)
+    entry.set_can_focus(True)
+    box.pack_start(entry, True, True, 0)
+    win.add(box)
+
+    def on_map(_widget, _event):
+        emit("WINDOW:SHOWN")
+        win.present()
+        entry.grab_focus()
+        return False
+
+    def on_focus_in(_widget, _event):
+        emit("WINDOW:FOCUS_GAINED")
+        entry.grab_focus()
+        return False
+
+    def on_focus_out(_widget, _event):
+        emit("WINDOW:FOCUS_LOST")
+        return False
+
+    def on_button_press(_widget, event):
+        emit(f"MOUSEDOWN:{int(event.button)}:{int(event.x)}:{int(event.y)}")
+        entry.grab_focus()
+        return False
+
+    def on_key_press(_widget, event):
+        emit(f"KEYDOWN:{int(event.keyval)}")
+        return False
+
+    def on_key_release(_widget, event):
+        emit(f"KEYUP:{int(event.keyval)}")
+        return False
+
+    def on_inserted_text(_buf, _pos, chars, _n_chars):
+        emit(f"TEXT:{chars}")
+
+    def on_changed(widget):
+        emit(f"ENTRY_TEXT:{widget.get_text()}")
+
+    win.add_events(
+        Gdk.EventMask.BUTTON_PRESS_MASK
+        | Gdk.EventMask.KEY_PRESS_MASK
+        | Gdk.EventMask.KEY_RELEASE_MASK
+        | Gdk.EventMask.FOCUS_CHANGE_MASK
+    )
+    win.connect("destroy", Gtk.main_quit)
+    win.connect("map-event", on_map)
+    win.connect("focus-in-event", on_focus_in)
+    win.connect("focus-out-event", on_focus_out)
+    win.connect("button-press-event", on_button_press)
+    win.connect("key-press-event", on_key_press)
+    win.connect("key-release-event", on_key_release)
+    entry.connect("button-press-event", on_button_press)
+    entry.get_buffer().connect("inserted-text", on_inserted_text)
+    entry.connect("changed", on_changed)
+
+    def quit_clean(*_args):
+        Gtk.main_quit()
+        return False
+
+    try:
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, quit_clean)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, quit_clean)
+    except Exception:
+        signal.signal(signal.SIGTERM, lambda *_: Gtk.main_quit())
+        signal.signal(signal.SIGINT, lambda *_: Gtk.main_quit())
+
+    win.show_all()
+    win.present()
+    entry.grab_focus()
+    GLib.idle_add(lambda: (win.present(), entry.grab_focus(), False)[-1])
+    emit("READY:gtk3")
+    Gtk.main()
+    if logf is not None:
+        logf.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 """
 
 
@@ -175,7 +324,7 @@ def compile_wayland_target(build_dir: Path) -> Path:
     build_dir.mkdir(parents=True, exist_ok=True)
     src = build_dir / "wayland_real_portal_target.c"
     out_bin = build_dir / "wayland-real-portal-target"
-    if out_bin.is_file():
+    if out_bin.is_file() and src.is_file() and src.read_text(encoding="utf-8") == WAYLAND_INPUT_TARGET_C:
         return out_bin.resolve()
     src.write_text(WAYLAND_INPUT_TARGET_C, encoding="utf-8")
     p = subprocess.run(["pkg-config", "--cflags", "--libs", "sdl2"], text=True, capture_output=True)
@@ -185,6 +334,94 @@ def compile_wayland_target(build_dir: Path) -> Path:
     if res.returncode != 0 or not out_bin.is_file():
         raise RuntimeError(f"failed to compile wayland-real-portal-target: {res.stderr}\n{res.stdout}")
     return out_bin.resolve()
+
+
+def has_gtk3_gi() -> bool:
+    p = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import gi; gi.require_version('Gdk', '3.0'); gi.require_version('Gtk', '3.0'); from gi.repository import Gtk",
+        ],
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    return p.returncode == 0
+
+
+def launch_gnome_target_window(
+    phase_dir: Path, out_dir: Path, env: dict, event_log: Path
+) -> tuple[subprocess.Popen, str, Path]:
+    """Launch a native Wayland target window (prefers GTK3 Gtk.Window+Gtk.Entry, falls back to maximized SDL2)."""
+    stderr_log = phase_dir / "wayland-target.stderr.log"
+
+    if has_gtk3_gi():
+        gtk_script = phase_dir / "gtk3_wayland_target.py"
+        gtk_script.write_text(GTK3_WAYLAND_TARGET_PY, encoding="utf-8")
+        gtk_env = dict(env)
+        gtk_env.pop("DISPLAY", None)
+        gtk_env["GDK_BACKEND"] = "wayland"
+        gtk_env["GTK_IM_MODULE"] = "gtk-im-context-simple"
+        err_f = stderr_log.open("w", encoding="utf-8")
+        proc = subprocess.Popen(
+            [sys.executable, str(gtk_script), str(event_log)],
+            env=gtk_env,
+            stdout=subprocess.DEVNULL,
+            stderr=err_f,
+        )
+        deadline = time.time() + 3.5
+        ready = False
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            if event_log.is_file():
+                txt = event_log.read_text(encoding="utf-8", errors="replace")
+                if "WINDOW:FOCUS_GAINED" in txt:
+                    ready = True
+                    break
+                if "READY:gtk3" in txt and "WINDOW:SHOWN" in txt:
+                    ready = True
+                    break
+            time.sleep(0.1)
+        if proc.poll() is None and (
+            ready
+            or (
+                event_log.is_file()
+                and "READY:gtk3" in event_log.read_text(encoding="utf-8", errors="replace")
+            )
+        ):
+            return proc, "gtk3", stderr_log
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    target_bin = compile_wayland_target(out_dir / "bin")
+    sdl_env = dict(env)
+    sdl_env.pop("DISPLAY", None)
+    sdl_env["SDL_VIDEODRIVER"] = "wayland"
+    err_f = stderr_log.open("a", encoding="utf-8")
+    proc = subprocess.Popen(
+        [str(target_bin), "--maximize", str(event_log)],
+        env=sdl_env,
+        stdout=subprocess.DEVNULL,
+        stderr=err_f,
+    )
+    deadline = time.time() + 4.0
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            break
+        if event_log.is_file():
+            txt = event_log.read_text(encoding="utf-8", errors="replace")
+            if "WINDOW:FOCUS_GAINED" in txt:
+                break
+        time.sleep(0.1)
+    return proc, "sdl2", stderr_log
 
 
 def inspect_png(data: bytes) -> dict:
@@ -796,11 +1033,70 @@ def seed_permission_store_gnome_remote_desktop(
 
 
 def extract_captured_text(event_log_text: str) -> str:
+    entry_texts = [
+        line[len("ENTRY_TEXT:") :]
+        for line in event_log_text.splitlines()
+        if line.startswith("ENTRY_TEXT:")
+    ]
+    if entry_texts:
+        return entry_texts[-1]
     return "".join(
         line[len("TEXT:") :]
         for line in event_log_text.splitlines()
         if line.startswith("TEXT:")
     )
+
+
+def extract_stream_node_ids(results) -> list[int]:
+    ids: list[int] = []
+    if not results or "streams" not in results:
+        return ids
+    try:
+        for entry in results["streams"]:
+            if len(entry) >= 1:
+                ids.append(int(entry[0]))
+    except Exception:
+        pass
+    return ids
+
+
+def portal_focus_click(
+    bus, session_handle: str, stream_ids: list[int], x: float = 640.0, y: float = 400.0
+) -> dict:
+    """Click the center of the virtual monitor via RemoteDesktop portal to guarantee Wayland window focus."""
+    import dbus
+
+    info: dict = {
+        "x": x,
+        "y": y,
+        "stream_ids": stream_ids,
+        "motion_method": None,
+        "clicked": False,
+    }
+    try:
+        proxy = bus.get_object("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop")
+        rd = dbus.Interface(proxy, "org.freedesktop.portal.RemoteDesktop")
+        sess_path = dbus.ObjectPath(session_handle)
+        empty_opts = dbus.Dictionary({}, signature="sv")
+        if stream_ids:
+            rd.NotifyPointerMotionAbsolute(
+                sess_path, empty_opts, dbus.UInt32(stream_ids[0]), dbus.Double(x), dbus.Double(y)
+            )
+            info["motion_method"] = "NotifyPointerMotionAbsolute"
+        else:
+            rd.NotifyPointerMotion(sess_path, empty_opts, dbus.Double(-10000.0), dbus.Double(-10000.0))
+            time.sleep(0.02)
+            rd.NotifyPointerMotion(sess_path, empty_opts, dbus.Double(x), dbus.Double(y))
+            info["motion_method"] = "NotifyPointerMotion"
+        time.sleep(0.02)
+        rd.NotifyPointerButton(sess_path, empty_opts, dbus.Int32(0x110), dbus.UInt32(1))
+        time.sleep(0.02)
+        rd.NotifyPointerButton(sess_path, empty_opts, dbus.Int32(0x110), dbus.UInt32(0))
+        time.sleep(0.12)
+        info["clicked"] = True
+    except Exception as exc:
+        info["error"] = str(exc)
+    return info
 
 
 def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
@@ -928,23 +1224,15 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
         result["mutter_remote_desktop_owner"] = mutter_rd_owner
         env["WAYLAND_DISPLAY"] = wayland_display
 
-        # Launch native Wayland GUI window with input event logging and wait for focus.
-        target_bin = compile_wayland_target(out_dir / "bin")
+        # Launch native Wayland GUI window (GTK3 Gtk.Window+Gtk.Entry or maximized SDL2 fallback)
+        # with input event logging and wait for readiness/focus.
         event_log = phase_dir / "wayland-target-events.log"
-        gui_proc = subprocess.Popen(
-            [str(target_bin), str(event_log)],
-            env=dict(env, SDL_VIDEODRIVER="wayland"),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+        gui_proc, target_toolkit, target_stderr_log = launch_gnome_target_window(
+            phase_dir, out_dir, env, event_log
         )
         procs.append(gui_proc)
-        focus_deadline = time.time() + 4.0
-        while time.time() < focus_deadline:
-            if event_log.is_file():
-                ev_txt = event_log.read_text(encoding="utf-8", errors="replace")
-                if "WINDOW:FOCUS_GAINED" in ev_txt:
-                    break
-            time.sleep(0.1)
+        result["target_toolkit"] = target_toolkit
+        result["target_window_alive_initial"] = gui_proc.poll() is None
 
         # Start real xdg-desktop-portal-gnome and real xdg-desktop-portal.
         gnome_log = phase_dir / "xdg-desktop-portal-gnome.log"
@@ -1168,6 +1456,15 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
                         st2_tok,
                         timeout_s=8.0,
                     )
+                    st2_stream_ids = extract_stream_node_ids(
+                        st2_res.get("results") if st2_res else None
+                    )
+                    direct_focus_click = None
+                    if st2_res and st2_res.get("code") == 0:
+                        time.sleep(0.08)
+                        direct_focus_click = portal_focus_click(
+                            bus, sess2_handle, st2_stream_ids, 640.0, 400.0
+                        )
                     try:
                         dbus.Interface(
                             bus.get_object("org.freedesktop.portal.Desktop", sess2_handle),
@@ -1183,6 +1480,11 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
                     if (st2_results and "restore_token" in st2_results)
                     else ""
                 )
+                post_click_events = (
+                    event_log.read_text(encoding="utf-8", errors="replace")
+                    if event_log.is_file()
+                    else ""
+                )
                 result["checks"]["real_remotedesktop_start_preseeded_permission_store"] = {
                     "permission_store_seed": seed_info,
                     "select_devices_code": sd2_res.get("code") if sd2_res else None,
@@ -1192,6 +1494,10 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
                     ),
                     "response_code": st2_code,
                     "devices": st2_devices,
+                    "stream_node_ids": st2_stream_ids if sess2_handle else [],
+                    "focus_click": direct_focus_click if sess2_handle else None,
+                    "window_saw_mousedown": "MOUSEDOWN:" in post_click_events,
+                    "window_saw_focus_gained": "WINDOW:FOCUS_GAINED" in post_click_events,
                     "returned_restore_token_present": bool(st2_ret_token),
                     "honest_status": (
                         "succeeded_non_interactively_via_permission_store"
@@ -1211,8 +1517,8 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
                     "honest_status": "permission_store_seeding_or_start_error",
                 }
 
-        # 3. Real osminiai MCP desktop_type via wayland-portal with pre-seeded PermissionStore
-        #    restore_token written to <home>/wayland-portal-token.json.
+        # 3. Real osminiai MCP desktop_click (focus center) + desktop_type via wayland-portal
+        #    with pre-seeded PermissionStore restore_token written to <home>/wayland-portal-token.json.
         expected_text = "RealPortalHello"
         osminiai_token = str(uuid.uuid4())
         osminiai_seed_info = None
@@ -1232,23 +1538,49 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
 
         host_cmd(exe, home, env, "desktop", "input")
         mcp = McpClient(exe, home, env)
-        err1, c1 = mcp.call_tool("desktop_type", {"target": "wayland-portal", "text": expected_text})
-        t1 = c1[0].get("text", "") if c1 else ""
-        req_id = extract_request_id(t1)
-        approve_pending(exe, home, env, req_id)
+        log_offset_before_osminiai = (
+            len(event_log.read_text(encoding="utf-8", errors="replace"))
+            if event_log.is_file()
+            else 0
+        )
+
+        # First click the center of the 1280x800 virtual monitor through osminiai so the target
+        # window is guaranteed to receive Wayland pointer/keyboard focus on the active session.
+        err_c1, c_c1 = mcp.call_tool(
+            "desktop_click", {"target": "wayland-portal", "x": 640, "y": 400}
+        )
+        t_c1 = c_c1[0].get("text", "") if c_c1 else ""
+        click_req_id = extract_request_id(t_c1)
+        approve_pending(exe, home, env, click_req_id)
         try:
+            err_click, c_click = mcp.call_tool(
+                "desktop_click",
+                {"target": "wayland-portal", "x": 640, "y": 400},
+                timeout_s=15.0,
+            )
+            t_click = c_click[0].get("text", "") if c_click else ""
+            time.sleep(0.15)
+
+            err1, c1 = mcp.call_tool(
+                "desktop_type", {"target": "wayland-portal", "text": expected_text}
+            )
+            t1 = c1[0].get("text", "") if c1 else ""
+            req_id = extract_request_id(t1)
+            approve_pending(exe, home, env, req_id)
             err2, c2 = mcp.call_tool(
                 "desktop_type", {"target": "wayland-portal", "text": expected_text}, timeout_s=15.0
             )
             t2 = c2[0].get("text", "") if c2 else ""
             # Poll event_log briefly because xdg-desktop-portal-gnome forwards Mutter key events asynchronously.
-            window_events = ""
+            window_events_full = ""
+            window_events_osminiai = ""
             captured_text = ""
-            poll_deadline = time.time() + (2.5 if not err2 else 0.2)
+            poll_deadline = time.time() + (3.0 if not err2 else 0.2)
             while True:
                 if event_log.is_file():
-                    window_events = event_log.read_text(encoding="utf-8", errors="replace")
-                    captured_text = extract_captured_text(window_events)
+                    window_events_full = event_log.read_text(encoding="utf-8", errors="replace")
+                    window_events_osminiai = window_events_full[log_offset_before_osminiai:]
+                    captured_text = extract_captured_text(window_events_osminiai)
                     if expected_text in captured_text:
                         break
                 if time.time() >= poll_deadline:
@@ -1256,7 +1588,10 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
                 time.sleep(0.1)
 
             keydown_count = sum(
-                1 for line in window_events.splitlines() if line.startswith("KEYDOWN:")
+                1 for line in window_events_osminiai.splitlines() if line.startswith("KEYDOWN:")
+            )
+            mousedown_count = sum(
+                1 for line in window_events_osminiai.splitlines() if line.startswith("MOUSEDOWN:")
             )
             token_after_path = home / "wayland-portal-token.json"
             token_after = ""
@@ -1279,14 +1614,20 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
                 result["captured_text"] = captured_text
 
             attempt_info = {
+                "target_toolkit": target_toolkit,
+                "target_window_alive": gui_proc.poll() is None,
                 "permission_store_seed": osminiai_seed_info,
+                "focus_click_is_error": err_click,
+                "focus_click_response": t_click,
                 "is_error": err2,
                 "response": t2,
                 "expected_text": expected_text,
                 "captured_text": captured_text,
                 "keydown_count": keydown_count,
+                "mousedown_count": mousedown_count,
+                "focus_gained_seen": "WINDOW:FOCUS_GAINED" in window_events_full,
                 "restore_token_persisted_after": bool(token_after),
-                "window_event_log": window_events,
+                "window_event_log": window_events_full,
                 "real_post_consent_input": delivered_to_window,
                 "honest_status": (
                     "delivered_through_real_portal_and_verified_in_wayland_window"
@@ -1299,16 +1640,122 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
                 ),
             }
             if not delivered_to_window:
+                # Diagnostic-only probe: check whether direct NotifyKeyboardKeycode reaches the window.
+                # Never counted toward real_post_consent_input.
+                diag_probe: dict = {"attempted": False}
+                if perm_owner and gui_proc.poll() is None:
+                    try:
+                        diag_tok = str(uuid.uuid4())
+                        seed_permission_store_gnome_remote_desktop(diag_tok, device_types=3)
+                        d_cs_tok = f"gnome_diag_cs_{uuid.uuid4().hex[:8]}"
+                        d_s_tok = f"gnome_diag_s_{uuid.uuid4().hex[:8]}"
+                        d_cs = portal_call_race_free(
+                            bus,
+                            "org.freedesktop.portal.RemoteDesktop",
+                            "CreateSession",
+                            [dbus.Dictionary({"handle_token": d_cs_tok, "session_handle_token": d_s_tok}, signature="sv")],
+                            d_cs_tok,
+                        )
+                        d_sess = (
+                            str(d_cs["results"].get("session_handle", ""))
+                            if (d_cs.get("code") == 0 and d_cs.get("results"))
+                            else ""
+                        )
+                        if d_sess:
+                            d_sd_tok = f"gnome_diag_sd_{uuid.uuid4().hex[:8]}"
+                            portal_call_race_free(
+                                bus,
+                                "org.freedesktop.portal.RemoteDesktop",
+                                "SelectDevices",
+                                [
+                                    dbus.ObjectPath(d_sess),
+                                    dbus.Dictionary(
+                                        {
+                                            "handle_token": d_sd_tok,
+                                            "types": dbus.UInt32(3),
+                                            "persist_mode": dbus.UInt32(2),
+                                            "restore_token": dbus.String(diag_tok),
+                                        },
+                                        signature="sv",
+                                    ),
+                                ],
+                                d_sd_tok,
+                            )
+                            d_st_tok = f"gnome_diag_st_{uuid.uuid4().hex[:8]}"
+                            d_st = portal_call_race_free(
+                                bus,
+                                "org.freedesktop.portal.RemoteDesktop",
+                                "Start",
+                                [
+                                    dbus.ObjectPath(d_sess),
+                                    dbus.String(""),
+                                    dbus.Dictionary({"handle_token": d_st_tok}, signature="sv"),
+                                ],
+                                d_st_tok,
+                                timeout_s=5.0,
+                            )
+                            if d_st.get("code") == 0:
+                                diag_probe["attempted"] = True
+                                before_diag = (
+                                    event_log.read_text(encoding="utf-8", errors="replace")
+                                    if event_log.is_file()
+                                    else ""
+                                )
+                                time.sleep(0.08)
+                                proxy = bus.get_object(
+                                    "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
+                                )
+                                rd_iface = dbus.Interface(proxy, "org.freedesktop.portal.RemoteDesktop")
+                                rd_iface.NotifyKeyboardKeycode(
+                                    dbus.ObjectPath(d_sess),
+                                    dbus.Dictionary({}, signature="sv"),
+                                    dbus.Int32(30),  # KEY_A
+                                    dbus.UInt32(1),
+                                )
+                                time.sleep(0.02)
+                                rd_iface.NotifyKeyboardKeycode(
+                                    dbus.ObjectPath(d_sess),
+                                    dbus.Dictionary({}, signature="sv"),
+                                    dbus.Int32(30),
+                                    dbus.UInt32(0),
+                                )
+                                time.sleep(0.2)
+                                after_diag = (
+                                    event_log.read_text(encoding="utf-8", errors="replace")
+                                    if event_log.is_file()
+                                    else ""
+                                )
+                                delta_diag = after_diag[len(before_diag) :]
+                                diag_probe["delta_events"] = delta_diag
+                                diag_probe["saw_keydown"] = "KEYDOWN:" in delta_diag
+                            try:
+                                dbus.Interface(
+                                    bus.get_object("org.freedesktop.portal.Desktop", d_sess),
+                                    "org.freedesktop.portal.Session",
+                                ).Close()
+                            except Exception:
+                                pass
+                    except Exception as diag_exc:
+                        diag_probe["error"] = str(diag_exc)
+                attempt_info["diagnostic_direct_keycode_probe"] = diag_probe
+                attempt_info["mutter_log_tail"] = mutter_log.read_text(encoding="utf-8", errors="replace")[-1500:]
                 attempt_info["xdp_log_tail"] = xdp_log.read_text(encoding="utf-8", errors="replace")[-1500:]
                 attempt_info["gnome_log_tail"] = gnome_log.read_text(encoding="utf-8", errors="replace")[-1500:]
+                if target_stderr_log.is_file():
+                    attempt_info["target_stderr_tail"] = target_stderr_log.read_text(
+                        encoding="utf-8", errors="replace"
+                    )[-1000:]
                 if perm_log.is_file():
                     attempt_info["perm_log_tail"] = perm_log.read_text(encoding="utf-8", errors="replace")[-1000:]
             result["checks"]["osminiai_real_portal_input_attempt"] = attempt_info
         except TimeoutError as exc:
             result["checks"]["osminiai_real_portal_input_attempt"] = {
+                "target_toolkit": target_toolkit,
+                "target_window_alive": gui_proc.poll() is None,
                 "permission_store_seed": osminiai_seed_info,
                 "timed_out_waiting_for_interactive_consent": True,
                 "detail": str(exc),
+                "mutter_log_tail": mutter_log.read_text(encoding="utf-8", errors="replace")[-1500:],
                 "xdp_log_tail": xdp_log.read_text(encoding="utf-8", errors="replace")[-1500:],
                 "gnome_log_tail": gnome_log.read_text(encoding="utf-8", errors="replace")[-1500:],
                 "honest_status": "blocked_awaiting_interactive_user_consent_in_headless_ci",
