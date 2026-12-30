@@ -259,3 +259,9 @@ def main():
         capture("webgl-swiftshader", "/webgl.html", "swiftshader", "SwiftShader")
     finally:
         httpd.shutdown()
+
+    (out_dir / "test-report.json").write_text(json.dumps(report, indent=2) + "\n")
+    print("=== ALL ARM64 RUNTIME QA CHECKS PASSED ===")
+
+if __name__ == "__main__":
+    main()
