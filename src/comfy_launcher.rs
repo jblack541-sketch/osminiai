@@ -554,6 +554,7 @@ pub fn is_managed_comfyui_running() -> bool {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn set_managed_child_for_test(child: Child, base_url: String) {
     if let Ok(mut guard) = managed_slot().lock() {
         if let Some(mut old) = guard.replace(ManagedComfy {
