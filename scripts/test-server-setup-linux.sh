@@ -43,8 +43,9 @@ if [ ! -s "$OUT/dashboard-servers.png" ]; then
   # OSminiAI's own browser cannot open the dashboard: the dashboard refuses requests
   # carrying the OSminiAI-Agent user agent (host_ui::exclude_agents, HTTP 403), so an
   # agent cannot drive the dashboard. Plain Chrome is used for this picture only.
+  # No --virtual-time-budget: with it, headless Chrome never finishes on the dashboard.
   echo "OSminiAI browser result: $(grep -o 'navigation failed[^"]*' "$OUT/snapshot.txt" | head -1)" > "$OUT/screenshot-note.txt"
-  [ -n "$CHROME" ] && timeout 60 "$CHROME" --headless=new --no-sandbox --disable-gpu --hide-scrollbars --window-size=1280,2400 --virtual-time-budget=8000 --screenshot="$OUT/dashboard-servers.png" "$URL" > "$OUT/chrome.txt" 2>&1 || true
+  [ -n "$CHROME" ] && timeout 60 "$CHROME" --headless=new --no-sandbox --disable-gpu --hide-scrollbars --user-data-dir="$OUT/chrome-profile" --window-size=1280,2400 --screenshot="$OUT/dashboard-servers.png" "$URL" > "$OUT/chrome.txt" 2>&1 || true
 fi
 [ -s "$OUT/dashboard-servers.png" ] && pass "dashboard screenshot saved with plain Chrome (OSminiAI browser is refused by the dashboard on purpose) ($(stat -c %s "$OUT/dashboard-servers.png") bytes)" || { bad "no dashboard screenshot"; cat "$OUT/snapshot.txt" "$OUT/snapshot2.txt" 2>/dev/null | tail -20; }
 for path in / /ui; do echo "$path: $(curl -s -o /dev/null -w %{http_code} http://127.0.0.1:$PORT$path)"; done | tee "$OUT/ui-codes.txt"
