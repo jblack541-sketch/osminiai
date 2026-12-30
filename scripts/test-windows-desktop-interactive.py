@@ -88,8 +88,6 @@ TOKEN_INTEGRITY_LEVEL_CLASS = 25
 SE_GROUP_INTEGRITY = 0x00000020
 DISABLE_MAX_PRIVILEGE = 0x1
 DESKTOP_READOBJECTS = 0x0001
-WINSTA_ALL_ACCESS = 0x37F
-DESKTOP_ALL_ACCESS = 0x000F01FF
 UOI_NAME = 2
 
 
@@ -181,14 +179,6 @@ if IS_WINDOWS:
     class TOKEN_MANDATORY_LABEL(ctypes.Structure):
         _fields_ = [("Label", SID_AND_ATTRIBUTES)]
 
-    class TRUSTEE_W(ctypes.Structure):
-        _fields_ = [("pMultipleTrustee", ctypes.c_void_p), ("MultipleTrusteeOperation", wt.DWORD),
-                    ("TrusteeForm", wt.DWORD), ("TrusteeType", wt.DWORD), ("ptstrName", ctypes.c_void_p)]
-
-    class EXPLICIT_ACCESS_W(ctypes.Structure):
-        _fields_ = [("grfAccessPermissions", wt.DWORD), ("grfAccessMode", wt.DWORD),
-                    ("grfInheritance", wt.DWORD), ("Trustee", TRUSTEE_W)]
-
     class STARTUPINFOW(ctypes.Structure):
         _fields_ = [
             ("cb", wt.DWORD),
@@ -269,6 +259,8 @@ if IS_WINDOWS:
     user32.GetThreadDesktop.restype = wt.HANDLE
     user32.GetProcessWindowStation.argtypes = []
     user32.GetProcessWindowStation.restype = wt.HANDLE
+    user32.SetUserObjectSecurity.argtypes = [wt.HANDLE, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
+    user32.SetUserObjectSecurity.restype = wt.BOOL
     user32.GetUserObjectInformationW.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD)]
     user32.GetUserObjectInformationW.restype = wt.BOOL
     user32.CloseDesktop.argtypes = [wt.HANDLE]
@@ -345,6 +337,10 @@ if IS_WINDOWS:
     advapi32.GetLengthSid.restype = wt.DWORD
     advapi32.LogonUserW.argtypes = [wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
     advapi32.LogonUserW.restype = wt.BOOL
+    advapi32.InitializeSecurityDescriptor.argtypes = [ctypes.c_void_p, wt.DWORD]
+    advapi32.InitializeSecurityDescriptor.restype = wt.BOOL
+    advapi32.SetSecurityDescriptorDacl.argtypes = [ctypes.c_void_p, wt.BOOL, ctypes.c_void_p, wt.BOOL]
+    advapi32.SetSecurityDescriptorDacl.restype = wt.BOOL
     advapi32.GetSecurityInfo.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, ctypes.c_void_p,
                                       ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
                                       ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
@@ -352,9 +348,6 @@ if IS_WINDOWS:
     advapi32.SetSecurityInfo.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, ctypes.c_void_p,
                                       ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     advapi32.SetSecurityInfo.restype = wt.DWORD
-    advapi32.SetEntriesInAclW.argtypes = [wt.ULONG, ctypes.POINTER(EXPLICIT_ACCESS_W),
-                                       ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
-    advapi32.SetEntriesInAclW.restype = wt.DWORD
     user32.OpenWindowStationW.argtypes = [wt.LPCWSTR, wt.BOOL, wt.DWORD]
     user32.OpenWindowStationW.restype = wt.HANDLE
     user32.CloseWindowStation.argtypes = [wt.HANDLE]
@@ -853,13 +846,20 @@ def token_is_elevated(token: wt.HANDLE) -> bool:
     return bool(elevation.value)
 
 
-def grant_desktop_access(resources: ExitStack, sid: int) -> None:
-    """Grant only the temporary user access, restoring original DACLs at cleanup."""
+def grant_desktop_access(resources: ExitStack) -> None:
+    """Allow other logon sessions on this ephemeral CI runner; restore DACLs at cleanup."""
+    sd = ctypes.create_string_buffer(64)
+    if not advapi32.InitializeSecurityDescriptor(sd, 1):  # SECURITY_DESCRIPTOR_REVISION
+        raise ctypes.WinError(ctypes.get_last_error())
+    # A present NULL DACL grants full access, including the new user's logon session.
+    if not advapi32.SetSecurityDescriptorDacl(sd, True, None, False):
+        raise ctypes.WinError(ctypes.get_last_error())
+    security_info = ctypes.c_uint32(4)  # DACL_SECURITY_INFORMATION
     # These borrowed handles are the objects used by the interactive runner.
     # Do not close them; keep the saved descriptors alive until DACL restoration.
-    for handle, expected_name, permissions in (
-        (user32.GetProcessWindowStation(), "WinSta0", WINSTA_ALL_ACCESS),
-        (user32.GetThreadDesktop(kernel32.GetCurrentThreadId()), "Default", DESKTOP_ALL_ACCESS),
+    for handle, expected_name in (
+        (user32.GetProcessWindowStation(), "WinSta0"),
+        (user32.GetThreadDesktop(kernel32.GetCurrentThreadId()), "Default"),
     ):
         if not handle:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -870,22 +870,11 @@ def grant_desktop_access(resources: ExitStack, sid: int) -> None:
         if error:
             raise ctypes.WinError(error)
         resources.callback(kernel32.LocalFree, descriptor)
-        entry = EXPLICIT_ACCESS_W()
-        entry.grfAccessPermissions = permissions
-        entry.grfAccessMode = 1  # GRANT_ACCESS
-        entry.Trustee.TrusteeForm = 0  # TRUSTEE_IS_SID
-        entry.Trustee.TrusteeType = 1  # TRUSTEE_IS_USER
-        entry.Trustee.ptstrName = sid
-        new_acl = ctypes.c_void_p()
-        error = advapi32.SetEntriesInAclW(1, ctypes.byref(entry), old_acl, ctypes.byref(new_acl))
-        if error:
+        if not user32.SetUserObjectSecurity(handle, ctypes.byref(security_info), sd):
+            error = ctypes.get_last_error()
+            print(f"SetUserObjectSecurity({expected_name}) failed (Win32 error {error})", flush=True)
             raise ctypes.WinError(error)
-        try:
-            error = advapi32.SetSecurityInfo(handle, 7, 4, None, None, new_acl, None)
-            if error:
-                raise ctypes.WinError(error)
-        finally:
-            kernel32.LocalFree(new_acl)
+        print(f"SetUserObjectSecurity({expected_name}): NULL DACL applied", flush=True)
 
         def restore(handle=handle, old_acl=old_acl):
             error = advapi32.SetSecurityInfo(handle, 7, 4, None, None, old_acl, None)
@@ -913,6 +902,8 @@ def spawn_non_elevated_notepad(resources: ExitStack) -> tuple[int | None, int | 
     if runner_elev is False:
         proc = subprocess.Popen([notepad_exe])
         return proc.pid, None, "direct_non_elevated"
+
+    grant_desktop_access(resources)
 
     # Disable Administrators explicitly: SAFER NormalUser can remain elevated with UAC off.
     current_token = wt.HANDLE()
@@ -981,20 +972,15 @@ def spawn_non_elevated_notepad(resources: ExitStack) -> tuple[int | None, int | 
     try:
         if token_is_elevated(logon_token):
             raise RuntimeError("Temporary standard user unexpectedly has an elevated token")
-        needed = wt.DWORD()
-        advapi32.GetTokenInformation(logon_token, 1, None, 0, ctypes.byref(needed))  # TokenUser
-        user = ctypes.create_string_buffer(needed.value)
-        if not advapi32.GetTokenInformation(logon_token, 1, user, len(user), ctypes.byref(needed)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        grant_desktop_access(resources, ctypes.cast(user, ctypes.POINTER(SID_AND_ATTRIBUTES)).contents.Sid)
     finally:
         kernel32.CloseHandle(logon_token)
     si = STARTUPINFOW()
     si.cb = ctypes.sizeof(si)
     si.lpDesktop = "winsta0\\default"
     pi = PROCESS_INFORMATION()
+    # LOGON_WITH_PROFILE creates/loads the temporary user's writable profile.
     if not advapi32.CreateProcessWithLogonW(
-        username, ".", password, 0, notepad_exe, ctypes.create_unicode_buffer(f'"{notepad_exe}"'),
+        username, ".", password, 1, notepad_exe, ctypes.create_unicode_buffer(f'"{notepad_exe}"'),
         0, None, os.environ.get("SystemRoot", r"C:\Windows"), ctypes.byref(si), ctypes.byref(pi),
     ):
         raise ctypes.WinError(ctypes.get_last_error())
