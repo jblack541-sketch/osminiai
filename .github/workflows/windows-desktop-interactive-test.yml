@@ -1,0 +1,61 @@
+name: windows-desktop-interactive-test
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "wip/batch5-extras"
+      - "wip/windows-desktop-*"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-desktop-interactive:
+    name: windows-desktop-send-control-tray
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build osminiai and OSminiAI-Desktop with desktop-gui
+        shell: pwsh
+        run: |
+          cargo build --locked --bins --features desktop-gui
+          Get-ChildItem target\debug\*.exe | Select-Object Name, Length
+
+      - name: Check Windows interactive session and WebView2 runtime
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "OS: $($os.Caption) ($($os.Version))"
+          Write-Host "Session: $(whoami)"
+          $wv2 = @(
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+            'HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
+            'HKCU:\SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          ) | Where-Object { Test-Path $_ } | ForEach-Object { (Get-ItemProperty $_).pv }
+          Write-Host "WebView2 Runtime versions: $($wv2 -join ', ')"
+          Get-Process explorer -ErrorAction SilentlyContinue | Select-Object Name, Id, SessionId
+
+      - name: Run Windows interactive desktop Send, tray, and desktop-control verification
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP "win-desktop-interactive"
+          python scripts/test-windows-desktop-interactive.py `
+            "target\debug\osminiai.exe" `
+            "target\debug\OSminiAI-Desktop.exe" `
+            "$outDir"
+          Get-Content (Join-Path $outDir "windows-desktop-interactive-report.json")
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-desktop-interactive-qa
+          path: |
+            ${{ runner.temp }}/win-desktop-interactive/windows-desktop-interactive-report.json
+            ${{ runner.temp }}/win-desktop-interactive/windows-desktop-send.png
+            ${{ runner.temp }}/win-desktop-interactive/windows-desktop-control.png
+            ${{ runner.temp }}/win-desktop-interactive/desktop-crash.log
+          if-no-files-found: warn
