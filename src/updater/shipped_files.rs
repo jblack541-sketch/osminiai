@@ -1,0 +1,83 @@
+// Current bytes of shipped setup/documentation files embedded in the binary so
+// newer releases can repair unmodified stale files left behind by older updaters
+// (for example, v1.9.16's updater).
+// Tuple format: (relative_path, current_bytes, executable_on_unix)
+pub(crate) const SHIPPED_FILES: &[(&str, &[u8], bool)] = &[
+    (
+        "free-ai-stack/AGENT-SETUP.md",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/free-ai-stack/AGENT-SETUP.md"
+        )),
+        false,
+    ),
+    (
+        "free-ai-stack/AI-INSTALL-PROMPT.md",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/free-ai-stack/AI-INSTALL-PROMPT.md"
+        )),
+        false,
+    ),
+    (
+        "free-ai-stack/README.md",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/free-ai-stack/README.md"
+        )),
+        false,
+    ),
+    (
+        "free-ai-stack/osminiai-skill/free-stack/SKILL.md",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/free-ai-stack/osminiai-skill/free-stack/SKILL.md"
+        )),
+        false,
+    ),
+    (
+        "free-ai-stack/cpu-box/setup-ubuntu-arm.sh",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/free-ai-stack/cpu-box/setup-ubuntu-arm.sh"
+        )),
+        true,
+    ),
+    (
+        "free-ai-stack/cpu-box/cloud-server.py",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/free-ai-stack/cpu-box/cloud-server.py"
+        )),
+        true,
+    ),
+    (
+        "free-ai-stack/osminiai-skill/setup-free-stack.json",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/free-ai-stack/osminiai-skill/setup-free-stack.json"
+        )),
+        false,
+    ),
+    (
+        "free-ai-stack/skills/setup-free-stack.json",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/free-ai-stack/skills/setup-free-stack.json"
+        )),
+        false,
+    ),
+    (
+        "skills/setup-free-stack.json",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/skills/setup-free-stack.json"
+        )),
+        false,
+    ),
+    (
+        "README.md",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")),
+        false,
+    ),
+];

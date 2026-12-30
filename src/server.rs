@@ -249,6 +249,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
     hub.set_port(addr.port());
     crate::bots::stack::autostart(kernel.config().home.clone());
     crate::agent_guides::refresh_after_update(&kernel.config().home);
+    crate::updater::repair_stale_shipped_files_near_exe();
     hub.remote().start(DashboardState {
         kernel: kernel.clone(),
         companion: hub.clone(),

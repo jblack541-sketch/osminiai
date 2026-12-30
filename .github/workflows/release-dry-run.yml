@@ -15,6 +15,7 @@ env:
 jobs:
   linux-x86_64:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -36,7 +37,7 @@ jobs:
       - name: Package
         run: |
           sudo apt-get update
-          sudo apt-get install -y zip
+          sudo apt-get install -y zip blender
           bash scripts/package-release.sh
       - name: Verify VROOOM and browser payload
         shell: bash
@@ -46,6 +47,30 @@ jobs:
             tar -tzf "$archive" "$base/vrooom/libvulkan_vrooom.so" "$base/vrooom/vrooom_icd.json" "$base/vrooom/LICENSE-VROOOM.txt"
           done
           python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-x86_64.tar.gz --required
+      - name: Test two-node Blender render routing (real Blender)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/render-routing"
+          python3 scripts/test-render-routing.py target/release/osminiai "$RUNNER_TEMP/render-routing"
+      - name: Test post-update repair (1.9.16 -> 1.9.17 -> 1.9.18 and 1.9.16 -> 1.9.18)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/update-repair"
+          archive="$(ls dist/releases/osminiai-v*-linux-x86_64.tar.gz | head -n 1)"
+          python3 scripts/test-update-repair.py "$archive" "$RUNNER_TEMP/update-repair"
+      - name: Test Servers dashboard panel (plain-language results)
+        shell: bash
+        run: |
+          timeout 15m bash scripts/test-server-setup-linux.sh target/release/osminiai "$RUNNER_TEMP/setup-linux"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-qa-reports
+          path: |
+            ${{ runner.temp }}/render-routing
+            ${{ runner.temp }}/update-repair/update-repair-report.json
+            ${{ runner.temp }}/setup-linux
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: osminiai-linux-x86_64
@@ -54,6 +79,7 @@ jobs:
 
   windows-x86_64:
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -75,6 +101,20 @@ jobs:
       - name: Verify Windows browser payload
         shell: bash
         run: python scripts/check-browser-payload.py windows dist/releases/osminiai-v*-win64.zip --required
+      - name: Verify GPU-less WebGL on Windows
+        shell: bash
+        run: |
+          zipfile="$(ls dist/releases/osminiai-v*-win64.zip | head -n 1)"
+          python -m zipfile -e "$zipfile" "$RUNNER_TEMP/win-extract"
+          exe="$(find "$RUNNER_TEMP/win-extract" -maxdepth 2 -name osminiai.exe | head -n 1)"
+          echo "Testing Windows WebGL with: $exe"
+          python scripts/test-windows-webgl.py "$exe" "$RUNNER_TEMP/win-webgl"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-webgl-report
+          path: ${{ runner.temp }}/win-webgl
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
           name: osminiai-win64

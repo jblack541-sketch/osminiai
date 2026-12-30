@@ -3763,10 +3763,44 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
 (() => {
   const $ = (id) => document.getElementById(id);
   if (!$("servers-card")) return;
-  const out = (v) => { $("servers-out").textContent = typeof v === "string" ? v : JSON.stringify(v, null, 2); };
+  const fmtBytes = (bytes) => {
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0;
+    while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++; }
+    return bytes.toFixed(i ? 1 : 0) + " " + units[i];
+  };
+  const plain = (v) => {
+    if (Array.isArray(v)) return v.map(plain).join(", ");
+    if (v && typeof v === "object") return Object.entries(v).map(([k, val]) => k.replaceAll("_", " ") + ": " + plain(val)).join("\n");
+    return String(v ?? "");
+  };
+  function formatResult(action, v, peer = $("servers-peer").value) {
+    if (v && (v.error || v.ok === false)) return "Could not finish: " + (v.error || "unknown error");
+    if (!v || typeof v !== "object") return plain(v);
+    const files = `${v.files || 0} file(s) (${fmtBytes(v.bytes || 0)})`;
+    const checked = " Every file checked with SHA-256.";
+    switch (action) {
+      case "add": return `Connected to ${v.added || v.name || peer}.`;
+      case "send": return `Sent ${files} to ${peer}.` + (v.verified ? checked : "");
+      case "pull": return `Pulled ${files} from ${peer}.` + (v.verified ? checked : "");
+      case "backup": return `Backup from ${v.peer || peer} saved: ${files}.` + checked;
+      case "sync": {
+        const conflicts = v.conflict_count ?? Number(v.conflicts);
+        return `Sync with ${peer} finished: ${v.sent} sent, ${v.pulled} pulled, ${v.unchanged} unchanged` +
+          (conflicts ? `, ${conflicts} conflict(s) kept` : "") + ".";
+      }
+      case "control": return `${v.name || peer} is online (v${v.version || "?"}). Remote control: ${v.allow_control ? "on" : "off"}. Remote rendering: ${v.allow_render ? "on" : "off"}.`;
+      default: return plain(v);
+    }
+  }
+  const out = (text) => { $("servers-out").textContent = text; };
   const act = async (body) => {
     const r = await fetch("/api/servers/action", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
     return r.json();
+  };
+  const showResult = async (body) => {
+    try { out(formatResult(body.action, await act(body), body.name)); }
+    catch (e) { out("Could not finish: " + e.message); }
   };
   const refresh = async () => {
     try {
@@ -3795,20 +3829,20 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
     $("servers-setup-out").textContent = "Private link code (share it only with your own computers):\n" + (v.code || "") + "\nAddress: " + (v.team_link_address || "");
   };
   $("servers-add").onclick = async () => {
-    out(await act({action: "add", name: $("servers-add-name").value, code: $("servers-add-code").value, url: $("servers-add-url").value}));
+    await showResult({action: "add", name: $("servers-add-name").value, code: $("servers-add-code").value, url: $("servers-add-url").value});
     $("servers-add-code").value = "";
     refresh();
   };
   $("servers-go").onclick = async () => {
     const op = $("servers-op").value, name = $("servers-peer").value;
     out("Working...");
-    if (op === "backup") out(await act({action: "backup", name}));
-    else if (op === "control") out(await act({action: "control", name, do: "status"}));
-    else out(await act({action: op, name, from: $("servers-from").value, to: $("servers-to").value}));
+    if (op === "backup") await showResult({action: op, name});
+    else if (op === "control") await showResult({action: op, name, do: "status"});
+    else await showResult({action: op, name, from: $("servers-from").value, to: $("servers-to").value});
   };
   $("servers-sync").onclick = async () => {
     out("Syncing...");
-    out(await act({action: "sync", name: $("servers-peer").value, local: $("servers-sync-local").value, remote: $("servers-sync-remote").value, mode: $("servers-sync-mode").value, conflicts: $("servers-sync-conf").value}));
+    await showResult({action: "sync", name: $("servers-peer").value, local: $("servers-sync-local").value, remote: $("servers-sync-remote").value, mode: $("servers-sync-mode").value, conflicts: $("servers-sync-conf").value});
   };
   refresh();
 })();

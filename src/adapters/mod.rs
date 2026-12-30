@@ -1155,13 +1155,73 @@ impl AdapterRegistry {
         if !self.policy.allow_blender {
             return Err(OsMiniError::Policy("blender adapter is disabled".into()));
         }
-        let binary = discover_blender(&self.file_config)
-            .ok_or_else(|| OsMiniError::NotFound("no Blender binary discovered".into()))?;
+        let binary = discover_blender(&self.file_config);
         let stage = StageDir::create(&self.runs_root())?;
-        link_mounts_into_stage(&stage, mounts)?;
         let timeout_ms = self.adapter_timeout(args, "blender");
         let output = arg_str(args, "output").unwrap_or_else(|| "render.png".into());
 
+        let remote = args["remote"] == true
+            || args.get("peer").is_some()
+            || (args["local_cpu"] != true
+                && !crate::servers::local_has_gpu()
+                && !crate::servers::peers_empty(&self.home));
+        let Some(binary) = binary.filter(|_| !remote) else {
+            let mut inputs = Vec::new();
+            let mut job = args.clone();
+            for key in ["scene", "script"] {
+                if let Some(path) = arg_str(args, key) {
+                    let file = resolve_input_file(vfs, mounts, &stage, &path)?;
+                    let name = path.replace('\\', "/");
+                    job[key] = json!(name);
+                    inputs.push((name, file));
+                }
+            }
+            let output = output.replace('\\', "/");
+            job["output"] = json!(output);
+            let home = self.home.clone();
+            let tool_name = tool.to_owned();
+            let out = stage.path.join("remote-output");
+            let result = tokio::task::spawn_blocking(move || {
+                crate::servers::run_remote_blender(
+                    &home, job["peer"].as_str(), &tool_name, &job, &inputs, &out,
+                )
+            })
+            .await
+            .map_err(|e| OsMiniError::Other(e.to_string()))??;
+            if result["ok"] != true {
+                return Err(OsMiniError::msg(format!(
+                    "Remote Blender failed: {}", result["stderr"].as_str().unwrap_or_default()
+                )));
+            }
+            let names = string_array(&result, "outputs");
+            let single_frame = names.iter().filter(|s| crate::servers::is_render_frame(&output, s)).count() == 1
+                && !names.contains(&output);
+            let mut outputs = Vec::new();
+            for name in &names {
+                let dest = if single_frame && crate::servers::is_render_frame(&output, name) {
+                    &output
+                } else {
+                    name
+                };
+                let file = stage.path.join("remote-output").join(name);
+                stage.import_file(vfs, &file, dest, self.policy.max_output_bytes)?;
+                outputs.push(dest.clone());
+            }
+            return Ok(AdapterRunResult {
+                adapter: "blender".into(),
+                tool: tool.into(),
+                binary: format!("remote:{}", result["peer"].as_str().unwrap_or("PC")),
+                args: Vec::new(),
+                status: 0,
+                stdout: result["stdout"].as_str().unwrap_or_default().into(),
+                stderr: result["stderr"].as_str().unwrap_or_default().into(),
+                outputs,
+                host_outputs: Vec::new(),
+                snapshot_id: maybe_snapshot(vfs, snapshot)?,
+                duration_ms: result["duration_ms"].as_u64().unwrap_or_default(),
+            });
+        };
+        link_mounts_into_stage(&stage, mounts)?;
         let cmd_args = if tool == "headless_blender_render" {
             let scene = arg_str(args, "scene")
                 .ok_or_else(|| OsMiniError::Invalid("missing scene".into()))?;
@@ -1699,7 +1759,14 @@ fn attach_timings(tool: &str, stdout: String, timings: &Value, requested: bool) 
     Ok(stdout)
 }
 
+pub(crate) fn discover_blender_for_home(home: &Path) -> Option<PathBuf> {
+    discover_blender(&load_adapter_config(home))
+}
+
 fn discover_blender(cfg: &AdapterFileConfig) -> Option<PathBuf> {
+    if std::env::var("OSMINIAI_NO_BLENDER").as_deref() == Ok("1") {
+        return None;
+    }
     let override_path = cfg.overrides.get("blender").map(PathBuf::from);
     let extra: Vec<PathBuf> = cfg.extra_paths.iter().map(PathBuf::from).collect();
     find_binary(
@@ -1839,10 +1906,10 @@ fn find_prefixed_outputs(dir: &Path, output: &str) -> Vec<PathBuf> {
     found
 }
 
-struct ExecOut {
-    status: i32,
-    stdout: String,
-    stderr: String,
+pub(crate) struct ExecOut {
+    pub(crate) status: i32,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
 }
 
 async fn spawn_headless(
@@ -1853,7 +1920,13 @@ async fn spawn_headless(
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> Result<ExecOut> {
-    spawn_adapter(program, args, cwd, timeout_ms, stdout_limit, stderr_limit).await
+    let exec = spawn_adapter(program, args, cwd, timeout_ms, stdout_limit, stderr_limit).await?;
+    if exec.status != 0 {
+        return Err(OsMiniError::Other(format!(
+            "adapter exited with status {}: {}", exec.status, exec.stderr
+        )));
+    }
+    Ok(exec)
 }
 
 pub(crate) fn spawn_browser_daemon(
@@ -1888,7 +1961,7 @@ pub(crate) fn spawn_browser_daemon(
         .map_err(|e| OsMiniError::Other(format!("failed to spawn '{}': {e}", program.display())))
 }
 
-async fn spawn_adapter(
+pub(crate) async fn spawn_adapter(
     program: &Path,
     args: &[String],
     cwd: &Path,
@@ -1944,12 +2017,6 @@ async fn spawn_adapter(
             let stdout = stdout_buf.lock().clone();
             let stderr = stderr_buf.lock().clone();
             let code = status.code().unwrap_or(1);
-            if code != 0 {
-                return Err(OsMiniError::Other(format!(
-                    "adapter exited with status {code}: {}",
-                    String::from_utf8_lossy(&stderr)
-                )));
-            }
             Ok(ExecOut {
                 status: code,
                 stdout: String::from_utf8_lossy(&stdout).into_owned(),
@@ -2433,6 +2500,7 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "session": session, "scene":{"type":"string"}, "output":{"type":"string"},
                 "frame":{"type":"integer"}, "frame_start":{"type":"integer"}, "frame_end":{"type":"integer"},
                 "animation":{"type":"boolean"}, "engine":{"type":"string"}, "device":{"type":"string"},
+                "peer":{"type":"string"}, "remote":{"type":"boolean"}, "local_cpu":{"type":"boolean"},
                 "snapshot":{"type":"boolean"}, "timeout_ms":{"type":"integer"}
             }, "required":["scene"]}
         }),
@@ -2442,7 +2510,8 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
             "inputSchema": {"type":"object","properties":{
                 "session": session, "script":{"type":"string"}, "scene":{"type":"string"},
                 "output":{"type":"string"}, "args":{"type":"array"}, "outputs":{"type":"array"},
-                "snapshot":{"type":"boolean"}
+                "peer":{"type":"string"}, "remote":{"type":"boolean"}, "local_cpu":{"type":"boolean"},
+                "snapshot":{"type":"boolean"}, "timeout_ms":{"type":"integer"}
             }, "required":["script"]}
         }),
         json!({

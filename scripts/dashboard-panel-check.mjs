@@ -122,12 +122,13 @@ try {
     await waitFor(`(() => { const t = document.getElementById("servers-out").textContent || ""; return t && t !== "Working..."; })()`, 60000);
     return text("servers-out");
   };
+  const plainResult = (text, pattern) => pattern.test(text) && !/"(?:ok|verified|files|changes)"\s*:/.test(text);
   let t = await runOp("send", "agents/panel-demo", "received/panel-demo");
   fs.writeFileSync(path.join(out, "panel-send.txt"), t);
-  record("send through the panel", /"verified": true/.test(t) && /"files": [1-9]/.test(t), "");
+  record("send through the panel", plainResult(t, /^Sent [1-9]\d* file\(s\) \([\d.]+ [KMGT]?B\) to node-b\. Every file checked with SHA-256\.$/), t);
   t = await runOp("backup", "", "");
   fs.writeFileSync(path.join(out, "panel-backup.txt"), t);
-  record("backup through the panel", /"ok": true/.test(t), "");
+  record("backup through the panel", plainResult(t, /^Backup from node-b saved: \d+ file\(s\) \([\d.]+ [KMGT]?B\)\. Every file checked with SHA-256\.$/), t);
 
   await evaluate(`(() => { document.getElementById("servers-out").textContent = "";
     document.getElementById("servers-peer").value = "node-b";
@@ -137,7 +138,7 @@ try {
   await waitFor(`(() => { const t = document.getElementById("servers-out").textContent || ""; return t && t !== "Syncing..."; })()`, 60000);
   t = await text("servers-out");
   fs.writeFileSync(path.join(out, "panel-sync.txt"), t);
-  record("sync through the panel", /"ok": true/.test(t), "");
+  record("sync through the panel", plainResult(t, /^Sync with node-b finished: \d+ sent, \d+ pulled, \d+ unchanged(?:, \d+ conflict\(s\) kept)?\.$/), t);
   await shot("dashboard-servers-after-clicks.png");
 } catch (e) {
   bad("dashboard panel check error: " + e.message);

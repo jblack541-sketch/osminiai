@@ -849,6 +849,7 @@ pub async fn run() -> osminiai::Result<()> {
         }
         e.exit()
     });
+    crate::updater::repair_stale_shipped_files_near_exe();
     // Only clap's declared command names are safe to record.
     let task = matches.subcommand().and_then(|(name, args)| match name {
         "usage" | "mcp" | "serve" | "ui" => None,

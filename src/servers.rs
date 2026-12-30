@@ -74,6 +74,25 @@ struct Node {
     roots: BTreeMap<String, String>,
     #[serde(default)]
     allow_control: bool,
+    #[serde(default)]
+    allow_render: bool,
+}
+
+fn local_has_blender(home: &Path) -> bool {
+    crate::adapters::discover_blender_for_home(home).is_some()
+}
+
+pub(crate) fn local_has_gpu() -> bool {
+    if std::env::var("OSMINIAI_NO_GPU").as_deref() == Ok("1") {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/dev/nvidia0").exists() || fs::read_dir("/dev/dri").into_iter().flatten().flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("renderD"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    { true }
 }
 
 fn node_path(home: &Path) -> PathBuf {
@@ -119,7 +138,7 @@ fn hostname() -> String {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
-struct Peer {
+pub(crate) struct Peer {
     name: String,
     url: String,
     key: String,
@@ -137,6 +156,10 @@ fn peers_path(home: &Path) -> PathBuf {
 
 fn peers(home: &Path) -> Vec<Peer> {
     fs::read(peers_path(home)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub(crate) fn peers_empty(home: &Path) -> bool {
+    peers(home).is_empty()
 }
 
 fn save_peers(home: &Path, p: &[Peer]) -> Result<()> {
@@ -334,7 +357,8 @@ async fn link_info(State(s): State<DashboardState>, headers: HeaderMap) -> Respo
     r.sort();
     Json(json!({"ok": true, "id": n.id, "name": n.name, "role": n.role, "version": env!("CARGO_PKG_VERSION"),
         "os": std::env::consts::OS, "arch": std::env::consts::ARCH, "roots": r,
-        "features": ["transfer", "resume", "sha256", "sync", "backup", "control"],
+        "features": ["transfer", "resume", "sha256", "sync", "backup", "control", "render"],
+        "allow_render": n.allow_render, "has_blender": local_has_blender(&home), "has_gpu": local_has_gpu(),
         "allow_control": n.allow_control, "container": std::env::var_os("OSMINIAI_CONTAINER").is_some()})).into_response()
 }
 
@@ -534,7 +558,8 @@ async fn link_control(State(s): State<DashboardState>, headers: HeaderMap, Json(
         let sup = control_dir().map(|d| read_json(&d.join("status.json"))).unwrap_or(Value::Null);
         let feed = s.companion.remote().port();
         json!({"ok": true, "name": n.name, "role": n.role, "version": env!("CARGO_PKG_VERSION"),
-            "team_feed_port": feed, "supervisor": sup, "allow_control": n.allow_control})
+            "team_feed_port": feed, "supervisor": sup, "allow_control": n.allow_control,
+            "allow_render": n.allow_render, "has_blender": local_has_blender(&home), "has_gpu": local_has_gpu()})
     };
     if action == "status" {
         return Json(status()).into_response();
@@ -565,6 +590,136 @@ async fn link_control(State(s): State<DashboardState>, headers: HeaderMap, Json(
     }
 }
 
+fn set_render(home: &Path, state: &str) -> Result<Value> {
+    let mut n = node(home)?;
+    n.allow_render = match state {
+        "on" => true,
+        "off" => false,
+        _ => return Err(E::msg("Choose on or off.")),
+    };
+    save_node(home, &n)?;
+    Ok(json!({"ok": true, "allow_render": n.allow_render}))
+}
+
+const RENDER_FIELDS: &[&str] = &[
+    "scene", "script", "output", "outputs", "args", "engine", "device", "animation",
+    "frame", "frame_start", "frame_end", "timeout_ms",
+];
+
+fn render_path(name: &str) -> Result<&str> {
+    if name.contains([':', '\\', '\0']) || name.split('/').any(|p| {
+        p.is_empty() || p == ".." || p.ends_with(['.', ' '])
+    }) {
+        return Err(E::msg("Use relative render paths without '..'."));
+    }
+    Ok(name)
+}
+
+pub(crate) fn is_render_frame(output: &str, name: &str) -> bool {
+    name.strip_prefix(output).and_then(|s| s.strip_suffix(".png"))
+        .is_some_and(|frame| frame.len() >= 4 && frame.bytes().all(|c| c.is_ascii_digit()))
+}
+
+fn render_timeout(args: &Value) -> u64 {
+    args["timeout_ms"].as_u64().unwrap_or(300_000).clamp(1, 1_800_000)
+}
+
+async fn link_render(State(s): State<DashboardState>, headers: HeaderMap, Json(b): Json<Value>) -> Response {
+    let home = home_of(&s);
+    if !link_auth(&home, &headers) {
+        return err(StatusCode::UNAUTHORIZED, "link key missing or wrong");
+    }
+    let n = node(&home).unwrap_or_default();
+    if !n.allow_render {
+        return err(StatusCode::FORBIDDEN, "Remote rendering is turned off on this computer. Run 'osminiai servers allow-render on' on it to allow render jobs.");
+    }
+    let id = b["job_id"].as_str().unwrap_or_default();
+    if !(1..=64).contains(&id.len()) || !id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+        return err(StatusCode::BAD_REQUEST, "Invalid render job ID.");
+    }
+    let job = match resolve(&home, &n, &format!("received/render-jobs/{id}"), true) {
+        Ok(path) => path,
+        Err(msg) => return err(StatusCode::BAD_REQUEST, msg),
+    };
+    match execute_render(&home, &job, &b, &n.name).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn execute_render(home: &Path, job: &Path, b: &Value, peer: &str) -> Result<Value> {
+    use crate::adapters::blender;
+    let tool = b["tool"].as_str().unwrap_or_default();
+    if !matches!(tool, "headless_blender_render" | "headless_blender_python")
+        || b.as_object().into_iter().flat_map(|m| m.keys()).any(|k| {
+            !matches!(k.as_str(), "job_id" | "tool") && !RENDER_FIELDS.contains(&k.as_str())
+        }) {
+        return Err(E::msg("Only Blender render and Python jobs are allowed."));
+    }
+    let path = |key: &str| b.get(key).map(|v| render_path(v.as_str().unwrap_or_default())).transpose();
+    let scene = path("scene")?;
+    let script = path("script")?;
+    let output = path("output")?.unwrap_or("render.png");
+    let mut outputs: Vec<String> = b.get("outputs").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default();
+    for name in &outputs { render_path(name)?; }
+    let extra: Vec<String> = b.get("args").cloned().map(serde_json::from_value).transpose()?.unwrap_or_default();
+    let binary = crate::adapters::discover_blender_for_home(home)
+        .ok_or_else(|| E::msg("Blender is not installed on this computer."))?;
+    let job = fs::canonicalize(job)?;
+    let checked = |rel: &str| resolve(&job, &Node::default(), rel, true).map_err(E::msg);
+    let in_dir = checked("in")?;
+    let input = |name: &str| -> Result<PathBuf> {
+        let file = checked(&format!("in/{name}"))?;
+        if !file.is_file() { return Err(E::msg(format!("Missing render input: {name}"))); }
+        Ok(file)
+    };
+    let scene = scene.map(input).transpose()?;
+    let dest = checked(&format!("in/{output}"))?;
+    fs::create_dir_all(dest.parent().unwrap())?;
+    let opts = blender::BlenderRenderOpts::from_args(b)?;
+    let bootstrap = if opts.needs_bootstrap() {
+        let file = checked("bootstrap.py")?;
+        fs::write(&file, blender::bootstrap_script(&opts))?;
+        Some(file)
+    } else { None };
+    let cmd_args = if tool == "headless_blender_render" {
+        let scene = scene.ok_or_else(|| E::msg("Missing scene."))?;
+        blender::render_args_with(&scene, &dest, &opts, bootstrap.as_deref())
+    } else {
+        let script = input(script.ok_or_else(|| E::msg("Missing script."))?)?;
+        let mut args = blender::python_args(scene.as_deref(), &script, &extra);
+        if let Some(file) = bootstrap {
+            let pos = if scene.is_some() { 2 } else { 1 };
+            args.splice(pos..pos, ["--python".into(), dunce::simplified(&file).display().to_string()]);
+        }
+        args
+    };
+    let started = std::time::Instant::now();
+    let exec = crate::adapters::spawn_adapter(&binary, &cmd_args, &in_dir, render_timeout(b), 65536, 65536).await?;
+    outputs.push(output.into());
+    let prefix = dest.file_name().unwrap().to_string_lossy();
+    for entry in fs::read_dir(dest.parent().unwrap())? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if is_render_frame(&prefix, name) {
+            outputs.push(format!("{output}{}", &name[prefix.len()..]));
+        }
+    }
+    outputs.sort();
+    outputs.dedup();
+    let mut saved = Vec::new();
+    for name in outputs {
+        let src = checked(&format!("in/{name}"))?;
+        if !src.is_file() { continue; }
+        let dst = checked(&format!("out/{name}"))?;
+        fs::create_dir_all(dst.parent().unwrap())?;
+        fs::copy(src, dst)?;
+        saved.push(name);
+    }
+    Ok(json!({"ok": exec.status == 0, "status": exec.status, "stdout": exec.stdout, "stderr": exec.stderr,
+        "outputs": saved, "duration_ms": started.elapsed().as_millis(), "peer": peer}))
+}
+
 fn link_routes() -> Router<DashboardState> {
     Router::new()
         .route("/api/servers/link/info", get(link_info))
@@ -575,6 +730,7 @@ fn link_routes() -> Router<DashboardState> {
         .route("/api/servers/link/finish", post(link_finish))
         .route("/api/servers/link/mkdir", post(link_mkdir))
         .route("/api/servers/link/control", post(link_control))
+        .route("/api/servers/link/render", post(link_render))
 }
 
 /// Routes on the Team feed listener (reached over Tailscale). The caller checks
@@ -788,6 +944,102 @@ impl Client {
     }
 }
 
+pub(crate) fn find_render_peer(home: &Path, preferred: Option<&str>) -> Result<Option<(Peer, Value)>> {
+    let mut fallback = None;
+    for p in peers(home) {
+        if preferred.is_some_and(|name| !p.name.eq_ignore_ascii_case(name)) { continue; }
+        let c = Client::new(&p)?;
+        let request = c.http.get(c.url("/api/servers/link/info", &[])).bearer_auth(&c.key)
+            .timeout(std::time::Duration::from_secs(3));
+        let Ok(info) = c.json(request.send()) else { continue };
+        if info["allow_render"] != true || info["has_blender"] != true { continue; }
+        if info["has_gpu"] == true { return Ok(Some((p, info))); }
+        fallback.get_or_insert((p, info));
+    }
+    Ok(fallback)
+}
+
+pub(crate) fn run_remote_blender(
+    home: &Path, peer_name: Option<&str>, tool: &str, args: &Value,
+    local_inputs: &[(String, PathBuf)], out_dir: &Path,
+) -> Result<Value> {
+    let Some((peer, _)) = find_render_peer(home, peer_name)? else {
+        return Err(E::msg(if !local_has_blender(home) {
+            "This computer has no Blender installed and no linked PC with Blender and remote rendering enabled was found. On the PC run 'osminiai servers link-code' and 'osminiai servers allow-render on'. Copy the code file privately here and run 'osminiai servers add --name pc --code-file link-code.txt'."
+        } else {
+            "No linked PC with Blender and remote rendering enabled was found. Run 'osminiai servers allow-render on' on your GPU PC or pass --local-cpu to use the slow local CPU."
+        }));
+    };
+    let c = Client::new(&peer)?;
+    let id = random_hex();
+    let base = format!("received/render-jobs/{id}");
+    let opts = TransferOpts { quiet: true, ..Default::default() };
+    let mut report = TransferReport::default();
+    for (name, path) in local_inputs {
+        render_path(name)?;
+        c.send_file(path, &format!("{base}/in/{name}"), &opts, &mut report)?;
+    }
+    let mut body = json!({"tool": tool, "job_id": id});
+    for &key in RENDER_FIELDS {
+        if let Some(value) = args.get(key) { body[key] = value.clone(); }
+    }
+    let response = c.json(c.http.post(c.url("/api/servers/link/render", &[])).bearer_auth(&c.key)
+        .timeout(std::time::Duration::from_millis(render_timeout(args) + 30_000)).json(&body).send())?;
+    let names: Vec<String> = serde_json::from_value(response["outputs"].clone())?;
+    let output = args["output"].as_str().unwrap_or("render.png");
+    for name in names {
+        render_path(&name)?;
+        if name != output && !is_render_frame(output, &name)
+            && !args["outputs"].as_array().is_some_and(|a| a.iter().any(|v| v.as_str() == Some(name.as_str()))) {
+            return Err(E::msg("The render PC returned an unexpected output name."));
+        }
+        let local = resolve(out_dir, &Node::default(), &name, true).map_err(E::msg)?;
+        c.pull_file(&format!("{base}/out/{name}"), &local, &opts, &mut report)?;
+    }
+    Ok(response)
+}
+
+fn render_cli(home: &Path, scene: Option<PathBuf>, script: Option<PathBuf>, output: &Path,
+              engine: Option<String>, to: Option<&str>, local_cpu: bool) -> Result<Value> {
+    let tool = if script.is_some() { "headless_blender_python" } else { "headless_blender_render" };
+    let filename = |p: &Path| -> Result<String> {
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        Ok(render_path(name)?.to_owned())
+    };
+    let mut args = json!({"tool": tool, "output": filename(output)?, "engine": engine});
+    let mut inputs = Vec::new();
+    for (key, file) in [("scene", scene), ("script", script)] {
+        if let Some(file) = file {
+            let name = filename(&file)?;
+            args[key] = json!(name);
+            inputs.push((name, file));
+        }
+    }
+    let stage = tempfile::tempdir()?;
+    let out = stage.path().join("out");
+    let mut result = if to.is_some() || !local_has_blender(home) || (!local_has_gpu() && !local_cpu) {
+        run_remote_blender(home, to, tool, &args, &inputs, &out)?
+    } else {
+        if local_cpu {
+            args["engine"] = json!("CYCLES");
+            args["device"] = json!("CPU");
+        }
+        let dir = stage.path().join("in");
+        fs::create_dir(&dir)?;
+        for (name, path) in inputs { fs::copy(path, dir.join(name))?; }
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?
+            .block_on(execute_render(home, stage.path(), &args, &hostname()))?
+    };
+    if result["ok"] != true {
+        return Err(E::msg(format!("Blender failed: {}", result["stderr"].as_str().unwrap_or_default())));
+    }
+    let name = result["outputs"][0].as_str().ok_or_else(|| E::msg("Blender did not produce the requested output."))?;
+    if let Some(parent) = output.parent() { fs::create_dir_all(parent)?; }
+    fs::copy(out.join(name), output)?;
+    result["outputs"] = json!([output]);
+    Ok(result)
+}
+
 fn join_spec(base: &str, rel: &str) -> String {
     if rel.is_empty() { base.to_string() }
     else if base.is_empty() || base.ends_with(':') || base.ends_with('/') { format!("{base}{rel}") }
@@ -925,8 +1177,15 @@ pub fn sync(home: &Path, peer_name: &str, local: &str, remote: &str, mode: &str,
     let mut rep = TransferReport { verified: true, ..Default::default() };
     let mut o = opts.clone();
     o.skip_same = true;
-    let push_one = |rel: &str, rep: &mut TransferReport| c.send_file(&base.join(rel), &join_spec(remote, rel), &o, rep);
-    let pull_one = |rel: &str, rep: &mut TransferReport| c.pull_file(&join_spec(remote, rel), &base.join(rel), &o, rep);
+    let (mut sent, mut pulled, mut conflict_count) = (0usize, 0usize, 0usize);
+    let mut push_one = |rel: &str, rep: &mut TransferReport| {
+        sent += 1;
+        c.send_file(&base.join(rel), &join_spec(remote, rel), &o, rep)
+    };
+    let mut pull_one = |rel: &str, rep: &mut TransferReport| {
+        pulled += 1;
+        c.pull_file(&join_spec(remote, rel), &base.join(rel), &o, rep)
+    };
     for rel in &paths {
         let lh = l.get(rel);
         let rh = r.get(rel);
@@ -967,6 +1226,7 @@ pub fn sync(home: &Path, peer_name: &str, local: &str, remote: &str, mode: &str,
             "push" => { push_one(rel, &mut rep)?; log.push(json!({"path": rel, "action": "sent"})); }
             "pull" => { pull_one(rel, &mut rep)?; log.push(json!({"path": rel, "action": "received"})); }
             "conflict" => {
+                conflict_count += 1;
                 match conflicts {
                     "local" => { push_one(rel, &mut rep)?; log.push(json!({"path": rel, "action": "conflict: kept this computer's copy"})); }
                     "remote" => { pull_one(rel, &mut rep)?; log.push(json!({"path": rel, "action": "conflict: kept the server's copy"})); }
@@ -1003,6 +1263,7 @@ pub fn sync(home: &Path, peer_name: &str, local: &str, remote: &str, mode: &str,
     }
     write_private(&state_path, json!({"peer": peer_name, "local": local, "remote": remote, "mode": mode, "at": now(), "files": files}).to_string().as_bytes())?;
     Ok(json!({"ok": true, "mode": mode, "conflicts": conflicts, "changes": log, "files_copied": rep.files, "bytes": rep.bytes, "resumed_bytes": rep.resumed_bytes,
+        "sent": sent, "pulled": pulled, "unchanged": paths.len() - log.len(), "conflict_count": conflict_count,
         "note": "Sync never deletes files. Files removed on one side stay on the other."}))
 }
 
@@ -1436,6 +1697,7 @@ async fn ui_action(State(s): State<DashboardState>, headers: HeaderMap, Json(b):
                 let p = peer(&home, &g("name"))?;
                 Client::new(&p)?.post("/api/servers/link/control", json!({"action": if g("do").is_empty() { "status".into() } else { g("do") }}))
             }
+            "allow-render" => set_render(&home, &g("state")),
             "allow-control" => {
                 let mut n = node(&home)?;
                 n.allow_control = g("state") == "on";
@@ -1587,6 +1849,26 @@ pub enum Action {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Allow trusted linked computers to run Blender jobs, including Python scripts, on this PC
+    AllowRender {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Render a scene or run a Blender script locally or on a linked PC
+    Render {
+        #[arg(long)]
+        scene: Option<PathBuf>,
+        #[arg(long)]
+        script: Option<PathBuf>,
+        #[arg(long, default_value = "render.png")]
+        output: PathBuf,
+        #[arg(long, value_parser = ["EEVEE", "CYCLES"])]
+        engine: Option<String>,
+        #[arg(long, conflicts_with = "local_cpu")]
+        to: Option<String>,
+        #[arg(long)]
+        local_cpu: bool,
+    },
     /// Name this computer and set its role (pc, spare-server, oracle)
     Name {
         #[arg(long)]
@@ -1661,6 +1943,10 @@ pub fn run(home: PathBuf, action: Action, json_out: bool) -> Result<()> {
         Action::Control { on, action } => {
             let p = peer(&home, &on)?;
             Client::new(&p)?.post("/api/servers/link/control", json!({"action": action}))?
+        }
+        Action::AllowRender { state } => set_render(&home, &state)?,
+        Action::Render { scene, script, output, engine, to, local_cpu } => {
+            render_cli(&home, scene, script, &output, engine, to.as_deref(), local_cpu)?
         }
         Action::AllowControl { state } => {
             let mut n = node(&home)?;

@@ -909,6 +909,7 @@ fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+mod shipped_files;
 mod shipped_hashes;
 #[cfg(any(windows, test))]
 mod windows;
@@ -1025,6 +1026,27 @@ fn protected_user_path(rel: &str) -> bool {
     })
 }
 
+fn matches_shipped_text_hash(rel: &str, bytes: &[u8]) -> bool {
+    let hash = sha256_hex(bytes);
+    if shipped_hashes::shipped_text_hash(rel, &hash) {
+        return true;
+    }
+    let lf_bytes = normalize_newlines(bytes);
+    let lf = sha256_hex(&lf_bytes);
+    if shipped_hashes::shipped_text_hash(rel, &lf) {
+        return true;
+    }
+    let mut crlf_bytes = Vec::with_capacity(lf_bytes.len() * 2);
+    for b in lf_bytes {
+        if b == b'\n' {
+            crlf_bytes.push(b'\r');
+        }
+        crlf_bytes.push(b);
+    }
+    let crlf = sha256_hex(&crlf_bytes);
+    shipped_hashes::shipped_text_hash(rel, &crlf)
+}
+
 fn should_replace_release_file(rel: &str, source: &Path, dest: &Path) -> Result<bool> {
     if protected_user_path(rel) {
         return Ok(false);
@@ -1043,22 +1065,71 @@ fn should_replace_release_file(rel: &str, source: &Path, dest: &Path) -> Result<
     if is_program_rel(rel) {
         return Ok(true);
     }
-    let hash = sha256_hex(&installed);
-    let lf = sha256_hex(&normalize_newlines(&installed));
-    let crlf = {
-        let lf_bytes = normalize_newlines(&installed);
-        let mut crlf_bytes = Vec::with_capacity(lf_bytes.len() * 2);
-        for b in lf_bytes {
-            if b == b'\n' {
-                crlf_bytes.push(b'\r');
-            }
-            crlf_bytes.push(b);
+    Ok(matches_shipped_text_hash(rel, &installed))
+}
+
+pub fn repair_stale_shipped_files(install_dir: &Path) -> Vec<String> {
+    let mut repaired = Vec::new();
+    for &(rel, current_bytes, executable) in shipped_files::SHIPPED_FILES {
+        let dest = install_dir.join(rel);
+        if !dest.is_file() {
+            continue;
         }
-        sha256_hex(&crlf_bytes)
+        let Ok(installed) = fs::read(&dest) else {
+            continue;
+        };
+        if installed == current_bytes
+            || normalize_newlines(&installed) == normalize_newlines(current_bytes)
+        {
+            continue;
+        }
+        if !matches_shipped_text_hash(rel, &installed) {
+            continue;
+        }
+        let Some(parent) = dest.parent() else {
+            continue;
+        };
+        let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) else {
+            continue;
+        };
+        if tmp.write_all(current_bytes).is_err() || tmp.flush().is_err() {
+            continue;
+        }
+        let _ = executable;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if executable { 0o755 } else { 0o644 };
+            let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode));
+        }
+        if tmp.persist(&dest).is_ok() {
+            repaired.push(rel.to_string());
+        }
+    }
+    repaired
+}
+
+pub fn repair_stale_shipped_files_near_exe() -> Vec<String> {
+    if matches!(
+        std::env::var("OSMINIAI_NO_REPAIR").ok().as_deref(),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+    ) {
+        return Vec::new();
+    }
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    else {
+        return Vec::new();
     };
-    Ok(shipped_hashes::shipped_text_hash(rel, &hash)
-        || shipped_hashes::shipped_text_hash(rel, &lf)
-        || shipped_hashes::shipped_text_hash(rel, &crlf))
+    let repaired = repair_stale_shipped_files(&dir);
+    if !repaired.is_empty() {
+        eprintln!(
+            "OSminiAI: refreshed {} older shipped setup file(s).",
+            repaired.len()
+        );
+    }
+    repaired
 }
 
 pub(crate) fn release_updates(new_binary: &Path, target: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
@@ -1620,5 +1691,84 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *osminiai-v1.4.
         assert!(!updates.iter().any(|(_, dest)| dest
             .components()
             .any(|c| c.as_os_str() == ".osminiai")));
+    }
+
+    const V1_9_16_SETUP_FREE_STACK_JSON: &[u8] = concat!(
+        "{\n",
+        "  \"name\": \"setup-free-stack\",\n",
+        "  \"description\": \"Write the setup message for any assistant. Start with one free cloud key or private local Ollama. This step does not install software or read keys.\",\n",
+        "  \"inputs\": {\n",
+        "    \"playbook\": {\n",
+        "      \"type\": \"string\",\n",
+        "      \"description\": \"File name for the setup message in the workspace\",\n",
+        "      \"required\": false,\n",
+        "      \"default\": \"setup-free-stack-playbook.md\"\n",
+        "    }\n",
+        "  },\n",
+        "  \"snapshot_before\": true,\n",
+        "  \"rollback_on_error\": true,\n",
+        "  \"steps\": [\n",
+        "    {\n",
+        "      \"id\": \"write-playbook\",\n",
+        "      \"action\": \"vfs_write\",\n",
+        "      \"args\": {\n",
+        "        \"path\": \"{{playbook}}\",\n",
+        "        \"content\": \"Set up my OSminiAI workstation and resume any earlier setup. Use the guide AGENT-SETUP.md in my existing free-ai-stack folder. If you can't find that folder, read https://raw.githubusercontent.com/jblack541-sketch/osminiai/main/free-ai-stack/AGENT-SETUP.md and get the files from https://github.com/jblack541-sketch/osminiai/archive/refs/heads/main.zip. Ask me in everyday words what I want to do, check what my computer can run, and recommend only what I need from these parts: my PC for agents, private chat and pictures; free cloud AI; a cloud graphics card for heavy jobs; and an optional free cloud server for when my PC is off. Set up and test one part at a time. If you can run commands on my computer, do the work yourself; if you can only chat, guide me one step at a time and wait for me. Keep my existing settings. Tell me plainly which steps only I can do: making accounts, entering keys or a payment card, and approving costs. I will enter keys myself into the private .env file; never ask for them in chat or show them. Keep private, personal and adult work on my computer. Ask me before large downloads or anything that can cost money. Finish with a plain summary of what is working, what is not set up and what failed, then help me create my first agent and get one real reply.\"\n",
+        "      }\n",
+        "    }\n",
+        "  ]\n",
+        "}\n",
+    )
+    .as_bytes();
+
+    #[test]
+    fn repair_refreshes_stale_shipped_file_and_skips_missing() {
+        assert_eq!(
+            sha256_hex(V1_9_16_SETUP_FREE_STACK_JSON),
+            "19cf28f970936b9ed8e24f4e8ddf76919ea2a2e35ae5e4fa84a4cb1b69044b03"
+        );
+        let dir = tempdir().unwrap();
+        let skill_path = dir.path().join("skills/setup-free-stack.json");
+        let crlf_path = dir.path().join("free-ai-stack/skills/setup-free-stack.json");
+        fs::create_dir_all(skill_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(crlf_path.parent().unwrap()).unwrap();
+        fs::write(&skill_path, V1_9_16_SETUP_FREE_STACK_JSON).unwrap();
+        let crlf_bytes = String::from_utf8(V1_9_16_SETUP_FREE_STACK_JSON.to_vec())
+            .unwrap()
+            .replace('\n', "\r\n");
+        fs::write(&crlf_path, crlf_bytes.as_bytes()).unwrap();
+
+        let repaired = repair_stale_shipped_files(dir.path());
+        assert_eq!(
+            repaired,
+            vec![
+                "free-ai-stack/skills/setup-free-stack.json".to_string(),
+                "skills/setup-free-stack.json".to_string(),
+            ]
+        );
+        let expected = include_bytes!("../skills/setup-free-stack.json");
+        assert_eq!(fs::read(&skill_path).unwrap(), expected);
+        assert_eq!(fs::read(&crlf_path).unwrap(), expected);
+        // Must not create files that were not already present in install_dir.
+        assert!(!dir.path().join("free-ai-stack/README.md").exists());
+    }
+
+    #[test]
+    fn repair_preserves_user_edited_and_already_current_files() {
+        let dir = tempdir().unwrap();
+        let edited_path = dir.path().join("free-ai-stack/README.md");
+        let current_path = dir.path().join("skills/setup-free-stack.json");
+        fs::create_dir_all(edited_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(current_path.parent().unwrap()).unwrap();
+
+        let user_edit = b"# Custom user notes\nDo not overwrite me.\n";
+        let current_bytes = include_bytes!("../skills/setup-free-stack.json");
+        fs::write(&edited_path, user_edit).unwrap();
+        fs::write(&current_path, current_bytes).unwrap();
+
+        let repaired = repair_stale_shipped_files(dir.path());
+        assert!(repaired.is_empty(), "{repaired:?}");
+        assert_eq!(fs::read(&edited_path).unwrap(), user_edit);
+        assert_eq!(fs::read(&current_path).unwrap(), current_bytes);
     }
 }
