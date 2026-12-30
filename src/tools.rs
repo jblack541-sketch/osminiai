@@ -891,6 +891,17 @@ async fn resolve_nodejs_asset(
     Ok((asset_name, url, sha))
 }
 
+fn match_release_asset_with_fallback(release: &Value, pattern: &str) -> Option<(String, String)> {
+    if let Some(found) = match_release_asset(release, pattern) {
+        return Some(found);
+    }
+    if let Some(suffix) = pattern.strip_prefix("ffmpeg-master-latest-") {
+        let dated_pattern = format!("ffmpeg-N-*-{suffix}");
+        return match_release_asset(release, &dated_pattern);
+    }
+    None
+}
+
 async fn resolve_github_asset(
     policy: &ToolsPolicy,
     entry: &ToolCatalogEntry,
@@ -913,7 +924,7 @@ async fn resolve_github_asset(
     let api = format!("{}/repos/{repo}/releases/latest", github_api_base(policy));
     let bytes = fetch_bytes(&api, allow_http || api.starts_with("http://")).await?;
     let release: Value = serde_json::from_slice(&bytes)?;
-    let (asset_name, url) = match_release_asset(&release, &pattern).ok_or_else(|| {
+    let (asset_name, url) = match_release_asset_with_fallback(&release, &pattern).ok_or_else(|| {
         OsMiniError::NotFound(format!(
             "no release asset matching '{pattern}' for {}",
             entry.name
@@ -1673,6 +1684,30 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    #[test]
+    fn ffmpeg_resolver_falls_back_to_dated_autobuild_asset() {
+        let release = serde_json::json!({
+            "tag_name": "autobuild-2026-12-30-12-43",
+            "assets": [
+                {
+                    "name": "ffmpeg-N-131207-gda8c815cd5-linuxarm64-gpl-shared.tar.xz",
+                    "browser_download_url": "https://example.test/shared.tar.xz"
+                },
+                {
+                    "name": "ffmpeg-N-131207-gda8c815cd5-linuxarm64-gpl.tar.xz",
+                    "browser_download_url": "https://example.test/static.tar.xz"
+                }
+            ]
+        });
+        let (name, url) = match_release_asset_with_fallback(
+            &release,
+            "ffmpeg-master-latest-linuxarm64-gpl.tar.xz",
+        )
+        .expect("dated autobuild fallback should match");
+        assert_eq!(name, "ffmpeg-N-131207-gda8c815cd5-linuxarm64-gpl.tar.xz");
+        assert_eq!(url, "https://example.test/static.tar.xz");
+    }
+
     fn rejects_unsafe_tool_names() {
         assert!(validate_tool_name("ffmpeg").is_ok());
         assert!(validate_tool_name("../x").is_err());
