@@ -111,7 +111,13 @@ jobs:
       - name: Run spec-strict mock portal Wayland desktop control E2E test under Sway + dbus-run-session
         run: |
           mkdir -p "$RUNNER_TEMP/linux-wayland-desktop-control"
-          dbus-run-session -- \
+          dbus_config=$(mktemp "$RUNNER_TEMP/mock-portal-dbus.XXXXXX.conf")
+          trap 'rm -f "$dbus_config"' EXIT
+          # Omit service directories so the installed real portal cannot auto-activate.
+          cat > "$dbus_config" <<'EOF'
+          <busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><policy context='default'><allow send_destination='*' eavesdrop='true'/><allow eavesdrop='true'/><allow own='*'/></policy></busconfig>
+          EOF
+          dbus-run-session --config-file "$dbus_config" -- \
             python3 scripts/test-linux-wayland-desktop-control.py \
             target/debug/osminiai \
             "$RUNNER_TEMP/linux-wayland-desktop-control"
