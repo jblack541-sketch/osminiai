@@ -27,14 +27,14 @@ Run <code>osminiai host key</code> with the same home to generate a new key. Kee
 <p><input id="key" type="password" autocomplete="off" placeholder="Dashboard key"><button id="refresh">Unlock / refresh</button></p>
 <p role="status" id="message"></p>
 <main hidden>
-<section><h2>Desktop control (Windows &amp; Linux X11)</h2>
+<section><h2>Desktop control (Windows &amp; Linux X11 / Wayland)</h2>
 <strong>Screenshots contain unredacted pixels. Input can affect the whole desktop. These guard rails provide no sandbox.</strong>
 <p id="desktopStatus"></p>
 <button id="stopDesktop">Turn off both and cancel approvals</button>
 <button id="screen">Enable screenshots for 10 min</button>
 <button id="inputPower">Enable input for 10 min</button>
 <p>Either power exposes eligible window titles. Changing either cancels all desktop approvals. Review each action below. Allow once permits one identical retry before expiry.</p>
-<p>Built-in safe editors and drawing apps are allowed (Notepad/Paint on Windows; standard editors/paint/calculator apps on Linux X11). Custom paths persist when off. Changes cancel desktop approvals.</p>
+<p>Built-in safe editors and drawing apps are allowed (Notepad/Paint on Windows; standard editors/paint/calculator apps on Linux X11 and Sway Wayland). On Wayland, screenshots and input run via xdg-desktop-portal; global window listing requires Sway IPC or X11. Custom paths persist when off. Changes cancel desktop approvals.</p>
 <form id="desktopApp"><input required name="path" placeholder="Full path to executable"><button>Add app</button></form>
 <div id="desktopApps"></div>
 <div id="desktopRequests"></div></section>

@@ -30,6 +30,7 @@ impl McpServer {
             _ = tokio::signal::ctrl_c() => Ok(()),
         };
         self.kernel.processes().stop_all();
+        crate::desktop_control::shutdown();
         result
     }
 
@@ -738,8 +739,8 @@ pub(crate) fn tool_catalog() -> Vec<Value> {
         tool("recorder_status", "Show whether recording is on and how many actions were captured", json!({}), &[]),
         tool("recorder_save", "Save the recorded actions as a reusable skill JSON file", json!({"name":{"type":"string"},"path":{"type":"string"},"description":{"type":"string"}}), &["name"]),
         tool("approvals_list", "List pending and recent approval requests", json!({}), &[]),
-        tool("desktop_windows", "Windows and Linux (X11). List eligible desktop input targets and physical bounds while enabled", json!({}), &[]),
-        tool("desktop_screenshot", "Primary screen PNG (Windows and Linux X11). Unredacted pixels. Requires human approval for each capture and identical retry", json!({}), &[]),
+        tool("desktop_windows", "Windows and Linux (X11, or Wayland under Sway IPC). List eligible desktop input targets and physical bounds while enabled", json!({}), &[]),
+        tool("desktop_screenshot", "Primary screen PNG/JPEG (Windows, Linux X11, and Linux Wayland via xdg-desktop-portal). Unredacted pixels. Requires human approval for each capture and identical retry", json!({}), &[]),
         tool("desktop_click", "Left click at physical primary screen coordinates. Copy target ID from desktop_windows. Human approval then identical retry", json!({"target":{"type":"string"},"x":{"type":"integer"},"y":{"type":"integer"}}), &["target","x","y"]),
         tool("desktop_right_click", "Right click at physical primary screen coordinates. Human approval then identical retry", json!({"target":{"type":"string"},"x":{"type":"integer"},"y":{"type":"integer"}}), &["target","x","y"]),
         tool("desktop_double_click", "Double left click at physical primary screen coordinates. Human approval then identical retry", json!({"target":{"type":"string"},"x":{"type":"integer"},"y":{"type":"integer"}}), &["target","x","y"]),
