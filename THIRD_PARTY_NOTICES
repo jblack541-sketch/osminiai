@@ -378,3 +378,18 @@ Additional components of the built-in networking stack include
 gvisor.dev/gvisor (Apache-2.0), github.com/tailscale/wireguard-go (MIT),
 go4.org/netipx (BSD-3-Clause), golang.org/x/crypto (BSD-3-Clause)
 and golang.org/x/mobile (BSD-3-Clause). See tailnet/go.mod for versions.
+
+OSminiBrowser (Chromium Headless Shell)
+
+Bundled in Windows x86_64, Linux x86_64, and Linux ARM64 releases under osminibrowser/.
+- Chromium Headless Shell — https://www.chromium.org/
+  Copyright 2015 The Chromium Authors. BSD 3-Clause License (copy included in osminibrowser/LICENSE).
+- Linux ARM64 runtime (Chromium 153.0.8010.12) is packaged from the open-source Chromium
+  headless_shell build published by Microsoft Playwright (revision 1243) — https://github.com/microsoft/playwright
+  Copyright (c) Microsoft Corporation. Apache License 2.0 (full text above).
+
+VROOOM (Vulkan Rust Out-of-Order Machine)
+
+Bundled in Linux x86_64 and Linux ARM64 releases under vrooom/.
+- Google VROOOM v0.1.0 — https://github.com/google/vrooom
+  Copyright 2026 Google LLC. Apache License 2.0 (copy included in vrooom/LICENSE-VROOOM.txt; full text above).

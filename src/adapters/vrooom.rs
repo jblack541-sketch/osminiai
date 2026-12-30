@@ -3,7 +3,7 @@
 //! `osminiai doctor` command share.
 //!
 //! VROOOM is Google's Vulkan software (CPU) ICD written in Rust. OSminiAI
-//! bundles it optionally (Linux x86_64 only) next to the bundled
+//! bundles it optionally (Linux x86_64 and ARM64) next to the bundled
 //! OSminiBrowser, under `<dir of osminiai executable>/vrooom/`:
 //!
 //! - `libvulkan_vrooom.so` (the ICD shared library)
@@ -236,6 +236,8 @@ pub fn standard_lib_dirs() -> Vec<PathBuf> {
         "/usr/lib",
         "/lib/x86_64-linux-gnu",
         "/usr/lib/x86_64-linux-gnu",
+        "/lib/aarch64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
         "/usr/lib64",
     ]
     .iter()
@@ -627,5 +629,14 @@ mod tests {
             Some(absolute_dir(Path::new("/opt/vrooom")).join(VROOOM_MANIFEST_NAME))
         );
         assert_eq!(vk_icd_manifest_from(false, &swiftshader_decision, &usable), None);
+    }
+
+    #[test]
+    fn standard_lib_dirs_include_x86_64_and_arm64() {
+        let dirs = standard_lib_dirs();
+        assert!(dirs.contains(&PathBuf::from("/lib/x86_64-linux-gnu")));
+        assert!(dirs.contains(&PathBuf::from("/usr/lib/x86_64-linux-gnu")));
+        assert!(dirs.contains(&PathBuf::from("/lib/aarch64-linux-gnu")));
+        assert!(dirs.contains(&PathBuf::from("/usr/lib/aarch64-linux-gnu")));
     }
 }

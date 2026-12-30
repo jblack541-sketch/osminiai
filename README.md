@@ -76,7 +76,7 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 - **Free cloud server.** A guided setup can put the switchboard and chosen agents on a free cloud server, so they can keep working when your PC is off. It has been tested on a pretend server, not on a real Oracle server.
 - **Plainer setup.** The setup message and guides use everyday words and set up one part at a time.
 - **Narrow screens.** The Team page now fits on a narrow window.
-- **Linux ARM64.** There is a Linux ARM64 download for Ubuntu 24.04 or newer. It does not include the bundled browser or the VROOOM renderer.
+- **Linux ARM64.** There is a Linux ARM64 download for Ubuntu 24.04 or newer. It includes the bundled OSminiBrowser headless shell and the VROOOM CPU Vulkan renderer, just like Linux x86_64.
 - Mini Android 1.9.9 remains the latest companion app.
 
 ## What's new in v1.9.15
@@ -921,7 +921,7 @@ Values are case-insensitive; an invalid value fails with a clear error listing `
 
 When VROOOM is selected, the browser launch swaps the SwiftShader flags for the VROOOM backend (`--use-gl=angle --use-angle=vulkan --ignore-gpu-blocklist --enable-features=Vulkan`) and sets `VK_ICD_FILENAMES` and `VK_DRIVER_FILES` on the browser child process to the bundled ICD manifest. Browser children run with a cleared environment, so these variables are set explicitly for VROOOM and never leak into SwiftShader runs. The renderer choice is part of the warm-browser pool key, so switching renderers relaunches the browser.
 
-The bundled VROOOM files live in a `vrooom/` folder next to the `osminiai` executable (alongside `osminibrowser/`): `libvulkan_vrooom.so`, `vrooom_icd.json` (the manifest stores the relative library path), and `LICENSE-VROOOM.txt`. VROOOM is Apache-2.0 licensed; the license file ships in the tarball. For testing or custom layouts, `OSMINIAI_VROOOM_DIR` points OSminiAI at a different directory containing those files. Library resolution checks `/lib`, `/usr/lib`, `/lib/x86_64-linux-gnu`, `/usr/lib/x86_64-linux-gnu`, `/usr/lib64`, and `LD_LIBRARY_PATH` entries, then the `ldconfig` cache.
+The bundled VROOOM files live in a `vrooom/` folder next to the `osminiai` executable (alongside `osminibrowser/`): `libvulkan_vrooom.so`, `vrooom_icd.json` (the manifest stores the relative library path), and `LICENSE-VROOOM.txt`. VROOOM is Apache-2.0 licensed; the license file ships in the tarball. For testing or custom layouts, `OSMINIAI_VROOOM_DIR` points OSminiAI at a different directory containing those files. Library resolution checks `/lib`, `/usr/lib`, `/lib/x86_64-linux-gnu`, `/usr/lib/x86_64-linux-gnu`, `/lib/aarch64-linux-gnu`, `/usr/lib/aarch64-linux-gnu`, `/usr/lib64`, and `LD_LIBRARY_PATH` entries, then the `ldconfig` cache.
 
 ### osminiai doctor
 

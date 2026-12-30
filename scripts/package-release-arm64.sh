@@ -2,9 +2,9 @@
 # Build and package the OSminiAI release archive for Linux ARM64 (aarch64).
 # Cross-builds on an x86_64 Linux host (needs gcc-aarch64-linux-gnu) or builds
 # natively on an ARM64 host. The ARM64 archive holds the OSminiAI program, the
-# ARM64 Tailscale helper and the same documents, skills and free-ai-stack kit as
-# the x86_64 archive. It does not include the OSminiBrowser runtime or the
-# VROOOM renderer, which are published for x86_64 only.
+# ARM64 Tailscale helper, the same documents, skills and free-ai-stack kit as
+# the x86_64 archive, and (when OSMINIBROWSER_RUNTIME_DIR / VROOOM_ICD_DIR are
+# set) the bundled Linux ARM64 OSminiBrowser runtime and VROOOM CPU Vulkan ICD.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -65,6 +65,76 @@ tar -C "$ROOT/free-ai-stack" \
   --exclude='router/.litellm_config.runtime.yaml' \
   --exclude='router/.litellm_config.cloud.yaml' \
   -cf - . | tar -C "$DIR/free-ai-stack" -xf -
+
+if [[ -n "${OSMINIBROWSER_RUNTIME_DIR:-}" ]]; then
+  if [[ ! -d "$OSMINIBROWSER_RUNTIME_DIR" ]]; then
+    echo "OSMINIBROWSER_RUNTIME_DIR is set but is not an existing directory: $OSMINIBROWSER_RUNTIME_DIR" >&2
+    exit 1
+  fi
+  if [[ ! ( -f "$OSMINIBROWSER_RUNTIME_DIR/headless_shell" && -x "$OSMINIBROWSER_RUNTIME_DIR/headless_shell" ) ]] \
+    && [[ ! ( -f "$OSMINIBROWSER_RUNTIME_DIR/chrome-headless-shell" && -x "$OSMINIBROWSER_RUNTIME_DIR/chrome-headless-shell" ) ]]; then
+    echo "OSMINIBROWSER_RUNTIME_DIR does not contain an executable headless_shell: $OSMINIBROWSER_RUNTIME_DIR" >&2
+    exit 1
+  fi
+  python3 scripts/check-browser-payload.py linux "$OSMINIBROWSER_RUNTIME_DIR"
+  mkdir -p "$DIR/osminibrowser"
+  cp -a "$OSMINIBROWSER_RUNTIME_DIR"/. "$DIR/osminibrowser/"
+  echo "bundled OSminiBrowser runtime from $OSMINIBROWSER_RUNTIME_DIR into osminibrowser/"
+fi
+
+if [[ -n "${VROOOM_ICD_DIR:-}" ]]; then
+  if [[ ! -d "$VROOOM_ICD_DIR" ]]; then
+    echo "VROOOM_ICD_DIR is set but is not an existing directory: $VROOOM_ICD_DIR" >&2
+    exit 1
+  fi
+  if [[ ! -f "$VROOOM_ICD_DIR/libvulkan_vrooom.stripped.so" && ! -f "$VROOOM_ICD_DIR/libvulkan_vrooom.so" ]]; then
+    echo "VROOOM_ICD_DIR does not contain libvulkan_vrooom.stripped.so or libvulkan_vrooom.so: $VROOOM_ICD_DIR" >&2
+    exit 1
+  fi
+  VROOOM_LICENSE_SRC=""
+  if [[ -n "${VROOOM_LICENSE_FILE:-}" ]]; then
+    if [[ ! -f "$VROOOM_LICENSE_FILE" ]]; then
+      echo "VROOOM_LICENSE_FILE is set but does not exist: $VROOOM_LICENSE_FILE" >&2
+      exit 1
+    fi
+    VROOOM_LICENSE_SRC="$VROOOM_LICENSE_FILE"
+  else
+    for candidate in "$VROOOM_ICD_DIR/LICENSE-VROOOM.txt" "$VROOOM_ICD_DIR/LICENSE.txt" "$VROOOM_ICD_DIR/LICENSE"; do
+      if [[ -f "$candidate" ]]; then
+        VROOOM_LICENSE_SRC="$candidate"
+        break
+      fi
+    done
+  fi
+  if [[ -z "$VROOOM_LICENSE_SRC" ]]; then
+    echo "no VROOOM license found in $VROOOM_ICD_DIR (LICENSE, LICENSE.txt, or LICENSE-VROOOM.txt); set VROOOM_LICENSE_FILE to the Apache-2.0 license" >&2
+    exit 1
+  fi
+  mkdir -p "$DIR/vrooom"
+  if [[ -f "$VROOOM_ICD_DIR/libvulkan_vrooom.stripped.so" ]]; then
+    cp "$VROOOM_ICD_DIR/libvulkan_vrooom.stripped.so" "$DIR/vrooom/libvulkan_vrooom.so"
+  else
+    cp "$VROOOM_ICD_DIR/libvulkan_vrooom.so" "$DIR/vrooom/libvulkan_vrooom.so"
+  fi
+  VROOOM_API_VERSION="1.4.369"
+  if [[ -f "$VROOOM_ICD_DIR/vrooom_icd.json" ]]; then
+    parsed_api_version="$(sed -n 's/.*"api_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$VROOOM_ICD_DIR/vrooom_icd.json" | head -n 1)"
+    if [[ -n "$parsed_api_version" ]]; then
+      VROOOM_API_VERSION="$parsed_api_version"
+    fi
+  elif [[ -f "$VROOOM_ICD_DIR/vrooom_icd.aarch64.json" ]]; then
+    parsed_api_version="$(sed -n 's/.*"api_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$VROOOM_ICD_DIR/vrooom_icd.aarch64.json" | head -n 1)"
+    if [[ -n "$parsed_api_version" ]]; then
+      VROOOM_API_VERSION="$parsed_api_version"
+    fi
+  fi
+  printf '{"file_format_version": "1.0.1", "ICD": {"library_path": "./libvulkan_vrooom.so", "api_version": "%s", "library_arch": "64"}}\n' \
+    "$VROOOM_API_VERSION" > "$DIR/vrooom/vrooom_icd.json"
+  cp "$VROOOM_LICENSE_SRC" "$DIR/vrooom/LICENSE-VROOOM.txt"
+  echo "bundled VROOOM ICD from $VROOOM_ICD_DIR into vrooom/ (libvulkan_vrooom.so, vrooom_icd.json, LICENSE-VROOOM.txt)"
+else
+  echo "VROOOM_ICD_DIR is not set: the Linux ARM64 tarball will not include the VROOOM Vulkan CPU renderer; SwiftShader stays the default CPU renderer" >&2
+fi
 
 tar -C "$STAGE" -czf "$DIST/$NAME.tar.gz" "$NAME"
 echo "wrote $DIST/$NAME.tar.gz"

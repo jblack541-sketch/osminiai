@@ -113,10 +113,32 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch pinned ARM64 OSminiBrowser and VROOOM
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fSL --retry 3 "$RUNTIME_BASE_URL/osminibrowser-linux-arm64.zip" -o osminibrowser-linux-arm64.zip
+          echo "0ef90175ac0175c91ea4a79d06a0d6f6158cb9ad726c0c1e84330050187bd438  osminibrowser-linux-arm64.zip" | sha256sum -c -
+          unzip -q osminibrowser-linux-arm64.zip -d osminibrowser-linux-arm64
+          curl -fSL --retry 3 "$RUNTIME_BASE_URL/vrooom-linux-arm64.zip" -o vrooom-linux-arm64.zip
+          echo "84199aadcf0bd62eb3c8625c217eb61e2ffc099438497aeec2378ec51a74ad78  vrooom-linux-arm64.zip" | sha256sum -c -
+          unzip -q vrooom-linux-arm64.zip -d vrooom-linux-arm64
+          chmod +x osminibrowser-linux-arm64/headless_shell
+          echo "OSMINIBROWSER_RUNTIME_DIR=$RUNNER_TEMP/osminibrowser-linux-arm64" >> "$GITHUB_ENV"
+          echo "VROOOM_ICD_DIR=$RUNNER_TEMP/vrooom-linux-arm64" >> "$GITHUB_ENV"
       - name: Package
         run: |
           chmod +x scripts/package-release-arm64.sh
           scripts/package-release-arm64.sh
+      - name: Verify linux-arm64 VROOOM
+        shell: bash
+        run: |
+          for archive in dist/releases/osminiai-v*-linux-arm64.tar.gz; do
+            tar -tzf "$archive" "$(basename "$archive" .tar.gz)/vrooom/libvulkan_vrooom.so"
+          done
+      - name: Verify linux-arm64 browser
+        shell: bash
+        run: python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-arm64.tar.gz --required
       - name: Run the ARM64 program natively on Ubuntu 24.04 ARM64
         shell: bash
         run: |
@@ -174,6 +196,7 @@ jobs:
           find artifacts -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} dist/releases/ \;
           python3 scripts/check-browser-payload.py windows dist/releases/osminiai-v*-win64.zip --required
           python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-x86_64.tar.gz --required
+          python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-arm64.tar.gz --required
           (cd dist/releases && sha256sum osminiai-v*-linux-x86_64.tar.gz osminiai-v*-linux-arm64.tar.gz osminiai-v*-win64.zip > SHA256SUMS.txt)
           cat dist/releases/SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2

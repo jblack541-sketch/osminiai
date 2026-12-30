@@ -1,0 +1,88 @@
+name: arm64-runtime-test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arm64-runtime-qa:
+    name: linux-arm64-runtime-qa
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check preinstalled libraries and install Chromium/Vulkan runtime deps
+        shell: bash
+        run: |
+          uname -m
+          test "$(uname -m)" = aarch64
+          . /etc/os-release
+          echo "$PRETTY_NAME"
+          echo "=== Preinstalled VROOOM libs ==="
+          for lib in libwayland-client.so.0 libxcb.so.1 libxcb-shm.so.0 libvulkan.so.1 libnss3.so libgbm.so.1; do
+            if ldconfig -p | grep -q "$lib"; then echo "PRESENT: $lib"; else echo "MISSING: $lib"; fi
+          done
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-client0 libxcb1 libxcb-shm0 libvulkan1 \
+            libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 \
+            libdrm2 libgbm1 libasound2t64 libxcomposite1 libxdamage1 libxfixes3 \
+            libxrandr2 libxkbcommon0 libatspi2.0-0t64 libdbus-1-3 fonts-liberation
+      - name: Build and verify deterministic ARM64 runtime zips
+        shell: bash
+        run: |
+          chmod +x scripts/build-arm64-runtimes.sh
+          scripts/build-arm64-runtimes.sh "$RUNNER_TEMP/arm64-runtimes"
+          cd "$RUNNER_TEMP/arm64-runtimes"
+          echo "0ef90175ac0175c91ea4a79d06a0d6f6158cb9ad726c0c1e84330050187bd438  osminibrowser-linux-arm64.zip" | sha256sum -c -
+          echo "84199aadcf0bd62eb3c8625c217eb61e2ffc099438497aeec2378ec51a74ad78  vrooom-linux-arm64.zip" | sha256sum -c -
+          unzip -q osminibrowser-linux-arm64.zip -d osminibrowser-linux-arm64
+          unzip -q vrooom-linux-arm64.zip -d vrooom-linux-arm64
+          chmod +x osminibrowser-linux-arm64/headless_shell
+          echo "=== Bundled headless_shell --version ==="
+          ./osminibrowser-linux-arm64/headless_shell --version
+          echo "OSMINIBROWSER_RUNTIME_DIR=$RUNNER_TEMP/arm64-runtimes/osminibrowser-linux-arm64" >> "$GITHUB_ENV"
+          echo "VROOOM_ICD_DIR=$RUNNER_TEMP/arm64-runtimes/vrooom-linux-arm64" >> "$GITHUB_ENV"
+      - name: Rust unit and integration tests
+        run: RUSTFLAGS="-D warnings" cargo test --locked --all-targets
+      - name: Package ARM64 release archive with OSminiBrowser and VROOOM
+        run: |
+          chmod +x scripts/package-release-arm64.sh
+          scripts/package-release-arm64.sh
+          ls -lh dist/releases/osminiai-v*-linux-arm64.tar.gz
+      - name: Verify packaged ARM64 archive
+        shell: bash
+        run: |
+          for archive in dist/releases/osminiai-v*-linux-arm64.tar.gz; do
+            base="$(basename "$archive" .tar.gz)"
+            tar -tzf "$archive" "$base/vrooom/libvulkan_vrooom.so" "$base/vrooom/vrooom_icd.json" "$base/vrooom/LICENSE-VROOOM.txt"
+          done
+          python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-arm64.tar.gz --required
+      - name: Run GPU-less ARM64 browser and VROOOM WebGL QA
+        shell: bash
+        run: |
+          archive=$(ls dist/releases/osminiai-v*-linux-arm64.tar.gz)
+          mkdir -p "$RUNNER_TEMP/arm64-extract" "$RUNNER_TEMP/arm64-qa" "$RUNNER_TEMP/arm64-home"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/arm64-extract"
+          bin=$(echo "$RUNNER_TEMP"/arm64-extract/osminiai-v*-linux-arm64/osminiai)
+          python3 scripts/test-arm64-runtime.py "$bin" "$RUNNER_TEMP/arm64-qa" "$RUNNER_TEMP/arm64-home"
+          cat "$RUNNER_TEMP/arm64-qa/test-report.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: arm64-qa-screenshots
+          path: |
+            ${{ runner.temp }}/arm64-qa/*.png
+            ${{ runner.temp }}/arm64-qa/doctor.json
+            ${{ runner.temp }}/arm64-qa/test-report.json
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arm64-runtime-zips
+          path: |
+            ${{ runner.temp }}/arm64-runtimes/osminibrowser-linux-arm64.zip
+            ${{ runner.temp }}/arm64-runtimes/vrooom-linux-arm64.zip
+            ${{ runner.temp }}/arm64-runtimes/RUNTIME-ARM64-SHA256SUMS.txt
+          if-no-files-found: error
