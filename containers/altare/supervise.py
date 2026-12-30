@@ -131,7 +131,9 @@ def start(name):
 
 
 def tailnet_enabled():
-    return (HOME / "tailnet" / "enabled").exists() or bool(os.environ.get("OSMINIAI_TAILNET_LOGIN"))
+    if os.environ.get("OSMINIAI_TAILNET", "").strip().lower() in ("off", "0", "false"):
+        return False
+    return True
 
 
 def start_tailnet():
@@ -200,6 +202,76 @@ def write_status():
             pass
 
 
+
+def private_write(path, text):
+    tmp = path.with_name("." + path.name + ".tmp")
+    tmp.write_text(text)
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def b64url(s):
+    import base64
+    return base64.urlsafe_b64encode(s.encode()).decode().rstrip("=")
+
+
+pairing_state = {"auth": None, "ip": None, "code": None}
+
+
+def update_pairing_files():
+    """Write easy-to-find files in /data: the Tailscale sign-in link and a ready link code.
+    Never writes the link key or sign-in link to logs or /health."""
+    binary = APP / "bin" / "osminiai"
+    try:
+        st = json.loads((HOME / "tailnet" / "status.json").read_text())
+    except Exception:
+        st = {}
+    auth = st.get("auth_url") or ""
+    ip = st.get("ip4") or ""
+    signin = DATA / "TAILSCALE-SIGN-IN.txt"
+    if not tailnet_enabled():
+        text = ("The private Tailscale link is turned off.\n"
+                "To turn it on, set the variable OSMINIAI_TAILNET_LOGIN=1 for this app and restart it.\n")
+    elif auth:
+        text = ("Sign in to Tailscale for this server:\n\n" + auth + "\n\n"
+                "Open that link in your browser and sign in to your own Tailscale account.\n"
+                "Then open LINK-CODE.txt in this folder to connect your PC.\n")
+    elif ip:
+        text = "Tailscale is signed in. This server's private address is " + ip + ".\nOpen LINK-CODE.txt in this folder to connect your PC.\n"
+    else:
+        text = "Tailscale is starting. This file will show the sign-in link in a moment.\n"
+    if pairing_state["auth"] != (auth, ip, tailnet_enabled()):
+        private_write(signin, text)
+        pairing_state["auth"] = (auth, ip, tailnet_enabled())
+    code_file = DATA / "LINK-CODE.txt"
+    if ip.startswith("100."):
+        if pairing_state["ip"] != ip or not code_file.exists():
+            subprocess.run([str(binary), "--home", str(HOME), "servers", "link-code", "--json"],
+                           env=base_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                code = (HOME / "servers" / "link-code.txt").read_text().strip()
+            except Exception:
+                code = ""
+            key = code.rsplit(".", 1)[-1] if code.startswith("osmlink1.") else ""
+            if key:
+                url = f"http://{ip}:{FEED_PORT}"
+                ready = f"osmlink1.{b64url(url)}.{key}"
+                private_write(code_file, ready + "\n")
+                pairing_state["ip"] = ip
+                log("wrote the ready link code to /data/LINK-CODE.txt (not shown here)")
+    elif not code_file.exists():
+        private_write(code_file, "Not ready yet. Sign in to Tailscale first (see TAILSCALE-SIGN-IN.txt in this folder).\n")
+
+
+def apply_control_env():
+    v = os.environ.get("OSMINIAI_ALLOW_CONTROL", "").strip().lower()
+    if v in ("1", "on", "true", "yes", "0", "off", "false", "no"):
+        state = "on" if v in ("1", "on", "true", "yes") else "off"
+        subprocess.run([str(APP / "bin" / "osminiai"), "--home", str(HOME), "servers", "allow-control", state, "--json"],
+                       env=base_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log(f"remote control set to {state} by OSMINIAI_ALLOW_CONTROL")
+
+
 def handle_request():
     req = CONTROL / "request.json"
     if not req.exists():
@@ -241,7 +313,32 @@ class Health(BaseHTTPRequestHandler):
         pass
 
 
+def drop_privileges():
+    """Start as root only long enough to make /data writable, then run as the osminiai user."""
+    if os.geteuid() != 0 or os.environ.get("OSMINIAI_RUN_AS_ROOT") == "1":
+        return
+    try:
+        import pwd
+        pw = pwd.getpwnam("osminiai")
+    except Exception:
+        return
+    DATA.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["chown", "-R", f"{pw.pw_uid}:{pw.pw_gid}", str(DATA)])
+    os.environ["HOME"] = pw.pw_dir
+    try:
+        os.setgroups([])
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+        probe = DATA / ".write-test"
+        probe.write_text("ok")
+        probe.unlink()
+        print("[supervisor] running as user osminiai", flush=True)
+    except Exception as e:
+        print(f"[supervisor] could not run as user osminiai ({type(e).__name__}); staying as root", flush=True)
+
+
 def main():
+    drop_privileges()
     prepare_data()
     env = base_env()
     binary = APP / "bin" / "osminiai"
@@ -254,6 +351,7 @@ def main():
         signal.signal(s, lambda *a: stopping.set())
     health = ThreadingHTTPServer(("0.0.0.0", HEALTH_PORT), Health)
     threading.Thread(target=health.serve_forever, daemon=True).start()
+    apply_control_env()
     log(f"health endpoint on port {HEALTH_PORT} (/health only)")
     with lock:
         for n in wanted():
@@ -273,6 +371,10 @@ def main():
                     last_start[n] = time.time()
             handle_request()
         write_status()
+        try:
+            update_pairing_files()
+        except Exception as e:
+            log(f"could not update pairing files: {type(e).__name__}")
         stopping.wait(2)
     log("stopping")
     with lock:

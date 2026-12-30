@@ -140,6 +140,38 @@ grep -q '"ok": true' "$OUT/peer-pull-backup.txt" && pass "backup of container da
 docker exec "$PEER" sh -c 'osminiai --home /data/home servers control --on container status --json' > "$OUT/peer-control.txt" 2>&1
 grep -q '"supervisor"' "$OUT/peer-control.txt" && pass "container managed over the link without SSH (status)" || { bad "control status"; cat "$OUT/peer-control.txt"; }
 
+
+# user, size, memory, pairing files
+uid=$(docker exec "$NAME" sh -c 'for p in /proc/[0-9]*; do c=$(tr "\0" " " < $p/cmdline 2>/dev/null); case "$c" in *supervise.py*) stat -c %u $p ;; esac; done' | head -1)
+echo "supervisor uid: $uid" | tee "$OUT/user.txt"
+[ "$uid" = 10001 ] && pass "container services run as the non-root user osminiai (uid 10001)" || bad "supervisor runs as uid $uid"
+docker logs "$NAME" 2>&1 | grep -q "running as user osminiai" && pass "supervisor reports it switched to user osminiai" || bad "no privilege drop message"
+img_bytes=$(docker image inspect "$IMG" --format '{{.Size}}')
+echo "image size bytes: $img_bytes ($(awk -v b=$img_bytes 'BEGIN{printf "%.2f GB", b/1e9}'))" | tee "$OUT/size.txt"
+docker save "$IMG" | gzip -1 | wc -c | awk '{printf "compressed docker save: %.2f GB\n", $1/1e9}' | tee -a "$OUT/size.txt"
+sleep 20
+docker stats --no-stream --format '{{.MemUsage}}' "$NAME" | tee "$OUT/memory.txt"
+echo "memory in use: $(cat "$OUT/memory.txt")"
+pass "measured image size and memory (see size.txt, memory.txt)"
+sleep 4
+docker exec "$NAME" sh -c 'ls -l /data; cat /data/TAILSCALE-SIGN-IN.txt; echo ---; cat /data/LINK-CODE.txt; echo ---; cat /data/home/tailnet/status.json 2>/dev/null' > "$OUT/pairing.txt" 2>&1
+cat "$OUT/pairing.txt"
+docker exec "$NAME" test -f /data/TAILSCALE-SIGN-IN.txt && pass "/data/TAILSCALE-SIGN-IN.txt exists" || bad "sign-in file missing"
+docker exec "$NAME" test -f /data/LINK-CODE.txt && pass "/data/LINK-CODE.txt exists" || bad "link code file missing"
+key=$(docker exec "$NAME" sh -c 'cat /data/home/servers/node.json' | python3 -c 'import json,sys; print(json.load(sys.stdin)["link_key"])')
+docker logs "$NAME" > "$OUT/container-logs.txt" 2>&1
+curl -s http://127.0.0.1:18080/health > "$OUT/health2.json"
+if [ -n "$key" ] && ! grep -q "$key" "$OUT/container-logs.txt" && ! grep -q "$key" "$OUT/health2.json"; then pass "link key is not in container logs or /health"; else bad "link key leaked to logs or health"; fi
+if docker exec "$NAME" sh -c 'stat -c %a /data/LINK-CODE.txt /data/TAILSCALE-SIGN-IN.txt' | grep -vq 600; then bad "pairing files are not private (0600)"; else pass "pairing files are private (0600)"; fi
+# Simulated Tailscale status (no real tailnet): a signed-in address should produce a ready link code.
+docker exec "$NAME" sh -c 'mkdir -p /data/home/tailnet && printf "%s" "{\"state\":\"running\",\"auth_url\":\"\",\"ip4\":\"100.101.102.103\"}" > /data/home/tailnet/status.json'
+for i in $(seq 1 15); do docker exec "$NAME" sh -c 'cat /data/LINK-CODE.txt' 2>/dev/null | grep -q '^osmlink1\.' && break; sleep 2; done
+code=$(docker exec "$NAME" sh -c 'cat /data/LINK-CODE.txt' | tr -d '\n')
+decoded=$(python3 -c 'import base64,sys; a=sys.argv[1].split(".")[1]; print(base64.urlsafe_b64decode(a + "=" * (-len(a) % 4)).decode())' "$code" 2>/dev/null)
+echo "ready code decodes to: $decoded" | tee "$OUT/ready-code.txt"
+if [ "$decoded" = "http://100.101.102.103:7429" ] && [ -n "$key" ] && [ "${code##*.}" = "$key" ]; then pass "container wrote a ready-to-paste link code with its Tailscale address"; else bad "ready link code wrong"; fi
+docker exec "$NAME" sh -c 'cat /data/home/servers/node.json' | grep -q '"allow_control": true' && bad "control allowed by default" || pass "remote control is off by default"
+
 # clean shutdown
 t0=$(date +%s)
 docker stop -t 20 "$NAME" >/dev/null

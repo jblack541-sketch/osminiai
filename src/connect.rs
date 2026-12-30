@@ -952,7 +952,7 @@ fn merge(name: &str, raw: &str, bin: &str, remove: bool) -> Result<Edit> {
     }
     let key = match name {
         "opencode" => {
-            after = json!({"type":"local","command":[bin,"mcp"]});
+            after = json!({"type":"local","command":[bin,"mcp"],"enabled":true});
             "mcp"
         }
         "vscode" => {
@@ -1227,6 +1227,54 @@ fn execute(o: Options, remove: bool) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
+/// Add OSminiAI to one agent client's MCP config, keeping everything already in the file.
+/// Used by `osminiai connect` formats and by the server guides. Never overwrites a file it
+/// cannot read or parse; writes atomically and keeps a backup of the old file.
+/// Returns a short status, or None when the client is not present.
+pub(crate) fn add_mcp_for_guides(client: &str, path: &Path, bin: &Path, present: bool) -> Result<Option<String>> {
+    if !path.exists() && !present {
+        return Ok(None);
+    }
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Ok(Some(format!("skipped: could not read {} ({e}); file left unchanged", path.display()))),
+    };
+    if !raw.trim().is_empty() {
+        let parsed = if client == "codex" {
+            raw.parse::<toml_edit::Document>().map(|_| ()).map_err(|e| e.to_string())
+        } else {
+            parse_jsonc(&raw).map(|_| ()).map_err(|e| e.to_string())
+        };
+        if let Err(e) = parsed {
+            return Ok(Some(format!("skipped: {} is not valid {} ({e}); file left unchanged", path.display(), if client == "codex" { "TOML" } else { "JSON" })));
+        }
+        // Already connected? Leave the file alone.
+        let has = if client == "codex" {
+            raw.parse::<toml_edit::Document>().ok().map(|d| d.get("mcp_servers").and_then(|s| s.get("osminiai")).is_some()).unwrap_or(false)
+        } else {
+            let key = json_section_key(client);
+            parse_jsonc(&raw).ok().map(|d| d.value[key]["osminiai"].is_object()).unwrap_or(false)
+        };
+        if has {
+            return Ok(Some("already connected".into()));
+        }
+    }
+    let edit = match merge(client, &raw, &bin.to_string_lossy(), false) {
+        Ok(e) => e,
+        Err(e) => return Ok(Some(format!("skipped: could not add OSminiAI to {} ({e}); file left unchanged", path.display()))),
+    };
+    if edit.text == raw {
+        return Ok(Some("unchanged".into()));
+    }
+    let saved = backup(path)?;
+    write(path, &edit.text)?;
+    Ok(Some(match saved {
+        Some(b) => format!("added (backup: {})", b.display()),
+        None => "added".into(),
+    }))
+}
+
 pub fn run(o: Options, remove: bool) -> Result<()> {
     let machine = o.json && !o.list;
     let message = execute(o, remove)?;
@@ -1349,7 +1397,7 @@ mod tests {
         let parsed = parse_jsonc(&added.text).unwrap();
         assert_eq!(
             parsed.value["mcp"]["osminiai"],
-            json!({"type": "local", "command": ["/opt/osminiai", "mcp"]})
+            json!({"type": "local", "command": ["/opt/osminiai", "mcp"], "enabled": true})
         );
         assert_eq!(
             parsed.value["mcp"]["existing"]["command"],
@@ -1360,7 +1408,7 @@ mod tests {
         let updated = merge("opencode", &added.text, "/usr/local/bin/osminiai", false).unwrap();
         assert_eq!(
             updated.before,
-            json!({"type": "local", "command": ["/opt/osminiai", "mcp"]})
+            json!({"type": "local", "command": ["/opt/osminiai", "mcp"], "enabled": true})
         );
         assert!(updated.text.contains("// OpenCode user settings"));
         assert!(updated.text.contains("// trailing comma in object"));
@@ -1573,5 +1621,87 @@ mod tests {
         let old = s.replace(env!("CARGO_PKG_VERSION"), "0.1.0");
         assert_eq!(block(&old, false).unwrap(), s);
         assert_eq!(block(&s, true).unwrap(), "prefix\n\nsuffix");
+    }
+
+    #[test]
+    fn guides_add_mcp_per_client_without_losing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = Path::new("/opt/osminiai/bin/osminiai");
+        // OpenCode JSONC with comments: right format, comments kept, backup kept.
+        let oc = dir.path().join("opencode.jsonc");
+        let raw = "{\n  // my settings\n  \"theme\": \"dark\",\n  \"mcp\": {\n    /* keep */ \"other\": {\"type\": \"local\", \"command\": [\"x\"]}\n  }\n}\n";
+        fs::write(&oc, raw).unwrap();
+        let s = add_mcp_for_guides("opencode", &oc, bin, false).unwrap().unwrap();
+        assert!(s.starts_with("added"), "{s}");
+        let new = fs::read_to_string(&oc).unwrap();
+        assert!(new.contains("// my settings") && new.contains("/* keep */") && new.contains("\"theme\": \"dark\""));
+        let v = parse_jsonc(&new).unwrap().value;
+        assert_eq!(v["mcp"]["osminiai"], json!({"type":"local","command":["/opt/osminiai/bin/osminiai","mcp"],"enabled":true}));
+        assert!(fs::read_dir(dir.path()).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("opencode.jsonc.osminiai-backup-")));
+        assert_eq!(add_mcp_for_guides("opencode", &oc, bin, false).unwrap().unwrap(), "already connected");
+
+        // Gemini JSONC with comments.
+        let g = dir.path().join("settings.json");
+        fs::write(&g, "{\n  // gemini\n  \"theme\": \"Default\"\n}\n").unwrap();
+        add_mcp_for_guides("gemini", &g, bin, false).unwrap();
+        let gt = fs::read_to_string(&g).unwrap();
+        assert!(gt.contains("// gemini"));
+        assert_eq!(parse_jsonc(&gt).unwrap().value["mcpServers"]["osminiai"]["args"], json!(["mcp"]));
+
+        // Claude and Cursor plain JSON keep other servers.
+        for client in ["claude", "cursor"] {
+            let p = dir.path().join(format!("{client}.json"));
+            fs::write(&p, r#"{"mcpServers":{"keep":{"command":"k"}},"other":1}"#).unwrap();
+            add_mcp_for_guides(client, &p, bin, false).unwrap();
+            let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+            assert_eq!(v["mcpServers"]["keep"]["command"], "k");
+            assert_eq!(v["other"], 1);
+            assert_eq!(v["mcpServers"]["osminiai"]["command"], "/opt/osminiai/bin/osminiai");
+        }
+
+        // Codex TOML keeps comments and other tables.
+        let cx = dir.path().join("config.toml");
+        fs::write(&cx, "# codex settings\nmodel = \"gpt\"\n\n[mcp_servers.keep]\ncommand = \"k\"\n").unwrap();
+        add_mcp_for_guides("codex", &cx, bin, false).unwrap();
+        let ct = fs::read_to_string(&cx).unwrap();
+        assert!(ct.contains("# codex settings") && ct.contains("[mcp_servers.keep]"));
+        assert!(ct.contains("[mcp_servers.osminiai]"));
+
+        // Codex inline table: either added safely or skipped, never lost.
+        let ci = dir.path().join("inline.toml");
+        let inline = "mcp_servers = { keep = { command = \"k\" } }\n";
+        fs::write(&ci, inline).unwrap();
+        add_mcp_for_guides("codex", &ci, bin, false).unwrap();
+        let it = fs::read_to_string(&ci).unwrap();
+        let doc = it.parse::<toml_edit::Document>().unwrap();
+        assert!(doc["mcp_servers"].get("keep").is_some(), "{it}");
+    }
+
+    #[test]
+    fn guides_never_overwrite_unreadable_or_broken_mcp_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = Path::new("/opt/osminiai/bin/osminiai");
+        for (client, name, body) in [
+            ("gemini", "broken.json", "{\"theme\": "),
+            ("opencode", "broken.jsonc", "{ // c\n \"mcp\": [ }"),
+            ("codex", "dup.toml", "[mcp_servers.a]\ncommand=\"a\"\n[mcp_servers.a]\ncommand=\"b\"\n"),
+            ("codex", "bad.toml", "x = [\n"),
+        ] {
+            let p = dir.path().join(name);
+            fs::write(&p, body).unwrap();
+            let s = add_mcp_for_guides(client, &p, bin, false).unwrap().unwrap();
+            assert!(s.starts_with("skipped"), "{name}: {s}");
+            assert_eq!(fs::read_to_string(&p).unwrap(), body, "{name} changed");
+        }
+        // Not valid UTF-8: unreadable as text, left unchanged.
+        let p = dir.path().join("latin.json");
+        fs::write(&p, [b'{', 0xff, b'}']).unwrap();
+        let s = add_mcp_for_guides("cursor", &p, bin, false).unwrap().unwrap();
+        assert!(s.starts_with("skipped"), "{s}");
+        assert_eq!(fs::read(&p).unwrap(), vec![b'{', 0xff, b'}']);
+        // Absent client: nothing created.
+        let p = dir.path().join("absent/mcp.json");
+        assert!(add_mcp_for_guides("cursor", &p, bin, false).unwrap().is_none());
+        assert!(!p.exists());
     }
 }

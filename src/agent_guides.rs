@@ -102,41 +102,15 @@ fn record(home: &Path, files: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-fn mcp_entry(bin: &Path) -> Value {
-    json!({"command": bin.to_string_lossy(), "args": ["mcp"]})
-}
-
-/// Add OSminiAI to an MCP config if the file or its folder exists and OSminiAI is not listed.
-fn mcp_json(path: &Path, key: &str, bin: &Path, present: bool) -> Result<Option<String>> {
-    if !path.exists() && !present {
-        return Ok(None);
+fn opencode_config(u: &Path) -> PathBuf {
+    let d = u.join(".config/opencode");
+    if d.join("opencode.json").exists() && !d.join("opencode.jsonc").exists() {
+        d.join("opencode.json")
+    } else if d.join("opencode.jsonc").exists() {
+        d.join("opencode.jsonc")
+    } else {
+        d.join("opencode.json")
     }
-    let mut v: Value = fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({}));
-    if !v.is_object() {
-        return Ok(Some("skipped (not a JSON object)".into()));
-    }
-    if v[key]["osminiai"].is_object() {
-        return Ok(Some("already connected".into()));
-    }
-    if !v[key].is_object() {
-        v[key] = json!({});
-    }
-    v[key]["osminiai"] = mcp_entry(bin);
-    fs::write(path, serde_json::to_string_pretty(&v)? + "\n")?;
-    Ok(Some("added".into()))
-}
-
-fn mcp_codex(path: &Path, bin: &Path) -> Result<Option<String>> {
-    if !path.exists() && !path.parent().map(|p| p.is_dir()).unwrap_or(false) {
-        return Ok(None);
-    }
-    let old = fs::read_to_string(path).unwrap_or_default();
-    if old.contains("[mcp_servers.osminiai]") {
-        return Ok(Some("already connected".into()));
-    }
-    let add = format!("\n[mcp_servers.osminiai]\ncommand = {}\nargs = [\"mcp\"]\n", serde_json::to_string(&bin.to_string_lossy())?);
-    fs::write(path, format!("{}{}", old.trim_end(), add))?;
-    Ok(Some("added".into()))
 }
 
 pub fn install(home: &Path, workspace: Option<&Path>, apply: bool) -> Result<Value> {
@@ -199,11 +173,11 @@ pub fn install(home: &Path, workspace: Option<&Path>, apply: bool) -> Result<Val
     if let Some(u) = &uh {
         let claude = env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| u.clone()).join(".claude.json");
         let checks: Vec<(&str, Option<String>)> = vec![
-            ("claude", if apply { mcp_json(&claude, "mcpServers", &bin, claude.exists() || claude.with_file_name(".claude").is_dir())? } else { Some("would check".into()) }),
-            ("gemini", if apply { mcp_json(&u.join(".gemini/settings.json"), "mcpServers", &bin, false)? } else { Some("would check".into()) }),
-            ("cursor", if apply { mcp_json(&u.join(".cursor/mcp.json"), "mcpServers", &bin, false)? } else { Some("would check".into()) }),
-            ("opencode", if apply { mcp_json(&u.join(".config/opencode/opencode.json"), "mcp", &bin, false)? } else { Some("would check".into()) }),
-            ("codex", if apply { mcp_codex(&u.join(".codex/config.toml"), &bin)? } else { Some("would check".into()) }),
+            ("claude", if apply { crate::connect::add_mcp_for_guides("claude", &claude, &bin, claude.exists() || claude.with_file_name(".claude").is_dir())? } else { Some("would check".into()) }),
+            ("gemini", if apply { crate::connect::add_mcp_for_guides("gemini", &u.join(".gemini/settings.json"), &bin, u.join(".gemini").is_dir())? } else { Some("would check".into()) }),
+            ("cursor", if apply { crate::connect::add_mcp_for_guides("cursor", &u.join(".cursor/mcp.json"), &bin, u.join(".cursor").is_dir())? } else { Some("would check".into()) }),
+            ("opencode", if apply { crate::connect::add_mcp_for_guides("opencode", &opencode_config(u), &bin, u.join(".config/opencode").is_dir())? } else { Some("would check".into()) }),
+            ("codex", if apply { crate::connect::add_mcp_for_guides("codex", &u.join(".codex/config.toml"), &bin, u.join(".codex").is_dir())? } else { Some("would check".into()) }),
         ];
         for (n, s) in checks {
             if let Some(s) = s {

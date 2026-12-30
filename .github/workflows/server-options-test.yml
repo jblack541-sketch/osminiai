@@ -57,3 +57,36 @@ jobs:
           name: altare-qa-${{ matrix.arch }}
           path: ${{ runner.temp }}/altare-qa
           if-no-files-found: warn
+
+  setup-linux:
+    name: spare-pc-setup-linux-systemd
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked
+      - name: Real systemd user service, guide refresh, cloud setup guides, bootstrap, dashboard panel
+        run: bash scripts/test-server-setup-linux.sh target/debug/osminiai "$RUNNER_TEMP/setup-linux"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: setup-linux
+          path: ${{ runner.temp }}/setup-linux
+          if-no-files-found: warn
+
+  setup-windows:
+    name: spare-pc-setup-windows-and-transfer
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked
+      - name: Real startup task and two-node send/pull on Windows
+        shell: pwsh
+        run: ./scripts/test-server-windows.ps1 target/debug/osminiai.exe "$env:RUNNER_TEMP/setup-windows"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: setup-windows
+          path: ${{ runner.temp }}/setup-windows
+          if-no-files-found: warn
