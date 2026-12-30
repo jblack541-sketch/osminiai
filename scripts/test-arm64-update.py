@@ -110,7 +110,7 @@ def guides(root):
     return {name: sha256(root / name) for name in GUIDES}
 
 
-def published_check(old, candidate, payload, work, part, candidate_version):
+def published_check(old, candidate, payload, work, candidate_version, part):
     install = work / "install-16"
     home = work / "home-16"
     extract(old, install)
@@ -140,7 +140,7 @@ def published_check(old, candidate, payload, work, part, candidate_version):
     assert gfx["bundled_browser"] == str(install / BROWSER), gfx
 
 
-def candidate_check(old, payload, work, part, candidate_version):
+def candidate_check(old, payload, work, candidate_version, part):
     install = work / "install-17-check"
     extract(old, install)
     shutil.copy2(payload / "osminiai", install / "osminiai")
