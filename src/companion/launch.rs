@@ -793,6 +793,7 @@ mod tests {
             kernel: crate::Kernel::boot(config).await.unwrap(),
             companion: hub.clone(),
             updater: crate::updater::UpdateHub::new(home, false),
+            signin: crate::signin_stream::SignInManager::new(),
         };
         let Json(result) = launch(
             State(state.clone()),
@@ -842,6 +843,7 @@ mod tests {
             kernel: crate::Kernel::boot(config).await.unwrap(),
             companion: hub.clone(),
             updater: crate::updater::UpdateHub::new(home, false),
+            signin: crate::signin_stream::SignInManager::new(),
         };
         let _ = save_custom(
             State(state.clone()),

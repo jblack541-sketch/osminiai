@@ -20,6 +20,7 @@ pub mod error;
 pub mod http_tool;
 pub mod host;
 mod host_ui;
+pub mod signin_stream;
 mod desktop_control;
 mod checkpoint;
 mod processes;

@@ -57,6 +57,20 @@ pub fn router(kernel: Kernel) -> Router {
 }
 
 pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Router {
+    router_with_signin(
+        kernel,
+        hub,
+        updater,
+        crate::signin_stream::SignInManager::new(),
+    )
+}
+
+pub fn router_with_signin(
+    kernel: Kernel,
+    hub: CompanionHub,
+    updater: UpdateHub,
+    signin: crate::signin_stream::SignInManager,
+) -> Router {
     updater.attach_companion(hub.clone());
     let mcp = McpServer::new(kernel.clone()).with_companion(hub.clone());
     let state = AppState {
@@ -67,6 +81,7 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         kernel,
         companion: hub.clone(),
         updater,
+        signin,
     };
     let remote = crate::companion::remote::control;
     use crate::companion::launch::{agents, coders, launch, update_agent};
@@ -112,6 +127,10 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
         .route_layer(middleware::from_fn(crate::companion::launch::local))
         .route("/host", get(crate::host_ui::page))
         .route("/api/host", post(crate::host_ui::handle))
+        .route("/api/host/signin/start", post(crate::host_ui::signin_start))
+        .route("/api/host/signin/frame", get(crate::host_ui::signin_frame))
+        .route("/api/host/signin/input", post(crate::host_ui::signin_input))
+        .route("/api/host/signin/close", post(crate::host_ui::signin_close))
         .route("/api/companion/remote", get(remote).post(remote))
         .with_state(dashboard_state.clone());
     let dashboard = Router::new()
@@ -244,7 +263,8 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
     let updater = UpdateHub::new(home, opts.dashboard_banner || opts.launch_mini);
     updater.attach_companion(hub.clone());
     updater.set_runtime(tokio::runtime::Handle::current());
-    let app = router_with(kernel.clone(), hub.clone(), updater.clone());
+    let signin = crate::signin_stream::SignInManager::new();
+    let app = router_with_signin(kernel.clone(), hub.clone(), updater.clone(), signin.clone());
     let (listener, addr) = bind_listener(&opts.bind, opts.fallback_ports).await?;
     hub.set_port(addr.port());
     crate::bots::stack::autostart(kernel.config().home.clone());
@@ -254,6 +274,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
         kernel: kernel.clone(),
         companion: hub.clone(),
         updater: updater.clone(),
+        signin: signin.clone(),
     }).await;
     let discovery = crate::companion::discovery::Discovery::publish(addr, &kernel.config().home);
     hub.refresh_from_kernel(&kernel);
@@ -292,6 +313,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
     let shutdown_hub = hub.clone();
     let idle_timeout_secs = opts.idle_timeout_secs;
     let shutdown_kernel = kernel;
+    let shutdown_signin = signin;
     let shutdown = async move {
         loop {
             if *shutdown_rx.borrow() {
@@ -318,6 +340,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
                 }
             }
         }
+        shutdown_signin.close_all().await;
         shutdown_kernel.processes().stop_all();
         crate::modal_jobs::cancel_all_for_shutdown();
     };

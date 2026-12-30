@@ -5,8 +5,22 @@
 body{background:#080d15;color:#e4ebf4;font:16px/1.5 system-ui;max-width:860px;margin:3em auto;padding:0 1em}
 section{background:#101925;border:1px solid #273546;border-radius:12px;margin:1em 0;padding:1em}
 h2{font-size:18px;margin:0 0 .6em}input,button,select{font:inherit;background:#080d15;color:inherit;padding:.45em;border:1px solid #425573;border-radius:6px;margin:3px}
-button,a{color:#65edbb;cursor:pointer}button:hover{background:#203446}strong,#message{color:#ffc46c}
+button,a{color:#65edbb;cursor:pointer}button:hover{background:#203446}button:disabled{opacity:.5;cursor:default}strong,#message{color:#ffc46c}
 pre{white-space:pre-wrap;overflow-wrap:anywhere}label{display:inline-block;margin:.2em}
+.muted{color:#9ab0c7;font-size:14px}
+.modal-backdrop{position:fixed;inset:0;background:rgba(4,8,14,.84);display:flex;align-items:center;justify-content:center;padding:1em;z-index:100}
+.modal-backdrop[hidden]{display:none}
+.modal{background:#101925;border:1px solid #2e4259;border-radius:14px;width:min(1200px,96vw);max-height:94vh;display:flex;flex-direction:column;gap:.6em;padding:1em;box-shadow:0 20px 60px rgba(0,0,0,.6)}
+.modal-bar{display:flex;flex-wrap:wrap;align-items:center;gap:.4em}
+.modal-bar h3{margin:0 auto 0 0;font-size:17px}
+.modal-url{flex:1 1 280px;min-width:180px}
+.readonly-url{background:#0b131e;color:#b8cbe0;border-color:#2b3c52}
+.signin-stage{position:relative;background:#060a10;border:1px solid #2e4259;border-radius:8px;overflow:auto;outline:none;min-height:280px;max-height:68vh;display:flex;align-items:center;justify-content:center}
+.signin-stage:focus{border-color:#65edbb}
+#signinImg{display:block;max-width:100%;height:auto;user-select:none;-webkit-user-drag:none;cursor:default}
+#signinImg[hidden]{display:none}
+.signin-note{font-size:13px;color:#ffc46c;margin:0}
+#signinStatus{font-size:13px;color:#9ab0c7;margin:0}
 </style>
 <a href="/">← Dashboard</a> · <a href="/ui#team">Team inbox and archive</a><h1>Host settings</h1>
 Run <code>osminiai host key</code> with the same home to generate a new key. Keep it private.
@@ -31,6 +45,7 @@ Run <code>osminiai host key</code> with the same home to generate a new key. Kee
 <form id="secret" autocomplete="off"><input name="name" required placeholder="Secret name"><select name="kind"><option value="env">Command environment</option><option value="header">HTTP header</option></select>
 <input name="target" required placeholder="Command or https://host"><input name="key" required placeholder="Variable or header"><input name="value" type="password" required placeholder="Secret value"><button>Set secret</button></form><div id="secrets"></div></section>
 <section><h2>Keep browser logins</h2><strong>Anyone running tools as this session can use its signed-in accounts.</strong>
+<p class="muted">Click <b>Sign in</b> on a session below to sign in inside OSminiAI's bundled browser. Saved cookies stay in that session's private profile and are never shown here. Some sites (such as Google) may block sign-in in a headless browser.</p>
 <form id="login"><input required name="session" placeholder="Session ID"><button>Keep logins</button></form><div id="logins"></div></section>
 <section><h2>Pending approvals</h2>Review the full action. Allow grants one identical retry within five minutes of the request.<div id="requests"></div></section>
 <section><h2>Writable projects</h2>
@@ -43,6 +58,30 @@ Run <code>osminiai host key</code> with the same home to generate a new key. Kee
 <form id="options"><label>Foreground command timeout in ms (default 600000 = 10 minutes, 0 disables; background commands have no timeout)<input type="number" min="0" required name="timeout_ms"></label><label><input name="real_path" type="checkbox">Use host PATH</label><label><input name="inherit_env" type="checkbox">Inherit environment including secrets</label><button>Save options</button></form></section>
 <section><h2>Checkpoints</h2>Stop active processes before restoring. Displaced files go to trash. Ignored files and external changes are outside coverage.<div id="snapshots"></div></section>
 </main>
+<div id="signinModal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="signinTitle">
+ <div class="modal">
+  <div class="modal-bar">
+   <h3 id="signinTitle">Sign in</h3>
+   <button type="button" id="signinBack" disabled>← Back</button>
+   <button type="button" id="signinReload" disabled>↻ Reload</button>
+   <button type="button" id="signinDone">Done signing in</button>
+  </div>
+  <form id="signinNav" class="modal-bar" autocomplete="off">
+   <input id="signinGoUrl" class="modal-url" type="text" placeholder="https://example.com/login" required>
+   <button type="submit" id="signinOpenBtn">Open</button>
+  </form>
+  <div class="modal-bar">
+   <span class="muted">Current URL:</span>
+   <input id="signinCurrentUrl" class="modal-url readonly-url" type="text" readonly placeholder="Not connected yet" aria-label="Current page URL">
+  </div>
+  <p class="signin-note">Some sites (such as Google) may block sign-in in a headless browser.</p>
+  <p id="signinStatus" role="status">Enter the site address above and click Open. Click inside the page to type or paste (Ctrl+V).</p>
+  <div id="signinStage" class="signin-stage" tabindex="0">
+   <span id="signinPlaceholder" class="muted">Enter a site URL above to start the sign-in browser.</span>
+   <img id="signinImg" alt="Live sign-in browser view" draggable="false" hidden>
+  </div>
+ </div>
+</div>
 <script>
 const $=id=>document.getElementById(id)
 function row(container,text,actions){
@@ -51,7 +90,7 @@ function row(container,text,actions){
  for(const [label,action] of Object.entries(actions)){
   const b=document.createElement('button')
   b.textContent=label
-  b.onclick=()=>{if(confirm(label+'?\n'+text))send(action)}
+  b.onclick=()=>{if(typeof action==='function'){action();return} if(confirm(label+'?\n'+text))send(action)}
   box.append(b)
  }
  $(container).append(box)
@@ -78,7 +117,7 @@ async function send(payload){
  $('secrets').replaceChildren()
  for(const name of data.secrets)row('secrets',name,{Remove:{action:'remove_secret',name}})
  $('logins').replaceChildren()
- for(const session of p.keep_login)row('logins',session,{'Forget logins':{action:'forget_logins',session}})
+ for(const session of p.keep_login)row('logins',session,{'Sign in':()=>openSignInModal(session),'Forget logins':{action:'forget_logins',session}})
  $('commands').textContent=JSON.stringify(p.commands,null,2)
  const f=$('options').elements
  f.timeout_ms.value=p.timeout_ms??600000
@@ -109,4 +148,204 @@ for(const action of ['set','bind','options'])$(action).onsubmit=e=>{
  if(action==='options')o.timeout_ms=Number(o.timeout_ms)
  send({action,...o})
 }
+
+const signin={profileSession:null,sessionId:null,pollTimer:null,width:1280,height:800,lastMoveAt:0}
+function signinHeaders(jsonBody){
+ const h={'X-Host-Key':$('key').value.trim()}
+ if(jsonBody)h['Content-Type']='application/json'
+ return h
+}
+function normalizeUrl(raw){
+ const s=raw.trim()
+ if(!s)return ''
+ if(/^https?:\/\//i.test(s))return s
+ return 'https://'+s
+}
+function setSigninControls(active){
+ $('signinBack').disabled=!active
+ $('signinReload').disabled=!active
+ $('signinOpenBtn').textContent=active?'Go':'Open'
+}
+function stopPolling(){
+ if(signin.pollTimer){clearTimeout(signin.pollTimer);signin.pollTimer=null}
+}
+function openSignInModal(profileSession){
+ signin.profileSession=profileSession
+ signin.sessionId=null
+ stopPolling()
+ $('signinTitle').textContent='Sign in · '+profileSession
+ $('signinCurrentUrl').value=''
+ $('signinGoUrl').value=''
+ $('signinImg').hidden=true
+ $('signinImg').removeAttribute('src')
+ $('signinPlaceholder').hidden=false
+ $('signinStatus').textContent='Enter the site address above and click Open. Click inside the page to type or paste (Ctrl+V).'
+ setSigninControls(false)
+ $('signinModal').hidden=false
+ $('signinGoUrl').focus()
+}
+async function closeSignInModal(){
+ stopPolling()
+ const sid=signin.sessionId
+ signin.sessionId=null
+ setSigninControls(false)
+ $('signinImg').hidden=true
+ $('signinImg').removeAttribute('src')
+ $('signinPlaceholder').hidden=false
+ $('signinCurrentUrl').value=''
+ $('signinModal').hidden=true
+ if(sid){
+  try{
+   await fetch('/api/host/signin/close',{method:'POST',headers:signinHeaders(true),body:JSON.stringify({session_id:sid})})
+  }catch(_){}
+ }
+}
+async function pollFrame(){
+ const sid=signin.sessionId
+ if(!sid)return
+ try{
+  const r=await fetch('/api/host/signin/frame?session_id='+encodeURIComponent(sid),{method:'GET',headers:signinHeaders(false),cache:'no-store'})
+  if(!r.ok){
+   const txt=await r.text()
+   $('signinStatus').textContent='Stream error: '+txt
+   stopPolling()
+   return
+  }
+  const data=await r.json()
+  if(signin.sessionId!==sid)return
+  if(!data.active){
+   signin.sessionId=null
+   setSigninControls(false)
+   $('signinStatus').textContent='Sign-in session ended (closed or timed out after 5 minutes of inactivity).'
+   stopPolling()
+   return
+  }
+  $('signinCurrentUrl').value=data.url||''
+  if(data.width)signin.width=data.width
+  if(data.height)signin.height=data.height
+  if(data.frame_b64){
+   $('signinImg').src='data:image/jpeg;base64,'+data.frame_b64
+   $('signinImg').hidden=false
+   $('signinPlaceholder').hidden=true
+  }
+ }catch(e){
+  if(signin.sessionId===sid)$('signinStatus').textContent='Connection interrupted: '+e.message
+ }
+ if(signin.sessionId===sid){
+  signin.pollTimer=setTimeout(pollFrame,150)
+ }
+}
+async function sendSigninInput(payload){
+ const sid=signin.sessionId
+ if(!sid)return
+ try{
+  const r=await fetch('/api/host/signin/input',{method:'POST',headers:signinHeaders(true),body:JSON.stringify({session_id:sid,...payload})})
+  if(!r.ok){
+   const err=await r.json().catch(()=>({error:r.statusText}))
+   $('signinStatus').textContent=err.error||'Input failed'
+   return
+  }
+  const data=await r.json()
+  if(data.url)$('signinCurrentUrl').value=data.url
+ }catch(e){
+  $('signinStatus').textContent='Input error: '+e.message
+ }
+}
+$('signinNav').onsubmit=async e=>{
+ e.preventDefault()
+ const url=normalizeUrl($('signinGoUrl').value)
+ if(!url)return
+ $('signinGoUrl').value=url
+ if(signin.sessionId){
+  $('signinStatus').textContent='Navigating...'
+  await sendSigninInput({kind:'navigate',url})
+  $('signinStage').focus()
+  return
+ }
+ $('signinStatus').textContent='Starting bundled OSminiBrowser...'
+ $('signinOpenBtn').disabled=true
+ try{
+  const r=await fetch('/api/host/signin/start',{method:'POST',headers:signinHeaders(true),body:JSON.stringify({session:signin.profileSession,url})})
+  const data=await r.json().catch(()=>({error:'Failed to start sign-in'}))
+  if(!r.ok)throw Error(data.error||'Failed to start sign-in')
+  signin.sessionId=data.session_id
+  $('signinCurrentUrl').value=data.url||url
+  setSigninControls(true)
+  $('signinStatus').textContent='Connected. Click inside the page to interact, type, or paste (Ctrl+V). Click Done signing in when finished.'
+  $('signinStage').focus()
+  pollFrame()
+ }catch(err){
+  $('signinStatus').textContent=err.message
+ }finally{
+  $('signinOpenBtn').disabled=false
+ }
+}
+$('signinBack').onclick=()=>{sendSigninInput({kind:'back'});$('signinStage').focus()}
+$('signinReload').onclick=()=>{sendSigninInput({kind:'reload'});$('signinStage').focus()}
+$('signinDone').onclick=()=>closeSignInModal()
+
+function imgCoords(e){
+ const img=$('signinImg')
+ const rect=img.getBoundingClientRect()
+ if(!rect.width||!rect.height)return null
+ const x=Math.max(0,Math.min(signin.width,(e.clientX-rect.left)*(signin.width/rect.width)))
+ const y=Math.max(0,Math.min(signin.height,(e.clientY-rect.top)*(signin.height/rect.height)))
+ return {x:Math.round(x*10)/10,y:Math.round(y*10)/10}
+}
+function mouseBtn(b){return b===2?'right':b===1?'middle':'left'}
+function modMask(e){return (e.altKey?1:0)|(e.ctrlKey?2:0)|(e.metaKey?4:0)|(e.shiftKey?8:0)}
+
+$('signinImg').addEventListener('mousedown',e=>{
+ if(!signin.sessionId)return
+ e.preventDefault()
+ $('signinStage').focus()
+ const pt=imgCoords(e)
+ if(!pt)return
+ sendSigninInput({kind:'mousedown',x:pt.x,y:pt.y,button:mouseBtn(e.button),click_count:e.detail||1,modifiers:modMask(e)})
+})
+$('signinImg').addEventListener('mouseup',e=>{
+ if(!signin.sessionId)return
+ e.preventDefault()
+ const pt=imgCoords(e)
+ if(!pt)return
+ sendSigninInput({kind:'mouseup',x:pt.x,y:pt.y,button:mouseBtn(e.button),click_count:e.detail||1,modifiers:modMask(e)})
+})
+$('signinImg').addEventListener('mousemove',e=>{
+ if(!signin.sessionId)return
+ const now=Date.now()
+ if(now-signin.lastMoveAt<60)return
+ signin.lastMoveAt=now
+ const pt=imgCoords(e)
+ if(!pt)return
+ sendSigninInput({kind:'mousemove',x:pt.x,y:pt.y,buttons:e.buttons||0,modifiers:modMask(e)})
+})
+$('signinImg').addEventListener('wheel',e=>{
+ if(!signin.sessionId)return
+ e.preventDefault()
+ const pt=imgCoords(e)
+ if(!pt)return
+ sendSigninInput({kind:'wheel',x:pt.x,y:pt.y,delta_x:e.deltaX,delta_y:e.deltaY,modifiers:modMask(e)})
+},{passive:false})
+$('signinImg').addEventListener('contextmenu',e=>{if(signin.sessionId)e.preventDefault()})
+
+$('signinStage').addEventListener('keydown',e=>{
+ if(!signin.sessionId)return
+ if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='v')return
+ if(e.key==='Shift'||e.key==='Control'||e.key==='Alt'||e.key==='Meta')return
+ e.preventDefault()
+ sendSigninInput({kind:'key',key:e.key,code:e.code,modifiers:modMask(e)})
+})
+document.addEventListener('paste',e=>{
+ if($('signinModal').hidden||!signin.sessionId)return
+ if(document.activeElement===$('signinGoUrl'))return
+ const text=(e.clipboardData||window.clipboardData)?.getData('text')
+ if(!text)return
+ e.preventDefault()
+ sendSigninInput({kind:'paste',text})
+})
+window.addEventListener('pagehide',()=>{
+ if(signin.sessionId){
+  fetch('/api/host/signin/close',{method:'POST',headers:signinHeaders(true),body:JSON.stringify({session_id:signin.sessionId}),keepalive:true}).catch(()=>{})
+ }
+})
 </script></html>
