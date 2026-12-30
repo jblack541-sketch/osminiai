@@ -317,7 +317,8 @@ def main() -> None:
 
     exe = Path(sys.argv[1]).resolve()
     comfy_dir = Path(sys.argv[2]).resolve()
-    comfy_py = Path(sys.argv[3]).resolve()
+    # Preserve the venv's bin/python symlink so Python finds its pyvenv.cfg.
+    comfy_py = Path(os.path.abspath(sys.argv[3]))
     out_dir = Path(sys.argv[4]).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     home = out_dir / "osminiai-home"
@@ -407,6 +408,7 @@ def main() -> None:
                 "--disable-auto-launch",
             ],
             cwd=str(comfy_dir),
+            env=dict(os.environ, VIRTUAL_ENV=str(comfy_py.parent.parent)),
             stdout=comfy_log,
             stderr=subprocess.STDOUT,
             text=True,

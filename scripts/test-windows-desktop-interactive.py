@@ -24,11 +24,13 @@ by the runner's session privileges or desktop environment.
 import base64
 import ctypes
 import ctypes.wintypes as wt
+from contextlib import ExitStack
 import http.server
 import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -84,9 +86,7 @@ TOKEN_QUERY = 0x0008
 TOKEN_ELEVATION_CLASS = 20
 TOKEN_INTEGRITY_LEVEL_CLASS = 25
 SE_GROUP_INTEGRITY = 0x00000020
-SAFER_SCOPEID_USER = 2
-SAFER_LEVELID_NORMALUSER = 0x20000
-SAFER_LEVEL_OPEN = 1
+DISABLE_MAX_PRIVILEGE = 0x1
 DESKTOP_READOBJECTS = 0x0001
 UOI_NAME = 2
 
@@ -178,6 +178,14 @@ if IS_WINDOWS:
 
     class TOKEN_MANDATORY_LABEL(ctypes.Structure):
         _fields_ = [("Label", SID_AND_ATTRIBUTES)]
+
+    class TRUSTEE_W(ctypes.Structure):
+        _fields_ = [("pMultipleTrustee", ctypes.c_void_p), ("MultipleTrusteeOperation", wt.DWORD),
+                    ("TrusteeForm", wt.DWORD), ("TrusteeType", wt.DWORD), ("ptstrName", ctypes.c_void_p)]
+
+    class EXPLICIT_ACCESS_W(ctypes.Structure):
+        _fields_ = [("grfAccessPermissions", wt.DWORD), ("grfAccessMode", wt.DWORD),
+                    ("grfInheritance", wt.DWORD), ("Trustee", TRUSTEE_W)]
 
     class STARTUPINFOW(ctypes.Structure):
         _fields_ = [
@@ -311,6 +319,8 @@ if IS_WINDOWS:
     kernel32.LocalFree.restype = ctypes.c_void_p
     kernel32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
     kernel32.TerminateProcess.restype = wt.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+    kernel32.WaitForSingleObject.restype = wt.DWORD
 
     advapi32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
     advapi32.OpenProcessToken.restype = wt.BOOL
@@ -322,22 +332,43 @@ if IS_WINDOWS:
     advapi32.SetTokenInformation.restype = wt.BOOL
     advapi32.ConvertStringSidToSidW.argtypes = [wt.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
     advapi32.ConvertStringSidToSidW.restype = wt.BOOL
-    advapi32.SaferCreateLevel.argtypes = [
-        wt.DWORD, wt.DWORD, wt.DWORD, ctypes.POINTER(wt.HANDLE), ctypes.c_void_p,
+    advapi32.CreateRestrictedToken.argtypes = [
+        wt.HANDLE, wt.DWORD, wt.DWORD, ctypes.POINTER(SID_AND_ATTRIBUTES),
+        wt.DWORD, ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, ctypes.POINTER(wt.HANDLE),
     ]
-    advapi32.SaferCreateLevel.restype = wt.BOOL
-    advapi32.SaferComputeTokenFromLevel.argtypes = [
-        wt.HANDLE, wt.HANDLE, ctypes.POINTER(wt.HANDLE), wt.DWORD, ctypes.c_void_p,
-    ]
-    advapi32.SaferComputeTokenFromLevel.restype = wt.BOOL
-    advapi32.SaferCloseLevel.argtypes = [wt.HANDLE]
-    advapi32.SaferCloseLevel.restype = wt.BOOL
+    advapi32.CreateRestrictedToken.restype = wt.BOOL
+    advapi32.GetLengthSid.argtypes = [ctypes.c_void_p]
+    advapi32.GetLengthSid.restype = wt.DWORD
+    advapi32.LogonUserW.argtypes = [wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
+    advapi32.LogonUserW.restype = wt.BOOL
+    advapi32.GetSecurityInfo.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, ctypes.c_void_p,
+                                      ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+                                      ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetSecurityInfo.restype = wt.DWORD
+    advapi32.SetSecurityInfo.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD, ctypes.c_void_p,
+                                      ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    advapi32.SetSecurityInfo.restype = wt.DWORD
+    advapi32.SetEntriesInAclW.argtypes = [wt.ULONG, ctypes.POINTER(EXPLICIT_ACCESS_W),
+                                       ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.SetEntriesInAclW.restype = wt.DWORD
+    user32.OpenWindowStationW.argtypes = [wt.LPCWSTR, wt.BOOL, wt.DWORD]
+    user32.OpenWindowStationW.restype = wt.HANDLE
+    user32.CloseWindowStation.argtypes = [wt.HANDLE]
+    user32.CloseWindowStation.restype = wt.BOOL
+    user32.OpenDesktopW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.BOOL, wt.DWORD]
+    user32.OpenDesktopW.restype = wt.HANDLE
     advapi32.CreateProcessAsUserW.argtypes = [
         wt.HANDLE, wt.LPCWSTR, wt.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
         wt.BOOL, wt.DWORD, ctypes.c_void_p, wt.LPCWSTR,
         ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
     ]
     advapi32.CreateProcessAsUserW.restype = wt.BOOL
+    advapi32.CreateProcessWithLogonW.argtypes = [
+        wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, wt.LPCWSTR, wt.LPWSTR,
+        wt.DWORD, ctypes.c_void_p, wt.LPCWSTR,
+        ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION),
+    ]
+    advapi32.CreateProcessWithLogonW.restype = wt.BOOL
 
 
 def encode_rgba_png(width: int, height: int, rgba: bytes) -> bytes:
@@ -510,6 +541,19 @@ def get_desktop_name(hdesk: int) -> str | None:
     if user32.GetUserObjectInformationW(hdesk, UOI_NAME, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
         return buf.value
     return None
+
+
+def set_mini_visibility(desktop_url: str, mini_hwnd: int, visible: bool) -> None:
+    code, response = http_json(desktop_url + "/api/companion", {"visible": visible})
+    if code != 200:
+        raise RuntimeError(f"Mini visibility update failed: {code} {response}")
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        _, state = http_json(desktop_url + "/api/companion")
+        if state.get("visible") is visible and bool(user32.IsWindowVisible(mini_hwnd)) == visible:
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"Mini did not become visible={visible}")
 
 
 def is_process_elevated(pid: int | None = None) -> bool | None:
@@ -783,78 +827,160 @@ def wait_uia_element(
     return last
 
 
-def spawn_non_elevated_notepad() -> tuple[int | None, int | None, str]:
+def token_is_elevated(token: wt.HANDLE) -> bool:
+    elevation = wt.DWORD()
+    needed = wt.DWORD()
+    if not advapi32.GetTokenInformation(
+        token, TOKEN_ELEVATION_CLASS, ctypes.byref(elevation), ctypes.sizeof(elevation), ctypes.byref(needed)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return bool(elevation.value)
+
+
+def grant_desktop_access(resources: ExitStack, sid: int) -> None:
+    """Grant only the temporary user access, restoring original DACLs at cleanup."""
+    for opener, closer, permissions in (
+        (lambda: user32.OpenWindowStationW("WinSta0", False, 0x60000), user32.CloseWindowStation, 0x37F),
+        (lambda: user32.OpenDesktopW("Default", 0, False, 0x60000), user32.CloseDesktop, 0x1FF),
+    ):
+        handle = opener()  # READ_CONTROL | WRITE_DAC
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        resources.callback(closer, handle)
+        old_acl, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+        error = advapi32.GetSecurityInfo(handle, 7, 4, None, None, ctypes.byref(old_acl), None, ctypes.byref(descriptor))
+        if error:
+            raise ctypes.WinError(error)
+        resources.callback(kernel32.LocalFree, descriptor)
+        entry = EXPLICIT_ACCESS_W()
+        entry.grfAccessPermissions = permissions
+        entry.grfAccessMode = 1  # GRANT_ACCESS
+        entry.Trustee.TrusteeForm = 0  # TRUSTEE_IS_SID
+        entry.Trustee.TrusteeType = 1  # TRUSTEE_IS_USER
+        entry.Trustee.ptstrName = sid
+        new_acl = ctypes.c_void_p()
+        error = advapi32.SetEntriesInAclW(1, ctypes.byref(entry), old_acl, ctypes.byref(new_acl))
+        if error:
+            raise ctypes.WinError(error)
+        try:
+            error = advapi32.SetSecurityInfo(handle, 7, 4, None, None, new_acl, None)
+            if error:
+                raise ctypes.WinError(error)
+        finally:
+            kernel32.LocalFree(new_acl)
+
+        def restore(handle=handle, old_acl=old_acl):
+            error = advapi32.SetSecurityInfo(handle, 7, 4, None, None, old_acl, None)
+            if error:
+                raise ctypes.WinError(error)
+
+        resources.callback(restore)
+
+
+def verified_notepad(pi: "PROCESS_INFORMATION", method: str) -> tuple[int, int, str]:
+    kernel32.CloseHandle(pi.hThread)
+    if is_process_elevated(int(pi.dwProcessId)) is not False:
+        kernel32.TerminateProcess(pi.hProcess, 1)
+        kernel32.WaitForSingleObject(pi.hProcess, 5000)
+        kernel32.CloseHandle(pi.hProcess)
+        raise RuntimeError(f"{method} did not produce a verified non-elevated Notepad")
+    return int(pi.dwProcessId), int(pi.hProcess), method
+
+
+def spawn_non_elevated_notepad(resources: ExitStack) -> tuple[int | None, int | None, str]:
     """Spawn C:\\Windows\\System32\\notepad.exe with a non-elevated Medium-integrity
     token when the runner is elevated, so OSminiAI's !elevated security check accepts it."""
     notepad_exe = r"C:\Windows\System32\notepad.exe"
     runner_elev = is_process_elevated()
-    if not runner_elev:
+    if runner_elev is False:
         proc = subprocess.Popen([notepad_exe])
         return proc.pid, None, "direct_non_elevated"
 
-    # Method 1: Windows SAFER NormalUser restricted token + CreateProcessAsUserW
-    h_level = wt.HANDLE()
+    # Disable Administrators explicitly: SAFER NormalUser can remain elevated with UAC off.
+    current_token = wt.HANDLE()
     h_token = wt.HANDLE()
     sid_ptr = ctypes.c_void_p()
+    admin_sid = ctypes.c_void_p()
     try:
-        if advapi32.SaferCreateLevel(
-            SAFER_SCOPEID_USER, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, ctypes.byref(h_level), None
-        ):
-            if advapi32.SaferComputeTokenFromLevel(h_level, None, ctypes.byref(h_token), 0, None):
-                # Explicitly set Medium Integrity Level (S-1-16-8192)
-                if advapi32.ConvertStringSidToSidW("S-1-16-8192", ctypes.byref(sid_ptr)):
-                    tml = TOKEN_MANDATORY_LABEL()
-                    tml.Label.Sid = sid_ptr.value
-                    tml.Label.Attributes = SE_GROUP_INTEGRITY
-                    advapi32.SetTokenInformation(
-                        h_token, TOKEN_INTEGRITY_LEVEL_CLASS, ctypes.byref(tml), ctypes.sizeof(tml)
-                    )
-                si = STARTUPINFOW()
-                si.cb = ctypes.sizeof(STARTUPINFOW)
-                si.lpDesktop = "winsta0\\default"
-                pi = PROCESS_INFORMATION()
-                cmd_buf = ctypes.create_unicode_buffer(f'"{notepad_exe}"')
-                if advapi32.CreateProcessAsUserW(
-                    h_token,
-                    notepad_exe,
-                    cmd_buf,
-                    None,
-                    None,
-                    False,
-                    0,
-                    None,
-                    None,
-                    ctypes.byref(si),
-                    ctypes.byref(pi),
-                ):
-                    kernel32.CloseHandle(pi.hThread)
-                    return int(pi.dwProcessId), int(pi.hProcess), "safer_normaluser_createprocessasuser"
+        # TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY | 0x2 | 0x1 | 0x80, ctypes.byref(current_token)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not advapi32.ConvertStringSidToSidW("S-1-5-32-544", ctypes.byref(admin_sid)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        disabled = SID_AND_ATTRIBUTES(admin_sid.value, 0)
+        if not advapi32.CreateRestrictedToken(current_token, DISABLE_MAX_PRIVILEGE, 1, ctypes.byref(disabled),
+                                             0, None, 0, None, ctypes.byref(h_token)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not advapi32.ConvertStringSidToSidW("S-1-16-8192", ctypes.byref(sid_ptr)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        tml = TOKEN_MANDATORY_LABEL(SID_AND_ATTRIBUTES(sid_ptr.value, SE_GROUP_INTEGRITY))
+        if not advapi32.SetTokenInformation(h_token, TOKEN_INTEGRITY_LEVEL_CLASS, ctypes.byref(tml),
+                                           ctypes.sizeof(tml) + advapi32.GetLengthSid(sid_ptr)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not token_is_elevated(h_token):
+            si = STARTUPINFOW()
+            si.cb = ctypes.sizeof(si)
+            si.lpDesktop = "winsta0\\default"
+            pi = PROCESS_INFORMATION()
+            if not advapi32.CreateProcessAsUserW(
+                h_token, notepad_exe, ctypes.create_unicode_buffer(f'"{notepad_exe}"'),
+                None, None, False, 0, None, None, ctypes.byref(si), ctypes.byref(pi),
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return verified_notepad(pi, "restricted_token_createprocessasuser")
+        print("Restricted token still elevated; using a temporary standard local user")
+    except (OSError, RuntimeError) as exc:
+        print(f"Restricted-token launch failed; using a temporary standard local user: {exc}")
     finally:
         if sid_ptr.value:
             kernel32.LocalFree(sid_ptr)
         if h_token.value:
             kernel32.CloseHandle(h_token)
-        if h_level.value:
-            advapi32.SaferCloseLevel(h_level)
+        if current_token.value:
+            kernel32.CloseHandle(current_token)
+        if admin_sid.value:
+            kernel32.LocalFree(admin_sid)
 
-    # Method 2: Built-in runas /trustlevel:0x20000
-    before_pids = {w["pid"] for w in enum_top_windows() if w["class"] == "Notepad"}
-    p = subprocess.run(
-        ["runas.exe", "/trustlevel:0x20000", notepad_exe],
-        text=True,
-        capture_output=True,
-        timeout=15,
+    username = "osmini_" + secrets.token_hex(5)
+    password = "Aa1!" + secrets.token_hex(20)
+    # net user creates a standard account; never add it to Administrators.
+    result = subprocess.run(
+        ["net.exe", "user", username, password, "/add", "/y"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
     )
-    if p.returncode == 0:
-        for _ in range(30):
-            for w in enum_top_windows():
-                if w["class"] == "Notepad" and w["pid"] not in before_pids:
-                    return w["pid"], None, "runas_trustlevel_0x20000"
-            time.sleep(0.15)
+    if result.returncode:
+        raise RuntimeError(f"Temporary standard user creation failed: {result.stdout} {result.stderr}")
 
-    # Fallback: direct launch (will be elevated if runner is elevated — recorded honestly)
-    proc = subprocess.Popen([notepad_exe])
-    return proc.pid, None, "fallback_direct_inherited_token"
+    def delete_user():
+        result = subprocess.run(["net.exe", "user", username, "/delete"], capture_output=True, text=True, timeout=30)
+        if result.returncode:
+            raise RuntimeError(f"Temporary user cleanup failed: {result.stdout} {result.stderr}")
+
+    resources.callback(delete_user)
+    logon_token = wt.HANDLE()
+    if not advapi32.LogonUserW(username, ".", password, 2, 0, ctypes.byref(logon_token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if token_is_elevated(logon_token):
+            raise RuntimeError("Temporary standard user unexpectedly has an elevated token")
+        needed = wt.DWORD()
+        advapi32.GetTokenInformation(logon_token, 1, None, 0, ctypes.byref(needed))  # TokenUser
+        user = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(logon_token, 1, user, len(user), ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        grant_desktop_access(resources, ctypes.cast(user, ctypes.POINTER(SID_AND_ATTRIBUTES)).contents.Sid)
+    finally:
+        kernel32.CloseHandle(logon_token)
+    si = STARTUPINFOW()
+    si.cb = ctypes.sizeof(si)
+    si.lpDesktop = "winsta0\\default"
+    pi = PROCESS_INFORMATION()
+    if not advapi32.CreateProcessWithLogonW(
+        username, ".", password, 0, notepad_exe, ctypes.create_unicode_buffer(f'"{notepad_exe}"'),
+        0, None, os.environ.get("SystemRoot", r"C:\Windows"), ctypes.byref(si), ctypes.byref(pi),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return verified_notepad(pi, "temporary_standard_user_createprocesswithlogon")
 
 
 class MockLlmServer:
@@ -1049,6 +1175,8 @@ def main() -> None:
     notepad_handle: int | None = None
     mcp: McpClient | None = None
     desktop_url: str | None = None
+    notepad_resources = ExitStack()
+    mini_restore = ExitStack()
 
     try:
         # =====================================================================
@@ -1144,6 +1272,10 @@ def main() -> None:
 
         main_hwnd = main_win["hwnd"]
         mini_hwnd = mini_win["hwnd"] if mini_win else user32.FindWindowW("OSminiAIMini", None)
+        if mini_hwnd:
+            _, companion = http_json(desktop_url + "/api/companion")
+            mini_restore.callback(set_mini_visibility, desktop_url, mini_hwnd, bool(companion.get("visible")))
+            set_mini_visibility(desktop_url, mini_hwnd, False)
         has_webview2_child = any(
             "Chrome_WidgetWin" in c["class"] or "WebView" in c["class"]
             for c in webview_children
@@ -1196,6 +1328,8 @@ def main() -> None:
 
         sent_text = "Hello from Windows WebView2 Send click"
         send_mechanism = None
+        if mini_hwnd:
+            set_mini_visibility(desktop_url, mini_hwnd, False)
         if chat_input.get("found") and chat_input.get("has_rect"):
             user32.SetForegroundWindow(main_hwnd)
             time.sleep(0.2)
@@ -1275,6 +1409,7 @@ def main() -> None:
         # =====================================================================
         # #32a: Windows System Tray Icon (Shell_NotifyIconW / Tray Menu State)
         # =====================================================================
+        mini_restore.close()
         tray_report: dict = {"mini_hwnd": int(mini_hwnd or 0)}
         if not mini_hwnd:
             tray_report["ok"] = False
@@ -1394,7 +1529,7 @@ def main() -> None:
         user32.ShowWindow(main_hwnd, SW_MINIMIZE)
         time.sleep(0.4)
 
-        notepad_pid, notepad_handle, spawn_method = spawn_non_elevated_notepad()
+        notepad_pid, notepad_handle, spawn_method = spawn_non_elevated_notepad(notepad_resources)
         notepad_hwnd = None
         notepad_edit_hwnd = None
         np_deadline = time.time() + 15.0
@@ -1618,9 +1753,16 @@ def main() -> None:
             mcp.close()
         if notepad_handle:
             kernel32.TerminateProcess(notepad_handle, 0)
+            kernel32.WaitForSingleObject(notepad_handle, 5000)
             kernel32.CloseHandle(notepad_handle)
         elif notepad_pid:
             subprocess.run(["taskkill", "/F", "/PID", str(notepad_pid)], capture_output=True)
+        for resources in (notepad_resources, mini_restore):
+            try:
+                resources.close()
+            except Exception as exc:
+                report.setdefault("cleanup_errors", []).append(str(exc))
+                report.setdefault("error", f"Cleanup failed: {exc}")
         if desktop_url:
             try:
                 http_json(desktop_url + "/api/shutdown", {}, timeout=3.0)
