@@ -205,8 +205,35 @@ fn resolve(home: &Path, n: &Node, spec: &str, write: bool) -> std::result::Resul
     Ok(full)
 }
 
+/// Open a file for reading, sharing it with other programs on Windows (a running
+/// OSminiAI may hold its own files open) and retrying briefly if it is locked.
+fn open_shared(path: &Path) -> std::io::Result<fs::File> {
+    let mut last = None;
+    for attempt in 0..10 {
+        let mut o = fs::OpenOptions::new();
+        o.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            o.share_mode(0x1 | 0x2 | 0x4); // FILE_SHARE_READ | WRITE | DELETE
+        }
+        match o.open(path) {
+            Ok(f) => return Ok(f),
+            Err(e) => {
+                let locked = cfg!(windows) && matches!(e.raw_os_error(), Some(32) | Some(33));
+                if !locked {
+                    return Err(e);
+                }
+                last = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("could not open file")))
+}
+
 fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let mut f = fs::File::open(path)?;
+    let mut f = open_shared(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -220,7 +247,7 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
 }
 
 fn sha256_prefix(path: &Path, len: u64) -> std::io::Result<String> {
-    let mut f = fs::File::open(path)?;
+    let mut f = open_shared(path)?;
     let mut h = Sha256::new();
     let mut left = len;
     let mut buf = vec![0u8; 1 << 20];
@@ -455,7 +482,7 @@ async fn link_get(State(s): State<DashboardState>, headers: HeaderMap, Query(q):
     let len: u64 = q.get("len").and_then(|v| v.parse().ok()).unwrap_or(CHUNK).min(CHUNK * 2);
     let res = (|| -> std::result::Result<(Vec<u8>, u64, String), String> {
         let p = resolve(&home, &n, &spec, false)?;
-        let mut f = fs::File::open(&p).map_err(|_| "That file does not exist.".to_string())?;
+        let mut f = open_shared(&p).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "That file does not exist.".to_string() } else { e.to_string() })?;
         let size = f.metadata().map_err(|e| e.to_string())?.len();
         if offset > size {
             return Err("offset past end of file".into());
@@ -653,7 +680,7 @@ impl Client {
             rep.resumed_bytes += offset;
             progress(opts, &format!("  resuming {remote} at {} of {}", human(offset), human(size)));
         }
-        let mut f = fs::File::open(local)?;
+        let mut f = open_shared(local)?;
         f.seek(SeekFrom::Start(offset))?;
         let started = offset;
         let mut sent_now;

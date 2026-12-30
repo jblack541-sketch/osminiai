@@ -38,9 +38,13 @@ if [ -z "$SHOT" ]; then
   SHOT=$(find "$OSMINIAI_HOME" "$OUT" -name 'dashboard-servers.png' 2>/dev/null | head -1)
 fi
 [ -n "$SHOT" ] && cp "$SHOT" "$OUT/dashboard-servers.png" 2>/dev/null
+if [ ! -s "$OUT/dashboard-servers.png" ]; then
+  CHROME=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)
+  [ -n "$CHROME" ] && "$CHROME" --headless=new --no-sandbox --disable-gpu --hide-scrollbars --window-size=1280,2400 --virtual-time-budget=8000 --screenshot="$OUT/dashboard-servers.png" "$URL" > "$OUT/chrome.txt" 2>&1 || true
+fi
 [ -s "$OUT/dashboard-servers.png" ] && pass "dashboard screenshot saved ($(stat -c %s "$OUT/dashboard-servers.png") bytes)" || { bad "no dashboard screenshot"; cat "$OUT/snapshot.txt" "$OUT/snapshot2.txt" 2>/dev/null | tail -20; }
 for path in / /ui; do echo "$path: $(curl -s -o /dev/null -w %{http_code} http://127.0.0.1:$PORT$path)"; done | tee "$OUT/ui-codes.txt"
-curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'Servers and your computers' && pass "dashboard page contains the Servers and your computers panel" || bad "panel missing from dashboard HTML"
+curl -sS "http://127.0.0.1:$PORT/" -o "$OUT/dashboard.html"; wc -c "$OUT/dashboard.html"; grep -q 'Servers and your computers' "$OUT/dashboard.html" && pass "dashboard page contains the Servers and your computers panel" || bad "panel missing from dashboard HTML"
 curl -fsS "http://127.0.0.1:$PORT/api/servers" > "$OUT/api-servers.json" && grep -q '"options"' "$OUT/api-servers.json" && pass "dashboard /api/servers answers" || { bad "/api/servers"; cat "$OUT/api-servers.json"; }
 
 echo "== guide refresh after a simulated update"
