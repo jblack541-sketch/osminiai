@@ -376,14 +376,14 @@ mod tests {
         fs::create_dir_all(user_home.join("Desktop")).unwrap();
         let dirs = LinuxDesktopDirs::from_env(&user_home, None, None);
         let exe = Path::new("/opt/osminiai/osminiai");
-        let osminiai_home = tmp.path().join("my data/.osminiai");
+        let osminiai_home = tmp.path().join("my data").join(".osminiai");
 
         let mut result = json!({"ok": true, "home": &osminiai_home});
         apply_linux_desktop_entries(&dirs, exe, &osminiai_home, true, true, false, &mut result)
             .unwrap();
 
         let app_file = user_home.join(".local").join("share").join("applications").join("osminiai.desktop");
-        let desktop_file = user_home.join("Desktop/osminiai.desktop");
+        let desktop_file = user_home.join("Desktop").join("osminiai.desktop");
         let autostart_file = user_home.join(".config").join("autostart").join("osminiai.desktop");
 
         assert!(app_file.is_file());
@@ -458,9 +458,9 @@ mod tests {
         )
         .unwrap();
 
-        assert!(xdg_data.join("applications/osminiai.desktop").is_file());
-        assert!(xdg_config.join("autostart/osminiai.desktop").is_file());
-        assert!(!user_home.join("Desktop/osminiai.desktop").exists());
+        assert!(xdg_data.join("applications").join("osminiai.desktop").is_file());
+        assert!(xdg_config.join("autostart").join("osminiai.desktop").is_file());
+        assert!(!user_home.join("Desktop").join("osminiai.desktop").exists());
         assert_eq!(result["start_menu"], "installed");
         assert_eq!(result["shortcut"], "skipped");
         assert_eq!(result["autostart"], "installed");
