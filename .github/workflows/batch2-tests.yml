@@ -22,10 +22,8 @@ jobs:
       - name: Build osminiai binary for real Linux e2e checks
         if: always()
         run: cargo build --locked --bin osminiai
-      - name: "Real e2e: #30 Linux shortcuts, #16 portable Node & Ollama installs, #19 manual update -> rollback"
+      - name: "Real e2e: #30 Linux shortcuts, #16 portable Node & Ollama installs (no token), #19 manual update -> rollback, #33 active UFW check"
         if: always()
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p "$RUNNER_TEMP/ev"
           set +e
