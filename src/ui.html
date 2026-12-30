@@ -193,7 +193,7 @@
       <select id="session"></select>
       <span id="live" class="pill">Connecting…</span>
       <span id="version-pill" class="pill off">Version</span>
-      <span id="update-pill" class="pill off">Updates</span>
+      <span id="update-pill" class="pill off shell-update-hidden" hidden>Updates</span>
     </div>
   </header>
   <div class="layout">
@@ -550,7 +550,7 @@
           <div id="bot-thread" role="log"></div>
           <p id="bot-status" role="status"></p>
           <form class="row" id="bot-send">
-            <input id="bot-input" aria-label="Message" style="flex:1;min-width:0" placeholder="Ask this agent…" required autocomplete="off">
+            <textarea id="bot-input" rows="1" aria-label="Message" style="flex:1;min-width:0" placeholder="Ask this agent…" required autocomplete="off" title="Enter to send, Shift+Enter for a new line"></textarea>
             <button class="primary" id="bot-submit">Send</button>
           </form>
         </div>
@@ -1121,13 +1121,144 @@
             system_prompt:prompt,read_workspace_chat:true,read_workspace_files:true,private:lanes[lane]==="local-private"}); if (target==="bot-from") { mmReset(); mmRecommend().catch(e => { mmOut.textContent = e.message; }); } });
         }
       }
+      function splitChatAttachments(raw) {
+        const text = String(raw == null ? "" : raw);
+        let matches = [...text.matchAll(/(?:^|\r?\n\r?\n)Attached file ([^\r\n:]+?):(?:\r?\n|(?=$))/g)];
+        // Older messages were passed through a single-line composer, which removed newlines.
+        if (!matches.length && !text.includes("\n")) {
+          matches = [...text.matchAll(/Attached file ([^:\r\n]{1,240}):/g)];
+        }
+        if (!matches.length) return {text, files: []};
+        return {
+          text: text.slice(0, matches[0].index),
+          files: matches.map((m, i) => ({
+            path: m[1],
+            text: text.slice(m.index + m[0].length, i + 1 < matches.length ? matches[i + 1].index : text.length)
+          }))
+        };
+      }
+      window.splitChatAttachments = splitChatAttachments;
+
+      function chatAttachmentSummary(raw) {
+        const parts = splitChatAttachments(raw);
+        if (!parts.files.length) return String(raw || "");
+        return [parts.text, parts.files.map(f => "Attachment: " + f.path).join(", ")].filter(Boolean).join(" ");
+      }
+      window.chatAttachmentSummary = chatAttachmentSummary;
+
+      function toolField(step, keys, outputFirst = false) {
+        const sources = outputFirst ? [step.output_preview, step.args_summary] : [step.args_summary, step.output_preview];
+        for (const source of sources) {
+          if (source == null) continue;
+          const raw = typeof source === "string" ? source : JSON.stringify(source);
+          let obj = null;
+          try { obj = JSON.parse(raw); } catch (_) {}
+          for (const key of keys) {
+            if (obj && typeof obj === "object" && typeof obj[key] === "string" && obj[key]) return obj[key];
+            const match = raw.match(new RegExp('"' + key + '"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"'));
+            if (match) {
+              try { return JSON.parse('"' + match[1] + '"'); } catch (_) { return match[1]; }
+            }
+          }
+          for (const key of keys) {
+            const match = raw.match(new RegExp("(?:^|[,\\s])" + key + "=([^,\\s]+)"));
+            if (match) return match[1];
+          }
+        }
+        return "";
+      }
+
+      function describeToolStep(step) {
+        const tool = String(step.tool || "");
+        const output = String(step.output_preview == null ? "" : step.output_preview);
+        const denied = !step.ok && /user denied|denied by (?:the )?user|action denied|user declined/i.test(output);
+        const writing = ["vfs_write", "write_file", "vfs_append", "edit_file", "vfs_delete"].includes(tool);
+        // Write arguments can be truncated before the path; the output usually contains it.
+        const path = toolField(step, ["path", "file_path", "workspace_path"], writing);
+        const name = path ? (path.split(/[\\/]/).pop() || path) : "";
+        const short = value => {
+          const s = String(value || "").replace(/\s+/g, " ").trim();
+          return s.length > 70 ? s.slice(0, 67) + "…" : s;
+        };
+        let past, verb;
+        switch (tool) {
+          case "vfs_write": case "write_file":
+            past = "Saved " + (name || "a file"); verb = "save " + (name || "a file"); break;
+          case "vfs_append":
+            past = "Added to " + (name || "a file"); verb = "add to " + (name || "a file"); break;
+          case "edit_file":
+            past = "Edited " + (name || "a file"); verb = "edit " + (name || "a file"); break;
+          case "vfs_read": case "read_file":
+            past = "Read " + (name || "a file"); verb = "read " + (name || "a file"); break;
+          case "vfs_delete": case "delete_file":
+            past = "Deleted " + (name || "a file"); verb = "delete " + (name || "a file"); break;
+          case "vfs_list": case "list_files":
+            past = path ? "Listed files in " + short(path) : "Listed workspace files";
+            verb = path ? "list files in " + short(path) : "list workspace files"; break;
+          case "skill_run": case "run_skill": {
+            const slug = toolField(step, ["name", "slug", "skill"]);
+            const skill = slug ? slug.replace(/[-_]+/g, " ").replace(/\b\w/g, c => c.toUpperCase()) : "";
+            past = skill ? "Ran " + skill : "Ran a skill";
+            verb = skill ? "run " + skill : "run a skill"; break;
+          }
+          case "media_generate": {
+            const kind = toolField({args_summary: step.args_summary}, ["category"]) === "video" ? "video" : "image";
+            const article = kind === "video" ? "a video" : "an image";
+            past = "Made " + article; verb = "make " + article; break;
+          }
+          case "web_search": {
+            const q = short(toolField({args_summary: step.args_summary}, ["query"]));
+            past = q ? "Searched the web for “" + q + "”" : "Searched the web";
+            verb = "search the web"; break;
+          }
+          case "web_fetch": case "http_fetch": case "http_get":
+            past = "Read a web page"; verb = "read a web page"; break;
+          case "snapshot_create": case "create_snapshot":
+            past = "Saved a snapshot"; verb = "save a snapshot"; break;
+          case "snapshot_restore": case "restore_snapshot":
+            past = "Restored a snapshot"; verb = "restore a snapshot"; break;
+          case "run_command": case "shell": case "shell_exec":
+            past = "Ran a command"; verb = "run a command"; break;
+          default: {
+            const label = tool.replace(/^(vfs|mcp)_/, "").replace(/_/g, " ").trim();
+            past = label ? "Completed: " + label + (name ? " (" + name + ")" : "") : "Completed an action";
+            verb = label ? "complete " + label + (name ? " (" + name + ")" : "") : "complete an action";
+          }
+        }
+        if (denied) {
+          const gerund = {
+            "save":"saving", "add":"adding", "edit":"editing", "read":"reading",
+            "delete":"deleting", "list":"listing", "run":"running", "make":"making",
+            "search":"searching", "restore":"restoring", "complete":"completing"
+          };
+          const first = verb.split(" ")[0];
+          const phrase = gerund[first] ? gerund[first] + verb.slice(first.length) : verb;
+          return {label: "You denied " + phrase, state: "denied"};
+        }
+        if (!step.ok) return {label: "Couldn't " + verb, state: "failed"};
+        return {label: past, state: "done"};
+      }
+
       function actions(row, steps) {
         for (const step of steps || []) {
           const detail = document.createElement("details"), summary = document.createElement("summary");
-          summary.append(pill(step.tool+" · "+(step.ok?"OK":"Error"),step.ok)," "+step.args_summary);
-          const preview = document.createElement("p");
-          preview.textContent = step.output_preview;
-          detail.append(summary,preview);
+          const info = describeToolStep(step);
+          detail.className = "chat-tool-step chat-tool-" + info.state;
+          const label = document.createElement("span");
+          label.className = "chat-tool-label";
+          label.textContent = info.label;
+          const more = document.createElement("span");
+          more.className = "chat-details-hint";
+          more.textContent = "Details";
+          summary.append(label, more);
+          const preview = document.createElement("pre");
+          preview.className = "chat-raw-details";
+          let output = step.output_preview == null ? "" : String(step.output_preview);
+          try { output = JSON.stringify(JSON.parse(output), null, 2); } catch (_) {}
+          let args = step.args_summary == null ? "" : String(step.args_summary);
+          try { args = JSON.stringify(JSON.parse(args), null, 2); } catch (_) {}
+          preview.textContent = String(step.tool || "") + "\n\nInput:\n" + args + "\n\nResult:\n" + output;
+          detail.append(summary, preview);
           row.append(detail);
         }
       }
@@ -1652,10 +1783,37 @@
         }
         for (const m of history) {
           const row = document.createElement("article"), body = document.createElement("p");
+          body.className = "chat-message-text";
           body.textContent = m.content;
           row.append(pill(m.role==="user"?"You":a.name,m.role==="assistant"));
           actions(row,m.tool_steps);
-          row.append(body);
+          const parts = m.role === "user" ? splitChatAttachments(m.content) : null;
+          if (parts && parts.files.length) {
+            body.textContent = parts.text;
+            if (parts.text) row.append(body);
+            const chips = document.createElement("div");
+            chips.className = "chat-attachment-list";
+            for (const file of parts.files) {
+              const chip = document.createElement("details");
+              chip.className = "chat-attachment-chip";
+              const summary = document.createElement("summary");
+              const icon = document.createElement("span");
+              icon.setAttribute("aria-hidden", "true");
+              icon.textContent = "📎";
+              const filename = document.createElement("span");
+              filename.textContent = file.path;
+              summary.title = file.path;
+              summary.append(icon, filename);
+              const content = document.createElement("pre");
+              content.className = "chat-raw-details";
+              content.textContent = file.text || "(Empty file)";
+              chip.append(summary, content);
+              chips.append(chip);
+            }
+            row.append(chips);
+          } else {
+            row.append(body);
+          }
           if (m.context) {
             const note = document.createElement("small");
             note.className = "muted";
@@ -1668,7 +1826,7 @@
           const card = document.createElement("article"), title = document.createElement("strong"), args = document.createElement("pre");
           card.className = "card";
           const question = document.createElement("p");
-          question.textContent = pending.message;
+          question.textContent = chatAttachmentSummary(pending.message);
           card.append(question);
           actions(card,pending.tool_steps);
           title.textContent = "Confirm "+pending.tool+" · "+pending.summary;
@@ -1681,7 +1839,10 @@
             try {
               await request(url+"/approve","POST",{approval_id:pending.id,approve});
             } finally {
-              if (url===current()) await thread();
+              if (url===current()) {
+                await thread();
+                if (approve && window.scrollChatToNewest) window.scrollChatToNewest();
+              }
             }
           });
           const yes = button(card,"Approve & Run",decide(true),"primary"), no = button(card,"Deny",decide(false));
@@ -1778,6 +1939,17 @@
         $("bot-env").value = "";
       };
       pick.onchange = run(async () => { $("bot-input").value = ""; await thread(); });
+      pick.addEventListener("shell-refresh-thread", async event => {
+        const url = current();
+        try {
+          await thread();
+          if (event.detail && event.detail.scroll && url === current() && window.scrollChatToNewest) {
+            window.scrollChatToNewest();
+          }
+        } catch (err) {
+          $("bot-status").textContent = err.message;
+        }
+      });
       // Recommend a model: rules run on this PC, no AI call. Never saves by itself.
       const mmOut = $("bot-recommend-out"), mmTest = $("bot-test-out");
       let mmPrivacy = "", mmLast = null;
@@ -1869,25 +2041,60 @@
       $("bot-clear").onclick = run(async () => {
         if (confirm("Clear this conversation?")) { await request(current()+"/messages","DELETE"); await thread(); }
       });
+$("bot-input").addEventListener("keydown", event => {
+        if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+          event.preventDefault();
+          if (!$("bot-submit").disabled) $("bot-send").requestSubmit();
+        }
+      });
+      const resizeComposer = () => {
+        const input = $("bot-input");
+        input.style.height = "auto";
+        input.style.height = Math.min(Math.max(input.scrollHeight + 2, 42), 160) + "px";
+      };
+      window.resizeChatComposer = resizeComposer;
+      $("bot-input").addEventListener("input", resizeComposer);
       $("bot-send").onsubmit = run(async () => {
         const input = $("bot-input"), url = current();
+        const agentId = pick.value;
+        const outgoing = window.__shellOutgoing;
+        window.__shellOutgoing = null;
+        const custom = outgoing && outgoing.agentId === agentId ? outgoing : null;
+        const message = custom ? custom.message : input.value;
         $("bot-submit").disabled = input.disabled = true;
         $("bot-status").textContent = "Waiting for reply…";
         try {
-          const res = await request(url+"/chat","POST",{message:input.value,session:state.session});
+          const res = await request(url+"/chat","POST",{message,session:state.session});
           if (url===current()) {
             if (res && res.needs_paid_approval) {
-              $("bot-status").textContent = res.reply || "Paid cloud approval required in Approvals.";
-              toast(res.reply || "Paid cloud approval required");
+              input.value = "";
+              $("bot-status").textContent = "Waiting for your approval. Your message is saved and nothing has been sent online.";
+              toast("Paid cloud approval required");
+            } else if (res && res.paid_cloud_denied) {
+              input.value = custom && custom.draft !== undefined ? custom.draft : message;
+              if (custom && custom.restore) custom.restore();
+              $("bot-status").textContent = "Paid cloud was denied. Nothing was sent online. Your message is back in the composer.";
             } else {
               input.value = "";
               await thread();
+              if (custom && custom.resend && window.scrollChatToNewest) window.scrollChatToNewest();
+              if (url === current()) {
+                const box = $("bot-thread");
+                box.scrollTop = box.scrollHeight;
+              }
             }
           }
           await proposals();
-        } finally { $("bot-submit").disabled = input.disabled = false; }
+        } catch (err) {
+          if (custom && custom.restore && url === current()) custom.restore();
+          throw err;
+        } finally {
+          $("bot-submit").disabled = input.disabled = false;
+          resizeComposer();
+          if (window.renderPendingChatAttachments) window.renderPendingChatAttachments();
+        }
       });
-      setInterval(() => { if (state.panel === "bot-chat" && !document.hidden) proposals(); }, 5000);
+            setInterval(() => { if (state.panel === "bot-chat" && !document.hidden) proposals(); }, 5000);
       return {refresh,load,proposals};
     })();
 
@@ -1927,10 +2134,16 @@
         state.session = current;
       }
       select.value = state.session;
+      const selectedSession = select.selectedOptions[0];
+      select.title = selectedSession ? selectedSession.textContent : "";
     }
 
+    let updateRequestSeq = 0, updateAppliedSeq = 0;
     async function loadUpdate() {
+      const seq = ++updateRequestSeq;
       const data = await api("/api/update/status");
+      if (seq < updateAppliedSeq) return;
+      updateAppliedSeq = seq;
       $("version-pill").textContent = "v" + (data.current_version || "");
       $("version-pill").className = "pill off";
       const pill = $("update-pill");
@@ -1964,6 +2177,14 @@
         button.disabled = false;
         button.textContent = "Check / Install Update";
       }
+      // Derive visibility from the server state on every poll, including the first one after a refresh.
+      const showUpdate = ["downloading", "verifying", "installing", "restarting", "failed"].includes(data.phase)
+        || (!!data.update_available && data.phase !== "checking");
+      pill.dataset.updateVisible = showUpdate ? "true" : "false";
+      pill.hidden = !showUpdate;
+      pill.classList.toggle("shell-update-hidden", !showUpdate);
+      if (showUpdate) pill.style.removeProperty("display");
+      else pill.style.setProperty("display", "none", "important");
     }
 
     let remoteFeed;

@@ -467,13 +467,23 @@
           !txt ||
           txt === "updates" ||
           txt === "up to date" ||
-          txt === "checking…" ||
-          txt === "checking..." ||
           txt.indexOf("checking") === 0;
-        updatePillEl.classList.toggle("shell-update-hidden", hideIt);
-        if (hideIt) updatePillEl.setAttribute("hidden", "");
-        else updatePillEl.removeAttribute("hidden");
-        updatePillEl.style.setProperty("display", hideIt ? "none" : "", hideIt ? "important" : "");
+        if (updatePillEl.dataset.updateVisible === "false") hideIt = true;
+        else if (updatePillEl.dataset.updateVisible === "true") hideIt = false;
+        if (updatePillEl.classList.contains("shell-update-hidden") !== hideIt) {
+          updatePillEl.classList.toggle("shell-update-hidden", hideIt);
+        }
+        if (hideIt !== updatePillEl.hasAttribute("hidden")) {
+          if (hideIt) updatePillEl.setAttribute("hidden", "");
+          else updatePillEl.removeAttribute("hidden");
+        }
+        if (hideIt) {
+          if (updatePillEl.style.getPropertyValue("display") !== "none" || updatePillEl.style.getPropertyPriority("display") !== "important") {
+            updatePillEl.style.setProperty("display", "none", "important");
+          }
+        } else if (updatePillEl.style.getPropertyValue("display")) {
+          updatePillEl.style.removeProperty("display");
+        }
       }
       if (updatePillEl) {
         syncUpdatePillVisibility();
@@ -484,9 +494,13 @@
             characterData: true,
             subtree: true,
             attributes: true,
-            attributeFilter: ["class"]
+            attributeFilter: ["class", "style", "hidden", "data-update-visible"]
           });
         }
+        window.addEventListener("pageshow", syncUpdatePillVisibility);
+        document.addEventListener("visibilitychange", function () {
+          if (!document.hidden) syncUpdatePillVisibility();
+        });
       }
 
       // ==================== 3. Build Sub-tab Bars ====================
@@ -1263,10 +1277,14 @@
           }
           var a = activeAgentObj();
           if (a) rememberAgentFiles(a.id, [safeName]);
-          appendSyntheticThreadCard("shell-msg-user shell-attach-card", [
-            el("span", { class: "pill", text: "Attached file" }),
-            createFileCard(safeName, { previewImage: false })
-          ]);
+          if (attachAgent) {
+            renderPendingChatAttachments();
+          } else {
+            appendSyntheticThreadCard("shell-msg-user shell-attach-card", [
+              el("span", { class: "pill", text: "Attached file" }),
+              createFileCard(safeName, { previewImage: false })
+            ]);
+          }
           showToast("Attached " + safeName);
           if (botStatusEl) botStatusEl.textContent = "";
           loadOverviewCompactLists();
@@ -1281,17 +1299,55 @@
       });
 
       // ---- Stage 2 Feature 4b: Run a skill from chat ----
+      function describeSkillStep(step) {
+        var out = step && step.output && typeof step.output === "object" ? step.output : {};
+        var action = String(step && step.action || "");
+        var id = String(step && step.id || "");
+        var target = id ? formatSkillName(id) : "";
+        var ok = step && step.ok !== false;
+        if (action === "http_fetch" || action === "http_get" || action === "http_request") {
+          var status = Number(out.status || 0);
+          if (ok && (!status || (status >= 200 && status < 400))) {
+            return (target || "The online service") + " responded";
+          }
+          return (target || "The online service") + " did not respond successfully";
+        }
+        if (action === "vfs_write" || action === "write_file") {
+          var path = String(out.path || "");
+          var file = path ? path.split("/").pop() : "a file";
+          return ok ? "Saved " + file : "Couldn't save " + file;
+        }
+        if (action === "vfs_read" || action === "read_file") {
+          var readPath = String(out.path || "");
+          var readFile = readPath ? readPath.split("/").pop() : "a file";
+          return ok ? "Read " + readFile : "Couldn't read " + readFile;
+        }
+        if (action === "vfs_list") return ok ? "Listed workspace files" : "Couldn't list workspace files";
+        var label = target || (action ? action.replace(/_/g, " ") : "step");
+        return ok ? "Completed " + label : "Couldn't complete " + label;
+      }
+
       async function runSkillFromChat(slug, vars) {
         var friendly = formatSkillName(slug);
         var statusPill = el("span", { class: "pill warn", text: "Running…" });
-        var outputEl = el("pre", { class: "shell-skill-output", text: "Running " + friendly + "…" });
+        var outputEl = el("div", { class: "shell-skill-summary", text: "Running " + friendly + "…" });
+        var rawDetails = el("pre", { class: "chat-raw-details" });
+        var details = el("details", { class: "shell-skill-details", hidden: true }, [
+          el("summary", { text: "Details" }), rawDetails
+        ]);
         appendSyntheticThreadCard("shell-msg-agent shell-skill-result-card", [
           el("div", { class: "shell-inline-card-head" }, [
             el("strong", { text: "Skill · " + friendly }),
             statusPill
           ]),
-          outputEl
+          outputEl,
+          details
         ]);
+        function showRaw(value) {
+          if (value === undefined || value === null || value === "") return;
+          rawDetails.textContent = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+          details.hidden = false;
+        }
         try {
           var body = JSON.stringify({ session: currentSessionId(), vars: vars || {} });
           var opts = {
@@ -1306,23 +1362,58 @@
           var txt = await res.text();
           var data = {};
           try { data = txt ? JSON.parse(txt) : {}; } catch (_) { data = { error: txt }; }
+          showRaw(data && data.result !== undefined ? data.result : data);
           if (!res.ok) {
-            throw new Error(data.error || ("HTTP " + res.status));
+            throw new Error(data && data.error ? (typeof data.error === "string" ? data.error : "The skill returned an error.") : ("The skill could not run (HTTP " + res.status + ")."));
           }
           var ok = data.ok !== false && !(data.result && data.result.ok === false);
           statusPill.className = ok ? "pill" : "pill bad";
           statusPill.textContent = ok ? "Done" : "Failed";
           var resultObj = data.result !== undefined ? data.result : data;
-          outputEl.textContent = typeof resultObj === "string"
-            ? resultObj
-            : JSON.stringify(resultObj, null, 2);
+          outputEl.replaceChildren();
+          var parsedText = null;
+          if (typeof resultObj === "string") {
+            try { parsedText = JSON.parse(resultObj); } catch (_) {}
+          }
+          if (typeof resultObj === "string" && (parsedText === null || typeof parsedText !== "object")) {
+            outputEl.appendChild(el("p", { text: resultObj || (ok ? friendly + " finished." : friendly + " failed.") }));
+          } else {
+            var result = parsedText && typeof parsedText === "object" ? parsedText : (resultObj || {});
+            var steps = Array.isArray(result.steps) ? result.steps : [];
+            var headline;
+            if (typeof result.message === "string" && result.message.trim() && !/^[\s]*[\[{]/.test(result.message)) {
+              headline = result.message;
+            } else if (result.dry_run) {
+              headline = ok ? friendly + " test run finished. Nothing was changed." : friendly + " test run failed.";
+            } else if (ok) {
+              headline = friendly + " finished" + (steps.length ? ". All " + steps.length + (steps.length === 1 ? " step" : " steps") + " completed." : ".");
+            } else {
+              var failed = steps.filter(function (st) { return st && st.ok === false; }).length;
+              headline = friendly + " didn't finish" + (failed ? ". " + failed + " of " + steps.length + " steps failed." : ".");
+            }
+            outputEl.appendChild(el("p", { text: headline }));
+            if (steps.length) {
+              outputEl.appendChild(el("ul", { class: "shell-skill-steps" }, steps.map(function (st) {
+                return el("li", { text: describeSkillStep(st || {}) });
+              })));
+            } else if (Array.isArray(result.artifacts) && result.artifacts.length) {
+              outputEl.appendChild(el("p", { text: "Saved " + result.artifacts.map(function (f) { return String(f).split("/").pop(); }).join(", ") + "." }));
+            }
+            if (result.rolled_back) outputEl.appendChild(el("p", { text: "Changes made by this skill were undone." }));
+          }
           loadOverviewCompactLists();
           if (shellState.activeSideTab === "files") loadSideFiles();
         } catch (err) {
           statusPill.className = "pill bad";
-          statusPill.textContent = "Error";
-          outputEl.textContent = (err && err.message) ? err.message : "Could not run skill.";
+          statusPill.textContent = "Failed";
+          var errorText = err && err.message ? String(err.message) : "Could not run skill.";
+          if (/^\s*[\[{<]/.test(errorText)) {
+            showRaw(errorText);
+            errorText = "Could not run " + friendly + ".";
+          }
+          outputEl.textContent = errorText;
         }
+        if (botThreadEl) botThreadEl.scrollTop = botThreadEl.scrollHeight;
       }
 
       async function openSkillPickerDock() {
@@ -1948,6 +2039,55 @@
         openRentedGpuDock();
       });
 
+      var newestScrollCleanup = null;
+      function scrollChatToNewest() {
+        if (!botThreadEl) return;
+        if (newestScrollCleanup) newestScrollCleanup();
+        var agent = ($("bot-select") || {}).value;
+        var stopped = false;
+        var timers = [];
+        var observer = null;
+        var mutation = null;
+        function stop() {
+          stopped = true;
+          timers.forEach(clearTimeout);
+          timers = [];
+          if (observer) observer.disconnect();
+          if (mutation) mutation.disconnect();
+          botThreadEl.removeEventListener("wheel", stop);
+          botThreadEl.removeEventListener("touchstart", stop);
+          botThreadEl.removeEventListener("pointerdown", stop);
+          if (newestScrollCleanup === stop) newestScrollCleanup = null;
+        }
+        function go() {
+          if (stopped) return;
+          if (($("bot-select") || {}).value !== agent) { stop(); return; }
+          botThreadEl.scrollTop = botThreadEl.scrollHeight;
+        }
+        newestScrollCleanup = stop;
+        go();
+        requestAnimationFrame(function () { go(); requestAnimationFrame(go); });
+        if (window.ResizeObserver) {
+          observer = new ResizeObserver(go);
+          observer.observe(botThreadEl);
+        }
+        function observeChildren() {
+          if (!observer) return;
+          Array.prototype.forEach.call(botThreadEl.children, function (child) { observer.observe(child); });
+        }
+        observeChildren();
+        if (window.MutationObserver) {
+          mutation = new MutationObserver(function () { observeChildren(); go(); });
+          mutation.observe(botThreadEl, { childList: true, subtree: true });
+        }
+        [150, 450, 900, 1600, 2500].forEach(function (ms) { timers.push(setTimeout(go, ms)); });
+        timers.push(setTimeout(stop, 3500));
+        botThreadEl.addEventListener("wheel", stop, { passive: true });
+        botThreadEl.addEventListener("touchstart", stop, { passive: true });
+        botThreadEl.addEventListener("pointerdown", stop, { passive: true });
+      }
+      window.scrollChatToNewest = scrollChatToNewest;
+
       // ---- Stage 2 Feature 2: Inline Approvals in chat (including paid-cloud approval) ----
       function renderInlineApprovals() {
         var list = [];
@@ -2009,7 +2149,7 @@
                 showToast(decision === "allow" ? "Allowed" : "Denied");
                 if (botStatusEl) botStatusEl.textContent = "";
                 var sel = $("bot-select");
-                if (sel) sel.dispatchEvent(new Event("change"));
+                if (sel) sel.dispatchEvent(new CustomEvent("shell-refresh-thread", { detail: { scroll: decision === "allow" } }));
                 setTimeout(function () { syncInlineApprovals(); scheduleSyncThreadFileCards(); }, 400);
                 return;
               }
@@ -2027,35 +2167,97 @@
               });
               renderInlineApprovals();
 
+              var paidAgentId = (item.detail && item.detail.agent_id) || (savedPaid && savedPaid.id === item.id && savedPaid.agentId) || "";
+              var paidSavedMessage =
+                loadPaidMessage(item.id) ||
+                (savedPaid && savedPaid.id === item.id && savedPaid.message) ||
+                (paidAgentId && shellState.pendingChatMessage[paidAgentId]) ||
+                "";
               if (decision === "allow" && isPaid) {
                 var activeA = activeAgentObj();
-                var targetAgentId = (item.detail && item.detail.agent_id) || (savedPaid && savedPaid.agentId) || (activeA && activeA.id) || "";
-                var msgToResend =
-                  (savedPaid && savedPaid.message) ||
-                  (targetAgentId && shellState.pendingChatMessage[targetAgentId]) ||
-                  loadPaidMessage(item.id) ||
-                  "";
+                var targetAgentId = paidAgentId || (activeA && activeA.id) || "";
+                var msgToResend = paidSavedMessage;
                 var alreadyResent = shellState.resentPaidApprovals[item.id];
                 shellState.resentPaidApprovals[item.id] = true;
                 if (targetAgentId) shellState.pendingChatMessage[targetAgentId] = "";
                 clearPaidMessage(item.id);
                 if (msgToResend && botInputEl && botSendForm && !alreadyResent) {
-                  botInputEl.value = msgToResend;
                   showToast("Approved — sending message…");
-                  setTimeout(function () {
+                  setTimeout(async function () {
                     try {
-                      if (typeof botSendForm.requestSubmit === "function") {
-                        botSendForm.requestSubmit();
-                      } else if (botSubmitBtn) {
-                        botSubmitBtn.click();
+                      var currentAgent = activeAgentObj();
+                      if (!currentAgent || currentAgent.id !== targetAgentId) {
+                        // Send approved work only to the agent that requested it.
+                        await fetchJson("/api/agents/" + encodeURIComponent(targetAgentId) + "/chat", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ message: msgToResend, session: currentSessionId() })
+                        });
+                        return;
                       }
-                    } catch (_) {}
+                      var existingDraft = botInputEl.value;
+                      var parsed = window.splitChatAttachments(msgToResend);
+                      window.__shellOutgoing = {
+                        agentId: targetAgentId,
+                        message: msgToResend,
+                        draft: parsed.text,
+                        resend: true
+                      };
+                      botInputEl.value = parsed.text || "Attached file";
+                      if (botStatusEl) botStatusEl.textContent = "";
+                      botSendForm.requestSubmit();
+                      if (existingDraft && existingDraft !== parsed.text) {
+                        var restoreTimer = setInterval(function () {
+                          if (botInputEl.disabled) return;
+                          clearInterval(restoreTimer);
+                          if (($("bot-select") || {}).value === targetAgentId && !botInputEl.value) {
+                            botInputEl.value = existingDraft;
+                            if (window.resizeChatComposer) window.resizeChatComposer();
+                          }
+                        }, 100);
+                      }
+                    } catch (err) {
+                      if (botStatusEl) botStatusEl.textContent = (err && err.message) || "Could not send the approved message.";
+                    }
                   }, 60);
                 } else {
                   showToast("Approved");
+                  scrollChatToNewest();
                 }
               } else if (decision === "deny") {
-                if (botStatusEl) botStatusEl.textContent = isPaid ? "Paid cloud was denied. Nothing was sent online." : "Action denied.";
+                if (isPaid) {
+                  var denyAgent = activeAgentObj();
+                  var sameAgent = denyAgent && (!paidAgentId || denyAgent.id === paidAgentId);
+                  var existingAttachments = sameAgent && shellState.attachedForAgent && shellState.attachedForAgent[denyAgent.id];
+                  var restored = false;
+                  if (paidSavedMessage && sameAgent && botInputEl && !botInputEl.value.trim() && !(existingAttachments && existingAttachments.length)) {
+                    var deniedParts = window.splitChatAttachments(paidSavedMessage);
+                    botInputEl.value = deniedParts.text;
+                    if (deniedParts.files.length) {
+                      shellState.attachedForAgent = shellState.attachedForAgent || {};
+                      shellState.attachedForAgent[denyAgent.id] = deniedParts.files;
+                    }
+                    restored = true;
+                    renderPendingChatAttachments();
+                    if (window.resizeChatComposer) window.resizeChatComposer();
+                    botInputEl.focus();
+                  }
+                  if (paidAgentId) shellState.pendingChatMessage[paidAgentId] = "";
+                  clearPaidMessage(item.id);
+                  if (sameAgent && botStatusEl) {
+                    botStatusEl.textContent = "Paid cloud was denied. Nothing was sent online." +
+                      (restored ? " Your message is back in the composer." :
+                        (paidSavedMessage ? " Your current draft was kept. The denied message is below." : ""));
+                    if (!restored && paidSavedMessage) {
+                      appendSyntheticThreadCard("shell-msg-agent shell-denied-message", [
+                        el("p", { text: "Denied message: " + window.chatAttachmentSummary(paidSavedMessage) })
+                      ]);
+                      scrollChatToNewest();
+                    }
+                  }
+                } else if (botStatusEl) {
+                  botStatusEl.textContent = "Action denied.";
+                }
                 showToast("Denied");
               } else {
                 showToast("Allowed");
@@ -2117,7 +2319,7 @@
                 agentId: a.id,
                 tool: pa.tool,
                 summary: friendlyToolApproval(pa),
-                reason: pa.message ? ("For your message: " + pa.message) : ""
+                reason: pa.message ? ("For your message: " + window.chatAttachmentSummary(pa.message)) : ""
               };
             } else if (shellState.agentToolPending && shellState.agentToolPending.agentId === a.id) {
               shellState.agentToolPending = null;
@@ -2163,9 +2365,45 @@
         try { localStorage.removeItem("shell-paid-msg-" + id); } catch (_) {}
       }
 
+      var pendingAttachmentsEl = el("div", { id: "shell-pending-attachments", hidden: true });
+      if (botSendForm && botSendForm.parentNode) botSendForm.parentNode.insertBefore(pendingAttachmentsEl, botSendForm);
+      var pendingAttachmentKey = "";
+      function renderPendingChatAttachments() {
+        var a = activeAgentObj();
+        var files = a && shellState.attachedForAgent && shellState.attachedForAgent[a.id] || [];
+        var key = JSON.stringify([a && a.id, files.map(function (f) { return f.path; }), !!(botSendForm && botSendForm.hidden)]);
+        if (key === pendingAttachmentKey) return;
+        pendingAttachmentKey = key;
+        pendingAttachmentsEl.replaceChildren();
+        pendingAttachmentsEl.hidden = !files.length || !!(botSendForm && botSendForm.hidden);
+        files.forEach(function (f, idx) {
+          var remove = el("button", {
+            type: "button",
+            class: "ghost",
+            "aria-label": "Remove attachment " + f.path,
+            text: "×",
+            onclick: function () {
+              var currentFiles = shellState.attachedForAgent[a.id] || [];
+              currentFiles.splice(idx, 1);
+              renderPendingChatAttachments();
+            }
+          });
+          pendingAttachmentsEl.appendChild(el("span", { class: "shell-pending-attachment" }, [
+            el("span", { text: "📎 " + f.path }), remove
+          ]));
+        });
+      }
+      window.renderPendingChatAttachments = renderPendingChatAttachments;
+      setInterval(renderPendingChatAttachments, 500);
+
       // Hook #bot-send submit (capture phase) for plain-word media detection & pending message tracking
       if (botSendForm && botInputEl) {
         botSendForm.addEventListener("submit", function (ev) {
+          if (window.__shellOutgoing && window.__shellOutgoing.resend) {
+            shellState.pendingChatMessage[window.__shellOutgoing.agentId] = window.__shellOutgoing.message;
+            return;
+          }
+          window.__shellOutgoing = null;
           var text = (botInputEl.value || "").trim();
           var intent = detectMediaIntent(text);
           if (intent) {
@@ -2187,9 +2425,20 @@
               var extra = att.map(function (f) {
                 return "\n\nAttached file " + f.path + ":\n" + f.text;
               }).join("");
-              botInputEl.value = text + extra;
+              var attachedNow = att.slice();
               shellState.attachedForAgent[a.id] = [];
-              text = botInputEl.value;
+              var draftText = text;
+              text = text + extra;
+              window.__shellOutgoing = {
+                agentId: a.id,
+                message: text,
+                draft: draftText,
+                restore: function () {
+                  shellState.attachedForAgent[a.id] = attachedNow.concat(shellState.attachedForAgent[a.id] || []);
+                  renderPendingChatAttachments();
+                }
+              };
+              renderPendingChatAttachments();
             }
             shellState.pendingChatMessage[a.id] = text;
           }
@@ -2208,7 +2457,7 @@
             try {
               var parsedBody = JSON.parse(init.body);
               if (parsedBody && typeof parsedBody.message === "string") {
-                sentMessage = parsedBody.message.trim();
+                sentMessage = parsedBody.message;
               }
             } catch (_) {}
           }

@@ -2805,3 +2805,181 @@ body.shell-ready.view-chat #bot-thread article.card { display: none !important; 
 #shell-topbar #update-pill[hidden] { display: none !important; }
 body.shell-ready.view-chat #approval-banner { display: none !important; }
 #shell-topbar #update-pill.pill.off { display: none !important; }
+
+/* Stage 4: readable chat, attachments, and top bar */
+#bot-thread article p.chat-message-text,
+body.shell-ready.view-chat #bot-thread article p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+#bot-thread details.chat-tool-step {
+  margin: 7px 0;
+  font-size: 13px;
+  color: var(--text);
+}
+#bot-thread .chat-tool-step > summary,
+.shell-skill-details > summary {
+  cursor: pointer;
+  line-height: 1.45;
+}
+#bot-thread .chat-tool-label {
+  color: var(--text);
+  font-weight: 500;
+}
+#bot-thread .chat-details-hint {
+  display: inline-block;
+  margin-left: 9px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+#bot-thread .chat-tool-denied .chat-tool-label {
+  color: var(--muted);
+  font-weight: 400;
+}
+#bot-thread .chat-tool-failed .chat-tool-label {
+  color: #fca5a5;
+}
+#bot-thread .chat-raw-details {
+  margin: 6px 0 2px;
+  padding: 9px 10px;
+  max-height: 280px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.chat-attachment-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 8px;
+}
+#bot-thread details.chat-attachment-chip {
+  max-width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.16);
+}
+#bot-thread details.chat-attachment-chip[open] {
+  flex: 1 1 100%;
+}
+#bot-thread .chat-attachment-chip > summary {
+  cursor: pointer;
+  padding: 5px 10px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#bot-thread .chat-attachment-chip > summary span:last-child {
+  margin-left: 5px;
+}
+#bot-thread .chat-attachment-chip > .chat-raw-details {
+  margin: 0 8px 8px;
+}
+#shell-pending-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 7px 24px 0;
+  background: var(--bg);
+}
+#shell-pending-attachments[hidden] { display: none !important; }
+.shell-pending-attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 2px 5px 2px 10px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.shell-pending-attachment button {
+  border: 0;
+  padding: 0 5px;
+  min-height: 0;
+  font-size: 15px;
+  line-height: 20px;
+}
+
+#bot-input {
+  box-sizing: border-box;
+  font-family: inherit;
+  line-height: 20px;
+  min-height: 42px;
+  max-height: 160px;
+  resize: none;
+  overflow-y: auto;
+}
+
+.shell-skill-summary { white-space: pre-wrap; overflow-wrap: anywhere; }
+.shell-skill-steps {
+  margin: 6px 0 8px;
+  padding-left: 20px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.shell-skill-details { margin-top: 6px; color: var(--muted); font-size: 12px; }
+.shell-skill-details[hidden] { display: none !important; }
+
+/* The top bar must never shrink or clip the workspace selector. */
+#shell-topbar { overflow: visible; }
+#shell-topbar .shell-ws-wrap {
+  flex: 0 0 auto;
+  min-width: 0;
+  overflow: visible;
+}
+#shell-topbar #session {
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  width: 142px;
+  min-width: 96px;
+  max-width: 142px;
+  height: 32px;
+  min-height: 32px;
+  margin: 0;
+  padding: 0 30px 0 10px;
+  font-size: 13px;
+  line-height: 30px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  border-radius: 8px;
+  background-color: var(--bg);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5' fill='none' stroke='%23d1d5db' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 12px 12px;
+  border: 1px solid var(--line);
+}
+#shell-topbar #session:focus-visible {
+  outline: 2px solid var(--emerald);
+  outline-offset: 1px;
+}
+
+@media (max-width: 1180px) {
+  #shell-topbar { gap: 6px; padding: 0 10px; }
+  #shell-topbar .shell-topbar-right { gap: 5px; min-width: 0; }
+  #shell-topbar #session { width: 124px; max-width: 124px; }
+}
+@media (max-width: 680px) {
+  #shell-topbar { flex-wrap: wrap; height: auto; min-height: 52px; padding: 7px 10px; }
+  #shell-topbar .shell-topbar-left { flex: 1 1 120px; }
+  #shell-topbar .shell-topbar-right { flex: 0 1 auto; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
+  #shell-topbar #session { width: 112px; max-width: 112px; }
+}
+
+/* Only an actionable update appears here, before and after the shell starts. */
+#update-pill[hidden],
+#shell-topbar #update-pill.shell-update-hidden,
+#shell-topbar #update-pill[data-update-visible="false"] {
+  display: none !important;
+}
