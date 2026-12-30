@@ -424,7 +424,7 @@ def main():
             # Static fallback in local_ai.rs just truncates/returns the first line verbatim;
             # verify the reply came from Ollama through OSminiAI (non-empty and not verbatim prefix).
             used_fallback = sample_text.startswith(summary_text[:40]) if len(summary_text) >= 40 else (summary_text == sample_text)
-            oll_log_now = Path(oll_log).read_text(encoding="utf-8", errors="replace") if Path(oll_log).is_file() else ""
+            oll_log_now = Path(ollama_log).read_text(encoding="utf-8", errors="replace") if Path(ollama_log).is_file() else ""
             gen_500_lines = [ln for ln in oll_log_now.splitlines() if "/api/generate" in ln and " 500 " in ln]
             gen_200_lines = [ln for ln in oll_log_now.splitlines() if "/api/generate" in ln and " 200 " in ln]
             ai_report["through_osminiai_summarize"] = {
