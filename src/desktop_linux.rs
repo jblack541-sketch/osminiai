@@ -786,7 +786,7 @@ unsafe extern "C" fn method_call_trampoline(
         Ok(Some(reply)) => {
             gio::ffi::g_dbus_method_invocation_return_value(
                 invocation,
-                reply.to_glib_none().0 as *mut _,
+                ToGlibPtr::<*mut glib::ffi::GVariant>::to_glib_none(&reply).0,
             );
         }
         Ok(None) => {
@@ -825,8 +825,8 @@ unsafe extern "C" fn get_property_trampoline(
                     .unwrap_or_else(|_| CString::new("unknown property").unwrap());
                 glib::ffi::g_set_error_literal(
                     error,
-                    <gio::DBusError as glib::error::ErrorDomain>::domain().into_glib(),
-                    gio::DBusError::UnknownProperty.into_glib(),
+                    gio::ffi::g_dbus_error_quark(),
+                    gio::ffi::G_DBUS_ERROR_UNKNOWN_PROPERTY,
                     c_msg.as_ptr(),
                 );
             }
@@ -857,7 +857,7 @@ fn register_dbus_interface(
         let id = gio::ffi::g_dbus_connection_register_object(
             conn.to_glib_none().0,
             c_path.as_ptr(),
-            interface_info.to_glib_none().0 as *mut _,
+            ToGlibPtr::<*mut gio::ffi::GDBusInterfaceInfo>::to_glib_none(interface_info).0,
             &vtable,
             user_data,
             Some(destroy_dbus_handler),
@@ -1060,7 +1060,7 @@ impl TrayHandle {
             &own_service,
             gio::BusNameOwnerFlags::NONE,
             move |conn, name| {
-                register_with_watcher(conn, name, own_proxy.clone());
+                register_with_watcher(&conn, name, own_proxy.clone());
             },
             |_conn, _name| {},
         );
@@ -1072,7 +1072,7 @@ impl TrayHandle {
             WATCHER_BUS_NAME,
             gio::BusNameWatcherFlags::NONE,
             move |conn, _name, _owner| {
-                register_with_watcher(conn, &watch_service, watch_proxy.clone());
+                register_with_watcher(&conn, &watch_service, watch_proxy.clone());
             },
             |_conn, _name| {},
         );
