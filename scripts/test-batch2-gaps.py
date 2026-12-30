@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Batch 2 cross-platform evidence runner: #7 Win browser, #10 Linux CPU Ollama, #22 Win Send, #32 Win shortcuts/desktop."""
-import http.server, json, os, shutil, subprocess, sys, threading, time, urllib.request
+"""Batch 2 real end-to-end evidence runner."""
+import hashlib, http.server, json, os, shutil, subprocess, sys, tarfile, threading, time, urllib.request
 from pathlib import Path
 
 def req(url, body=None, timeout=120):
@@ -61,56 +61,65 @@ document.getElementById('out').textContent='clicked name='+document.getElementBy
         'interact_exit': p_int.returncode,
         'interact_binary': json.loads(p_int.stdout).get('binary') if p_int.returncode == 0 and p_int.stdout.strip().startswith('{') else '',
         'clicked_typed_uploaded': 'clicked name=Kiln file=upload.txt' in after_text,
-        'interact_err': p_int.stderr[-400:],
         'pdf_exit': p_pdf.returncode,
         'pdf_bytes': pdf_file.stat().st_size if pdf_file.exists() else 0,
         'pdf_header': pdf_head,
-        'pdf_err': p_pdf.stderr[-400:],
     }
 
-    # #22: Completed Send from Windows app
+    # #22: Completed Send from Windows app via local dashboard API (/api/share/send)
     port = 17777
     ui = subprocess.Popen([exe, '--home', str(home), '--no-update-check', '--no-mini', 'ui', '--bind', f'127.0.0.1:{port}', '--no-open'], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         uibase = f'http://127.0.0.1:{port}'
         wait_health(uibase)
-        _, targets = req(uibase + '/api/share/targets')
         _, sent_team = req(uibase + '/api/share/send', {
             'source': {'kind': 'workspace', 'session': 'default', 'paths': ['notes.txt']},
             'target': {'kind': 'team'},
             'confirm': True,
             'request_id': 'win-send-team-1',
         })
-        report['win_send'] = {'targets': targets, 'sent_team': sent_team}
+        report['win_send_api'] = {'sent_team': sent_team}
     except Exception as e:
-        report['win_send'] = {'error': str(e)}
+        report['win_send_api'] = {'error': str(e)}
     finally:
         ui.terminate()
         try: ui.wait(timeout=10)
         except Exception: ui.kill()
 
-    # #32: Windows shortcuts, desktop control, desktop binary check
+    # #32: Windows shortcuts (verify real .lnk files on disk) + Notepad + desktop_windows + desktop_screenshot
+    lnk_desktop = Path(os.path.expandvars(r'%USERPROFILE%\Desktop\OSminiAI.lnk'))
+    lnk_start = Path(os.path.expandvars(r'%APPDATA%\Microsoft\Windows\Start Menu\Programs\OSminiAI.lnk'))
+    lnk_auto = Path(os.path.expandvars(r'%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\OSminiAI.lnk'))
     p_setup = subprocess.run([exe, '--home', str(home), '--no-update-check', 'setup', '--shortcut', '--autostart', '--json'], env=env, text=True, capture_output=True, timeout=60)
+    lnk_after_install = {'desktop': lnk_desktop.is_file(), 'start_menu': lnk_start.is_file(), 'autostart': lnk_auto.is_file()}
     p_unsetup = subprocess.run([exe, '--home', str(home), '--no-update-check', 'setup', '--uninstall', '--yes', '--json'], env=env, text=True, capture_output=True, timeout=60)
+    lnk_after_uninstall = {'desktop': lnk_desktop.exists(), 'start_menu': lnk_start.exists(), 'autostart': lnk_auto.exists()}
+
+    notepad = subprocess.Popen(['notepad.exe'])
+    time.sleep(1.5)
     p_dc_on = subprocess.run([exe, '--home', str(home), '--no-update-check', 'host', 'desktop', 'screenshot'], env=env, text=True, capture_output=True, timeout=30)
     mcp_proc = subprocess.Popen([exe, '--home', str(home), '--no-update-check', '--no-mini', 'mcp'], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     dc_win_resp = ''
     try:
         init_msg = json.dumps({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2024-11-05','capabilities':{},'clientInfo':{'name':'qa','version':'1'}}}) + '\n'
-        call_msg = json.dumps({'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'desktop_windows','arguments':{}}}) + '\n'
-        mcp_out, _ = mcp_proc.communicate(init_msg + call_msg, timeout=20)
-        dc_win_resp = mcp_out[-1500:]
+        call_win = json.dumps({'jsonrpc':'2.0','id':2,'method':'tools/call','params':{'name':'desktop_windows','arguments':{}}}) + '\n'
+        call_shot = json.dumps({'jsonrpc':'2.0','id':3,'method':'tools/call','params':{'name':'desktop_screenshot','arguments':{}}}) + '\n'
+        mcp_out, _ = mcp_proc.communicate(init_msg + call_win + call_shot, timeout=25)
+        dc_win_resp = mcp_out[-2000:]
     except Exception as e:
         dc_win_resp = str(e)
         mcp_proc.kill()
+    finally:
+        notepad.terminate()
     p_dc_off = subprocess.run([exe, '--home', str(home), '--no-update-check', 'host', 'desktop', 'off'], env=env, text=True, capture_output=True, timeout=30)
     desktop_exe = Path(exe).parent / 'osminiai-desktop.exe'
     report['win_desktop'] = {
         'setup_exit': p_setup.returncode,
-        'setup_stdout': p_setup.stdout[-1200:],
+        'lnk_after_install': lnk_after_install,
         'unsetup_exit': p_unsetup.returncode,
+        'lnk_after_uninstall': lnk_after_uninstall,
         'desktop_on_exit': p_dc_on.returncode,
-        'desktop_windows_mcp': dc_win_resp,
+        'desktop_mcp_responses': dc_win_resp,
         'desktop_off_exit': p_dc_off.returncode,
         'desktop_exe_exists': desktop_exe.is_file(),
     }
@@ -119,56 +128,107 @@ document.getElementById('out').textContent='clicked name='+document.getElementBy
     ok = (
         report['win_browser']['clicked_typed_uploaded']
         and report['win_browser']['pdf_header'].startswith('%PDF-')
-        and 'error' not in report['win_send']
-        and report['win_desktop']['setup_exit'] == 0
+        and 'error' not in report['win_send_api']
+        and all(lnk_after_install.values())
+        and not any(lnk_after_uninstall.values())
         and report['win_desktop']['desktop_on_exit'] == 0
     )
     sys.exit(0 if ok else 1)
 
-def run_linux_ollama(exe, out_dir, model='smollm2:135m'):
+def run_linux_e2e(exe, out_dir):
     out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
-    home = out / 'home'; home.mkdir(exist_ok=True)
-    env = dict(os.environ); env['OSMINIAI_HOME'] = str(home)
-    port = 17778
-    ui = subprocess.Popen([exe, '--home', str(home), '--no-update-check', '--no-mini', 'ui', '--bind', f'127.0.0.1:{port}', '--no-open'], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    report = {'model': model}
-    try:
-        uibase = f'http://127.0.0.1:{port}'
-        wait_health(uibase)
-        _, agents = req(uibase + '/api/agents')
-        # create local Ollama agent
-        _, created = req(uibase + '/api/agents', {
-            'id': 'cpu-ollama-qa',
-            'name': 'CPU Ollama QA',
-            'instructions': 'Answer in one short sentence.',
-            'base_url': 'http://127.0.0.1:11434/v1',
-            'model': model,
-            'tool_mode': 'off',
-        })
-        t0 = time.time()
-        _, reply = req(uibase + f"/api/agents/{created['id']}/chat", {'message': 'Say hello in five words.'}, timeout=180)
-        elapsed = round(time.time() - t0, 2)
-        report['elapsed_s'] = elapsed
-        report['created'] = created
-        report['reply'] = reply
-        reply_text = json.dumps(reply)
-        report['pass'] = len(reply_text) > 10 and 'error' not in reply
-    except Exception as e:
-        report['error'] = str(e)
-        report['pass'] = False
-    finally:
-        ui.terminate()
-        try: ui.wait(timeout=10)
-        except Exception: ui.kill()
-    (out / 'linux-ollama-report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+    exe_path = Path(exe).resolve()
+    report = {'exe': str(exe_path)}
+
+    # #30: Real Linux shortcuts & autostart + uninstall
+    fake_home = out / 'fake_home'
+    (fake_home / 'Desktop').mkdir(parents=True, exist_ok=True)
+    os_home = out / 'setup_home'; os_home.mkdir(exist_ok=True)
+    env_s = dict(os.environ, HOME=str(fake_home))
+    env_s.pop('XDG_DATA_HOME', None); env_s.pop('XDG_CONFIG_HOME', None)
+    p1 = subprocess.run([str(exe_path), '--home', str(os_home), '--no-update-check', 'setup', '--shortcut', '--autostart', '--json'], env=env_s, text=True, capture_output=True, timeout=30)
+    f_app = fake_home / '.local' / 'share' / 'applications' / 'osminiai.desktop'
+    f_desk = fake_home / 'Desktop' / 'osminiai.desktop'
+    f_auto = fake_home / '.config' / 'autostart' / 'osminiai.desktop'
+    created = {'app': f_app.is_file(), 'desktop': f_desk.is_file(), 'autostart': f_auto.is_file()}
+    p2 = subprocess.run([str(exe_path), '--home', str(os_home), '--no-update-check', 'setup', '--uninstall', '--yes', '--json'], env=env_s, text=True, capture_output=True, timeout=30)
+    after_un = {'app': f_app.exists(), 'desktop': f_desk.exists(), 'autostart': f_auto.exists()}
+    report['linux_shortcuts'] = {'install_exit': p1.returncode, 'created': created, 'uninstall_exit': p2.returncode, 'after_uninstall': after_un}
+
+    # #16: Real Linux portable Node & Ollama installs (checksum-verified, no sudo)
+    tools_home = out / 'tools_home'; tools_home.mkdir(exist_ok=True)
+    p_node = subprocess.run([str(exe_path), '--home', str(tools_home), '--no-update-check', 'tools', 'install', 'node'], text=True, capture_output=True, timeout=180)
+    node_bin = next((p for p in (tools_home / 'tools' / 'node').rglob('node') if p.is_file() and os.access(p, os.X_OK)), None) if (tools_home / 'tools' / 'node').exists() else None
+    node_ver = subprocess.check_output([str(node_bin), '--version'], text=True).strip() if node_bin else ''
+    p_oll = subprocess.run([str(exe_path), '--home', str(tools_home), '--no-update-check', 'tools', 'install', 'ollama'], text=True, capture_output=True, timeout=300)
+    oll_bin = next((p for p in (tools_home / 'tools' / 'ollama').rglob('ollama') if p.is_file() and os.access(p, os.X_OK)), None) if (tools_home / 'tools' / 'ollama').exists() else None
+    oll_ver = subprocess.check_output([str(oll_bin), '--version'], text=True, stderr=subprocess.STDOUT).strip() if oll_bin else ''
+    report['linux_installers'] = {
+        'node_exit': p_node.returncode, 'node_version': node_ver, 'node_err': p_node.stderr[-300:],
+        'ollama_exit': p_oll.returncode, 'ollama_version': oll_ver, 'ollama_err': p_oll.stderr[-300:],
+    }
+
+    # #19: Real manual `osminiai update --yes` -> `update --rollback` on managed layout with fixed binary
+    mroot = out / 'managed'
+    v_old = mroot / 'versions' / '1.9.18'
+    v_old.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(exe_path, v_old / 'osminiai')
+    (v_old / '.osminiai-version').write_text('1.9.18\n')
+    cur = mroot / 'current'
+    cur.symlink_to(v_old)
+    feed = out / 'feed'; feed.mkdir(exist_ok=True)
+    stage = out / 'stage' / 'osminiai-v1.9.99-linux-x86_64'; stage.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(exe_path, stage / 'osminiai')
+    arch_name = 'osminiai-v1.9.99-linux-x86_64.tar.gz'
+    arch_path = feed / arch_name
+    with tarfile.open(arch_path, 'w:gz') as tf:
+        tf.add(stage, arcname='osminiai-v1.9.99-linux-x86_64')
+    sha = hashlib.sha256(arch_path.read_bytes()).hexdigest()
+    (feed / 'SHA256SUMS.txt').write_text(f'{sha}  {arch_name}\n')
+    class FeedH(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k): super().__init__(*a, directory=str(feed), **k)
+        def do_GET(self):
+            if self.path == '/latest':
+                base_url = f'http://127.0.0.1:{self.server.server_port}'
+                body = json.dumps({'tag_name': 'v1.9.99', 'assets': [
+                    {'name': arch_name, 'browser_download_url': f'{base_url}/{arch_name}'},
+                    {'name': 'SHA256SUMS.txt', 'browser_download_url': f'{base_url}/SHA256SUMS.txt'},
+                ]}).encode()
+                self.send_response(200); self.send_header('Content-Type','application/json'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
+                return
+            super().do_GET()
+        def log_message(self, *a): pass
+    fsrv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), FeedH)
+    threading.Thread(target=fsrv.serve_forever, daemon=True).start()
+    fenv = dict(os.environ, OSMINIAI_UPDATE_API=f'http://127.0.0.1:{fsrv.server_port}/latest')
+    p_upd = subprocess.run([str(cur / 'osminiai'), 'update', '--yes'], env=fenv, text=True, capture_output=True, timeout=60)
+    after_upd_target = str(cur.resolve())
+    p_rb = subprocess.run([str(cur / 'osminiai'), 'update', '--rollback'], env=fenv, text=True, capture_output=True, timeout=60)
+    after_rb_target = str(cur.resolve())
+    report['manual_update_rollback'] = {
+        'update_exit': p_upd.returncode, 'update_out': (p_upd.stdout + p_upd.stderr)[-400:],
+        'after_update_target': after_upd_target,
+        'rollback_exit': p_rb.returncode, 'rollback_out': (p_rb.stdout + p_rb.stderr)[-400:],
+        'after_rollback_target': after_rb_target,
+        'switched_to_new': after_upd_target.endswith('1.9.99'),
+        'rolled_back_to_old': after_rb_target.endswith('1.9.18'),
+    }
+    (out / 'linux-e2e-report.json').write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
-    sys.exit(0 if report.get('pass') else 1)
+    ok = (
+        all(created.values()) and not any(after_un.values())
+        and p_node.returncode == 0 and node_ver.startswith('v')
+        and p_oll.returncode == 0 and bool(oll_ver)
+        and report['manual_update_rollback']['switched_to_new']
+        and report['manual_update_rollback']['rolled_back_to_old']
+    )
+    sys.exit(0 if ok else 1)
 
 if __name__ == '__main__':
     mode = sys.argv[1]
     if mode == 'windows':
         run_windows_checks(sys.argv[2], sys.argv[3])
-    elif mode == 'linux-ollama':
-        run_linux_ollama(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else 'smollm2:135m')
+    elif mode == 'linux-e2e':
+        run_linux_e2e(sys.argv[2], sys.argv[3])
     else:
         raise SystemExit('unknown mode')

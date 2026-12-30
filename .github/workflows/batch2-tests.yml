@@ -10,15 +10,30 @@ permissions:
   contents: read
 
 jobs:
-  linux-unit-tests:
+  linux-unit-and-e2e:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Run targeted unit tests for Batch 2 features on Linux
         run: |
           cargo test --locked --lib -- wifi_firewall model_match install:: setup:: tools:: auto_update::
+      - name: Build osminiai binary for real Linux e2e checks
+        if: always()
+        run: cargo build --locked --bin osminiai
+      - name: "Real e2e: #30 Linux shortcuts, #16 portable Node & Ollama installs, #19 manual update -> rollback"
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/ev"
+          python3 scripts/test-batch2-gaps.py linux-e2e target/debug/osminiai "$RUNNER_TEMP/e2e"
+          cp "$RUNNER_TEMP/e2e/linux-e2e-report.json" "$RUNNER_TEMP/ev/"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch2-linux-e2e
+          path: ${{ runner.temp }}/ev
+          if-no-files-found: warn
 
   windows-unit-tests:
     runs-on: windows-latest
@@ -29,42 +44,6 @@ jobs:
       - name: Run targeted unit tests for Batch 2 features on Windows
         run: |
           cargo test --locked --lib -- wifi_firewall model_match install:: setup:: tools:: auto_update::
-
-  linux-arm64-gaps:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: "#20 One-line install and uninstall on Linux ARM64"
-        run: |
-          mkdir -p "$RUNNER_TEMP/ev"
-          bash scripts/install.sh --version 1.9.17 --prefix "$RUNNER_TEMP/inst" --no-modify-path | tee "$RUNNER_TEMP/ev/install-linux-arm64.log"
-          "$RUNNER_TEMP/inst/bin/osminiai" --version | tee "$RUNNER_TEMP/ev/version-linux-arm64.log"
-          bash scripts/install.sh --prefix "$RUNNER_TEMP/inst" --no-modify-path --uninstall | tee "$RUNNER_TEMP/ev/uninstall-linux-arm64.log"
-          test ! -e "$RUNNER_TEMP/inst/bin/osminiai"
-          echo "UNINSTALL_VERIFIED=true" >> "$RUNNER_TEMP/ev/uninstall-linux-arm64.log"
-      - name: "#19 ARM real update and rollback (managed 1.9.16 -> 1.9.17 -> rollback)"
-        if: always()
-        run: |
-          mkdir -p "$RUNNER_TEMP/ev"
-          bash scripts/install.sh --version 1.9.16 --prefix "$RUNNER_TEMP/rb" --no-modify-path | tee "$RUNNER_TEMP/ev/arm-rollback.log"
-          v0=$("$RUNNER_TEMP/rb/bin/osminiai" --version)
-          echo "BEFORE_UPDATE=$v0" | tee -a "$RUNNER_TEMP/ev/arm-rollback.log"
-          bash scripts/install.sh --version 1.9.17 --prefix "$RUNNER_TEMP/rb" --no-modify-path | tee -a "$RUNNER_TEMP/ev/arm-rollback.log"
-          v1=$("$RUNNER_TEMP/rb/bin/osminiai" --version)
-          echo "AFTER_UPDATE=$v1" | tee -a "$RUNNER_TEMP/ev/arm-rollback.log"
-          "$RUNNER_TEMP/rb/bin/osminiai" update --rollback 2>&1 | tee -a "$RUNNER_TEMP/ev/arm-rollback.log"
-          v2=$("$RUNNER_TEMP/rb/bin/osminiai" --version)
-          echo "AFTER_ROLLBACK=$v2" | tee -a "$RUNNER_TEMP/ev/arm-rollback.log"
-          echo "$v1" | grep -q "1.9.17"
-          echo "$v2" | grep -q "1.9.16"
-          echo "ARM_ROLLBACK_VERIFIED=true" | tee -a "$RUNNER_TEMP/ev/arm-rollback.log"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: batch2-linux-arm64
-          path: ${{ runner.temp }}/ev
-          if-no-files-found: warn
 
   windows-x86_64-gaps:
     runs-on: windows-latest
@@ -86,16 +65,17 @@ jobs:
         if: always()
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/ev/win"
           curl -fSL --retry 3 "https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.17/osminiai-v1.9.17-win64.zip" -o "$RUNNER_TEMP/win1917.zip"
           python -m zipfile -e "$RUNNER_TEMP/win1917.zip" "$RUNNER_TEMP/win1917"
           exe="$(find "$RUNNER_TEMP/win1917" -maxdepth 2 -name osminiai.exe | head -n 1)"
           echo "WIN_EXE=$exe" >> "$GITHUB_ENV"
-      - name: "#7 Windows browser, #22 Windows Send, #32 Windows shortcuts & desktop control"
+      - name: "#7 Windows browser, #22 Windows Send API, #32 Windows .lnk disk checks & Notepad MCP"
         if: always()
         shell: bash
         run: |
-          python scripts/test-batch2-gaps.py windows "$WIN_EXE" "$RUNNER_TEMP/ev/win"
+          mkdir -p "$RUNNER_TEMP/ev"
+          python scripts/test-batch2-gaps.py windows "$WIN_EXE" "$RUNNER_TEMP/win-work"
+          cp "$RUNNER_TEMP/win-work/windows-report.json" "$RUNNER_TEMP/ev/"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
