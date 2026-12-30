@@ -6,10 +6,19 @@ Usage:
 
 Verifies on a real Windows interactive desktop session:
   (#22) Launches OSminiAI-Desktop.exe (--features desktop-gui), verifies the real
-        WebView2 window opens, navigates to Agents, types and clicks the real
-        Send button via Windows UI Automation + Win32 SendInput, confirms the
-        chat message round-trips to the local OSminiAI server & agent backend,
-        and saves windows-desktop-send.png.
+        WebView2 window opens, exercises:
+        - desktop_agent_chat_send: navigates to Agents, types and clicks #bot-submit
+          via Windows UI Automation + Win32 SendInput, confirms the chat message
+          round-trips to the local OSminiAI server & mock LLM, and saves
+          windows-desktop-send.png.
+        - desktop_send_click_22: creates a real workspace file, navigates to
+          Workspace files via UIA + SendInput, opens the file, clicks the real
+          'Save / send' (#share-current-file) control -> 'Send…' -> configures/confirms
+          the Team chat destination in #share-send-dialog -> clicks 'Confirm & Send'
+          via UIA + SendInput (NOT raw HTTP), verifies POST /api/share/send was
+          triggered by the UI click, succeeded (HTTP 200 / 'sent'), the Team
+          destination received the exact file payload (API + disk + share_receipts),
+          and the UI displays confirmation, saving windows-desktop-file-send.png.
   (#32) Verifies the Windows system tray icon (Shell_NotifyIconW / Shell_NotifyIconGetRect,
         tray left-click Mini visibility toggle, tray right-click popup menu items,
         and WM_COMMAND tray menu actions) AND exercises OSminiAI's Windows desktop
@@ -530,6 +539,15 @@ def http_json(url: str, body: dict | None = None, timeout: float = 20.0) -> tupl
         return err.code, parsed
 
 
+def http_bytes(url: str, timeout: float = 20.0) -> tuple[int, bytes, dict]:
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read(), dict(resp.headers.items())
+    except urllib.error.HTTPError as err:
+        return err.code, err.read(), dict(err.headers.items())
+
+
 def get_desktop_name(hdesk: int) -> str | None:
     if not hdesk:
         return None
@@ -704,10 +722,12 @@ def uia_find_element(
     name: str | None = None,
     control_type: str | None = None,
     invoke: bool = False,
+    root_automation_id: str | None = None,
 ) -> dict:
     """Query Windows UI Automation inside a window (including Edge WebView2 DOM)."""
     ps_script = r"""
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type @"
@@ -721,6 +741,7 @@ public class DpiHelper {
 [void][DpiHelper]::SetProcessDpiAwarenessContext([IntPtr](-4))
 
 $Hwnd = [long]$env:UIA_HWND
+$RootAutoId = $env:UIA_ROOT_AUTO_ID
 $AutoId = $env:UIA_AUTO_ID
 $Name = $env:UIA_NAME
 $CtrlType = $env:UIA_CTRL_TYPE
@@ -730,6 +751,15 @@ $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
 if ($null -eq $root) {
     @{ found = $false; error = "FromHandle returned null" } | ConvertTo-Json -Compress
     exit 0
+}
+$scope = $root
+if ($RootAutoId) {
+    $scopeCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $RootAutoId)
+    $scope = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $scopeCond)
+    if ($null -eq $scope) {
+        @{ found = $false; error = "RootAutomationId not found: $RootAutoId" } | ConvertTo-Json -Compress
+        exit 0
+    }
 }
 $conds = New-Object System.Collections.ArrayList
 if ($AutoId) {
@@ -751,9 +781,9 @@ if ($conds.Count -eq 0) {
 } else {
     $cond = New-Object System.Windows.Automation.AndCondition($conds.ToArray([System.Windows.Automation.Condition]))
 }
-$el = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
+$el = $scope.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $cond)
 if ($null -eq $el) {
-    $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+    $all = $scope.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
     $sample = @()
     $limit = [Math]::Min(25, $all.Count)
     for ($i = 0; $i -lt $limit; $i++) {
@@ -799,6 +829,7 @@ try {
     encoded_cmd = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
     ps_env = dict(os.environ)
     ps_env["UIA_HWND"] = str(hwnd)
+    ps_env["UIA_ROOT_AUTO_ID"] = root_automation_id or ""
     ps_env["UIA_AUTO_ID"] = automation_id or ""
     ps_env["UIA_NAME"] = name or ""
     ps_env["UIA_CTRL_TYPE"] = control_type or ""
@@ -807,6 +838,8 @@ try {
         ["powershell.exe", "-NoProfile", "-Sta", "-EncodedCommand", encoded_cmd],
         env=ps_env,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         timeout=25,
     )
@@ -819,20 +852,105 @@ try {
         return {"found": False, "error": f"json parse error {exc}: {out[:300]} | {p.stderr[:300]}"}
 
 
+def uia_collect_texts(hwnd: int, root_automation_id: str | None = None) -> dict:
+    """Collect visible accessible text names inside a window or container element."""
+    ps_script = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+$Hwnd = [long]$env:UIA_HWND
+$RootAutoId = $env:UIA_ROOT_AUTO_ID
+
+$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]$Hwnd)
+if ($null -eq $root) {
+    @{ found = $false; texts = @(); full_text = ""; error = "FromHandle returned null" } | ConvertTo-Json -Compress
+    exit 0
+}
+$scope = $root
+if ($RootAutoId) {
+    $scopeCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::AutomationIdProperty, $RootAutoId)
+    $scope = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $scopeCond)
+    if ($null -eq $scope) {
+        @{ found = $false; texts = @(); full_text = ""; error = "RootAutomationId not found: $RootAutoId" } | ConvertTo-Json -Compress
+        exit 0
+    }
+}
+$all = $scope.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+$texts = New-Object System.Collections.ArrayList
+$limit = [Math]::Min(2000, $all.Count)
+for ($i = 0; $i -lt $limit; $i++) {
+    $n = $all.Item($i).Current.Name
+    if ($n -and $n.Trim().Length -gt 0) {
+        [void]$texts.Add($n.Trim())
+    }
+}
+if ($texts.Count -gt 200) {
+    $texts = New-Object System.Collections.ArrayList(,($texts.GetRange($texts.Count - 200, 200)))
+}
+@{
+    found = $true
+    count = $all.Count
+    texts = @($texts)
+    full_text = ($texts -join " | ")
+} | ConvertTo-Json -Compress
+"""
+    encoded_cmd = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    ps_env = dict(os.environ)
+    ps_env["UIA_HWND"] = str(hwnd)
+    ps_env["UIA_ROOT_AUTO_ID"] = root_automation_id or ""
+    p = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-Sta", "-EncodedCommand", encoded_cmd],
+        env=ps_env,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        timeout=25,
+    )
+    out = p.stdout.strip()
+    if not out:
+        return {"found": False, "texts": [], "full_text": "", "error": f"powershell rc={p.returncode}: {p.stderr.strip()}"}
+    try:
+        parsed = json.loads(out.splitlines()[-1])
+        raw_texts = parsed.get("texts")
+        if isinstance(raw_texts, str):
+            parsed["texts"] = [raw_texts]
+        elif raw_texts is None:
+            parsed["texts"] = []
+        return parsed
+    except Exception as exc:
+        return {"found": False, "texts": [], "full_text": "", "error": f"json parse error {exc}: {out[:300]} | {p.stderr[:300]}"}
+
+
 def wait_uia_element(
     hwnd: int,
     automation_id: str | None = None,
     name: str | None = None,
     control_type: str | None = None,
     timeout: float = 12.0,
+    require_enabled: bool = False,
+    root_automation_id: str | None = None,
 ) -> dict:
     deadline = time.time() + timeout
     last: dict = {"found": False}
     while time.time() < deadline:
-        last = uia_find_element(hwnd, automation_id=automation_id, name=name, control_type=control_type)
-        if last.get("found") and last.get("has_rect") and not last.get("offscreen"):
+        last = uia_find_element(
+            hwnd,
+            automation_id=automation_id,
+            name=name,
+            control_type=control_type,
+            root_automation_id=root_automation_id,
+        )
+        if (
+            last.get("found")
+            and last.get("has_rect")
+            and not last.get("offscreen")
+            and (not require_enabled or last.get("enabled"))
+        ):
             return last
-        time.sleep(0.6)
+        time.sleep(0.5)
     return last
 
 
@@ -1145,6 +1263,13 @@ def main() -> None:
     ws = home / "sessions" / "default" / "workspace"
     ws.mkdir(parents=True, exist_ok=True)
     (ws / "notes.txt").write_text("Hello from Windows interactive desktop test\n", encoding="utf-8")
+    share_file_name = "share-audit-22.txt"
+    share_file_payload = (
+        "Windows desktop file Send E2E payload #22\n"
+        "Triggered via real WebView2 Save / send -> Send... -> Confirm & Send UIA click.\n"
+    )
+    share_file_bytes = share_file_payload.encode("utf-8")
+    (ws / share_file_name).write_bytes(share_file_bytes)
 
     env = dict(os.environ)
     env["OSMINIAI_HOME"] = str(home)
@@ -1413,18 +1538,7 @@ def main() -> None:
         time.sleep(0.8)  # let WebView2 paint the assistant reply before capturing screenshot
         send_png_info = capture_screen_png(out_dir / "windows-desktop-send.png")
 
-        # Also check /api/share/send on the live OSminiAI-Desktop server
-        share_code, share_resp = http_json(
-            desktop_url + "/api/share/send",
-            {
-                "source": {"kind": "workspace", "session": "default", "paths": ["notes.txt"]},
-                "target": {"kind": "team"},
-                "confirm": True,
-                "request_id": "win-interactive-share-1",
-            },
-        )
-
-        report["checks"]["desktop_send_click_22"] = {
+        report["checks"]["desktop_agent_chat_send"] = {
             "ok": bool(llm_hit and persisted_user and persisted_reply and send_png_info["non_blank"]),
             "navigation_method": nav_method,
             "send_mechanism": send_mechanism,
@@ -1438,7 +1552,290 @@ def main() -> None:
             "server_persisted_assistant_reply": persisted_reply,
             "message_count": len(msgs_snapshot),
             "screenshot": send_png_info,
-            "share_send_api": {"http_status": share_code, "state": share_resp.get("state")},
+        }
+
+        # =====================================================================
+        # #22: Real WebView2 File Send ('Save / send' -> 'Send…' -> 'Confirm & Send' -> POST /api/share/send)
+        # =====================================================================
+        if mini_hwnd:
+            set_mini_visibility(desktop_url, mini_hwnd, False)
+        user32.ShowWindow(main_hwnd, SW_RESTORE)
+        user32.BringWindowToTop(main_hwnd)
+        user32.SetForegroundWindow(main_hwnd)
+        time.sleep(0.3)
+
+        # Baseline check BEFORE any file-Send UI click (confirm no pre-existing post or share receipt)
+        pre_team_code, pre_team = http_json(desktop_url + "/api/team")
+        pre_posts = pre_team.get("posts", []) if pre_team_code == 200 and isinstance(pre_team, dict) else []
+        pre_matching_posts = [
+            p for p in pre_posts
+            if p.get("bot") == "You" and share_file_name in str(p.get("doing", ""))
+        ]
+        team_history_path = home / "team" / "history.json"
+        pre_share_receipts: dict = {}
+        if team_history_path.is_file():
+            try:
+                pre_share_receipts = json.loads(team_history_path.read_text(encoding="utf-8")).get("share_receipts", {})
+            except Exception:
+                pre_share_receipts = {}
+        pre_send_clean = (len(pre_matching_posts) == 0 and len(pre_share_receipts) == 0)
+
+        # Step 1: Navigate to Workspace files panel via UIA + SendInput click
+        files_nav_btn = wait_uia_element(main_hwnd, name="Workspace files", control_type="Button", timeout=8.0)
+        if not (files_nav_btn.get("found") and files_nav_btn.get("has_rect")):
+            raise RuntimeError(f"Workspace files nav button unavailable: {files_nav_btn}")
+        fr = files_nav_btn["rect"]
+        send_mouse_click((fr[0] + fr[2]) // 2, (fr[1] + fr[3]) // 2)
+        time.sleep(0.8)
+
+        # Step 2: Open our real workspace file (share-audit-22.txt) via UIA + SendInput
+        file_open_method = None
+        file_btn_uia: dict = {"found": False}
+        file_body_uia: dict = {"found": False}
+        file_loaded_in_editor = False
+        for attempt in range(3):
+            file_btn_uia = wait_uia_element(main_hwnd, name=share_file_name, control_type="Button", timeout=6.0)
+            if file_btn_uia.get("found") and file_btn_uia.get("has_rect"):
+                user32.SetForegroundWindow(main_hwnd)
+                time.sleep(0.1)
+                fbr = file_btn_uia["rect"]
+                send_mouse_click((fbr[0] + fbr[2]) // 2, (fbr[1] + fbr[3]) // 2)
+                file_open_method = f"uia_sendinput_click_file_list_attempt_{attempt + 1}"
+                load_deadline = time.time() + 2.5
+                while time.time() < load_deadline:
+                    file_body_uia = uia_find_element(main_hwnd, automation_id="file-body")
+                    if "Windows desktop file Send E2E payload #22" in str(file_body_uia.get("value") or ""):
+                        file_loaded_in_editor = True
+                        break
+                    time.sleep(0.3)
+                if file_loaded_in_editor:
+                    break
+
+        if not file_loaded_in_editor:
+            # Fallback via UIA + SendInput on #new-path + #new-file ("Create or open")
+            new_path_input = wait_uia_element(main_hwnd, automation_id="new-path", timeout=5.0)
+            new_file_btn = wait_uia_element(main_hwnd, automation_id="new-file", timeout=5.0)
+            if (
+                new_path_input.get("found") and new_path_input.get("has_rect")
+                and new_file_btn.get("found") and new_file_btn.get("has_rect")
+            ):
+                user32.SetForegroundWindow(main_hwnd)
+                npr = new_path_input["rect"]
+                send_mouse_click((npr[0] + npr[2]) // 2, (npr[1] + npr[3]) // 2)
+                time.sleep(0.15)
+                send_unicode_text(share_file_name)
+                time.sleep(0.2)
+                nfr = new_file_btn["rect"]
+                send_mouse_click((nfr[0] + nfr[2]) // 2, (nfr[1] + nfr[3]) // 2)
+                file_open_method = "uia_sendinput_new_path_open"
+                load_deadline = time.time() + 4.0
+                while time.time() < load_deadline:
+                    file_body_uia = uia_find_element(main_hwnd, automation_id="file-body")
+                    if "Windows desktop file Send E2E payload #22" in str(file_body_uia.get("value") or ""):
+                        file_loaded_in_editor = True
+                        break
+                    time.sleep(0.3)
+
+        if not file_loaded_in_editor:
+            raise RuntimeError(
+                f"Workspace file {share_file_name} did not load in #file-body via UIA: "
+                f"file_btn={file_btn_uia}, file_body={file_body_uia}"
+            )
+
+        # Step 3: Click the real 'Save / send' button (#share-current-file) via UIA + SendInput
+        share_trigger_btn = wait_uia_element(
+            main_hwnd,
+            automation_id="share-current-file",
+            timeout=8.0,
+            require_enabled=True,
+        )
+        if not (share_trigger_btn.get("found") and share_trigger_btn.get("has_rect")):
+            raise RuntimeError(f"Workspace 'Save / send' button (#share-current-file) unavailable: {share_trigger_btn}")
+        user32.SetForegroundWindow(main_hwnd)
+        time.sleep(0.15)
+        str_rect = share_trigger_btn["rect"]
+        send_mouse_click((str_rect[0] + str_rect[2]) // 2, (str_rect[1] + str_rect[3]) // 2)
+        time.sleep(0.5)
+
+        # Step 4: Click 'Send…' menu item in the Save / Download / Send menu via UIA + SendInput
+        send_menu_item = wait_uia_element(main_hwnd, name="Send\u2026", control_type="MenuItem", timeout=8.0)
+        if not (send_menu_item.get("found") and send_menu_item.get("has_rect")):
+            send_menu_item = wait_uia_element(main_hwnd, name="Send\u2026", timeout=4.0)
+        if not (send_menu_item.get("found") and send_menu_item.get("has_rect")):
+            raise RuntimeError(f"Share menu 'Send…' item unavailable: {send_menu_item}")
+        smr = send_menu_item["rect"]
+        send_mouse_click((smr[0] + smr[2]) // 2, (smr[1] + smr[3]) // 2)
+        time.sleep(0.6)
+
+        # Step 5: Verify #share-send-dialog opened, wait for targets + /api/share/send/preview
+        # to finish ('Confirm & Send' becomes enabled), then confirm Destination = 'Team chat'
+        share_dialog_uia = wait_uia_element(main_hwnd, automation_id="share-send-dialog", timeout=8.0)
+        dialog_scope = "share-send-dialog" if share_dialog_uia.get("found") else None
+        confirm_send_btn = wait_uia_element(
+            main_hwnd,
+            name="Confirm & Send",
+            control_type="Button",
+            timeout=12.0,
+            require_enabled=True,
+            root_automation_id=dialog_scope,
+        )
+        if not (confirm_send_btn.get("found") and confirm_send_btn.get("has_rect") and confirm_send_btn.get("enabled")):
+            raise RuntimeError(f"'Confirm & Send' button unavailable or disabled: {confirm_send_btn}")
+
+        dest_picker_uia = wait_uia_element(
+            main_hwnd,
+            name="Destination",
+            control_type="ComboBox",
+            timeout=6.0,
+            root_automation_id=dialog_scope,
+        )
+        if dest_picker_uia.get("found") and dest_picker_uia.get("has_rect"):
+            selected_dests = dest_picker_uia.get("selected_names") or []
+            if "Team chat" not in selected_dests and dest_picker_uia.get("value") != "Team chat":
+                dr = dest_picker_uia["rect"]
+                send_mouse_click((dr[0] + dr[2]) // 2, (dr[1] + dr[3]) // 2)
+                send_vk(0x24)  # Home -> first destination option ("Team chat")
+                send_vk(VK_RETURN)
+                time.sleep(0.5)
+                dest_picker_uia = uia_find_element(
+                    main_hwnd,
+                    name="Destination",
+                    control_type="ComboBox",
+                    root_automation_id=dialog_scope,
+                )
+                confirm_send_btn = wait_uia_element(
+                    main_hwnd,
+                    name="Confirm & Send",
+                    control_type="Button",
+                    timeout=10.0,
+                    require_enabled=True,
+                    root_automation_id=dialog_scope,
+                )
+                if not (confirm_send_btn.get("found") and confirm_send_btn.get("has_rect") and confirm_send_btn.get("enabled")):
+                    raise RuntimeError(f"'Confirm & Send' button unavailable after destination change: {confirm_send_btn}")
+
+        # Step 6: Click 'Confirm & Send' via real UIA + Win32 SendInput (NOT raw HTTP)
+        user32.SetForegroundWindow(main_hwnd)
+        time.sleep(0.15)
+        csr = confirm_send_btn["rect"]
+        send_mouse_click((csr[0] + csr[2]) // 2, (csr[1] + csr[3]) // 2)
+        file_send_mechanism = "uia_rect_sendinput_click"
+
+        # Step 7: Verify POST /api/share/send was triggered by the UI click, succeeded ('sent'),
+        # Team destination received the file, and the UI displays confirmation
+        expected_ui_confirm = f"Sent {share_file_name} to Team chat."
+        matched_team_post: dict | None = None
+        matched_attachment: dict | None = None
+        dialog_texts_uia: dict = {"found": False, "texts": [], "full_text": ""}
+        ui_confirmation_displayed = False
+        file_send_deadline = time.time() + 15.0
+        while time.time() < file_send_deadline:
+            t_code, t_data = http_json(desktop_url + "/api/team")
+            if t_code == 200 and isinstance(t_data, dict):
+                for post in reversed(t_data.get("posts", [])):
+                    if post.get("bot") == "You" and post.get("doing") == f"Shared {share_file_name}":
+                        att = next(
+                            (f for f in post.get("files", []) if f.get("name") == share_file_name),
+                            None,
+                        )
+                        if att and att.get("id"):
+                            matched_team_post = post
+                            matched_attachment = att
+                            break
+            dialog_texts_uia = uia_collect_texts(main_hwnd, root_automation_id=dialog_scope)
+            dlg_full_text = str(dialog_texts_uia.get("full_text") or "")
+            dlg_texts = dialog_texts_uia.get("texts") or []
+            ui_confirmation_displayed = (
+                ("Sent" in dlg_texts or "Sent" in dlg_full_text)
+                and (expected_ui_confirm in dlg_full_text)
+                and ("Failed" not in dlg_texts)
+            )
+            if matched_team_post and matched_attachment and ui_confirmation_displayed:
+                break
+            time.sleep(0.4)
+
+        # Step 8: Capture windows-desktop-file-send.png while #share-send-dialog shows the result
+        time.sleep(0.5)
+        file_send_png_info = capture_screen_png(out_dir / "windows-desktop-file-send.png")
+
+        # Step 9: Verify exact payload received at destination (HTTP download + disk + share_receipts)
+        dest_http_status = 0
+        dest_http_payload_match = False
+        dest_disk_payload_match = False
+        share_receipt_recorded = False
+        attachment_id = matched_attachment.get("id") if matched_attachment else None
+        post_id = matched_team_post.get("id") if matched_team_post else None
+        if attachment_id:
+            dest_http_status, downloaded_bytes, _ = http_bytes(
+                f"{desktop_url}/api/team/file/{attachment_id}"
+            )
+            dest_http_payload_match = (dest_http_status == 200 and downloaded_bytes == share_file_bytes)
+            disk_attachment_path = home / "team" / str(attachment_id)
+            if disk_attachment_path.is_file():
+                dest_disk_payload_match = (disk_attachment_path.read_bytes() == share_file_bytes)
+        if post_id and team_history_path.is_file():
+            try:
+                post_history = json.loads(team_history_path.read_text(encoding="utf-8"))
+                post_receipts = post_history.get("share_receipts", {})
+                share_receipt_recorded = (
+                    len(post_receipts) > len(pre_share_receipts)
+                    and post_id in post_receipts.values()
+                )
+            except Exception:
+                share_receipt_recorded = False
+
+        # Close #share-send-dialog cleanly via UIA click on Close (or Escape fallback)
+        close_dlg_btn = uia_find_element(
+            main_hwnd,
+            name="Close",
+            control_type="Button",
+            root_automation_id=dialog_scope,
+        )
+        if close_dlg_btn.get("found") and close_dlg_btn.get("has_rect") and not close_dlg_btn.get("offscreen"):
+            clr = close_dlg_btn["rect"]
+            send_mouse_click((clr[0] + clr[2]) // 2, (clr[1] + clr[3]) // 2)
+        else:
+            send_vk(VK_ESCAPE)
+        time.sleep(0.3)
+
+        report["checks"]["desktop_send_click_22"] = {
+            "ok": bool(
+                pre_send_clean
+                and file_loaded_in_editor
+                and file_send_mechanism == "uia_rect_sendinput_click"
+                and matched_team_post is not None
+                and matched_attachment is not None
+                and share_receipt_recorded
+                and dest_http_payload_match
+                and dest_disk_payload_match
+                and ui_confirmation_displayed
+                and file_send_png_info["non_blank"]
+            ),
+            "feature": "v1.9.16 Save, Download and Send (POST /api/share/send)",
+            "source_file": share_file_name,
+            "source_bytes": len(share_file_bytes),
+            "destination": "team",
+            "pre_send_clean": pre_send_clean,
+            "file_open_method": file_open_method,
+            "file_loaded_in_editor": file_loaded_in_editor,
+            "send_mechanism": file_send_mechanism,
+            "raw_http_share_send_used": False,
+            "files_nav_uia": files_nav_btn,
+            "share_trigger_uia": share_trigger_btn,
+            "send_menu_item_uia": send_menu_item,
+            "share_dialog_uia": share_dialog_uia,
+            "destination_picker_uia": dest_picker_uia,
+            "confirm_send_button_uia": confirm_send_btn,
+            "ui_confirmation_displayed": ui_confirmation_displayed,
+            "expected_ui_confirmation": expected_ui_confirm,
+            "dialog_texts_uia": dialog_texts_uia,
+            "team_post_id": post_id,
+            "team_attachment": matched_attachment,
+            "share_receipt_recorded": share_receipt_recorded,
+            "destination_http_status": dest_http_status,
+            "destination_http_payload_match": dest_http_payload_match,
+            "destination_disk_payload_match": dest_disk_payload_match,
+            "screenshot": file_send_png_info,
         }
 
         # =====================================================================
