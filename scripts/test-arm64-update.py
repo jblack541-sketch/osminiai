@@ -156,11 +156,15 @@ def candidate_check(old, payload, work, candidate_version, part):
             guide.write("\n# QA v1.9.18\n" if name.endswith(".sh") else "\n<!-- QA v1.9.18 -->\n")
     (payload / MARKER).write_text("v1.9.18\n")
     (payload / ICD).write_text(json.dumps(json.loads((payload / ICD).read_text()), indent=2) + "\n")
-    root = "osminiai-v1.9.18-linux-arm64"
+    # The installed binary is already the candidate, so the local feed must
+    # advertise a newer version or the updater correctly skips the install.
+    offered = "1.9.19" if candidate_version != "1.9.19" else "1.9.20"
+    root = f"osminiai-v{offered}-linux-arm64"
     archive = work / (root + ".tar.gz")
     with tarfile.open(archive, "w:gz", compresslevel=1) as tar:
         tar.add(payload, arcname=root)
-    update(install, work / "home-17", archive, "v1.9.18", part)
+    part["offered_tag"] = "v" + offered
+    update(install, work / "home-17", archive, "v" + offered, part)
     checks = part["matches_payload"] = {
         name: (install / name).is_file() and sha256(install / name) == sha256(payload / name)
         for name in (*GUIDES, BROWSER, ICD, MARKER)
