@@ -31,6 +31,7 @@ LOCAL_URL = f"http://127.0.0.1:{LOCAL_PORT}"
 ALLOWED_SCREENSHOTS = {
     "emulator-pairing.png",
     "files-tab.png",
+    "files-download.png",
     "approvals-tab.png",
     "agents-tab.png",
     "team-chat.png",
@@ -39,6 +40,7 @@ REQUIRED_SCREENSHOTS = sorted(ALLOWED_SCREENSHOTS)
 REQUIRED_TESTS = {
     "pairing": "test01_pairAndConnectToRealServer",
     "files": "test02_ownerFilesTabUploadsAndListsGeneralFile",
+    "file_download_from_computer": "test07_downloadFileFromComputer",
     "approvals_explicit_confirmation": "test03_ownerApprovalsTabApprovesPendingRequest",
     "agents_explicit_confirmation": "test04_ownerAgentsTabStartsAndStopsAgentWithConfirmation",
     "team_chat_send_receive": "test05_teamChatSendsAndReceives",
@@ -113,6 +115,7 @@ class HelperState:
         self.bot_token = bot_token
         self.screenshots = {}
         self.verifications = {}
+        self.seeded_download_file = None
         self.approval_thread = None
         self.approval_writer_status = None
         self.lock = threading.Lock()
@@ -250,6 +253,95 @@ def make_helper_handler(state: HelperState):
 
         def do_POST(self):
             parsed = urllib.parse.urlparse(self.path)
+            content_len = int(self.headers.get("Content-Length") or "0")
+            raw_body = self.rfile.read(content_len) if content_len > 0 else b"{}"
+            try:
+                req_json = json.loads(raw_body.decode("utf-8") or "{}")
+            except Exception:
+                req_json = {}
+            if parsed.path == "/seed-computer-file":
+                name = "computer-note.txt"
+                marker = f"emulator-computer-download-{uuid.uuid4()}"
+                content = f"OSminiAI computer-to-phone download E2E payload\nmarker={marker}\n".encode("utf-8")
+                code, body = http_call(
+                    "POST",
+                    state.phone_local_url + "/api/team/post",
+                    {
+                        "bot": "e2e-bot",
+                        "doing": f"Shared {name} from computer ({marker})",
+                        "files": [{"name": name, "data": base64.b64encode(content).decode("ascii")}],
+                    },
+                    token=state.bot_token,
+                )
+                if code != 200 or not isinstance(body, dict) or not body.get("ok"):
+                    return self.send_json(500, {"ok": False, "error": f"seed computer file failed ({code}): {body}"})
+                code, listed = http_call("GET", state.phone_local_url + "/api/phone/files", token=state.phone_token)
+                if code != 200 or not isinstance(listed, dict):
+                    return self.send_json(500, {"ok": False, "error": f"list files after seed failed ({code}): {listed}"})
+                match = next(
+                    (f for f in listed.get("files", []) if f.get("name") == name and f.get("from") == "agent"),
+                    None,
+                )
+                if not match:
+                    return self.send_json(500, {"ok": False, "error": f"seeded file {name} not visible in /api/phone/files"})
+                fid = match["id"]
+                req = urllib.request.Request(
+                    state.phone_local_url + f"/api/team/file/{urllib.parse.quote(fid)}",
+                    headers={"Authorization": f"Bearer {state.phone_token}"},
+                )
+                with urllib.request.urlopen(req, timeout=30) as res:
+                    served = res.read()
+                if served != content:
+                    return self.send_json(500, {"ok": False, "error": "seeded server file bytes mismatch"})
+                digest = hashlib.sha256(content).hexdigest()
+                with state.lock:
+                    state.seeded_download_file = {
+                        "id": fid,
+                        "name": name,
+                        "bytes": content,
+                        "sha256": digest,
+                        "marker": marker,
+                    }
+                return self.send_json(
+                    200,
+                    {"ok": True, "id": fid, "name": name, "bytes": len(content), "sha256": digest, "marker": marker},
+                )
+            if parsed.path == "/verify-file-download":
+                with state.lock:
+                    expected = state.seeded_download_file
+                if not expected:
+                    return self.send_json(400, {"ok": False, "error": "no computer file was seeded"})
+                fid = req_json.get("id") or ""
+                name = req_json.get("name") or ""
+                data_b64 = req_json.get("data_b64") or ""
+                if fid != expected["id"] or name != expected["name"]:
+                    return self.send_json(400, {"ok": False, "error": f"unexpected file id/name: {fid} / {name}"})
+                try:
+                    downloaded = base64.b64decode(data_b64.encode("ascii"), validate=True)
+                except Exception as e:
+                    return self.send_json(400, {"ok": False, "error": f"invalid base64 payload: {e}"})
+                req = urllib.request.Request(
+                    state.phone_local_url + f"/api/team/file/{urllib.parse.quote(fid)}",
+                    headers={"Authorization": f"Bearer {state.phone_token}"},
+                )
+                with urllib.request.urlopen(req, timeout=30) as res:
+                    server_bytes = res.read()
+                if downloaded != expected["bytes"] or downloaded != server_bytes:
+                    return self.send_json(500, {"ok": False, "error": "downloaded bytes do not match server file"})
+                actual_sha256 = hashlib.sha256(downloaded).hexdigest()
+                with state.lock:
+                    state.verifications["file_download_from_computer"] = {
+                        "ok": True,
+                        "emulator_evidence_not_physical_phone": True,
+                        "id": fid,
+                        "name": name,
+                        "from": "agent",
+                        "bytes": len(downloaded),
+                        "sha256": actual_sha256,
+                        "matches_server_file": True,
+                        "screenshot": "files-download.png",
+                    }
+                return self.send_json(200, {"ok": True, "id": fid, "bytes": len(downloaded), "sha256": actual_sha256})
             if parsed.path == "/trigger-team-post":
                 text = f"emulator-receive-{uuid.uuid4()}"
                 code, body = http_call(

@@ -194,7 +194,9 @@ private fun ChatScreen(filterFlow: MutableStateFlow<String?>) {
             try {
                 for (uri in uris.take(remaining)) {
                     try {
-                        pictures = pictures + preparePicture(context.contentResolver, uri)
+                        pictures = pictures + withContext(Dispatchers.Main.immediate) {
+                            preparePicture(context.contentResolver, uri)
+                        }
                     } catch (e: Exception) {
                         if (e is kotlinx.coroutines.CancellationException) throw e
                         Toast.makeText(context, "Couldn't prepare this picture. Try another image.", Toast.LENGTH_LONG).show()
@@ -221,7 +223,9 @@ private fun ChatScreen(filterFlow: MutableStateFlow<String?>) {
         val cfg = config ?: return
         loading = true
         try {
-            val c = TeamApi(cfg).withFallback(cfg, store) { api, _ -> api.fetchChat() }
+            val c = withContext(Dispatchers.Main.immediate) {
+                TeamApi(cfg).withFallback(cfg, store) { api, _ -> api.fetchChat() }
+            }
             if (store.load()?.host != cfg.host) config = store.load()
             chat = c
             MiniState.latestChat.value = c
@@ -271,7 +275,9 @@ private fun ChatScreen(filterFlow: MutableStateFlow<String?>) {
         sending = true
         scope.launch {
             try {
-                TeamApi(cfg).withFallback(cfg, store) { api, _ -> api.sendMessage(bot, text, reply?.id, files) }
+                withContext(Dispatchers.Main.immediate) {
+                    TeamApi(cfg).withFallback(cfg, store) { api, _ -> api.sendMessage(bot, text, reply?.id, files) }
+                }
                 draft = ""
                 pictures = emptyList()
                 if (replyTo == reply) replyTo = null
@@ -300,7 +306,9 @@ private fun ChatScreen(filterFlow: MutableStateFlow<String?>) {
         optionSending = optionSending + (key to option)
         scope.launch {
             try {
-                TeamApi(cfg).withFallback(cfg, store) { api, _ -> api.sendMessage(post.bot, option, post.id.takeIf { it.isNotBlank() }) }
+                withContext(Dispatchers.Main.immediate) {
+                    TeamApi(cfg).withFallback(cfg, store) { api, _ -> api.sendMessage(post.bot, option, post.id.takeIf { it.isNotBlank() }) }
+                }
                 optionSent = optionSent + (key to (optionSent[key].orEmpty() + option))
                 Toast.makeText(context, "Sent \"$option\" to ${post.bot}", Toast.LENGTH_SHORT).show()
                 refresh()
@@ -740,8 +748,10 @@ private fun ChatAttachment(config: PairingConfig, store: PairingStore, cache: Lr
             // General files (PDF, text, zip, documents): download from the PC, then share.
             scope.launch {
                 try {
-                    val bytes = withContext(Dispatchers.IO) {
-                        TeamApi(config).withFallback(config, store) { api, _ -> api.downloadFile(file.id) }
+                    val bytes = withContext(Dispatchers.Main.immediate) {
+                        withContext(Dispatchers.IO) {
+                            TeamApi(config).withFallback(config, store) { api, _ -> api.downloadFile(file.id) }
+                        }
                     }
                     shareBytes(context, file.name, "application/octet-stream", bytes)
                 } catch (e: Exception) {
@@ -757,9 +767,11 @@ private fun ChatAttachment(config: PairingConfig, store: PairingStore, cache: Lr
     LaunchedEffect(cache, file.id) {
         if (bitmap != null) return@LaunchedEffect
         try {
-            val thumb = withContext(Dispatchers.IO) {
-                val bytes = TeamApi(config).withFallback(config, store) { api, _ -> api.fetchFile(file.id) }
-                requireNotNull(decodeSampled(bytes, 384))
+            val thumb = withContext(Dispatchers.Main.immediate) {
+                withContext(Dispatchers.IO) {
+                    val bytes = TeamApi(config).withFallback(config, store) { api, _ -> api.fetchFile(file.id) }
+                    requireNotNull(decodeSampled(bytes, 384))
+                }
             }
             cache.put(file.id, thumb)
             bitmap = thumb
@@ -1025,8 +1037,11 @@ private fun ImagePreviewDialog(config: PairingConfig, attachment: Attachment, on
     var failed by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(attachment.id) {
         try {
-            val bytes = TeamApi(config).withFallback(config, store) { api, _ -> api.fetchFile(attachment.id) }
-            bitmap = withContext(Dispatchers.IO) { decodeSampled(bytes, 2048) }
+            val decoded = withContext(Dispatchers.Main.immediate) {
+                val bytes = TeamApi(config).withFallback(config, store) { api, _ -> api.fetchFile(attachment.id) }
+                withContext(Dispatchers.IO) { decodeSampled(bytes, 2048) }
+            }
+            bitmap = decoded
             if (bitmap == null) failed = "Couldn't decode image"
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e

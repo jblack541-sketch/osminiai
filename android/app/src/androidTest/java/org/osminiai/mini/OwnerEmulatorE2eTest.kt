@@ -38,6 +38,8 @@ import org.junit.runner.RunWith
 import org.junit.runners.MethodSorters
 import java.io.File
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
@@ -81,6 +83,9 @@ class OwnerEmulatorE2eTest {
     }
 
     private fun encode(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     private fun helperGet(path: String): JSONObject {
         val req = Request.Builder().url(helperUrl.trimEnd('/') + path).get().build()
@@ -324,5 +329,75 @@ class OwnerEmulatorE2eTest {
         val fresh = tracker.update(updated)
         assertEquals("new live Team post must be detected exactly once", listOf(expected), fresh)
         assertTrue("repeat poll must not duplicate notifications", tracker.update(updated).isEmpty())
+    }
+
+    @Test
+    fun test07_downloadFileFromComputer() {
+        ensurePaired()
+        val seeded = helperPost("/seed-computer-file")
+        assertTrue("seed-computer-file must succeed", seeded.optBoolean("ok", false))
+        val fileId = seeded.getString("id")
+        val fileName = seeded.getString("name")
+        val expectedSize = seeded.getLong("bytes")
+        val expectedSha256 = seeded.getString("sha256")
+        val expectedMarker = seeded.getString("marker")
+
+        val sharedDir = File(targetContext.cacheDir, "shared").apply { mkdirs() }
+        val destFile = File(sharedDir, "downloaded-$fileName")
+        if (destFile.exists()) destFile.delete()
+        destFile.writeBytes(ByteArray(0))
+        val destUri = FileProvider.getUriForFile(targetContext, "${targetContext.packageName}.files", destFile)
+
+        val intent = Intent(targetContext, OwnerActivity::class.java)
+            .putExtra(OwnerActivity.EXTRA_TAB, OwnerActivity.TAB_FILES)
+
+        Intents.init()
+        try {
+            val resultIntent = Intent()
+                .setData(destUri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            Intents.intending(IntentMatchers.hasAction(Intent.ACTION_CREATE_DOCUMENT))
+                .respondWith(Instrumentation.ActivityResult(Activity.RESULT_OK, resultIntent))
+
+            ActivityScenario.launch<OwnerActivity>(intent).use {
+                composeRule.waitUntil(25_000) {
+                    composeRule.onAllNodesWithText(fileName).fetchSemanticsNodes().isNotEmpty() &&
+                        composeRule.onAllNodesWithTag("download_file_$fileName").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.onNodeWithText(fileName).assertIsDisplayed()
+                composeRule.onNodeWithTag("download_file_$fileName")
+                    .assertIsEnabled()
+                    .performClick()
+
+                composeRule.waitUntil(25_000) {
+                    destFile.exists() &&
+                        destFile.length() == expectedSize &&
+                        runCatching { sha256Hex(destFile.readBytes()) == expectedSha256 }.getOrDefault(false)
+                }
+                composeRule.waitForIdle()
+
+                Intents.intended(IntentMatchers.hasAction(Intent.ACTION_CREATE_DOCUMENT))
+                Intents.intended(IntentMatchers.hasExtra(Intent.EXTRA_TITLE, fileName))
+
+                val downloadedBytes = destFile.readBytes()
+                assertEquals("downloaded byte count must match server file", expectedSize, downloadedBytes.size.toLong())
+                assertEquals("downloaded sha256 must match server file", expectedSha256, sha256Hex(downloadedBytes))
+                val downloadedText = downloadedBytes.toString(Charsets.UTF_8)
+                assertTrue("downloaded content must contain seeded marker", downloadedText.contains(expectedMarker))
+
+                val payload = JSONObject()
+                    .put("id", fileId)
+                    .put("name", fileName)
+                    .put("data_b64", Base64.getEncoder().encodeToString(downloadedBytes))
+                    .toString()
+                val verified = helperPost("/verify-file-download", payload)
+                assertTrue("host must verify downloaded file bytes against server", verified.optBoolean("ok", false))
+
+                val snap = helperGet("/screencap?name=files-download.png")
+                assertTrue("files download screenshot must succeed", snap.optBoolean("ok", false))
+            }
+        } finally {
+            Intents.release()
+        }
     }
 }

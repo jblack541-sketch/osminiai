@@ -54,8 +54,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 /**
@@ -79,8 +81,12 @@ class OwnerActivity : ComponentActivity() {
     }
 }
 
+// Ensure IO continuations resume on the Android main looper even under unconfined test dispatchers.
+private suspend fun <T> onMain(block: suspend () -> T): T =
+    withContext(Dispatchers.Main.immediate) { block() }
+
 private suspend fun <T> owner(config: PairingConfig, store: PairingStore, block: suspend (TeamApi) -> T): T =
-    TeamApi(config).withFallback(config, store) { api, _ -> block(api) }
+    onMain { TeamApi(config).withFallback(config, store) { api, _ -> block(api) } }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -189,7 +195,7 @@ private fun FilesPanel(config: PairingConfig, store: PairingStore) {
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             try {
-                val doc = readDocument(context.contentResolver, uri)
+                val doc = onMain { readDocument(context.contentResolver, uri) }
                 val problem = UploadRules.problem(doc.name, doc.bytes.size.toLong())
                 if (problem != null) error = problem else staged = doc
             } catch (e: Exception) {
@@ -204,7 +210,7 @@ private fun FilesPanel(config: PairingConfig, store: PairingStore) {
         if (uri == null || pending == null) return@rememberLauncherForActivityResult
         scope.launch {
             try {
-                writeDocument(context.contentResolver, uri, pending.second)
+                onMain { writeDocument(context.contentResolver, uri, pending.second) }
                 Toast.makeText(context, "Saved ${pending.first.name}", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -269,12 +275,16 @@ private fun FilesPanel(config: PairingConfig, store: PairingStore) {
                                 TextButton(enabled = !busy, onClick = {
                                     download(file) { shareBytes(context, file.name, file.mime, it) }
                                 }) { Text("Share") }
-                                TextButton(enabled = !busy, onClick = {
-                                    download(file) {
-                                        saving = file to it
-                                        saver.launch(UploadRules.safeLocalName(file.name))
-                                    }
-                                }) { Text("Download") }
+                                TextButton(
+                                    enabled = !busy,
+                                    modifier = Modifier.testTag("download_file_${file.name}"),
+                                    onClick = {
+                                        download(file) {
+                                            saving = file to it
+                                            saver.launch(UploadRules.safeLocalName(file.name))
+                                        }
+                                    },
+                                ) { Text("Download") }
                             }
                         }
                     }
