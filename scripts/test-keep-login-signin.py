@@ -1,43 +1,90 @@
 #!/usr/bin/env python3
-"""Sign in to a local fake site with the kept profile, then check later headless jobs."""
-import http.server, json, os, shutil, subprocess, sys, threading, time
+"""Owner sign-in with a headed system browser, then read with bundled OSminiBrowser.
+
+Usage: python3 scripts/test-keep-login-signin.py <osminiai> <out-dir>
+Never prints cookies.
+"""
+import http.server
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
 LOGIN = b'''<!doctype html><html><body><h1>Fake login</h1>
-<script>fetch('/login',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'user=demo'});</script>
-</body></html>'''
+<script>
+fetch('/login-persistent', {method:'POST'});
+fetch('/login-session', {method:'POST'});
+</script></body></html>'''
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         return
+
     def do_GET(self):
         cookie = self.headers.get('Cookie') or ''
-        signed = 'osmini_fake_login=yes' in cookie
-        body = b'signed-in' if signed else b'signed-out'
+        persistent = 'persist=yes' in cookie
+        session = 'session=yes' in cookie
         if self.path.startswith('/login'):
             body = LOGIN
+        else:
+            body = ('persistent=' + ('yes' if persistent else 'no') + ';session=' + ('yes' if session else 'no')).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/html')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
     def do_POST(self):
         body = b'ok'
         self.send_response(200)
-        self.send_header('Set-Cookie', 'osmini_fake_login=yes; Path=/')
+        if self.path.startswith('/login-persistent'):
+            self.send_header('Set-Cookie', 'persist=yes; Path=/; Max-Age=86400')
+        elif self.path.startswith('/login-session'):
+            self.send_header('Set-Cookie', 'session=yes; Path=/')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
+
 def run(binary, home, args, env, check=True):
     p = subprocess.run([binary, '--home', str(home), *args], env=env, text=True, capture_output=True, timeout=180)
     if check and p.returncode:
-        raise RuntimeError((p.stdout + p.stderr)[-2000:])
+        raise RuntimeError((p.stdout + p.stderr)[-1500:])
     return p
+
 
 def page_text(binary, home, env, url):
     p = run(binary, home, ['--session', 'demo', 'adapters', 'run', 'headless_browser_dump_dom', '--url', url], env)
     return p.stdout
+
+
+def child_pids(pid):
+    if os.name == 'nt':
+        out = subprocess.run(['wmic', 'process', 'where', f'ParentProcessId={pid}', 'get', 'ProcessId'], text=True, capture_output=True)
+        return [int(x) for x in out.stdout.split() if x.isdigit()]
+    out = subprocess.run(['ps', '-o', 'pid=', '--ppid', str(pid)], text=True, capture_output=True)
+    return [int(x) for x in out.stdout.split() if x.isdigit()]
+
+def close_own(proc):
+    if proc.poll() is not None:
+        return
+    kids = child_pids(proc.pid)
+    for kid in kids:
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/PID', str(kid)], check=False)
+        else:
+            os.kill(kid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+        proc.wait(timeout=10)
+
 
 def main():
     binary = str(Path(sys.argv[1]).resolve())
@@ -49,33 +96,48 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = 'http://127.0.0.1:%d' % server.server_port
     env = dict(os.environ)
-    chrome = shutil.which('google-chrome') or shutil.which('google-chrome-stable') or shutil.which('chromium') or shutil.which('msedge')
+    report = {'bundled_browser': env.get('OSMINIBROWSER_RUNTIME_DIR', '')}
+    chrome = shutil.which('google-chrome') or shutil.which('google-chrome-stable') or shutil.which('chromium')
+    if os.name == 'nt':
+        for candidate in [
+            os.path.expandvars(r'%PROGRAMFILES%\Google\Chrome\Application\chrome.exe'),
+            os.path.expandvars(r'%PROGRAMFILES(X86)%\Microsoft\Edge\Application\msedge.exe'),
+            os.path.expandvars(r'%PROGRAMFILES%\Microsoft\Edge\Application\msedge.exe'),
+        ]:
+            if Path(candidate).is_file():
+                chrome = candidate
+                break
     if not chrome:
-        raise SystemExit('no headed Chrome/Chromium/Edge for the sign-in window')
-    env['OSMINIAI_SIGNIN_BROWSER'] = chrome
-    report = {}
+        raise SystemExit('no headed system browser')
+    report['signin_browser'] = Path(chrome).name
     run(binary, home, ['host', 'keep-login', 'demo'], env)
+
     agent_env = dict(env, OSMINIAI_AGENT_COMMAND='1')
     denied = run(binary, home, ['host', 'sign-in', 'demo', '--url', base + '/login'], agent_env, check=False)
-    report['agent_blocked'] = denied.returncode != 0
-    proc = subprocess.Popen([binary, '--home', str(home), 'host', 'sign-in', 'demo', '--url', base + '/login'], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    time.sleep(8)
-    subprocess.run(['pkill', '-f', 'browser-login-'], check=False)
-    try:
-        stdout, stderr = proc.communicate(timeout=30)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        stdout, stderr = proc.communicate()
+    denied_text = denied.stdout + denied.stderr
+    report['agent_exit'] = denied.returncode
+    report['agent_blocked'] = denied.returncode != 0 and ('owner' in denied_text.lower() or 'agent' in denied_text.lower() or 'refused' in denied_text.lower())
+    report['agent_message'] = denied_text.strip()[:300]
+
+    proc = subprocess.Popen(
+        [binary, '--home', str(home), 'host', 'sign-in', 'demo', '--url', base + '/login'],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    time.sleep(10)
+    close_own(proc)
+    stdout, stderr = proc.communicate(timeout=20)
     report['signin_exit'] = proc.returncode
-    report['signin_message_ok'] = 'kept profile' in (stdout + stderr)
+    report['signin_closed'] = 'kept profile' in (stdout + stderr)
+
     after = page_text(binary, home, env, base + '/')
-    report['persisted'] = 'signed-in' in after and 'signed-out' not in after
+    report['persistent_cookie_survived'] = 'persistent=yes' in after
+    report['session_cookie_survived'] = 'session=yes' in after
     run(binary, home, ['host', 'forget-logins', 'demo'], env)
     cleared = page_text(binary, home, env, base + '/')
-    report['forgotten'] = 'signed-out' in cleared
-    report['pass'] = all(report[k] for k in ('agent_blocked', 'persisted', 'forgotten'))
+    report['forgotten'] = 'persistent=no' in cleared and 'session=no' in cleared
+    report['pass'] = bool(report['agent_blocked'] and report['persistent_cookie_survived'] and report['forgotten'])
     (out / 'signin-report.json').write_text(json.dumps(report, indent=2) + '\n')
-    print(json.dumps(report))
+    print(json.dumps(report, indent=2))
     server.shutdown()
     return 0 if report['pass'] else 1
 

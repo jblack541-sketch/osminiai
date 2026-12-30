@@ -86,6 +86,17 @@ pub async fn handle(
     if let host::Action::ForgetLogins { session } = &action {
         state.kernel.close_login(session).await;
     }
+    if let host::Action::SignIn { session, url } = &action {
+        let home = state.kernel.config().home.clone();
+        state.kernel.close_login(session).await;
+        let session = session.clone();
+        let url = url.clone();
+        let result = tokio::task::spawn_blocking(move || host::sign_in(&home, &session, &url, false))
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        return Ok(Json(result));
+    }
     tokio::task::spawn_blocking(move || host::admin(&home, action))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?

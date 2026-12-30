@@ -146,6 +146,33 @@ def main(work):
         shutil.copy2(output, work.parent / 'rendered.png')
         print(f'PASS: rendered on linked PC: {len(data)} bytes, SHA-256 {digest}')
         print('BLENDER:', blender)
+        if Path(blender).name != 'stand-in' and 'stand-in' not in str(blender):
+            outside = work / 'outside-escape'
+            outside.mkdir(exist_ok=True)
+            evil = a / 'escape.blend'
+            maker = f"""
+import bpy
+scene = bpy.context.scene
+scene.render.filepath = {str(outside / 'abs')!r}
+scene.use_nodes = True
+tree = getattr(scene, 'node_tree', None) or getattr(scene, 'compositing_node_group', None)
+if tree is None and hasattr(scene, 'compositing_node_group'):
+    tree = bpy.data.node_groups.new('Comp', 'CompositorNodeTree')
+    scene.compositing_node_group = tree
+if tree is not None:
+    node = tree.nodes.new('CompositorNodeOutputFile')
+    if hasattr(node, 'base_path'):
+        node.base_path = {str(outside)!r}
+    if hasattr(node, 'directory'):
+        node.directory = {str(outside)!r}
+bpy.ops.wm.save_as_mainfile(filepath={str(evil)!r})
+"""
+            subprocess.run([blender, '-b', '--factory-startup', '--python-exit-code', '1', '--python-expr', maker], check=True, timeout=120)
+            escaped = cli(a, 'render', '--scene', evil, '--output', a / 'escape.png', '--engine', 'CYCLES', check=False)
+            leaked = list(outside.glob('*'))
+            print('ESCAPE_OUTSIDE_FILES', [x.name for x in leaked])
+            assert not leaked, leaked
+            print('PASS: remote render did not write outside the job folder')
     finally:
         for server in servers:
             server.terminate()

@@ -59,9 +59,6 @@ pub enum Action {
         /// Page to open (http or https)
         #[arg(long)]
         url: String,
-        /// Hidden: debugging port used only by the automated sign-in test
-        #[arg(long, hide = true)]
-        debug_port: Option<u16>,
     },
     /// List policy, pending host approvals and checkpoints
     Show,
@@ -258,8 +255,8 @@ pub fn admin(home: &Path, action: Action) -> Result<Value> {
             crate::adapters::profile::forget(home, &session)?;
             p.keep_login.remove(&session);
         }
-        Action::SignIn { session, url, debug_port } => {
-            return sign_in(home, &session, &url, debug_port);
+        Action::SignIn { session, url } => {
+            return sign_in(home, &session, &url, true);
         }
         Action::Key => {
             let key = uuid::Uuid::new_v4().to_string();
@@ -477,7 +474,7 @@ fn platform_presets() {
 
 /// Open a visible browser on the kept login profile so the owner can sign in.
 /// Cookies stay in the profile and are never read or printed here.
-pub fn sign_in(home: &Path, session: &str, url: &str, debug_port: Option<u16>) -> Result<Value> {
+pub fn sign_in(home: &Path, session: &str, url: &str, wait: bool) -> Result<Value> {
     if std::env::var_os(crate::native::AGENT_MARKER).is_some() {
         return Err(E::msg("Only the owner can open the sign-in window."));
     }
@@ -506,16 +503,30 @@ pub fn sign_in(home: &Path, session: &str, url: &str, debug_port: Option<u16>) -
     cmd.arg("--no-first-run");
     cmd.arg("--no-default-browser-check");
     cmd.arg("--new-window");
-    if let Some(port) = debug_port {
-        cmd.arg(format!("--remote-debugging-port={port}"));
-    }
+    // Match the cookie storage used by later headless jobs.
+    cmd.arg("--password-store=basic");
+    cmd.arg("--use-mock-keychain");
     cmd.arg(url);
-    let status = cmd.status().map_err(|e| E::msg(format!("Could not open the browser: {e}")))?;
+    let mut child = cmd.spawn().map_err(|e| E::msg(format!("Could not open the browser: {e}")))?;
+    let name = browser.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if !wait {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            drop(lease);
+        });
+        return Ok(json!({
+            "ok": true,
+            "session": session,
+            "browser": name,
+            "message": "The sign-in window is open. Sign in, then close that window. Saved logins stay in this session's kept profile."
+        }));
+    }
+    let status = child.wait().map_err(|e| E::msg(format!("The sign-in window failed: {e}")))?;
     drop(lease);
     Ok(json!({
         "ok": status.success(),
         "session": session,
-        "browser": browser.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        "browser": name,
         "message": "The sign-in window closed. Saved logins stay in this session's kept profile for later jobs."
     }))
 }

@@ -776,11 +776,29 @@ def _keep(path):
     return os.path.join(_job, os.path.basename(real) or "output")
 for _scene in bpy.data.scenes:
     _scene.render.filepath = _keep(_scene.render.filepath)
+    _trees = []
     tree = getattr(_scene, "node_tree", None)
     if tree is not None:
+        _trees.append(tree)
+    group = getattr(_scene, "compositing_node_group", None)
+    if group is not None:
+        _trees.append(group)
+    _seen = set()
+    while _trees:
+        tree = _trees.pop()
+        if id(tree) in _seen:
+            continue
+        _seen.add(id(tree))
         for _node in tree.nodes:
             if getattr(_node, "bl_idname", "") == "CompositorNodeOutputFile":
-                _node.base_path = _keep(_node.base_path)
+                if hasattr(_node, "base_path"):
+                    _node.base_path = _keep(_node.base_path)
+                directory = getattr(_node, "directory", None)
+                if directory:
+                    _node.directory = _keep(directory)
+            nested = getattr(_node, "node_tree", None)
+            if nested is not None:
+                _trees.append(nested)
 for _obj in bpy.data.objects:
     for _mod in getattr(_obj, "modifiers", []):
         _cache = getattr(_mod, "point_cache", None)

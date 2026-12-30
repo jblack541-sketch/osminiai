@@ -54,7 +54,7 @@ function row(container,text,actions){
  for(const [label,action] of Object.entries(actions)){
   const b=document.createElement('button')
   b.textContent=label
-  b.onclick=()=>{if(confirm(label+'?\n'+text))send(action)}
+  b.onclick=()=>{if(typeof action==='function'){action();return;} if(confirm(label+'?\n'+text))send(action)}
   box.append(b)
  }
  $(container).append(box)
@@ -81,7 +81,7 @@ async function send(payload){
  $('secrets').replaceChildren()
  for(const name of data.secrets)row('secrets',name,{Remove:{action:'remove_secret',name}})
  $('logins').replaceChildren()
- for(const session of p.keep_login)row('logins',session,{'Sign in to a site':{action:'sign_in',session,url:($('signin').elements.url.value||'https://example.com')},'Forget logins':{action:'forget_logins',session}})
+ for(const session of p.keep_login)row('logins',session,{'Sign in to a site':()=>{const url=$('signin').elements.url.value.trim(); if(!url){$('message').textContent='Enter the site address first.'; return;} send({action:'sign_in',session,url});},'Forget logins':{action:'forget_logins',session}})
  $('commands').textContent=JSON.stringify(p.commands,null,2)
  const f=$('options').elements
  f.timeout_ms.value=p.timeout_ms??600000

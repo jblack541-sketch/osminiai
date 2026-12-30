@@ -70,6 +70,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/update-repair"
           archive="$(ls dist/releases/osminiai-v*-linux-x86_64.tar.gz | head -n 1)"
           python3 scripts/test-update-repair.py "$archive" "$RUNNER_TEMP/update-repair"
+      - name: Test owner sign-in window and kept login persistence
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/signin"
+          xvfb-run -a python3 scripts/test-keep-login-signin.py "$OSMINIAI_PACKAGED_BIN" "$RUNNER_TEMP/signin"
       - name: Test Servers dashboard panel (plain-language results)
         if: ${{ !cancelled() }}
         shell: bash
@@ -114,6 +120,13 @@ jobs:
       - name: Verify Windows browser payload
         shell: bash
         run: python scripts/check-browser-payload.py windows dist/releases/osminiai-v*-win64.zip --required
+      - name: Test owner sign-in window and kept login persistence on Windows
+        shell: bash
+        run: |
+          zipfile="$(ls dist/releases/osminiai-v*-win64.zip | head -n 1)"
+          python -m zipfile -e "$zipfile" "$RUNNER_TEMP/win-signin-extract"
+          exe="$(find "$RUNNER_TEMP/win-signin-extract" -maxdepth 2 -name osminiai.exe | head -n 1)"
+          python scripts/test-keep-login-signin.py "$exe" "$RUNNER_TEMP/win-signin"
       - name: Verify GPU-less WebGL on Windows
         shell: bash
         run: |
