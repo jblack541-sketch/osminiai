@@ -1,6 +1,9 @@
 name: arm64-runtime-test
 
 on:
+  push:
+    branches:
+      - "wip/arm64-runtime"
   workflow_dispatch:
 
 permissions:
