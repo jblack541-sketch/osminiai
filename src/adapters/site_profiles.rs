@@ -174,8 +174,18 @@ pub fn detect_hardware_gpu() -> bool {
     }
     #[cfg(not(windows))]
     {
-        Path::new("/dev/dri").exists()
+        has_dri_render_nodes(Path::new("/dev/dri"))
     }
+}
+
+#[cfg(any(not(windows), test))]
+pub(crate) fn has_dri_render_nodes(dri_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dri_dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
 }
 
 #[cfg(windows)]
@@ -555,6 +565,23 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dri_render_node_detection_requires_render_d_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-dri");
+        assert!(!has_dri_render_nodes(&missing));
+
+        let empty = dir.path().join("empty-dri");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(!has_dri_render_nodes(&empty));
+
+        std::fs::write(empty.join("card0"), b"").unwrap();
+        assert!(!has_dri_render_nodes(&empty));
+
+        std::fs::write(empty.join("renderD128"), b"").unwrap();
+        assert!(has_dri_render_nodes(&empty));
+    }
+
     use super::*;
     use tempfile::tempdir;
 
