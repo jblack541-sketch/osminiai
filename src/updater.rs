@@ -1018,7 +1018,12 @@ fn is_program_rel(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
     matches!(
         name.as_str(),
-        "osminiai" | "osminiai.exe" | "osminiai-desktop.exe" | "osminiai-tailnet" | "osminiai-tailnet.exe"
+        "osminiai"
+            | "osminiai.exe"
+            | "osminiai-desktop"
+            | "osminiai-desktop.exe"
+            | "osminiai-tailnet"
+            | "osminiai-tailnet.exe"
     ) || rel == "osminibrowser"
         || rel.starts_with("osminibrowser/")
         || rel == "vrooom"
@@ -1156,16 +1161,26 @@ pub(crate) fn release_updates(new_binary: &Path, target: &Path) -> Result<Vec<(P
             .strip_prefix(root)
             .map_err(|e| OsMiniError::Other(e.to_string()))?;
         let rel_text = rel.to_string_lossy().replace('\\', "/");
-        if rel_text.starts_with('.') && !rel_text.starts_with(".osminiai") {
-            // installer markers such as .osminiai-version are not program files
-            if rel_text == ".osminiai-version" || rel_text == ".osminiai-archive-sha256" {
-                continue;
-            }
+        if rel_text == ".osminiai-version" || rel_text == ".osminiai-archive-sha256" {
+            // installer markers are not program files
+            continue;
         }
         if protected_user_path(&rel_text) {
             continue;
         }
-        let dest = if entry.path() == new_binary {
+        let target_is_other_program = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "osminiai-desktop"
+                        | "osminiai-desktop.exe"
+                        | "osminiai-tailnet"
+                        | "osminiai-tailnet.exe"
+                )
+            });
+        let dest = if entry.path() == new_binary && !target_is_other_program {
             target.to_path_buf()
         } else {
             dir.join(rel)
@@ -1178,7 +1193,7 @@ pub(crate) fn release_updates(new_binary: &Path, target: &Path) -> Result<Vec<(P
 }
 
 #[cfg(not(windows))]
-fn install_unix_release(new_binary: &Path, target: &Path) -> Result<()> {
+pub(crate) fn install_unix_release(new_binary: &Path, target: &Path) -> Result<()> {
     let updates = release_updates(new_binary, target)?;
     if updates.is_empty() {
         return Ok(());
@@ -1311,8 +1326,20 @@ fn permission_or_io(path: &Path, err: std::io::Error) -> OsMiniError {
     }
 }
 
+pub fn relaunch_exe_path(exe: &Path) -> PathBuf {
+    if let Some(root) = crate::auto_update::detect_managed_root(exe) {
+        if let Some(name) = exe.file_name() {
+            let current_exe = root.join("current").join(name);
+            if current_exe.is_file() {
+                return current_exe;
+            }
+        }
+    }
+    exe.to_path_buf()
+}
+
 pub fn spawn_relaunch(args: &[OsString]) -> Result<()> {
-    let exe = std::env::current_exe()?;
+    let exe = relaunch_exe_path(&std::env::current_exe()?);
     #[cfg(windows)]
     {
         return spawn_relaunch_windows(&exe, args);
@@ -1776,5 +1803,50 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *osminiai-v1.4.
         assert!(repaired.is_empty(), "{repaired:?}");
         assert_eq!(fs::read(&edited_path).unwrap(), user_edit);
         assert_eq!(fs::read(&current_path).unwrap(), current_bytes);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn release_update_from_desktop_updates_both_cli_and_desktop_binaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let release = temp.path().join("release");
+        let install = temp.path().join("install");
+        fs::create_dir_all(&release).unwrap();
+        fs::create_dir_all(&install).unwrap();
+        fs::write(release.join(".osminiai-version"), b"2.0.0").unwrap();
+        fs::write(release.join("osminiai"), b"new-cli").unwrap();
+        fs::write(release.join("osminiai-desktop"), b"new-desktop").unwrap();
+        fs::write(install.join("osminiai"), b"old-cli").unwrap();
+        fs::write(install.join("osminiai-desktop"), b"old-desktop").unwrap();
+
+        install_unix_release(&release.join("osminiai"), &install.join("osminiai-desktop"))
+            .unwrap();
+        assert_eq!(fs::read(install.join("osminiai")).unwrap(), b"new-cli");
+        assert_eq!(
+            fs::read(install.join("osminiai-desktop")).unwrap(),
+            b"new-desktop"
+        );
+        assert!(!install.join(".osminiai-version").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relaunch_exe_path_uses_managed_current_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let v1 = temp.path().join("versions/1.9.18");
+        let v2 = temp.path().join("versions/1.9.19");
+        fs::create_dir_all(&v1).unwrap();
+        fs::create_dir_all(&v2).unwrap();
+        fs::write(v1.join(".osminiai-version"), "1.9.18").unwrap();
+        fs::write(v1.join("osminiai-desktop"), b"v1").unwrap();
+        fs::write(v2.join(".osminiai-version"), "1.9.19").unwrap();
+        fs::write(v2.join("osminiai-desktop"), b"v2").unwrap();
+        let current = temp.path().join("current");
+        std::os::unix::fs::symlink(&v2, &current).unwrap();
+
+        assert_eq!(
+            relaunch_exe_path(&v1.join("osminiai-desktop")),
+            current.join("osminiai-desktop")
+        );
     }
 }

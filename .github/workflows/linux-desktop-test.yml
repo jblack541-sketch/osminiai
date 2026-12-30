@@ -1,0 +1,80 @@
+name: linux-desktop-test
+
+on:
+  push:
+    branches:
+      - "wip/linux-desktop"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-desktop:
+    name: linux-desktop-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux GTK3, WebKitGTK, Xvfb, Openbox, and D-Bus test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            pkg-config \
+            xvfb \
+            openbox \
+            dbus-x11 \
+            scrot \
+            imagemagick \
+            xdotool \
+            x11-utils \
+            python3-dbus \
+            python3-gi \
+            python3-pil
+
+      - name: Run desktop, setup, and updater unit tests
+        run: |
+          cargo test --locked --lib -- desktop cli::setup updater auto_update
+          cargo test --locked --test desktop
+
+      - name: Build osminiai (without desktop-gui) and osminiai-desktop (with desktop-gui)
+        run: |
+          cargo build --locked --bin osminiai
+          cargo build --locked --bin osminiai-desktop --features desktop-gui
+          cargo check --locked --all-targets --features desktop-gui
+
+      - name: Run Linux native desktop, Desktop Mini, SNI tray, and headless fallback E2E test
+        run: |
+          mkdir -p "$RUNNER_TEMP/linux-desktop-proof"
+          xvfb-run -a -s "-screen 0 1600x1000x24" \
+            dbus-run-session -- \
+            python3 scripts/test-linux-desktop.py \
+              --cli-bin target/debug/osminiai \
+              --desktop-bin target/debug/osminiai-desktop \
+              --out-dir "$RUNNER_TEMP/linux-desktop-proof" \
+              --arch "${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-desktop-proof-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/linux-desktop-proof/desktop-window-${{ matrix.arch }}.png
+            ${{ runner.temp }}/linux-desktop-proof/desktop-mini-${{ matrix.arch }}.png
+            ${{ runner.temp }}/linux-desktop-proof/linux-desktop-report-${{ matrix.arch }}.json
+            ${{ runner.temp }}/linux-desktop-proof/osminiai-desktop-${{ matrix.arch }}.log
+          if-no-files-found: warn

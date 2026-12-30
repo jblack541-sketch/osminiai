@@ -31,13 +31,22 @@ fn run() -> osminiai::Result<()> {
     {
         return windows_desktop::run();
     }
-    #[cfg(not(all(windows, feature = "desktop-gui")))]
+    #[cfg(all(target_os = "linux", feature = "desktop-gui"))]
+    {
+        return linux_desktop::run(note);
+    }
+    #[cfg(not(all(any(windows, target_os = "linux"), feature = "desktop-gui")))]
     {
         Err(osminiai::OsMiniError::Other(
-            "OSminiAI-Desktop is a Windows desktop app. Build it with --features desktop-gui on Windows.".into(),
+            "OSminiAI-Desktop requires building with --features desktop-gui on Windows or Linux."
+                .into(),
         ))
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "desktop-gui"))]
+#[path = "../desktop_linux.rs"]
+mod linux_desktop;
 
 #[cfg(all(windows, feature = "desktop-gui"))]
 mod windows_desktop {

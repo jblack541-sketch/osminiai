@@ -261,7 +261,10 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
     kernel.enable_background_ai_summary();
     let home = kernel.config().home.clone();
     let (hub, mut shutdown_rx) = CompanionHub::new(home.clone(), opts.launch_mini);
-    let updater = UpdateHub::new(home, opts.dashboard_banner || opts.launch_mini);
+    let updater = UpdateHub::new(
+        home,
+        opts.dashboard_banner || opts.launch_mini || opts.native_focus.is_some(),
+    );
     updater.attach_companion(hub.clone());
     updater.set_runtime(tokio::runtime::Handle::current());
     let signin = crate::signin_stream::SignInManager::new();

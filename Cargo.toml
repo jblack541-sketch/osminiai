@@ -21,8 +21,13 @@ path = "src/main.rs"
 name = "OSminiAI-Desktop"
 path = "src/bin/osminiai_desktop.rs"
 
+[[bin]]
+name = "osminiai-desktop"
+path = "src/bin/osminiai-desktop.rs"
+required-features = ["desktop-gui"]
+
 [features]
-desktop-gui = ["dep:tao", "dep:wry"]
+desktop-gui = ["dep:tao", "dep:wry", "dep:gtk"]
 
 [dependencies]
 mdns-sd = "0.13"
@@ -91,8 +96,13 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 tao = { version = "0.34", optional = true }
 wry = { version = "0.53", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

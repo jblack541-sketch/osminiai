@@ -1,7 +1,8 @@
-use std::process::Command;
-
+#[cfg(not(feature = "desktop-gui"))]
 #[test]
-fn desktop_binary_stays_windows_only_on_linux() {
+fn desktop_binary_stub_explains_desktop_gui_feature_without_feature() {
+    use std::process::Command;
+
     if cfg!(windows) {
         return;
     }
@@ -12,13 +13,18 @@ fn desktop_binary_stays_windows_only_on_linux() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Windows desktop app"),
+        stderr.contains("--features desktop-gui"),
         "unexpected desktop stub output: {stderr}"
     );
 }
 
 #[test]
-fn desktop_handoff_helpers_keep_cli_binary_name() {
-    assert_eq!(osminiai::desktop::DESKTOP_EXE_NAME, "OSminiAI-Desktop.exe");
+fn desktop_handoff_helpers_keep_platform_binary_name() {
+    if cfg!(windows) {
+        assert_eq!(osminiai::desktop::DESKTOP_EXE_NAME, "OSminiAI-Desktop.exe");
+    } else {
+        assert_eq!(osminiai::desktop::DESKTOP_EXE_NAME, "osminiai-desktop");
+    }
     assert_eq!(osminiai::desktop::DESKTOP_WINDOW_TITLE, "OSminiAI");
+    assert_eq!(osminiai::desktop::DESKTOP_MINI_TITLE, "OSminiAI Mini");
 }
