@@ -75,6 +75,7 @@ pub fn router_with(kernel: Kernel, hub: CompanionHub, updater: UpdateHub) -> Rou
     let controls = Router::new()
         .merge(crate::bots::routes())
         .merge(crate::modal_jobs::routes())
+        .merge(crate::servers::routes())
         .route("/api/team",get(team::view).post(team::settings))
         .route("/api/team/check",post(team::check))
         .route("/api/team/context",get(team::context::owner))
@@ -247,6 +248,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
     let (listener, addr) = bind_listener(&opts.bind, opts.fallback_ports).await?;
     hub.set_port(addr.port());
     crate::bots::stack::autostart(kernel.config().home.clone());
+    crate::agent_guides::refresh_after_update(&kernel.config().home);
     hub.remote().start(DashboardState {
         kernel: kernel.clone(),
         companion: hub.clone(),

@@ -1,0 +1,59 @@
+name: server-options-test
+
+on:
+  push:
+    branches:
+      - "wip/server-options"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: rust-tests-and-windows-check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: RUSTFLAGS="-D warnings" cargo test --locked --all-targets
+      - run: python3 -m unittest -v tests/test_cloud_server.py
+      - name: Windows cross-check
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+          RUSTFLAGS="-D warnings" cargo check --locked --all-targets --target x86_64-pc-windows-gnu
+
+  transfer:
+    name: server-link-transfer-two-nodes
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked
+      - name: Two nodes, send/pull, resume, checksum, sync, backup, guides
+        run: python3 scripts/test-server-link.py target/debug/osminiai "$RUNNER_TEMP/server-link"
+
+  image:
+    name: altare-image-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -f containers/altare/Dockerfile -t osminiai-altare:test .
+      - name: Test image
+        run: bash scripts/test-altare-image.sh osminiai-altare:test "$RUNNER_TEMP/altare-qa" ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: altare-qa-${{ matrix.arch }}
+          path: ${{ runner.temp }}/altare-qa
+          if-no-files-found: warn

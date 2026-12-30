@@ -412,7 +412,9 @@ fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
             (state.companion.clone(), rx),
             authorize,
         ))
-        .with_state(state)
+        .with_state(state.clone())
+        // Server-to-server links use their own link key (checked inside each handler).
+        .merge(crate::servers::remote_routes().with_state(state))
 }
 
 /// Which credential a remote path accepts. Each token works only on its own

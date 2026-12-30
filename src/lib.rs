@@ -33,6 +33,8 @@ mod bots;
 pub use bots::proposals::desktop_owner_setup;
 pub mod modal_jobs;
 pub mod server;
+pub mod servers;
+pub mod agent_guides;
 pub mod skills;
 pub mod tools;
 pub mod updater;

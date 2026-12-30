@@ -118,6 +118,8 @@ pub fn render(machine: bool) -> String {
         }
         md.push('\n');
     }
+    md.push('\n');
+    md.push_str(&crate::agent_guides::guide_text());
     md
 }
 

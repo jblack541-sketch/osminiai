@@ -89,3 +89,9 @@ All commands run on the person's PC, inside the free-ai-stack folder.
 - Oracle Always Free Arm: 2 OCPUs and 12 GB memory in total, 200 GB storage, home region only, no graphics card.
 - Oracle may reclaim a free server that is idle for 7 days (CPU, network and memory all very low). Keep copies of finished work on the PC.
 - Team messages: the Team hub is the dashboard on the PC. While the PC is off, Team messages sent to the PC are not delivered. Use queued jobs for work that must run while the PC is off.
+
+## Linux spare computer over Tailscale
+
+A Linux spare computer that is on your Tailscale network can be installed or repaired with the same installer, using its Tailscale address (starts with 100.) instead of a public IP: `python3 cpu-box/cloud-server.py install --address 100.x.y.z --user <login name> --yes`. The spare needs SSH turned on and the public key from `prepare`. This keeps the connection private. Not yet tested on a real spare computer.
+
+Other server choices and moving files between servers are in [servers/SERVERS.md](../servers/SERVERS.md).

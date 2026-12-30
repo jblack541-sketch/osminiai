@@ -193,6 +193,16 @@ else
   OSMINIAI_CLOUD_NO_SYSTEMD=1 bash "$KIT_ROOT/cpu-box/cloud-server-ctl.sh" restart
 fi
 
+# Guides for any AI that logs in to this server (AGENTS.md, CLAUDE.md, MCP settings, login note).
+if [[ -x "$SERVER_ROOT/bin/osminiai" ]]; then
+  if "$SERVER_ROOT/bin/osminiai" --home "$SERVER_ROOT/home" servers guides --yes --workspace "$SERVER_ROOT" >/dev/null 2>&1; then
+    echo "Wrote the guides AI tools read on this server (AGENTS.md, CLAUDE.md and others)."
+  else
+    echo "Note: could not write the AI guides on this server."
+  fi
+  "$SERVER_ROOT/bin/osminiai" --home "$SERVER_ROOT/home" servers name --role oracle >/dev/null 2>&1 || true
+fi
+
 sleep 2
 OSMINIAI_CLOUD_NO_SYSTEMD=$([[ "$USE_SYSTEMD" == 1 ]] && echo 0 || echo 1) bash "$KIT_ROOT/cpu-box/cloud-server-ctl.sh" test || true
 echo

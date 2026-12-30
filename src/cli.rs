@@ -76,6 +76,13 @@ enum Commands {
         #[command(subcommand)]
         action: osminiai::companion::team::Action,
     },
+    /// Set up this computer as a server, and connect servers and PCs to move files
+    Servers {
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: osminiai::servers::Action,
+    },
     /// Register OSminiAI as an MCP server for an agent
     Connect(crate::connect::Options),
     /// Remove OSminiAI from an agent
@@ -869,6 +876,12 @@ pub async fn run() -> osminiai::Result<()> {
         _ => {}
     }
     let log_home = cli.home.clone().unwrap_or_else(default_home);
+    if let Some(Commands::Servers { action, json }) = cli.command {
+        // The server-link client is blocking; run it off the async runtime.
+        return std::thread::spawn(move || osminiai::servers::run(log_home, action, json))
+            .join()
+            .unwrap_or_else(|_| Err(osminiai::OsMiniError::msg("servers command failed")));
+    }
     if let Some(Commands::Team { action, json, yes }) = cli.command {
         return osminiai::companion::team::run(log_home, cli.home.is_some(), action, json, yes)
             .await;
@@ -924,7 +937,8 @@ async fn dispatch(cli: Cli, home: PathBuf, code: &mut i32) -> osminiai::Result<(
         | Commands::Connect(_)
         | Commands::Disconnect(_)
         | Commands::Guide { .. }
-        | Commands::Usage { .. } => unreachable!(),
+        | Commands::Usage { .. }
+        | Commands::Servers { .. } => unreachable!(),
         Commands::Host { mut action } => {
             if std::env::var_os(osminiai::native::AGENT_MARKER).is_some() {
                 return Err(host_refused());
