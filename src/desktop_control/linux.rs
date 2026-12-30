@@ -21,8 +21,13 @@ use std::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DisplaySession {
-    X11 { display: String },
-    WaylandUnsupported { reason: String },
+    X11 {
+        display: String,
+    },
+    Wayland {
+        wayland_display: Option<String>,
+        x11_display: Option<String>,
+    },
     NoDisplay,
 }
 
@@ -41,15 +46,9 @@ pub(super) fn detect_session(
     let is_wayland_type = session_type.is_some_and(|s| s.eq_ignore_ascii_case("wayland"));
 
     if wayland.is_some() || is_wayland_type {
-        let detail = if display.is_some() {
-            "Wayland/XWayland session detected (WAYLAND_DISPLAY or XDG_SESSION_TYPE=wayland is set alongside DISPLAY). X11 screen capture and input do not reliably access native Wayland windows, and xdg-desktop-portal requires interactive compositor dialogs."
-        } else {
-            "Wayland session detected without an X11 DISPLAY (xdg-desktop-portal requires interactive compositor dialogs)."
-        };
-        return DisplaySession::WaylandUnsupported {
-            reason: format!(
-                "Wayland desktop control is not yet supported on Linux: {detail} Please switch to a native X11 session (or run against an X11/Xvfb display without WAYLAND_DISPLAY) to use desktop control."
-            ),
+        return DisplaySession::Wayland {
+            wayland_display: wayland.map(str::to_owned),
+            x11_display: display.map(str::to_owned),
         };
     }
 
@@ -452,24 +451,41 @@ fn blocked() -> E {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn preflight() -> Result<()> {
+fn current_session() -> DisplaySession {
     let display = std::env::var("DISPLAY").ok();
     let wayland = std::env::var("WAYLAND_DISPLAY").ok();
     let session_type = std::env::var("XDG_SESSION_TYPE").ok();
-    match detect_session(
+    detect_session(
         display.as_deref(),
         wayland.as_deref(),
         session_type.as_deref(),
-    ) {
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn preflight_for(op: &Operation) -> Result<()> {
+    match current_session() {
         DisplaySession::X11 { display } => {
             if display.contains('\0') {
                 return Err(E::Invalid("invalid DISPLAY environment variable".into()));
             }
             Ok(())
         }
-        DisplaySession::WaylandUnsupported { reason } => Err(E::msg(reason)),
+        DisplaySession::Wayland {
+            wayland_display,
+            x11_display,
+        } => {
+            if wayland_display.as_deref().is_some_and(|s| s.contains('\0'))
+                || x11_display.as_deref().is_some_and(|s| s.contains('\0'))
+            {
+                return Err(E::Invalid(
+                    "invalid WAYLAND_DISPLAY or DISPLAY environment variable".into(),
+                ));
+            }
+            super::wayland::preflight_for(op)
+        }
         DisplaySession::NoDisplay => Err(E::msg(
-            "No X11 display detected (DISPLAY is not set). Start an X11 session or set DISPLAY to use Linux desktop control.",
+            "No graphical display detected (neither WAYLAND_DISPLAY nor DISPLAY is set). Start a Wayland or X11 session to use Linux desktop control.",
         )),
     }
 }
@@ -512,7 +528,7 @@ fn current_euid() -> u32 {
 }
 
 #[cfg(target_os = "linux")]
-fn application(pid: u32, apps: &[PathBuf]) -> Option<(String, bool, bool)> {
+pub(super) fn application(pid: u32, apps: &[PathBuf]) -> Option<(String, bool, bool)> {
     let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let (ruid, euid) = parse_proc_uid(&status)?;
     let my_uid = current_euid();
@@ -545,13 +561,13 @@ fn application(pid: u32, apps: &[PathBuf]) -> Option<(String, bool, bool)> {
 #[cfg(target_os = "linux")]
 #[derive(serde::Serialize)]
 pub(super) struct Window {
-    window_id: String,
-    pid: u32,
-    exe: String,
-    class: String,
-    title: String,
-    bounds: [i32; 4],
-    target: String,
+    pub(super) window_id: String,
+    pub(super) pid: u32,
+    pub(super) exe: String,
+    pub(super) class: String,
+    pub(super) title: String,
+    pub(super) bounds: [i32; 4],
+    pub(super) target: String,
 }
 
 #[cfg(target_os = "linux")]
@@ -694,7 +710,10 @@ fn inspect_window(
 
 #[cfg(target_os = "linux")]
 pub(super) fn windows(apps: &[PathBuf]) -> Result<Vec<Window>> {
-    preflight()?;
+    preflight_for(&Operation::Windows {})?;
+    if matches!(current_session(), DisplaySession::Wayland { .. }) {
+        return super::wayland::windows(apps);
+    }
     let candidates = candidate_windows()?;
     let mut list = Vec::new();
     for (wid, fallback) in candidates {
@@ -707,6 +726,9 @@ pub(super) fn windows(apps: &[PathBuf]) -> Result<Vec<Window>> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn find(id: &str, apps: &[PathBuf]) -> Result<Window> {
+    if matches!(current_session(), DisplaySession::Wayland { .. }) {
+        return super::wayland::find(id, apps);
+    }
     windows(apps)?
         .into_iter()
         .find(|w| w.target == id)
@@ -821,7 +843,10 @@ fn check_target(
 
 #[cfg(target_os = "linux")]
 pub(super) fn input(op: &Operation, apps: &[PathBuf], permit: &super::Permit<'_>) -> Result<Value> {
-    preflight()?;
+    preflight_for(op)?;
+    if matches!(current_session(), DisplaySession::Wayland { .. }) {
+        return super::wayland::input(op, apps, permit);
+    }
     let w = find(op.target().ok_or_else(blocked)?, apps)?;
     let wid = parse_window_id(&w.window_id).ok_or_else(blocked)?;
     let expiry = permit.expiry;
@@ -930,7 +955,10 @@ pub(super) fn input(op: &Operation, apps: &[PathBuf], permit: &super::Permit<'_>
 
 #[cfg(target_os = "linux")]
 pub(super) fn capture(permit: &super::Permit<'_>) -> Result<Value> {
-    preflight()?;
+    preflight_for(&Operation::Screenshot {})?;
+    if matches!(current_session(), DisplaySession::Wayland { .. }) {
+        return super::wayland::capture(permit);
+    }
     let bytes = permit.run(|| {
         let tmp = tempfile::tempdir()?;
         let file = tmp.path().join("capture.png");
@@ -1014,31 +1042,31 @@ mod tests {
         );
 
         // Pure Wayland (WAYLAND_DISPLAY without DISPLAY)
-        match detect_session(None, Some("wayland-0"), Some("wayland")) {
-            DisplaySession::WaylandUnsupported { reason } => {
-                assert!(reason.contains("Wayland"));
-                assert!(reason.contains("X11"));
+        assert_eq!(
+            detect_session(None, Some("wayland-0"), Some("wayland")),
+            DisplaySession::Wayland {
+                wayland_display: Some("wayland-0".into()),
+                x11_display: None,
             }
-            other => panic!("expected WaylandUnsupported, got {other:?}"),
-        }
+        );
 
         // XDG_SESSION_TYPE=wayland without DISPLAY or WAYLAND_DISPLAY
-        match detect_session(None, None, Some("Wayland")) {
-            DisplaySession::WaylandUnsupported { reason } => {
-                assert!(reason.contains("Wayland"));
-                assert!(reason.contains("X11"));
+        assert_eq!(
+            detect_session(None, None, Some("Wayland")),
+            DisplaySession::Wayland {
+                wayland_display: None,
+                x11_display: None,
             }
-            other => panic!("expected WaylandUnsupported, got {other:?}"),
-        }
+        );
 
-        // XWayland-only (both DISPLAY and WAYLAND_DISPLAY set)
-        match detect_session(Some(":0"), Some("wayland-0"), Some("wayland")) {
-            DisplaySession::WaylandUnsupported { reason } => {
-                assert!(reason.contains("XWayland"));
-                assert!(reason.contains("X11"));
+        // Wayland with XWayland (both DISPLAY and WAYLAND_DISPLAY set)
+        assert_eq!(
+            detect_session(Some(":0"), Some("wayland-0"), Some("wayland")),
+            DisplaySession::Wayland {
+                wayland_display: Some("wayland-0".into()),
+                x11_display: Some(":0".into()),
             }
-            other => panic!("expected WaylandUnsupported for XWayland, got {other:?}"),
-        }
+        );
     }
 
     #[test]

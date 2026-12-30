@@ -61,6 +61,56 @@ jobs:
             ${{ runner.temp }}/linux-desktop-control/desktop-screenshot-after.png
           if-no-files-found: warn
 
+  linux-desktop-control-wayland:
+    name: linux-desktop-control-wayland
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install headless Sway Wayland compositor, grim, D-Bus, and SDL2 test target deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            sway \
+            grim \
+            foot \
+            dbus \
+            dbus-x11 \
+            python3-dbus \
+            python3-gi \
+            gir1.2-glib-2.0 \
+            libsdl2-dev \
+            pkg-config
+
+      - name: Run desktop_control unit tests on Linux
+        run: |
+          cargo test --locked --lib -- desktop_control
+
+      - name: Build osminiai binary
+        run: |
+          cargo build --locked --bin osminiai
+
+      - name: Run headless Wayland desktop control E2E test under Sway + dbus-run-session
+        run: |
+          mkdir -p "$RUNNER_TEMP/linux-wayland-desktop-control"
+          dbus-run-session -- \
+            python3 scripts/test-linux-wayland-desktop-control.py \
+            target/debug/osminiai \
+            "$RUNNER_TEMP/linux-wayland-desktop-control"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-wayland-desktop-control-evidence
+          path: |
+            ${{ runner.temp }}/linux-wayland-desktop-control/linux-wayland-desktop-control-report.json
+            ${{ runner.temp }}/linux-wayland-desktop-control/wayland-screenshot.png
+          if-no-files-found: warn
+
   windows-desktop-control-unit:
     name: windows-desktop-control-unit
     runs-on: windows-latest

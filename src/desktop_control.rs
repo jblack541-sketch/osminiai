@@ -15,6 +15,10 @@ use std::{
 mod win;
 #[cfg(any(target_os = "linux", test))]
 mod linux;
+#[cfg(any(target_os = "linux", test))]
+mod wayland;
+#[cfg(any(target_os = "linux", test))]
+mod wayland_dbus;
 
 fn now() -> u64 {
     SystemTime::now()
@@ -180,7 +184,9 @@ pub(crate) fn configure(home: &Path, power: &str) -> Result<Value> {
         match power {
             "off" => {
                 s.input_until = 0;
-                s.screenshot_until = 0
+                s.screenshot_until = 0;
+                #[cfg(target_os = "linux")]
+                wayland::close_cached_session();
             }
             "input" => s.input_until = now() + 600,
             "screenshot" => s.screenshot_until = now() + 600,
@@ -476,7 +482,7 @@ pub(crate) fn call(home: &Path, name: &str, args: Value) -> Result<Value> {
     #[cfg(windows)]
     let _dpi = win::PhysicalPixels::enter()?;
     #[cfg(target_os = "linux")]
-    linux::preflight()?;
+    linux::preflight_for(&op)?;
     match &op {
         Windows {} => {
             #[cfg(windows)]
@@ -888,6 +894,57 @@ mod tests {
             assert_eq!(disabled["screenshot_until"], 0);
             assert_eq!(disabled["input_until"], 0);
         }
+    }
+
+    #[test]
+    fn wayland_portal_actions_enforce_identical_approval_gating() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+
+        let portal_click = json!({
+            "tool": "desktop_click",
+            "args": {"target": wayland::PORTAL_TARGET_ID, "x": 120, "y": 240}
+        });
+        let portal_key = json!({
+            "tool": "desktop_key",
+            "args": {"target": wayland::PORTAL_TARGET_ID, "key": "Ctrl+A"}
+        });
+        let screenshot = json!({"tool": "desktop_screenshot", "args": {}});
+
+        // Power off -> refused before any portal interaction.
+        assert!(request(home, portal_click.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("disabled or expired"));
+        assert!(request(home, screenshot.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("disabled or expired"));
+
+        // Enable input power -> unapproved click creates a pending request and is refused.
+        grant_input(home);
+        let err_text = request(home, portal_click.clone()).unwrap_err().to_string();
+        assert!(err_text.contains("human approval required (desktop-"));
+        let id = pending(home);
+
+        // Approving allows exactly one identical retry, and denies different actions.
+        decide(home, &id, Mode::Allow).unwrap();
+        assert!(request(home, portal_key.clone()).is_err());
+        assert!(request(home, portal_click.clone()).is_ok());
+        // Single-use: immediate replay is refused again.
+        assert!(request(home, portal_click.clone()).is_err());
+
+        // Power-off immediately invalidates active permits and clears pending approvals.
+        let generation = locked(home, |s, _| Ok(s.generation)).unwrap();
+        let permit = Permit {
+            home,
+            generation,
+            expiry: now() + 60,
+        };
+        permit.run(|| Ok(())).unwrap();
+        configure(home, "off").unwrap();
+        assert!(permit.run(|| Ok(())).is_err());
+        assert!(show(home).unwrap()["requests"].as_array().unwrap().is_empty());
     }
 }
 
