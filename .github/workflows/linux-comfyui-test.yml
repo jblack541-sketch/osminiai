@@ -1,0 +1,107 @@
+name: linux-comfyui-test
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "wip/batch5-extras"
+      - "wip/comfyui-*"
+
+permissions:
+  contents: read
+
+jobs:
+  comfyui-linux-cpu:
+    name: comfyui-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    continue-on-error: ${{ matrix.continue_on_error }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            arch: x86_64
+            continue_on_error: false
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            arch: aarch64
+            continue_on_error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build osminiai binary
+        run: cargo build --locked --bin osminiai
+
+      - name: Install ComfyUI on Linux CPU and tiny TAESD neural model
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -a
+          python3 --version
+          COMFY_DIR="$RUNNER_TEMP/comfyui"
+          VENV_DIR="$RUNNER_TEMP/comfyui-venv"
+          python3 -m venv "$VENV_DIR"
+          "$VENV_DIR/bin/pip" install --no-cache-dir --upgrade pip wheel
+
+          ARCH="$(uname -m)"
+          if [ "$ARCH" = "x86_64" ]; then
+            "$VENV_DIR/bin/pip" install --no-cache-dir \
+              --index-url https://download.pytorch.org/whl/cpu \
+              torch torchvision torchaudio
+          else
+            "$VENV_DIR/bin/pip" install --no-cache-dir \
+              --index-url https://download.pytorch.org/whl/cpu \
+              torch torchvision torchaudio \
+            || "$VENV_DIR/bin/pip" install --no-cache-dir \
+              torch torchvision torchaudio
+          fi
+
+          git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "$COMFY_DIR"
+          echo "ComfyUI commit: $(git -C "$COMFY_DIR" rev-parse HEAD)"
+          "$VENV_DIR/bin/pip" install --no-cache-dir -r "$COMFY_DIR/requirements.txt"
+          "$VENV_DIR/bin/pip" install --no-cache-dir pillow
+          "$VENV_DIR/bin/python" -c "import PIL, torch; print('PIL:', PIL.__version__, 'torch:', torch.__version__)"
+
+          # Tiny MIT-licensed neural autoencoder (madebyollin/taesd, ~4.9 MB each)
+          # natively supported by ComfyUI's built-in VAELoader(vae_name="taesd").
+          mkdir -p "$COMFY_DIR/models/vae_approx"
+          curl -fSL --retry 3 \
+            https://raw.githubusercontent.com/madebyollin/taesd/main/taesd_encoder.pth \
+            -o "$COMFY_DIR/models/vae_approx/taesd_encoder.pth" || true
+          curl -fSL --retry 3 \
+            https://raw.githubusercontent.com/madebyollin/taesd/main/taesd_decoder.pth \
+            -o "$COMFY_DIR/models/vae_approx/taesd_decoder.pth" || true
+          ls -lh "$COMFY_DIR/models/vae_approx" || true
+
+          # Real Apache-2.0 text-to-image checkpoint (~3.1 GB) on x86_64.
+          if [ "$ARCH" = "x86_64" ]; then
+            mkdir -p "$COMFY_DIR/models/checkpoints"
+            curl -fSL --retry 3 \
+              https://huggingface.co/segmind/Segmind-Vega/resolve/main/segmind-vega.safetensors \
+              -o "$COMFY_DIR/models/checkpoints/segmind-vega.safetensors"
+          fi
+
+      - name: Run ComfyUI through OSminiAI on Linux CPU
+        shell: bash
+        run: |
+          python3 scripts/test-linux-comfyui.py \
+            target/debug/osminiai \
+            "$RUNNER_TEMP/comfyui" \
+            "$RUNNER_TEMP/comfyui-venv/bin/python" \
+            "$RUNNER_TEMP/comfyui-qa"
+          cat "$RUNNER_TEMP/comfyui-qa/linux-comfyui-report.json"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-comfyui-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/comfyui-qa/linux-comfyui-report.json
+            ${{ runner.temp }}/comfyui-qa/comfyui-generated.png
+            ${{ runner.temp }}/comfyui-qa/comfyui-input.png
+            ${{ runner.temp }}/comfyui-qa/comfyui.log
+            ${{ runner.temp }}/comfyui-qa/osminiai-server.log
+          if-no-files-found: warn
