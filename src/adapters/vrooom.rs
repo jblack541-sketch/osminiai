@@ -1,18 +1,18 @@
-//! Linux VROOOM opt-in: CPU renderer choice parsing, VROOOM ICD readiness
+//! Linux CPU renderer choice parsing, VROOOM ICD readiness
 //! detection, and the pure decision functions the browser adapter and the
 //! `osminiai doctor` command share.
 //!
 //! VROOOM is Google's Vulkan software (CPU) ICD written in Rust. OSminiAI
-//! bundles it optionally (Linux x86_64 and ARM64) next to the bundled
+//! bundles it on Linux x86_64 and ARM64 next to the bundled
 //! OSminiBrowser, under `<dir of osminiai executable>/vrooom/`:
 //!
 //! - `libvulkan_vrooom.so` (the ICD shared library)
 //! - `vrooom_icd.json` (ICD manifest with relative `library_path`)
 //! - `LICENSE-VROOOM.txt` (Apache-2.0)
 //!
-//! The default CPU renderer stays SwiftShader; VROOOM is strictly opt-in via
-//! `--cpu-renderer vrooom|auto`, the `cpu_renderer` JSON/MCP argument, or
-//! `OSMINIAI_CPU_RENDERER`.
+//! By default, Linux without a hardware GPU uses VROOOM when usable and
+//! SwiftShader otherwise. Override with `--cpu-renderer`, the `cpu_renderer`
+//! JSON/MCP argument, or `OSMINIAI_CPU_RENDERER`.
 
 use crate::error::{OsMiniError, Result};
 use std::collections::BTreeMap;
@@ -35,7 +35,7 @@ pub const VROOOM_REQUIRED_LIBS: [&str; 3] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CpuRendererChoice {
-    /// No explicit choice anywhere: keep the safe default (SwiftShader).
+    /// No explicit choice: like Auto, but silent on non-Linux platforms.
     #[default]
     Default,
     SwiftShader,
@@ -54,13 +54,12 @@ impl CpuRendererChoice {
     }
 
     /// Key used by the browser pool so switching the requested renderer
-    /// relaunches the warm browser. Default and SwiftShader render the same
+    /// relaunches the warm browser. Default and Auto render the same
     /// way, so they share one key.
     pub fn pool_key(self) -> &'static str {
         match self {
-            Self::Default | Self::SwiftShader => "swiftshader",
-            Self::Vrooom => "vrooom",
-            Self::Auto => "auto",
+            Self::Default => Self::Auto.as_str(),
+            choice => choice.as_str(),
         }
     }
 }
@@ -324,11 +323,11 @@ pub struct CpuRendererDecision {
 
 /// Pure decision function (injectable inputs, safe for tests):
 ///
-/// - `Default` and `SwiftShader` always resolve to SwiftShader.
+/// - Explicit `SwiftShader` always resolves to SwiftShader.
 /// - Explicit `Vrooom` resolves to VROOOM only on Linux and only when the
 ///   ICD is usable; otherwise it falls back to SwiftShader with a note.
-/// - `Auto` picks VROOOM only on Linux with no hardware GPU and a usable ICD;
-///   otherwise SwiftShader (silently on Linux, with a note elsewhere).
+/// - `Default` and `Auto` pick VROOOM only on Linux with no hardware GPU and
+///   a usable ICD; otherwise SwiftShader. Only explicit `Auto` warns elsewhere.
 pub fn resolve_cpu_renderer(
     choice: CpuRendererChoice,
     linux: bool,
@@ -337,7 +336,7 @@ pub fn resolve_cpu_renderer(
 ) -> CpuRendererDecision {
     let os = std::env::consts::OS;
     match choice {
-        CpuRendererChoice::Default | CpuRendererChoice::SwiftShader => CpuRendererDecision {
+        CpuRendererChoice::SwiftShader => CpuRendererDecision {
             renderer: ResolvedCpuRenderer::SwiftShader,
             note: None,
         },
@@ -368,26 +367,16 @@ pub fn resolve_cpu_renderer(
                 note: None,
             }
         }
-        CpuRendererChoice::Auto => {
-            if !linux {
-                return CpuRendererDecision {
-                    renderer: ResolvedCpuRenderer::SwiftShader,
-                    note: Some(format!(
-                        "osminiai: --cpu-renderer auto is Linux-only; ignoring it on {os} and using SwiftShader"
-                    )),
-                };
-            }
-            if hardware_gpu || !vrooom.usable {
-                return CpuRendererDecision {
-                    renderer: ResolvedCpuRenderer::SwiftShader,
-                    note: None,
-                };
-            }
-            CpuRendererDecision {
-                renderer: ResolvedCpuRenderer::Vrooom,
-                note: None,
-            }
-        }
+        CpuRendererChoice::Default | CpuRendererChoice::Auto => CpuRendererDecision {
+            renderer: if linux && !hardware_gpu && vrooom.usable {
+                ResolvedCpuRenderer::Vrooom
+            } else {
+                ResolvedCpuRenderer::SwiftShader
+            },
+            note: (!linux && choice == CpuRendererChoice::Auto).then(|| format!(
+                "osminiai: --cpu-renderer auto is Linux-only; ignoring it on {os} and using SwiftShader"
+            )),
+        },
     }
 }
 
@@ -504,8 +493,9 @@ mod tests {
     }
 
     #[test]
-    fn pool_key_collapses_default_and_swiftshader() {
-        assert_eq!(
+    fn pool_key_collapses_default_and_auto() {
+        assert_eq!(CpuRendererChoice::Default.pool_key(), CpuRendererChoice::Auto.pool_key());
+        assert_ne!(
             CpuRendererChoice::Default.pool_key(),
             CpuRendererChoice::SwiftShader.pool_key()
         );
@@ -569,12 +559,19 @@ mod tests {
         let usable = vrooom_status_from(Path::new("/opt/vrooom"), true, true, &all_libs_ok());
         let broken = vrooom_status_from(Path::new("/opt/vrooom"), true, false, &no_libs_ok());
 
-        // Default and explicit swiftshader never leave SwiftShader.
-        for choice in [CpuRendererChoice::Default, CpuRendererChoice::SwiftShader] {
-            let decision = resolve_cpu_renderer(choice, false, true, &broken);
-            assert_eq!(decision.renderer, ResolvedCpuRenderer::SwiftShader);
-            assert!(decision.note.is_none());
-            let decision = resolve_cpu_renderer(choice, true, false, &usable);
+        use CpuRendererChoice::{Default, SwiftShader};
+        let decision = resolve_cpu_renderer(Default, true, false, &usable);
+        assert_eq!(decision.renderer, ResolvedCpuRenderer::Vrooom);
+        assert!(decision.note.is_none());
+        for (choice, linux, gpu, status) in [
+            (Default, true, true, &usable),
+            (Default, true, false, &broken),
+            (Default, false, false, &usable),
+            (Default, false, true, &broken),
+            (SwiftShader, false, true, &broken),
+            (SwiftShader, true, false, &usable),
+        ] {
+            let decision = resolve_cpu_renderer(choice, linux, gpu, status);
             assert_eq!(decision.renderer, ResolvedCpuRenderer::SwiftShader);
             assert!(decision.note.is_none());
         }

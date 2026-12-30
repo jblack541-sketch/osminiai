@@ -12,9 +12,9 @@ use crate::adapters::vrooom::{
 use crate::error::Result;
 use serde_json::{json, Value};
 
-pub const DEFAULT_CPU_RENDERER: &str = "swiftshader";
+pub const DEFAULT_CPU_RENDERER: &str = "auto";
 
-pub const DOCTOR_HINT: &str = "Use --cpu-renderer vrooom (or OSMINIAI_CPU_RENDERER=vrooom) for heavy WebGL/Three.js/3D pages on CPU-only Linux when vrooom.usable is true; otherwise SwiftShader. On machines with a hardware GPU, prefer --gpu.";
+pub const DOCTOR_HINT: &str = "On Linux, auto uses VROOOM when no hardware GPU is detected and vrooom.usable is true; otherwise it uses SwiftShader. Use --cpu-renderer vrooom to request VROOOM explicitly or --gpu for hardware acceleration.";
 
 /// Injectable inputs for the pure graphics report builder.
 pub struct GraphicsInputs {
@@ -52,9 +52,8 @@ impl GraphicsInputs {
 /// The effective configured value: env var when set, otherwise the default.
 pub fn configured_cpu_renderer_str(choice: CpuRendererChoice) -> &'static str {
     match choice {
-        CpuRendererChoice::Default | CpuRendererChoice::SwiftShader => DEFAULT_CPU_RENDERER,
-        CpuRendererChoice::Vrooom => "vrooom",
-        CpuRendererChoice::Auto => "auto",
+        CpuRendererChoice::Default => DEFAULT_CPU_RENDERER,
+        choice => choice.as_str(),
     }
 }
 
@@ -392,7 +391,7 @@ mod tests {
         }
         assert_eq!(
             graphics.get("default_cpu_renderer").and_then(Value::as_str),
-            Some("swiftshader")
+            Some("auto")
         );
         assert!(graphics
             .get("hint")
@@ -437,8 +436,9 @@ mod tests {
             .any(|reason| reason.as_str().unwrap().contains("not applicable on windows")));
 
         // Configured value follows the env-or-default rule.
+        assert_eq!(configured_cpu_renderer_str(CpuRendererChoice::Default), "auto");
         assert_eq!(
-            configured_cpu_renderer_str(CpuRendererChoice::Default),
+            configured_cpu_renderer_str(CpuRendererChoice::SwiftShader),
             "swiftshader"
         );
         assert_eq!(
@@ -475,6 +475,7 @@ mod tests {
         assert!(text.contains("vrooom: installed=yes usable=yes"));
         assert!(text.contains("recommended cpu renderer: vrooom"));
         assert!(text.contains("libwayland-client.so.0: ok"));
-        assert!(text.contains("hint: Use --cpu-renderer vrooom"));
+        assert!(text.contains("configured cpu renderer: auto (default: auto)"));
+        assert!(text.contains("hint: On Linux, auto uses VROOOM"));
     }
 }

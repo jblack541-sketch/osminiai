@@ -142,7 +142,7 @@ if [[ -n "${VROOOM_ICD_DIR:-}" ]]; then
   cp "$VROOOM_LICENSE_SRC" "$LINUX_DIR/vrooom/LICENSE-VROOOM.txt"
   echo "bundled VROOOM ICD from $VROOOM_ICD_DIR into vrooom/ (libvulkan_vrooom.so, vrooom_icd.json, LICENSE-VROOOM.txt)"
 else
-  echo "VROOOM_ICD_DIR is not set: the Linux tarball will not include the VROOOM Vulkan CPU renderer; SwiftShader stays the default CPU renderer" >&2
+  echo "VROOOM_ICD_DIR is not set: the Linux tarball will not include the VROOOM Vulkan CPU renderer; auto will fall back to SwiftShader" >&2
 fi
 tar -C "$STAGE" -czf "$DIST/${LINUX_NAME}.tar.gz" "$LINUX_NAME"
 echo "wrote $DIST/${LINUX_NAME}.tar.gz"

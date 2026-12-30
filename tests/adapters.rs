@@ -445,8 +445,12 @@ async fn browser_gpu_and_wait_ms_are_forwarded() {
     } else {
         assert!(!safe.args.iter().any(|a| a == "--disable-gpu"));
         assert!(safe.args.iter().any(|a| a == "--use-gl=angle"));
-        assert!(safe.args.iter().any(|a| a == "--use-angle=swiftshader"));
-        assert!(safe.args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+        let vrooom = cfg!(target_os = "linux")
+            && !osminiai::adapters::site_profiles::detect_hardware_gpu()
+            && osminiai::adapters::vrooom::vrooom_status().usable;
+        assert_eq!(safe.args.iter().any(|a| a == "--use-angle=vulkan"), vrooom);
+        assert_eq!(safe.args.iter().any(|a| a == "--use-angle=swiftshader"), !vrooom);
+        assert_eq!(safe.args.iter().any(|a| a == "--enable-unsafe-swiftshader"), !vrooom);
     }
     assert!(safe
         .args

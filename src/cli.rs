@@ -569,7 +569,7 @@ enum AdapterCmd {
         /// Force SwiftShader even on Windows software rendering
         #[arg(long)]
         swiftshader: bool,
-        /// Linux CPU renderer: swiftshader, vrooom, or auto
+        /// Linux CPU renderer: swiftshader, vrooom, or auto (default: VROOOM when usable without a hardware GPU, otherwise SwiftShader)
         #[arg(long = "cpu-renderer")]
         cpu_renderer: Option<String>,
         /// Use a brand-new empty browser profile for this run

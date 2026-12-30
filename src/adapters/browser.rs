@@ -171,7 +171,7 @@ pub struct BrowserLaunchOpts {
     pub ai_fast: bool,
     pub swiftshader: bool,
     /// Requested Linux CPU renderer: `--cpu-renderer` / `cpu_renderer` JSON
-    /// arg / `OSMINIAI_CPU_RENDERER`. Defaults to SwiftShader.
+    /// arg / `OSMINIAI_CPU_RENDERER`. Defaults to silent auto selection.
     pub cpu_renderer: CpuRendererChoice,
     pub fresh_profile: bool,
     pub block_media: bool,
@@ -765,7 +765,7 @@ mod tests {
     fn dump_dom_args_are_headless() {
         let args = dump_dom_args(Path::new("/tmp/profile"), "https://example.com");
         assert!(args.iter().any(|a| a == "--headless=new"));
-        assert_software_swiftshader_default(&args);
+        assert_software_default(&args);
         assert_clean_headless_flags(&args);
         assert!(!args.iter().any(|a| a.starts_with("--virtual-time-budget=")));
         assert!(args.iter().any(|a| a == "--dump-dom"));
@@ -840,7 +840,7 @@ mod tests {
         assert!(args
             .iter()
             .any(|a| a == "--remote-debugging-address=127.0.0.1"));
-        assert_software_swiftshader_default(&args);
+        assert_software_default(&args);
         assert!(args.iter().any(|a| a == "--window-size=1280,720"));
         assert_clean_headless_flags(&args);
         assert_eq!(args.last().unwrap(), "about:blank");
@@ -873,9 +873,9 @@ mod tests {
     }
 
     #[test]
-    fn software_webgl_uses_swiftshader_and_gpu_mode_does_not() {
+    fn software_webgl_uses_auto_and_gpu_mode_uses_hardware_when_present() {
         let software = interactive_args(Path::new("/tmp/profile"), BrowserLaunchOpts::default());
-        assert_software_swiftshader_default(&software);
+        assert_software_default(&software);
 
         let gpu = interactive_args(
             Path::new("/tmp/profile"),
@@ -900,7 +900,7 @@ mod tests {
         assert!(linux_no_gpu.iter().any(|a| a == "--enable-unsafe-swiftshader"));
     }
 
-    fn assert_software_swiftshader_default(args: &[String]) {
+    fn assert_software_default(args: &[String]) {
         if cfg!(windows) {
             assert!(
                 args.iter().any(|a| a == "--disable-gpu"),
@@ -913,8 +913,13 @@ mod tests {
         } else {
             assert!(!args.iter().any(|a| a == "--disable-gpu"));
             assert!(args.iter().any(|a| a == "--use-gl=angle"));
-            assert!(args.iter().any(|a| a == "--use-angle=swiftshader"));
-            assert!(args.iter().any(|a| a == "--enable-unsafe-swiftshader"));
+            let vrooom = cfg!(target_os = "linux")
+                && !crate::adapters::site_profiles::detect_hardware_gpu()
+                && crate::adapters::vrooom::vrooom_status().usable;
+            assert_eq!(args.iter().any(|a| a == "--use-angle=vulkan"), vrooom);
+            assert_eq!(args.iter().any(|a| a == "--enable-features=Vulkan"), vrooom);
+            assert_eq!(args.iter().any(|a| a == "--use-angle=swiftshader"), !vrooom);
+            assert_eq!(args.iter().any(|a| a == "--enable-unsafe-swiftshader"), !vrooom);
         }
     }
 
@@ -926,7 +931,7 @@ mod tests {
             .iter()
             .any(|a| a == "--enable-unsafe-swiftshader"));
 
-        let linux_software = gpu_launch_flags(&BrowserLaunchOpts::default(), false);
+        let linux_software = gpu_launch_flags_with_hw(&BrowserLaunchOpts::default(), false, true);
         assert!(!linux_software.iter().any(|a| a == "--disable-gpu"));
         assert!(linux_software.iter().any(|a| a == "--use-gl=angle"));
         assert!(linux_software
@@ -1152,12 +1157,11 @@ mod tests {
     fn process_key_includes_the_cpu_renderer_choice() {
         let default = BrowserLaunchOpts::default().process_key();
         let swiftshader = BrowserLaunchOpts {
-            swiftshader: true,
+            cpu_renderer: CpuRendererChoice::SwiftShader,
             ..BrowserLaunchOpts::default()
         }
         .process_key();
-        // Default and explicit swiftshader render identically: same key.
-        assert_eq!(default.3, swiftshader.3);
+        assert_ne!(default.3, swiftshader.3);
         let vrooom = BrowserLaunchOpts {
             cpu_renderer: CpuRendererChoice::Vrooom,
             ..BrowserLaunchOpts::default()
@@ -1170,6 +1174,7 @@ mod tests {
         }
         .process_key();
         assert_ne!(vrooom.3, auto.3);
+        assert_eq!(default, auto);
         assert_eq!(default.0, false);
         assert_eq!(default.1, false);
         assert_eq!(default.2, false);

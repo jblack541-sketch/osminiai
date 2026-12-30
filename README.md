@@ -24,7 +24,7 @@ OSminiAI brings all of this together as one AI workstation: your PC for agents, 
 Let your AI set it up for you. Paste this into any assistant, including a free one:
 
 ```text
-Set up my OSminiAI workstation and resume any earlier setup. Use the guide AGENT-SETUP.md in my existing free-ai-stack folder. If you can't find that folder, read https://raw.githubusercontent.com/jblack541-sketch/osminiai/main/free-ai-stack/AGENT-SETUP.md and get the files from https://github.com/jblack541-sketch/osminiai/archive/refs/heads/main.zip. Ask me in everyday words what I want to do, check what my computer can run, and recommend only what I need from these parts: my PC for agents, private chat and pictures; free cloud AI; a cloud graphics card for heavy jobs; and an optional free cloud server for when my PC is off. Set up and test one part at a time. If you can run commands on my computer, do the work yourself; if you can only chat, guide me one step at a time and wait for me. Keep my existing settings. Use OSminiAI's built-in features (browser, workspace, snapshots, skills, portable tools and Team) whenever they can do the job instead of separate tools; offer turning on Keep logins with my OK for signed-in websites; and if OSminiAI cannot do a job (for example, Linux ARM64 lacks the bundled browser and VROOOM renderer), use another tool and say why. Tell me plainly which steps only I can do: making accounts, entering keys or a payment card, and approving costs. I will enter keys myself into the private .env file; never ask for them in chat or show them. Keep private, personal and adult work on my computer. Ask me before large downloads or anything that can cost money. Finish with a plain summary of what is working, what is not set up and what failed, then help me create my first agent and get one real reply.
+Set up my OSminiAI workstation and resume any earlier setup. Use the guide AGENT-SETUP.md in my existing free-ai-stack folder. If you can't find that folder, read https://raw.githubusercontent.com/jblack541-sketch/osminiai/main/free-ai-stack/AGENT-SETUP.md and get the files from https://github.com/jblack541-sketch/osminiai/archive/refs/heads/main.zip. Ask me in everyday words what I want to do, check what my computer can run, and recommend only what I need from these parts: my PC for agents, private chat and pictures; free cloud AI; a cloud graphics card for heavy jobs; and an optional free cloud server for when my PC is off. Set up and test one part at a time. If you can run commands on my computer, do the work yourself; if you can only chat, guide me one step at a time and wait for me. Keep my existing settings. Use OSminiAI's built-in features (browser, workspace, snapshots, skills, portable tools and Team) whenever they can do the job instead of separate tools; offer turning on Keep logins with my OK for signed-in websites; and if OSminiAI cannot do a job, use another tool and say why. Linux ARM64 includes the bundled OSminiBrowser and VROOOM. Blender has no official Linux ARM64 build, so run heavy Blender renders on the person's own PC with Blender installed. Tell me plainly which steps only I can do: making accounts, entering keys or a payment card, and approving costs. I will enter keys myself into the private .env file; never ask for them in chat or show them. Keep private, personal and adult work on my computer. Ask me before large downloads or anything that can cost money. Finish with a plain summary of what is working, what is not set up and what failed, then help me create my first agent and get one real reply.
 ```
 
 The built-in `setup-free-stack` skill writes that message into your workspace. `free-stack` checks which local programs answer. Choose `local-private` (Ollama) for private chat. It never falls back to the cloud.
@@ -56,7 +56,7 @@ In Team → Agents, open **Show archived / Recover** to see archive size, restor
 
 On Windows x64, `osminiai setup --shortcut --autostart --yes --json` adds the install directory to user PATH, creates Desktop and Start Menu shortcuts and sets up minimized startup. Open a new terminal after setup. Remove these integrations with `osminiai setup --uninstall --yes --json`. The PowerShell installer supports `-Uninstall` for full removal. Linux `install.sh --uninstall` restores a backed-up launcher.
 
-macOS is not supported yet. Run OSminiAI on Windows x64, Linux x86_64, or Linux ARM64 (Ubuntu 24.04 or newer; note that Linux ARM64 does not include the bundled browser or VROOOM renderer). An agent on macOS can connect to a Team host on Windows or Linux over HTTP.
+macOS is not supported yet. Run OSminiAI on Windows x64, Linux x86_64, or Linux ARM64 (Ubuntu 24.04 or newer, with the bundled OSminiBrowser and VROOOM). An agent on macOS can connect to a Team host on Windows or Linux over HTTP.
 
 ## What is OSminiAI?
 
@@ -64,7 +64,12 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.9.16:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.16/osminiai-v1.9.16-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.16/osminiai-v1.9.16-win64.zip) · [Linux ARM64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.16/osminiai-v1.9.16-linux-arm64.tar.gz) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.16/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.9.17:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.17/osminiai-v1.9.17-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.17/osminiai-v1.9.17-win64.zip) · [Linux ARM64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.17/osminiai-v1.9.17-linux-arm64.tar.gz) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.17/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+
+## What's new in v1.9.17
+
+- **Linux ARM64.** The download for Ubuntu 24.04 or newer now includes the bundled OSminiBrowser and VROOOM, just like Linux x86_64. Cloud server setup installs the whole release folder on both platforms.
+- **CPU rendering.** Linux computers without a graphics card now use VROOOM when usable and SwiftShader otherwise. You can still choose the renderer.
 
 ## What's new in v1.9.16
 
@@ -76,7 +81,7 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 - **Free cloud server.** A guided setup can put the switchboard and chosen agents on a free cloud server, so they can keep working when your PC is off. It has been tested on a pretend server, not on a real Oracle server.
 - **Plainer setup.** The setup message and guides use everyday words and set up one part at a time.
 - **Narrow screens.** The Team page now fits on a narrow window.
-- **Linux ARM64.** There is a Linux ARM64 download for Ubuntu 24.04 or newer. It includes the bundled OSminiBrowser headless shell and the VROOOM CPU Vulkan renderer, just like Linux x86_64.
+- **Linux ARM64.** There is a Linux ARM64 download for Ubuntu 24.04 or newer.
 - Mini Android 1.9.9 remains the latest companion app.
 
 ## What's new in v1.9.15
@@ -174,7 +179,7 @@ It is one small program (a single `osminiai` binary, written in Rust) that you d
 ## What's new in v1.8.1
 
 - **Faster snapshots and undo.** Saving a snapshot and undoing back to one now use several CPU threads for reading and hashing files, writing snapshot data, and restoring files. On Windows, snapshots and undo were **1.6x-4.2x faster** than v1.8.0 (measured wall-clock time on a Windows 11 PC with 12 logical CPUs; 1.63x-4.16x across 500, 2,000 and 5,000-file workspaces). No new dependencies were added, and snapshots stay compatible with v1.8.0 in both directions. Undo also checks the saved data's SHA-256 and repairs a damaged copy when it can.
-- **Optional VROOOM renderer on Linux.** Linux builds can use VROOOM, an Apache-2.0 CPU Vulkan renderer, instead of SwiftShader: `--cpu-renderer swiftshader|vrooom|auto`, a `cpu_renderer` value in JSON/MCP browser calls, or `OSMINIAI_CPU_RENDERER`. SwiftShader stays the default. If VROOOM is asked for but cannot run, OSminiAI falls back to SwiftShader automatically.
+- **Automatic CPU rendering on Linux.** Without a graphics card, OSminiAI uses VROOOM when usable and SwiftShader otherwise. With a graphics card, CPU rendering keeps SwiftShader. Windows keeps its existing behavior. To override `auto`, use `--cpu-renderer swiftshader|vrooom|auto`, `cpu_renderer` in JSON/MCP browser calls, or `OSMINIAI_CPU_RENDERER`.
 - **`osminiai doctor --json`.** A new check reports whether the machine has a hardware GPU, whether the bundled VROOOM renderer is installed and usable, and which CPU renderer it recommends, so you or an AI assistant can decide whether to switch.
 - **Bundled `vrooom/` folder.** The Linux x86_64 tarball includes VROOOM in a `vrooom/` folder next to `osminibrowser/`, so nothing extra needs to be installed. The Windows zip is unchanged in this respect and does not include VROOOM.
 
@@ -207,7 +212,7 @@ This release also raises the auto-updater archive size limit from 64 MiB to 512 
 
 ## Quick start
 
-1. Download the v1.9.16 build for your computer from the links above and unpack it.
+1. Download the v1.9.17 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `OSminiAI-Desktop.exe` for a native desktop window with no console and no browser tab. If you double-click `osminiai.exe` and `OSminiAI-Desktop.exe` is beside it, OSminiAI opens that desktop window and exits. Desktop Mini still appears with a system tray icon.
    - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
@@ -225,7 +230,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.9.16 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.9.17 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Agents and Team
 
@@ -545,7 +550,7 @@ Release CI downloads the pinned OSminiBrowser runtime assets for Linux and Windo
 
 For a manual Windows repackage, extract the ZIP into a clean staging folder, replace the entire `osminibrowser/` beside the CLI with the contents of `OSMINIBROWSER_RUNTIME_DIR_WINDOWS`, and create a fresh ZIP preserving the top-level folder. Run `python scripts/check-browser-payload.py windows dist/releases/osminiai-v*-win64.zip --required` in Bash before regenerating SHA256SUMS.txt and uploading. For Linux use the Linux input and `python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-x86_64.tar.gz --required`.
 
-The bash script can also bundle the VROOOM Vulkan CPU renderer into the **Linux tarball only**. Set `VROOOM_ICD_DIR` to a directory containing the prebuilt ICD `libvulkan_vrooom.stripped.so` (or `libvulkan_vrooom.so`) and optionally its `vrooom_icd.json` (its `api_version` is reused; the default is `1.4.369`). The script stages `vrooom/` next to the binary with `libvulkan_vrooom.so` (the stripped file, copied under that name), a freshly generated `vrooom_icd.json` whose `library_path` is the relative `"./libvulkan_vrooom.so"`, and `LICENSE-VROOOM.txt` (from `VROOOM_LICENSE_FILE`, or a `LICENSE` / `LICENSE.txt` / `LICENSE-VROOOM.txt` file found alongside the ICD; packaging fails if no license is found). VROOOM is Apache-2.0. Without `VROOOM_ICD_DIR`, the script prints a note and the tarball ships without VROOOM (SwiftShader stays the default). The Windows zip never includes VROOOM — it is a Linux-only component — and CI performs no network downloads for it; bundling requires the prebuilt ICD to be provided through `VROOOM_ICD_DIR`.
+The bash script can also bundle the VROOOM Vulkan CPU renderer into the **Linux tarball only**. Set `VROOOM_ICD_DIR` to a directory containing the prebuilt ICD `libvulkan_vrooom.stripped.so` (or `libvulkan_vrooom.so`) and optionally its `vrooom_icd.json` (its `api_version` is reused; the default is `1.4.369`). The script stages `vrooom/` next to the binary with `libvulkan_vrooom.so` (the stripped file, copied under that name), a freshly generated `vrooom_icd.json` whose `library_path` is the relative `"./libvulkan_vrooom.so"`, and `LICENSE-VROOOM.txt` (from `VROOOM_LICENSE_FILE`, or a `LICENSE` / `LICENSE.txt` / `LICENSE-VROOOM.txt` file found alongside the ICD; packaging fails if no license is found). VROOOM is Apache-2.0. Without `VROOOM_ICD_DIR`, the script prints a note and the tarball ships without VROOOM (auto falls back to SwiftShader). The Windows zip never includes VROOOM — it is a Linux-only component — and CI performs no network downloads for it; bundling requires the prebuilt ICD to be provided through `VROOOM_ICD_DIR`.
 
 ## Local agent status feed
 
@@ -901,11 +906,11 @@ Browser runs use a short temp directory because Chromium process-singleton socke
 
 ### Built-in adapters
 
-**Browser (`browser`)** drives Chromium, Google Chrome, or Edge with `--headless=new` and `--no-sandbox` on Unix. `--disable-gpu` stays on by default. On Linux, software rendering also passes `--enable-unsafe-swiftshader` so WebGL can still draw. On Windows, software rendering uses plain `--disable-gpu` so Chrome can keep the faster `d3d11-warp-webgl` path; pass `--swiftshader` only when you explicitly want SwiftShader. Pass `gpu: true` or `--gpu` to keep hardware acceleration, including ANGLE/D3D11 on Windows for WebGL and Three.js pages. Headless Chrome also disables background timer throttling so a hidden page cannot stretch waits. On Windows, headless Chrome keeps the host `LOCALAPPDATA` and related system folders, while OSminiAI’s own isolated profile stays under the OSminiAI home directory.
+**Browser (`browser`)** drives Chromium, Google Chrome, or Edge with `--headless=new` and `--no-sandbox` on Unix. On Linux, software rendering uses ANGLE with VROOOM or SwiftShader. On Windows, software rendering uses plain `--disable-gpu` so Chrome can keep the faster `d3d11-warp-webgl` path; pass `--swiftshader` only when you explicitly want SwiftShader. Pass `gpu: true` or `--gpu` to keep hardware acceleration, including ANGLE/D3D11 on Windows for WebGL and Three.js pages. Headless Chrome also disables background timer throttling so a hidden page cannot stretch waits. On Windows, headless Chrome keeps the host `LOCALAPPDATA` and related system folders, while OSminiAI’s own isolated profile stays under the OSminiAI home directory.
 
 ### Linux CPU renderers: SwiftShader and VROOOM
 
-On Linux, when no hardware GPU is used, OSminiAI renders WebGL through a CPU (software) Vulkan backend. The default is **SwiftShader** — safe, unchanged from earlier versions. **VROOOM** (Google's Vulkan software ICD, written in Rust, Apache-2.0) is an opt-in alternative that can be faster for heavy WebGL / Three.js / 3D pages on CPU-only machines. VROOOM is Linux-only; on Windows and macOS the setting is ignored (a short note goes to stderr) and behavior is unchanged.
+On Linux, OSminiAI uses **auto** by default for CPU rendering. **VROOOM** (Google's Vulkan software ICD, written in Rust, Apache-2.0) can be faster for heavy WebGL / Three.js / 3D pages on CPU-only machines. Outside Linux, the default is silent and behavior is unchanged. Explicit `vrooom` or `auto` requests there print a short note to stderr.
 
 Pick a CPU renderer in one of three ways, in this precedence order:
 
@@ -915,7 +920,8 @@ Pick a CPU renderer in one of three ways, in this precedence order:
 
 Values are case-insensitive; an invalid value fails with a clear error listing `swiftshader, vrooom, auto`. The existing `--swiftshader` boolean keeps working and means SwiftShader.
 
-- **Default (no setting):** SwiftShader on Linux, with the same flags as before. This stays the safe default.
+- **Default (no setting):** On Linux without a graphics card, use VROOOM when usable and SwiftShader otherwise. With a graphics card, keep SwiftShader for CPU rendering.
+- **`swiftshader` (explicit):** use SwiftShader even when VROOOM is usable.
 - **`vrooom` (explicit):** use VROOOM when the bundled ICD and its required libraries are present — even if a hardware GPU exists (but if `--gpu` is set, the hardware path wins as always). If VROOOM prerequisites are missing, OSminiAI never fails the render: it falls back to SwiftShader and prints one short warning on stderr.
 - **`auto`:** pick VROOOM only when no hardware GPU is detected, the bundled VROOOM ICD (library + manifest) is present, and `libwayland-client.so.0`, `libxcb.so.1`, and `libxcb-shm.so.0` are all resolvable; otherwise SwiftShader.
 
@@ -950,10 +956,10 @@ The bundled VROOOM files live in a `vrooom/` folder next to the `osminiai` execu
         }
       }
     },
-    "configured_cpu_renderer": "swiftshader",
-    "default_cpu_renderer": "swiftshader",
+    "configured_cpu_renderer": "auto",
+    "default_cpu_renderer": "auto",
     "recommended_cpu_renderer": "vrooom",
-    "hint": "Use --cpu-renderer vrooom (or OSMINIAI_CPU_RENDERER=vrooom) for heavy WebGL/Three.js/3D pages on CPU-only Linux when vrooom.usable is true; otherwise SwiftShader. On machines with a hardware GPU, prefer --gpu."
+    "hint": "On Linux, auto uses VROOOM when no hardware GPU is detected and vrooom.usable is true; otherwise it uses SwiftShader. Use --cpu-renderer vrooom to request VROOOM explicitly or --gpu for hardware acceleration."
   }
 }
 ```
@@ -1230,7 +1236,7 @@ cargo test
 cargo build --release
 ```
 
-Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, Chrome GPU flags, Windows versus non-Windows SwiftShader defaults, the Linux SwiftShader/VROOOM CPU renderer flags and `cpu_renderer` parsing (CLI flag, JSON arg, env var, invalid values, fallback decisions, VROOOM readiness with temp directories), the `osminiai doctor` JSON schema, timer-throttling flags, persistent browser profiles, lock fallback, `--fresh-profile`, `--ai-fast` blocked URLs, `--block-media`, reduced-motion CSS, `wait_stable`, site-profile auto GPU and headless-shell choices, named live-tab reuse, daemon metadata, multi-shot screenshots, default `wait_ms` of 0, `wait_until` parsing, the DevTools step runner, `wait_for` (including `"raf"`, `"mutation"`, `"interval"`, error propagation, and navigation survival), `wait_for_selector`, `init_script`, interact viewport and `set_viewport`, warm Chrome reuse and idle relaunch, read-only mount path checks, Blender frame-range and device args, `vfs write --from-file` / `--stdin`, portable `adapters.json` lookup, `adapters set`, policy and capability checks, VFS staging and output import, timeouts, MCP tool registration, skill recipe validation, template substitution, snapshot rollback, `--dry-run`, CLI/HTTP/MCP skill commands, the Skills dashboard tab, multi-tool portable installs, `.zip` / `.tar.gz` / `.tar.xz` / `.7z` extraction, and catalog resolution for `ffmpeg`, `node`, `jq`, and `yt-dlp` on Linux x86_64 and Windows x86_64. When Chrome is installed, a live test also checks screenshot pixel size and `localStorage` setup before page scripts.
+Adapter tests use stub Chrome, Blender, and FFmpeg scripts, so `cargo test` passes on machines without those applications installed. Coverage includes discovery, argument construction, Chrome GPU flags, Windows and Linux software rendering defaults, the Linux SwiftShader/VROOOM CPU renderer flags and `cpu_renderer` parsing (CLI flag, JSON arg, env var, invalid values, fallback decisions, VROOOM readiness with temp directories), the `osminiai doctor` JSON schema, timer-throttling flags, persistent browser profiles, lock fallback, `--fresh-profile`, `--ai-fast` blocked URLs, `--block-media`, reduced-motion CSS, `wait_stable`, site-profile auto GPU and headless-shell choices, named live-tab reuse, daemon metadata, multi-shot screenshots, default `wait_ms` of 0, `wait_until` parsing, the DevTools step runner, `wait_for` (including `"raf"`, `"mutation"`, `"interval"`, error propagation, and navigation survival), `wait_for_selector`, `init_script`, interact viewport and `set_viewport`, warm Chrome reuse and idle relaunch, read-only mount path checks, Blender frame-range and device args, `vfs write --from-file` / `--stdin`, portable `adapters.json` lookup, `adapters set`, policy and capability checks, VFS staging and output import, timeouts, MCP tool registration, skill recipe validation, template substitution, snapshot rollback, `--dry-run`, CLI/HTTP/MCP skill commands, the Skills dashboard tab, multi-tool portable installs, `.zip` / `.tar.gz` / `.tar.xz` / `.7z` extraction, and catalog resolution for `ffmpeg`, `node`, `jq`, and `yt-dlp` on Linux x86_64 and Windows x86_64. When Chrome is installed, a live test also checks screenshot pixel size and `localStorage` setup before page scripts.
 
 ## Benchmarks
 

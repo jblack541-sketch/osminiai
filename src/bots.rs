@@ -621,7 +621,7 @@ fn capabilities(a: &Agent, home: &Dir) -> String {
         )
     };
     format!(
-        "Use OSminiAI's built-in features and tools whenever they can do the job instead of separate tools; if OSminiAI cannot do a job (for example, Linux ARM64 in 1.9.16 has no bundled browser, and the computer has no other compatible browser), use or suggest another tool and say why. About your abilities: {tools} When the user asks you to make, create or set up agents, use agent_propose once per agent. Do not write script files or paste code as a substitute for creating agents. Never say something is done, created or set up unless a tool result in this conversation shows it; if you could not do something, say so plainly."
+        "Use OSminiAI's built-in features and tools whenever they can do the job instead of separate tools; if OSminiAI cannot do a job, use or suggest another tool and say why. Linux ARM64 includes the bundled OSminiBrowser and VROOOM. Blender has no official Linux ARM64 build, so run heavy Blender renders on the person's own PC with Blender installed. About your abilities: {tools} When the user asks you to make, create or set up agents, use agent_propose once per agent. Do not write script files or paste code as a substitute for creating agents. Never say something is done, created or set up unless a tool result in this conversation shows it; if you could not do something, say so plainly."
     )
 }
 const TOOL_LIMIT: usize = 8;

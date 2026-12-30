@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.9.17
+
+- The Linux ARM64 download now includes the bundled OSminiBrowser and VROOOM renderer.
+- Cloud server setup installs the whole release folder on Linux x86_64 and ARM64, including the browser, VROOOM, tailnet helper and skills.
+- The Tools page offers Linux ARM64 builds of ffmpeg, uv, node, jq, ripgrep, yt-dlp and ImageMagick. For Blender it shows a plain message explaining that there is no official Linux ARM64 build.
+- On Linux computers without a graphics card, the default CPU renderer is now auto. It uses VROOOM when usable and SwiftShader otherwise. Computers with a graphics card keep SwiftShader for CPU rendering. OSminiAI respects explicit choices.
+- The guides now tell AI agents to use OSminiAI's own features first whenever they can do the job.
+- Not yet tested: setup on a real Oracle cloud server, real installs of the ARM64 portable tools and automatic updates on ARM64. Windows still has no VROOOM.
+
 ## v1.9.16
 
 - Save, Download and Send: you can save a copy of an agent chat, a single reply, a Team post or message, a workspace file or folder, or a saved run result. You can download it, or send it to another in-app agent, Team chat or a paired device. Existing files are not overwritten. A workspace file whose name looks like it holds passwords or keys shows one warning, and you can continue. In-app agents can offer a file for you to save, download or send; an offer does not send anything by itself.

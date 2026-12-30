@@ -982,7 +982,7 @@ fn block(text: &str, remove: bool) -> Result<String> {
 ## OSminiAI Quick Guide (v{version})\n\
 \n\
 ### Use OSminiAI first\n\
-**Use OSminiAI's built-in features whenever they can do the job** (browser, workspace, snapshots, skills, portable tools, Team) instead of separate tools. For signed-in websites, offer **Keep logins** during setup; it is off by default and needs the owner's OK (`osminiai host keep-login <session>`; remove with `osminiai host forget-logins <session>`; anyone using that session can act as the signed-in user). If OSminiAI cannot do a job (for example, Linux ARM64 in 1.9.16 has no bundled browser), use another tool and say why.\n\
+**Use OSminiAI's built-in features whenever they can do the job** (browser, workspace, snapshots, skills, portable tools, Team) instead of separate tools. For signed-in websites, offer **Keep logins** during setup; it is off by default and needs the owner's OK (`osminiai host keep-login <session>`; remove with `osminiai host forget-logins <session>`; anyone using that session can act as the signed-in user). If OSminiAI cannot do a job, use another tool and say why. Linux ARM64 includes the bundled OSminiBrowser and VROOOM. Blender has no official Linux ARM64 build, so run heavy Blender renders on the person's own PC with Blender installed.\n\
 \n\
 ### Full Guide\n\
 - Read MCP resource `osminiai://guide`, invoke MCP prompt `osminiai_guide`, or run `osminiai guide` (add `--format json` for JSON). For when and how to use each capability, read https://osminiai.org/agents.md.\n\

@@ -33,7 +33,7 @@ If the owner chooses not to turn on Keep logins, leave it off and follow the own
 
 When OSminiAI cannot do a job, use another tool and explain why.
 
-- **Known problem on Linux ARM64 (1.9.16):** this download does not include OSminiAI's own browser or the VROOOM renderer. If Chromium or another compatible browser is already installed on the computer, OSminiAI uses that browser, so keep using OSminiAI's browser commands. Without VROOOM, the browser draws 3D graphics itself. Only if no compatible browser is available should you use another tool for browser work, and explain why.
+- Linux ARM64 includes the bundled OSminiBrowser and VROOOM. Blender has no official Linux ARM64 build, so run heavy Blender renders on the person's own PC with Blender installed.
 
 Keep following the existing safety, privacy, approval and cost rules.
 
@@ -49,14 +49,14 @@ Never ask for keys in chat, print keys or display `.env`. Follow [Free AI Stack 
 
 This guide tells an AI agent when and how to use OSminiAI. Run commands on the user's machine, as that user.
 
-This guide covers v1.9.16. **The context box is included in v1.9.15.**
+This guide covers v1.9.17. **The context box is included in v1.9.15.**
 
 ## Start
 
 1. Run `osminiai --version`. If it is missing and the user wants it installed, use the installer for their platform:
    - Linux x86_64 or Linux ARM64 (Ubuntu 24.04 or newer): `curl -fsSL https://osminiai.org/install.sh | sh`
    - Windows x64 PowerShell: `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "`$ErrorActionPreference='Stop'; irm https://osminiai.org/install.ps1 | iex"`
-   - Supported platforms are Windows x64, Linux x86_64, and Linux ARM64 (`aarch64`, Ubuntu 24.04 or newer). **Linux ARM64 problem:** the v1.9.16 Linux ARM64 release does not include the bundled OSminiBrowser or the VROOOM renderer. There is still no native macOS release; an agent on macOS can connect to a host on Windows or Linux over HTTP.
+   - Supported platforms are Windows x64, Linux x86_64, and Linux ARM64 (`aarch64`, Ubuntu 24.04 or newer). Linux ARM64 includes the bundled OSminiBrowser and VROOOM. There is still no native macOS release; an agent on macOS can connect to a host on Windows or Linux over HTTP.
 2. Choose one writable data directory and keep using it. `--home` overrides `OSMINIAI_HOME`; otherwise the home is `.osminiai` in the current directory. Keep it outside project folders.
 3. Connect your agent and restart it:
 
