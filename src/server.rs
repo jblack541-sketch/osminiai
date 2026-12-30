@@ -229,6 +229,14 @@ pub fn router_with_signin(
             "/api/local-models/install",
             post(crate::local_models::api_install),
         )
+        .route(
+            "/api/local-models/install/status",
+            get(crate::local_models::api_install_status),
+        )
+        .route(
+            "/api/local-models/install/cancel",
+            post(crate::local_models::api_install_cancel),
+        )
         .route("/v1/browser/page-map", post(dashboard::browser_page_map))
         .with_state(dashboard_state);
 

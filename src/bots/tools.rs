@@ -2,6 +2,11 @@ use super::*;
 use crate::mounts::MountTable;
 
 const READ: &[(&str, &str, &str)] = &[
+    (
+        "project_search",
+        "Search workspace files and return up to 5 short matching snippets",
+        "query max_results?",
+    ),
     ("offer_file", "Offer a workspace file or text for owner review. Supply exactly one of path or text. Does not save or send.", "path? text? name? note?"),
     (
         "vfs_list",
@@ -67,9 +72,21 @@ const WRITE: &[(&str, &str, &str)] = &[
     ),
 ];
 
+const LOCAL_CORE_TOOLS: &[&str] = &[
+    "project_search",
+    "vfs_read",
+    "vfs_write",
+    "vfs_list",
+    "skill_run",
+    "snapshot_create",
+    "adapter_run",
+    "offer_file",
+];
+
 pub(super) fn allowed(a: &Agent, name: &str) -> Option<bool> {
     if a.tool_mode == "off"
-        || (name == "http_fetch" && a.model.trim().eq_ignore_ascii_case("local-private"))
+        || (name == "http_fetch"
+            && (a.private || a.model.trim().eq_ignore_ascii_case("local-private")))
     {
         return None;
     }
@@ -81,9 +98,12 @@ pub(super) fn allowed(a: &Agent, name: &str) -> Option<bool> {
         None
     }
 }
-pub(super) fn schemas(a: &Agent) -> Vec<Value> {
+pub(super) fn schemas_for(a: &Agent, is_local_run: bool) -> Vec<Value> {
     let mut schemas = Vec::new();
     for &(name, description, fields) in READ.iter().chain(WRITE) {
+        if is_local_run && !LOCAL_CORE_TOOLS.contains(&name) {
+            continue;
+        }
         if allowed(a, name).is_none() {
             continue;
         }
@@ -98,6 +118,7 @@ pub(super) fn schemas(a: &Agent) -> Vec<Value> {
                 "args" => json!({"type":"array","items":{"type":"string"}}),
                 "params" => json!({"type":"object"}),
                 "extract_text" => json!({"type":"boolean"}),
+                "max_results" => json!({"type":"integer","minimum":1,"maximum":5}),
                 "timeout_ms" | "limit" | "offset_line" | "limit_lines" => {
                     json!({"type":"integer","minimum":0})
                 }
@@ -110,6 +131,113 @@ pub(super) fn schemas(a: &Agent) -> Vec<Value> {
         }}));
     }
     schemas
+}
+
+fn search_workspace_snippets(
+    root: &Dir,
+    query: &str,
+    max_results: usize,
+    secrets: &Store,
+) -> Vec<Value> {
+    if root.is_symlink() {
+        return Vec::new();
+    }
+    let terms: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let phrase = query.trim().to_ascii_lowercase();
+    let cap = max_results.clamp(1, 5);
+    let mut hits: Vec<(usize, String, usize, String)> = Vec::new();
+
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .min_depth(1)
+        .max_depth(12)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            !e.path_is_symlink()
+                && !name.starts_with('.')
+                && !matches!(
+                    name.as_str(),
+                    "node_modules" | "target" | ".git" | ".cache" | "private-secrets"
+                )
+        })
+        .flatten()
+        .take(4000)
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.len() > 262_144 {
+            continue;
+        }
+        let path = entry.path();
+        let Some(rel_raw) = path.strip_prefix(root).ok().and_then(Dir::to_str) else {
+            continue;
+        };
+        let rel = rel_raw.replace('\\', "/");
+        if sensitive(&rel) || !safe(&rel) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(path) else { continue };
+        if bytes[..bytes.len().min(4096)].contains(&0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let rel_lower = rel.to_ascii_lowercase();
+        let mut file_hits = 0usize;
+        for (idx, line) in text.lines().enumerate() {
+            let line_trimmed = line.trim();
+            if line_trimmed.is_empty() {
+                continue;
+            }
+            let lower = line_trimmed.to_ascii_lowercase();
+            let mut matched_terms = 0usize;
+            for term in &terms {
+                if lower.contains(term) {
+                    matched_terms += 1;
+                }
+            }
+            if matched_terms == 0 {
+                continue;
+            }
+            let mut score = matched_terms * 10;
+            if !phrase.is_empty() && lower.contains(&phrase) {
+                score += 15;
+            }
+            if terms.iter().any(|t| rel_lower.contains(t)) {
+                score += 3;
+            }
+            let redacted = secrets.text(line_trimmed);
+            let snippet = clip(&redacted, 180);
+            hits.push((score, rel.clone(), idx + 1, snippet));
+            file_hits += 1;
+            if file_hits >= 2 {
+                break;
+            }
+        }
+    }
+
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    hits.into_iter()
+        .take(cap)
+        .map(|(_, path, line, snippet)| {
+            json!({
+                "path": path,
+                "line": line,
+                "snippet": snippet,
+            })
+        })
+        .collect()
 }
 
 pub(super) fn sensitive(path: &str) -> bool {
@@ -145,6 +273,20 @@ pub(super) async fn execute(
         };
     }
     let data = match name {
+        "project_search" => {
+            let query = get("query")?.to_owned();
+            let max_results = v["max_results"].as_u64().unwrap_or(5).clamp(1, 5) as usize;
+            let session = run!(k.session(id));
+            let workspace = session.vfs.workspace().to_path_buf();
+            let home = k.config().home.clone();
+            let store = Store::load(&home).unwrap_or_default();
+            let results = tokio::task::spawn_blocking(move || {
+                search_workspace_snippets(&workspace, &query, max_results, &store)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            json!({ "results": results })
+        }
         "offer_file" => share::offer(s, id, bot, v).map_err(|(_, e)| e.0["error"].as_str().unwrap_or("Offer failed").to_owned())?,
         "vfs_list" => json!(run!(k.vfs_list(id, path))),
         "vfs_glob" => json!(run!(k.vfs_glob(id, get("pattern")?))

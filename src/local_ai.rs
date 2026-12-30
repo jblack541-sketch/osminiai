@@ -200,6 +200,10 @@ impl LocalAiClient {
             "model": config.model,
             "prompt": prompt,
             "stream": false,
+            "keep_alive": "5m",
+            "options": {
+                "num_ctx": 16384,
+            },
         });
         let response = client.post(url).json(&body).send().await?;
         if !response.status().is_success() {

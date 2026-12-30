@@ -464,6 +464,15 @@ fn start_turn(
         )
         .map_err(failure)?;
     }
+    let is_ollama_bin = cli == Some("ollama")
+        || std::path::Path::new(&args[0])
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("ollama"));
+    if is_ollama_bin {
+        cmd.env("OLLAMA_FLASH_ATTENTION", "1")
+            .env("OLLAMA_KV_CACHE_TYPE", "q8_0");
+    }
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     #[cfg(unix)]

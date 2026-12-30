@@ -110,6 +110,14 @@ pub async fn run_native(
         .kill_on_drop(true);
 
     apply_safe_env(&mut cmd, workspace);
+    if exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("ollama"))
+    {
+        cmd.env("OLLAMA_FLASH_ATTENTION", "1")
+            .env("OLLAMA_KV_CACHE_TYPE", "q8_0");
+    }
     for (k, v) in extra_env {
         if is_safe_env_key(k) {
             cmd.env(k, v);

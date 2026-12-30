@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end API + dashboard UI verification for Batch 1 Local Models.
+"""End-to-end API + dashboard UI verification for Batch 2 Local Models.
 
 Usage:
   python3 scripts/test-local-models-ui.py <path-to-osminiai-bin> <output-dir>
@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -23,12 +24,14 @@ def pick_free_port() -> int:
         return s.getsockname()[1]
 
 
-def http_json(base_url: str, path: str, method: str = "GET", payload=None):
+def http_json(base_url: str, path: str, method: str = "GET", payload=None, extra_headers=None):
     data = None
     headers = {}
     if payload is not None:
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
+    if extra_headers:
+        headers.update(extra_headers)
     req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -99,33 +102,62 @@ def main() -> int:
         if not ready:
             return 1
 
-        # 1. GET /api/local-models/recommendations
+        # 1. GET /api/local-models/recommendations (actual host hardware)
         status, recs = http_json(base_url, "/api/local-models/recommendations")
         check(
-            "GET /api/local-models/recommendations returns hardware and 3 categories",
+            "GET /api/local-models/recommendations returns hardware, 3 categories, and kv_cache_note",
             status == 200
             and "hardware" in recs
             and "coding" in recs
             and "image" in recs
             and "video" in recs
-            and recs.get("override_mode") == "auto",
+            and recs.get("override_mode") == "auto"
+            and "OLLAMA_KV_CACHE_TYPE=q8_0" in str(recs.get("kv_cache_note", "")),
             f"status={status} tier={recs.get('hardware', {}).get('tier')}",
         )
         coding_model = (recs.get("coding") or {}).get("recommended") or {}
         check(
-            "recommended coding model has permissive commercial license metadata",
+            "recommended coding model has permissive commercial license and >= 16K context",
             coding_model.get("commercial_ok") is True
             and coding_model.get("license") in ("Apache-2.0", "MIT")
-            and str(coding_model.get("license_url", "")).startswith("https://"),
-            f"model={coding_model.get('id')} license={coding_model.get('license')}",
+            and str(coding_model.get("license_url", "")).startswith("https://")
+            and int(coding_model.get("recommended_ctx") or 0) >= 16384,
+            f"model={coding_model.get('id')} ctx={coding_model.get('recommended_ctx')} license={coding_model.get('license')}",
         )
 
-        # 2. POST /api/local-models/prefs roundtrip
+        # 1b. Simulated 8 GB RTX 3050 + 16 GB RAM recommendations
+        sim_query = urllib.parse.urlencode(
+            {
+                "sim_vram_mb": "8192",
+                "sim_ram_mb": "16384",
+                "sim_gpu": "NVIDIA GeForce RTX 3050",
+                "sim_disk_mb": "51200",
+            }
+        )
+        status, recs_8gb = http_json(base_url, f"/api/local-models/recommendations?{sim_query}")
+        sim_video = (recs_8gb.get("video") or {}).get("recommended") or {}
+        sim_video_files = sim_video.get("files") or []
+        check(
+            "simulated 8 GB RTX 3050 + 16 GB RAM picks Ornith 9B, Wan2.1 1.3B (verified SHA256s), and honest RAM note for FLUX",
+            status == 200
+            and (recs_8gb.get("hardware") or {}).get("tier") == "mainstream8_gb"
+            and ((recs_8gb.get("coding") or {}).get("recommended") or {}).get("id") == "coding-ornith-9b"
+            and (recs_8gb.get("image") or {}).get("supported_locally") is False
+            and "24 GB RAM" in str((recs_8gb.get("image") or {}).get("reason", ""))
+            and sim_video.get("id") == "video-wan21-1.3b-fp16"
+            and len(sim_video_files) == 3
+            and all(len(str(f.get("sha256", ""))) == 64 and int(f.get("size_bytes") or 0) > 0 for f in sim_video_files),
+            f"coding={((recs_8gb.get('coding') or {}).get('recommended') or {}).get('id')} video={sim_video.get('id')} files={len(sim_video_files)}",
+        )
+
+        # 2. POST /api/local-models/prefs roundtrip + security origin/agent checks
+        local_origin = {"Origin": base_url}
         status, pref_res = http_json(
             base_url,
             "/api/local-models/prefs",
             method="POST",
             payload={"override_mode": "force_local"},
+            extra_headers=local_origin,
         )
         _, recs_after = http_json(base_url, "/api/local-models/recommendations")
         check(
@@ -140,6 +172,27 @@ def main() -> int:
             "/api/local-models/prefs",
             method="POST",
             payload={"override_mode": "auto"},
+            extra_headers=local_origin,
+        )
+
+        bad_origin_status, _ = http_json(
+            base_url,
+            "/api/local-models/prefs",
+            method="POST",
+            payload={"override_mode": "force_cloud"},
+            extra_headers={"Origin": "http://evil.example"},
+        )
+        agent_hdr_status, _ = http_json(
+            base_url,
+            "/api/local-models/install",
+            method="POST",
+            payload={"model_id": "coding-ornith-9b", "approved": False},
+            extra_headers={"Origin": base_url, "X-OSminiAI-Agent": "1"},
+        )
+        check(
+            "mutating local-models POST routes reject bad Origin and agent header with 403",
+            bad_origin_status == 403 and agent_hdr_status == 403,
+            f"bad_origin={bad_origin_status} agent_hdr={agent_hdr_status}",
         )
 
         # 3. POST /api/local-models/route checks
@@ -193,22 +246,26 @@ def main() -> int:
                 "privacy": "public",
                 "override_mode": "auto",
                 "free_cloud_available": True,
+                "installed_ollama": ["local-coder:9b"],
             },
         )
         check(
-            "POST /api/local-models/route selects ornith-1.5:9b locally on 8 GB GPU",
+            "POST /api/local-models/route selects ornith-1.5:9b locally on 8 GB GPU and recognizes local-coder:9b equivalent",
             status == 200
             and gpu8_coding.get("target") == "local"
-            and (gpu8_coding.get("model") or {}).get("install_ref") == "ornith-1.5:9b",
-            f"target={gpu8_coding.get('target')} ref={(gpu8_coding.get('model') or {}).get('install_ref')}",
+            and (gpu8_coding.get("model") or {}).get("install_ref") == "ornith-1.5:9b"
+            and gpu8_coding.get("installed_match") == "local-coder:9b"
+            and gpu8_coding.get("needs_install") is False,
+            f"target={gpu8_coding.get('target')} match={gpu8_coding.get('installed_match')}",
         )
 
-        # 4. POST /api/local-models/install preview (approved: false) + rejections
+        # 4. POST /api/local-models/install preview + status/cancel endpoints + rejections
         status, preview = http_json(
             base_url,
             "/api/local-models/install",
             method="POST",
             payload={"model_id": "coding-ornith-9b", "approved": False},
+            extra_headers=local_origin,
         )
         check(
             "POST /api/local-models/install preview returns needs_approval without calling Ollama",
@@ -218,11 +275,32 @@ def main() -> int:
             f"status={status} msg={preview.get('message', '')[:100]}",
         )
 
+        status, install_status = http_json(base_url, "/api/local-models/install/status")
+        check(
+            "GET /api/local-models/install/status returns idle when no download is active",
+            status == 200 and install_status.get("status") == "idle",
+            f"status={status} job_status={install_status.get('status')}",
+        )
+
+        status, cancel_res = http_json(
+            base_url,
+            "/api/local-models/install/cancel",
+            method="POST",
+            payload={},
+            extra_headers=local_origin,
+        )
+        check(
+            "POST /api/local-models/install/cancel answers cleanly",
+            status == 200 and cancel_res.get("ok") is True,
+            f"status={status}",
+        )
+
         status, _ = http_json(
             base_url,
             "/api/local-models/install",
             method="POST",
             payload={"model_id": "unknown-model-xyz", "approved": True},
+            extra_headers=local_origin,
         )
         check("POST /api/local-models/install rejects unknown model_id with 400", status == 400, f"status={status}")
 
@@ -230,12 +308,14 @@ def main() -> int:
             base_url,
             "/api/local-models/install",
             method="POST",
-            payload={"model_id": "image-flux1-schnell-q4", "approved": True},
+            payload={"model_id": "image-flux1-schnell-fp8", "approved": True},
+            extra_headers=local_origin,
         )
-        check("POST /api/local-models/install rejects ComfyUI model in Batch 1 with 400", status == 400, f"status={status}")
+        check("POST /api/local-models/install rejects ComfyUI model with 400", status == 400, f"status={status}")
 
-        # 5. Playwright Chromium UI verification & screenshot
-        shot_path = out_dir / "local-models-panel.png"
+        # 5. Playwright Chromium UI verification & TWO screenshots (CPU + simulated 8 GB GPU)
+        cpu_shot_path = out_dir / "local-models-panel-cpu.png"
+        gpu_shot_path = out_dir / "local-models-panel-8gb.png"
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
@@ -255,6 +335,8 @@ def main() -> int:
 
             try:
                 page = browser.new_page(viewport={"width": 1280, "height": 1400})
+
+                # 5a. Actual host (CPU-only CI VM) layout -> local-models-panel-cpu.png
                 page.goto(f"{base_url}/ui", wait_until="domcontentloaded", timeout=20000)
                 page.locator('[data-panel="free-stack"]').click()
                 panel = page.locator("#local-models-panel")
@@ -264,31 +346,93 @@ def main() -> int:
                     timeout=15000,
                 )
                 hw_text = page.locator("#lm-hardware").inner_text()
+                is_cpu_tier = (recs.get("hardware") or {}).get("tier") == "cpu_only"
                 check(
-                    "Free AI Stack tab renders #local-models-panel with hardware summary and 3 cards",
-                    "This PC:" in hw_text and page.locator("#lm-cards .lm-card").count() == 3,
+                    "Free AI Stack tab renders #local-models-panel with clean hardware summary and 3 cards",
+                    "This PC:" in hw_text
+                    and page.locator("#lm-cards .lm-card").count() == 3
+                    and "Graphics Adapter" not in hw_text
+                    and (not is_cpu_tier or "No graphics card found" in hw_text),
                     hw_text,
                 )
 
-                # Click Install on the Coding card and verify inline confirmation box appears
+                # Each card must have at most 1 warning line
+                max_warns = page.evaluate(
+                    "() => Math.max(...Array.from(document.querySelectorAll('#lm-cards .lm-card')).map(c => c.querySelectorAll('.lm-warn').length))"
+                )
+                check("Each card has at most one warning line (no stacked warnings)", max_warns <= 1, f"max_warns={max_warns}")
+
+                # Click Install on the Coding card and verify non-duplicated inline confirmation box
                 install_btn = page.locator("#lm-cards .lm-card").first.locator("button")
                 install_btn.click()
                 confirm_box = page.locator("#lm-cards .lm-confirm")
                 confirm_box.wait_for(state="visible", timeout=10000)
                 confirm_text = confirm_box.inner_text()
                 check(
-                    "Clicking Install shows inline confirmation with size, disk, license, Confirm/Cancel",
-                    "Download size:" in confirm_text and "Confirm download" in confirm_text and "Cancel" in confirm_text,
-                    confirm_text.replace("\n", " | ")[:160],
+                    "Inline confirmation shows non-duplicated size, disk, license, Confirm/Cancel",
+                    confirm_text.count("Download size:") == 1
+                    and confirm_text.count("License:") == 1
+                    and "Confirm download" in confirm_text
+                    and "Cancel" in confirm_text,
+                    confirm_text.replace("\n", " | ")[:180],
                 )
 
                 panel.scroll_into_view_if_needed()
-                panel.screenshot(path=str(shot_path))
-                check("Saved local-models-panel.png screenshot", shot_path.exists() and shot_path.stat().st_size > 1000, str(shot_path))
+                panel.screenshot(path=str(cpu_shot_path))
+                check(
+                    "Saved local-models-panel-cpu.png screenshot",
+                    cpu_shot_path.exists() and cpu_shot_path.stat().st_size > 1000,
+                    str(cpu_shot_path),
+                )
 
                 # Click Cancel to verify dismissal
                 confirm_box.get_by_role("button", name="Cancel").click()
                 check("Clicking Cancel closes inline confirmation without downloading", confirm_box.count() == 0)
+
+                # 5b. Simulated 8 GB RTX 3050 GPU layout -> local-models-panel-8gb.png
+                page.goto(f"{base_url}/ui?{sim_query}", wait_until="domcontentloaded", timeout=20000)
+                page.locator('[data-panel="free-stack"]').click()
+                panel = page.locator("#local-models-panel")
+                panel.wait_for(state="visible", timeout=15000)
+                page.wait_for_function(
+                    "() => document.querySelectorAll('#lm-cards .lm-card').length === 3 && document.getElementById('lm-hardware').textContent.includes('RTX 3050')",
+                    timeout=15000,
+                )
+                hw_8gb_text = page.locator("#lm-hardware").inner_text()
+                cards_8gb_text = page.locator("#lm-cards").inner_text()
+                max_warns_8gb = page.evaluate(
+                    "() => Math.max(...Array.from(document.querySelectorAll('#lm-cards .lm-card')).map(c => c.querySelectorAll('.lm-warn').length))"
+                )
+                check(
+                    "Simulated 8 GB RTX 3050 panel renders Ornith 1.5 9B, Wan2.1 1.3B, and honest FLUX RAM note",
+                    "NVIDIA GeForce RTX 3050" in hw_8gb_text
+                    and "8.0 GB graphics memory" in hw_8gb_text
+                    and "Ornith 1.5 9B" in cards_8gb_text
+                    and "Wan2.1 1.3B" in cards_8gb_text
+                    and "24 GB RAM" in cards_8gb_text
+                    and max_warns_8gb <= 1,
+                    hw_8gb_text,
+                )
+
+                panel.scroll_into_view_if_needed()
+                panel.screenshot(path=str(gpu_shot_path))
+                check(
+                    "Saved local-models-panel-8gb.png screenshot",
+                    gpu_shot_path.exists() and gpu_shot_path.stat().st_size > 1000,
+                    str(gpu_shot_path),
+                )
+
+                # 5c. Agents editor exposes Private and Auto (Local Models router) checkboxes
+                page.locator('[data-panel="bot-chat"]').click()
+                page.locator("#bot-add").click()
+                page.locator("#bot-form").wait_for(state="visible", timeout=10000)
+                has_priv = page.locator("#bot-private").is_visible()
+                has_router = page.locator("#bot-local-router").is_visible()
+                check(
+                    "Agents editor shows Private and Auto local-models router checkboxes",
+                    has_priv and has_router,
+                    f"private={has_priv} local_router={has_router}",
+                )
             finally:
                 browser.close()
 

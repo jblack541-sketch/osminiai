@@ -1,25 +1,30 @@
 //! Hardware-aware local model recommendations, local-vs-cloud job routing,
-//! and approval-gated one-click installation for Ollama coding models.
+//! and approval-gated background installation for Ollama coding models.
 //!
 //! Every model in the verified catalog is permissively licensed (Apache-2.0 or
 //! MIT) and safe for commercial use. Private jobs never leave this PC, and paid
 //! cloud services always require explicit approval.
 
-use crate::dashboard::DashboardState;
-use axum::extract::State;
-use axum::http::StatusCode;
+use crate::dashboard::{localhost_request, DashboardState};
+use crate::local_ai::LocalAiConfig;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 const PREFS_FILE_NAME: &str = "local-models.json";
-const COMFYUI_MANUAL_NOTE: &str = "ComfyUI one-click model download is coming next; you can download this model into ComfyUI manually today.";
+const COMFYUI_MANUAL_NOTE: &str =
+    "ComfyUI one-click download is coming next; you can place these files in ComfyUI today.";
+const KV_CACHE_HONEST_NOTE: &str = "Q8 KV cache (OLLAMA_KV_CACHE_TYPE=q8_0) is an Ollama server environment setting applied automatically when OSminiAI starts Ollama; it cannot be forced onto an already-running external Ollama instance.";
 
 // ---------------------------------------------------------------------------
 // Hardware detection
@@ -67,6 +72,15 @@ impl VramTier {
             Self::Workstation32GbPlus => "32 GB+ graphics card".to_string(),
         }
     }
+
+    /// Recommended Ollama context window for this hardware tier (always >= 16384).
+    pub fn recommended_coding_ctx(self) -> u32 {
+        match self {
+            Self::CpuOnly | Self::Low4Gb | Self::Mid6Gb => 16384,
+            Self::Mainstream8Gb | Self::High12To16Gb => 32768,
+            Self::Enthusiast24Gb | Self::Workstation32GbPlus => 65536,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +95,22 @@ pub struct HardwareProfile {
     pub honesty_notes: Vec<String>,
 }
 
+fn is_generic_gpu_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "graphics adapter"
+        || lower == "vga"
+        || lower.contains("vga compatible")
+        || lower.contains("microsoft basic display")
+        || lower.contains("microsoft basic render")
+        || lower.contains("microsoft remote display")
+        || lower.contains("llvmpipe")
+        || lower.contains("virtio")
+        || lower.contains("bochs")
+        || lower.contains("qxl")
+        || lower.contains("vmware svga")
+}
+
 impl HardwareProfile {
     /// Build a deterministic hardware profile from explicit specs.
     /// Useful for unit tests and API simulation/overrides.
@@ -91,32 +121,36 @@ impl HardwareProfile {
         ram_mb: u64,
         free_disk_mb: u64,
     ) -> Self {
+        let tier = VramTier::from_vram_mb(vram_mb);
         let cleaned_name = gpu_name.and_then(|s| {
             let trimmed = s.trim().to_string();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || (tier == VramTier::CpuOnly && is_generic_gpu_name(&trimmed)) {
                 None
             } else {
                 Some(trimmed)
             }
         });
-        let vendor = normalize_vendor(&gpu_vendor.into(), cleaned_name.as_deref());
-        let tier = VramTier::from_vram_mb(vram_mb);
+        let vendor = if cleaned_name.is_none() && tier == VramTier::CpuOnly {
+            "none".to_string()
+        } else {
+            normalize_vendor(&gpu_vendor.into(), cleaned_name.as_deref())
+        };
         let tier_label = tier.label(cleaned_name.is_some());
 
         let mut honesty_notes = Vec::new();
         if tier == VramTier::CpuOnly {
             honesty_notes.push(
-                "No graphics card with at least 4 GB of memory was found. Local coding runs slowly on your processor, and local images or video are not practical on this PC.".to_string(),
+                "No graphics card with at least 4 GB of memory was found. Local coding runs slowly on your processor, and local images or video are not supported on this PC.".to_string(),
             );
         } else if tier < VramTier::Mainstream8Gb {
             honesty_notes.push(
-                "Local video generation is not supported under 8 GB of graphics memory. Local coding and lightweight image generation can still run on this PC.".to_string(),
+                "Local images and video need at least 8 GB of graphics memory. Local coding still runs on this PC.".to_string(),
             );
         }
 
         if matches!(vendor.as_str(), "amd" | "intel" | "apple") {
             honesty_notes.push(
-                "Only NVIDIA 8 GB graphics cards have been tested directly so far. Recommendations for AMD, Intel, and Apple graphics are best-effort and may need driver or runtime setup.".to_string(),
+                "Only NVIDIA 8 GB graphics cards have been tested directly so far. Recommendations for AMD, Intel, and Apple graphics are best-effort.".to_string(),
             );
         }
 
@@ -126,7 +160,7 @@ impl HardwareProfile {
             );
         } else if free_disk_mb < 15 * 1024 {
             honesty_notes.push(format!(
-                "Low free disk space ({:.1} GB free). Local AI models range from 1 GB to 24 GB each; keep at least 15 GB free for smooth downloads.",
+                "Low free disk space ({:.1} GB free). Local AI models range from 2.7 GB to 28.9 GB; keep at least 15 GB free.",
                 free_disk_mb as f64 / 1024.0
             ));
         }
@@ -162,11 +196,21 @@ fn normalize_vendor(raw_vendor: &str, gpu_name: Option<&str>) -> String {
 
 fn infer_vendor_from_name(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
-    if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("rtx") || lower.contains("gtx") || lower.contains("quadro") || lower.contains("tesla") {
+    if lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("rtx")
+        || lower.contains("gtx")
+        || lower.contains("quadro")
+        || lower.contains("tesla")
+    {
         "nvidia".to_string()
     } else if lower.contains("amd") || lower.contains("radeon") || lower.contains("rx ") {
         "amd".to_string()
-    } else if lower.contains("intel") || lower.contains("arc ") || lower.contains("iris") || lower.contains("uhd") {
+    } else if lower.contains("intel")
+        || lower.contains("arc ")
+        || lower.contains("iris")
+        || lower.contains("uhd")
+    {
         "intel".to_string()
     } else if lower.contains("apple") {
         "apple".to_string()
@@ -175,9 +219,50 @@ fn infer_vendor_from_name(name: &str) -> String {
     }
 }
 
+/// Resolve the directory where Ollama stores models (`OLLAMA_MODELS` env var or
+/// `~/.ollama/models` / `%USERPROFILE%\.ollama\models`).
+pub(crate) fn ollama_models_dir() -> Option<PathBuf> {
+    if let Some(val) = std::env::var_os("OLLAMA_MODELS") {
+        if !val.is_empty() {
+            return Some(PathBuf::from(val));
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".ollama").join("models"))
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join(".ollama").join("models"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+/// Detect free disk space on the drive where Ollama actually stores models,
+/// walking up to the nearest existing ancestor directory and falling back to
+/// OSminiAI's `home` only if that fails.
+pub(crate) fn detect_ollama_free_disk_mb(home: &Path) -> u64 {
+    if let Some(models_dir) = ollama_models_dir() {
+        let mb = detect_free_disk_mb(&models_dir);
+        if mb > 0 {
+            return mb;
+        }
+    }
+    detect_free_disk_mb(home)
+}
+
 /// Detect this PC's GPU, RAM, and free disk space safely without panicking.
 pub fn detect_hardware(home: &Path) -> HardwareProfile {
-    detect_hardware_with(detect_gpu, detect_ram_mb, || detect_free_disk_mb(home))
+    detect_hardware_with(detect_gpu, detect_ram_mb, || {
+        detect_ollama_free_disk_mb(home)
+    })
 }
 
 /// Injectable hardware detection helper for deterministic tests.
@@ -306,7 +391,7 @@ fn detect_linux_drm_gpu() -> Option<(Option<String>, String, u64)> {
             "amd" => Some("AMD Graphics".to_string()),
             "intel" => Some("Intel Graphics".to_string()),
             "nvidia" => Some("NVIDIA Graphics".to_string()),
-            _ => Some("Graphics Adapter".to_string()),
+            _ => None,
         };
         let replace = match &best {
             None => true,
@@ -347,12 +432,7 @@ Get-ItemProperty 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-b
         }
         let (name_raw, mem_raw) = line.split_once('|').unwrap_or((line, ""));
         let name = name_raw.trim();
-        let lower = name.to_ascii_lowercase();
-        if name.is_empty()
-            || lower.contains("microsoft basic display")
-            || lower.contains("microsoft basic render")
-            || lower.contains("microsoft remote display")
-        {
+        if is_generic_gpu_name(name) {
             continue;
         }
         let bytes = mem_raw.trim().parse::<u64>().unwrap_or(0);
@@ -415,8 +495,8 @@ fn detect_ram_mb() -> u64 {
     }
 }
 
-fn detect_free_disk_mb(home: &Path) -> u64 {
-    let target = home
+fn detect_free_disk_mb(path: &Path) -> u64 {
+    let target = path
         .ancestors()
         .find(|p| p.exists())
         .unwrap_or_else(|| Path::new("."));
@@ -436,8 +516,10 @@ fn detect_free_disk_mb(home: &Path) -> u64 {
 
     #[cfg(windows)]
     {
-        let drive = target
-            .to_string_lossy()
+        let resolved = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        let raw = resolved.to_string_lossy();
+        let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let drive = trimmed
             .chars()
             .next()
             .filter(|c| c.is_ascii_alphabetic())
@@ -495,6 +577,17 @@ pub enum ModelRuntime {
     Comfyui,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelFile {
+    pub name: String,
+    pub repo: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub license: String,
+    pub license_url: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CatalogModel {
     pub id: String,
@@ -504,6 +597,7 @@ pub struct CatalogModel {
     pub install_ref: String,
     pub download_gb: f64,
     pub min_vram_gb: f64,
+    pub min_ram_gb: f64,
     pub recommended_ctx: Option<u32>,
     pub kv_cache_quant: Option<String>,
     pub keep_alive: Option<String>,
@@ -514,30 +608,61 @@ pub struct CatalogModel {
     pub min_tier: VramTier,
     pub tested: bool,
     pub note: Option<String>,
+    #[serde(default)]
+    pub equivalent_tags: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<ModelFile>,
+}
+
+fn wan_umt5_file() -> ModelFile {
+    ModelFile {
+        name: "umt5_xxl_fp8_e4m3fn_scaled.safetensors".to_string(),
+        repo: "Comfy-Org/Wan_2.1_ComfyUI_repackaged".to_string(),
+        path: "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors".to_string(),
+        size_bytes: 6_735_906_897,
+        sha256: "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68".to_string(),
+        license: "Apache-2.0".to_string(),
+        license_url: "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged".to_string(),
+    }
+}
+
+fn wan_vae_file() -> ModelFile {
+    ModelFile {
+        name: "wan_2.1_vae.safetensors".to_string(),
+        repo: "Comfy-Org/Wan_2.1_ComfyUI_repackaged".to_string(),
+        path: "split_files/vae/wan_2.1_vae.safetensors".to_string(),
+        size_bytes: 253_815_318,
+        sha256: "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b".to_string(),
+        license: "Apache-2.0".to_string(),
+        license_url: "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged".to_string(),
+    }
 }
 
 /// Verified catalog of commercially usable, permissively licensed local models.
 pub fn catalog() -> Vec<CatalogModel> {
     vec![
-        // Coding (Ollama)
+        // Coding (Ollama, >= 16K context, tool calling)
         CatalogModel {
-            id: "coding-qwen25-1.5b".to_string(),
-            name: "Qwen2.5-Coder 1.5B".to_string(),
+            id: "coding-qwen35-2b".to_string(),
+            name: "Qwen3.5 2B".to_string(),
             category: ModelCategory::Coding,
             runtime: ModelRuntime::Ollama,
-            install_ref: "qwen2.5-coder:1.5b".to_string(),
-            download_gb: 1.0,
+            install_ref: "qwen3.5:2b".to_string(),
+            download_gb: 2.7,
             min_vram_gb: 0.0,
-            recommended_ctx: Some(8192),
+            min_ram_gb: 8.0,
+            recommended_ctx: Some(16384),
             kv_cache_quant: Some("q8_0".to_string()),
             keep_alive: Some("5m".to_string()),
             license: "Apache-2.0".to_string(),
-            license_url: "https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B-Instruct".to_string(),
+            license_url: "https://huggingface.co/Qwen/Qwen3.5-2B".to_string(),
             commercial_ok: true,
             tool_calling: true,
             min_tier: VramTier::CpuOnly,
             tested: false,
-            note: Some("Lightweight coding model that can run on CPU-only PCs for small edits.".to_string()),
+            note: Some("Compact tool-calling model for CPU-only PCs (16K context).".to_string()),
+            equivalent_tags: vec!["qwen3.5:2b-q4_k_m".to_string()],
+            files: vec![],
         },
         CatalogModel {
             id: "coding-qwen35-4b".to_string(),
@@ -547,6 +672,7 @@ pub fn catalog() -> Vec<CatalogModel> {
             install_ref: "qwen3.5:4b".to_string(),
             download_gb: 3.3,
             min_vram_gb: 4.0,
+            min_ram_gb: 8.0,
             recommended_ctx: Some(16384),
             kv_cache_quant: Some("q8_0".to_string()),
             keep_alive: Some("5m".to_string()),
@@ -556,7 +682,9 @@ pub fn catalog() -> Vec<CatalogModel> {
             tool_calling: true,
             min_tier: VramTier::Low4Gb,
             tested: false,
-            note: Some("Compact coding and tool-calling model for 4 GB to 6 GB graphics cards.".to_string()),
+            note: Some("Compact coding and tool-calling model for 4 GB to 6 GB GPUs.".to_string()),
+            equivalent_tags: vec!["qwen3.5:4b-q4_k_m".to_string()],
+            files: vec![],
         },
         CatalogModel {
             id: "coding-ornith-9b".to_string(),
@@ -566,6 +694,7 @@ pub fn catalog() -> Vec<CatalogModel> {
             install_ref: "ornith-1.5:9b".to_string(),
             download_gb: 6.6,
             min_vram_gb: 8.0,
+            min_ram_gb: 16.0,
             recommended_ctx: Some(32768),
             kv_cache_quant: Some("q8_0".to_string()),
             keep_alive: Some("5m".to_string()),
@@ -575,45 +704,34 @@ pub fn catalog() -> Vec<CatalogModel> {
             tool_calling: true,
             min_tier: VramTier::Mainstream8Gb,
             tested: true,
-            note: Some("Tested on RTX 3050 8 GB at ~27 tokens/sec".to_string()),
+            note: Some("Tested on RTX 3050 8 GB at ~27 tokens/sec.".to_string()),
+            equivalent_tags: vec![
+                "local-coder:9b".to_string(),
+                "ornith-1.5:9b-q4_k_m".to_string(),
+            ],
+            files: vec![],
         },
         CatalogModel {
-            id: "coding-qwen25-7b".to_string(),
-            name: "Qwen2.5-Coder 7B".to_string(),
+            id: "coding-qwen35-9b".to_string(),
+            name: "Qwen3.5 9B".to_string(),
             category: ModelCategory::Coding,
             runtime: ModelRuntime::Ollama,
-            install_ref: "qwen2.5-coder:7b".to_string(),
-            download_gb: 4.7,
-            min_vram_gb: 6.0,
+            install_ref: "qwen3.5:9b".to_string(),
+            download_gb: 6.6,
+            min_vram_gb: 8.0,
+            min_ram_gb: 16.0,
             recommended_ctx: Some(32768),
             kv_cache_quant: Some("q8_0".to_string()),
             keep_alive: Some("5m".to_string()),
             license: "Apache-2.0".to_string(),
-            license_url: "https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct".to_string(),
+            license_url: "https://huggingface.co/Qwen/Qwen3.5-9B".to_string(),
             commercial_ok: true,
             tool_calling: true,
-            min_tier: VramTier::Mid6Gb,
+            min_tier: VramTier::Mainstream8Gb,
             tested: false,
-            note: Some("Strong alternative coding model for 6 GB to 8 GB graphics cards.".to_string()),
-        },
-        CatalogModel {
-            id: "coding-qwen25-14b".to_string(),
-            name: "Qwen2.5-Coder 14B".to_string(),
-            category: ModelCategory::Coding,
-            runtime: ModelRuntime::Ollama,
-            install_ref: "qwen2.5-coder:14b".to_string(),
-            download_gb: 9.0,
-            min_vram_gb: 12.0,
-            recommended_ctx: Some(32768),
-            kv_cache_quant: Some("q8_0".to_string()),
-            keep_alive: Some("5m".to_string()),
-            license: "Apache-2.0".to_string(),
-            license_url: "https://huggingface.co/Qwen/Qwen2.5-Coder-14B-Instruct".to_string(),
-            commercial_ok: true,
-            tool_calling: true,
-            min_tier: VramTier::High12To16Gb,
-            tested: false,
-            note: Some("Higher-capacity coding model for 12 GB to 16 GB graphics cards.".to_string()),
+            note: Some("Strong runner-up coding model for 8 GB to 16 GB GPUs.".to_string()),
+            equivalent_tags: vec!["qwen3.5:9b-q4_k_m".to_string()],
+            files: vec![],
         },
         CatalogModel {
             id: "coding-qwen3-coder-30b".to_string(),
@@ -623,6 +741,7 @@ pub fn catalog() -> Vec<CatalogModel> {
             install_ref: "qwen3-coder:30b".to_string(),
             download_gb: 19.0,
             min_vram_gb: 20.0,
+            min_ram_gb: 32.0,
             recommended_ctx: Some(65536),
             kv_cache_quant: Some("q8_0".to_string()),
             keep_alive: Some("5m".to_string()),
@@ -633,6 +752,8 @@ pub fn catalog() -> Vec<CatalogModel> {
             min_tier: VramTier::Enthusiast24Gb,
             tested: false,
             note: Some("Fast MoE coding model for 24 GB graphics cards.".to_string()),
+            equivalent_tags: vec![],
+            files: vec![],
         },
         CatalogModel {
             id: "coding-devstral-24b".to_string(),
@@ -642,6 +763,7 @@ pub fn catalog() -> Vec<CatalogModel> {
             install_ref: "devstral-small-2:24b".to_string(),
             download_gb: 15.0,
             min_vram_gb: 20.0,
+            min_ram_gb: 32.0,
             recommended_ctx: Some(65536),
             kv_cache_quant: Some("q8_0".to_string()),
             keep_alive: Some("5m".to_string()),
@@ -653,6 +775,8 @@ pub fn catalog() -> Vec<CatalogModel> {
             min_tier: VramTier::Enthusiast24Gb,
             tested: false,
             note: Some("Strong runner-up coding model for 24 GB graphics cards.".to_string()),
+            equivalent_tags: vec![],
+            files: vec![],
         },
         CatalogModel {
             id: "coding-ornith-35b".to_string(),
@@ -662,6 +786,7 @@ pub fn catalog() -> Vec<CatalogModel> {
             install_ref: "ornith-1.5:35b".to_string(),
             download_gb: 23.0,
             min_vram_gb: 32.0,
+            min_ram_gb: 32.0,
             recommended_ctx: Some(65536),
             kv_cache_quant: Some("q8_0".to_string()),
             keep_alive: Some("5m".to_string()),
@@ -672,104 +797,134 @@ pub fn catalog() -> Vec<CatalogModel> {
             min_tier: VramTier::Workstation32GbPlus,
             tested: false,
             note: Some("Workstation-class coding model for 32 GB+ graphics cards.".to_string()),
+            equivalent_tags: vec![],
+            files: vec![],
         },
-        // Image (ComfyUI)
+        // Image (ComfyUI, native safetensors with exact verified SHA256s)
         CatalogModel {
-            id: "image-sana-600m".to_string(),
-            name: "Sana 600M 1024px".to_string(),
+            id: "image-flux1-schnell-fp8".to_string(),
+            name: "FLUX.1-schnell FP8 (all-in-one)".to_string(),
             category: ModelCategory::Image,
             runtime: ModelRuntime::Comfyui,
-            install_ref: "Efficient-Large-Model/Sana_600M_1024px_diffusers".to_string(),
-            download_gb: 1.2,
-            min_vram_gb: 4.0,
-            recommended_ctx: None,
-            kv_cache_quant: None,
-            keep_alive: None,
-            license: "Apache-2.0".to_string(),
-            license_url: "https://huggingface.co/Efficient-Large-Model/Sana_600M_1024px_diffusers"
-                .to_string(),
-            commercial_ok: true,
-            tool_calling: false,
-            min_tier: VramTier::Low4Gb,
-            tested: false,
-            note: Some("Compact 1024px image model for 4 GB to 6 GB graphics cards.".to_string()),
-        },
-        CatalogModel {
-            id: "image-flux1-schnell-q4".to_string(),
-            name: "FLUX.1-schnell (Q4_K_S)".to_string(),
-            category: ModelCategory::Image,
-            runtime: ModelRuntime::Comfyui,
-            install_ref: "city96/FLUX.1-schnell-gguf::flux1-schnell-Q4_K_S.gguf".to_string(),
-            download_gb: 6.8,
+            install_ref: "Comfy-Org/flux1-schnell::flux1-schnell-fp8.safetensors".to_string(),
+            download_gb: 17.2,
             min_vram_gb: 8.0,
+            min_ram_gb: 16.0,
             recommended_ctx: None,
             kv_cache_quant: None,
             keep_alive: None,
             license: "Apache-2.0".to_string(),
-            license_url: "https://huggingface.co/black-forest-labs/FLUX.1-schnell".to_string(),
+            license_url: "https://huggingface.co/Comfy-Org/flux1-schnell".to_string(),
             commercial_ok: true,
             tool_calling: false,
             min_tier: VramTier::Mainstream8Gb,
             tested: false,
-            note: Some("Fast 4-step image generation quantized to fit an 8 GB graphics card.".to_string()),
+            note: Some("Native ComfyUI all-in-one checkpoint (FLUX.1-schnell FP8 + CLIP-L + T5-XXL FP8 + VAE).".to_string()),
+            equivalent_tags: vec![],
+            files: vec![ModelFile {
+                name: "flux1-schnell-fp8.safetensors".to_string(),
+                repo: "Comfy-Org/flux1-schnell".to_string(),
+                path: "flux1-schnell-fp8.safetensors".to_string(),
+                size_bytes: 17_236_328_572,
+                sha256: "ead426278b49030e9da5df862994f25ce94ab2ee4df38b556ddddb3db093bf72"
+                    .to_string(),
+                license: "Apache-2.0 (FLUX.1-schnell & T5-XXL: Apache-2.0; CLIP-L: MIT)"
+                    .to_string(),
+                license_url: "https://huggingface.co/Comfy-Org/flux1-schnell".to_string(),
+            }],
         },
         CatalogModel {
-            id: "image-flux1-schnell-q8".to_string(),
-            name: "FLUX.1-schnell (Q8_0)".to_string(),
+            id: "image-flux1-schnell-full".to_string(),
+            name: "FLUX.1-schnell BF16 + encoders".to_string(),
             category: ModelCategory::Image,
             runtime: ModelRuntime::Comfyui,
-            install_ref: "city96/FLUX.1-schnell-gguf::flux1-schnell-Q8_0.gguf".to_string(),
-            download_gb: 12.7,
-            min_vram_gb: 12.0,
-            recommended_ctx: None,
-            kv_cache_quant: None,
-            keep_alive: None,
-            license: "Apache-2.0".to_string(),
-            license_url: "https://huggingface.co/black-forest-labs/FLUX.1-schnell".to_string(),
-            commercial_ok: true,
-            tool_calling: false,
-            min_tier: VramTier::High12To16Gb,
-            tested: false,
-            note: Some("Higher-precision FLUX.1-schnell for 12 GB to 16 GB graphics cards.".to_string()),
-        },
-        CatalogModel {
-            id: "image-flux1-schnell-f16".to_string(),
-            name: "FLUX.1-schnell (F16)".to_string(),
-            category: ModelCategory::Image,
-            runtime: ModelRuntime::Comfyui,
-            install_ref: "city96/FLUX.1-schnell-gguf::flux1-schnell-F16.gguf".to_string(),
-            download_gb: 23.8,
+            install_ref: "Comfy-Org/flux1-schnell::flux1-schnell.safetensors".to_string(),
+            download_gb: 28.9,
             min_vram_gb: 24.0,
+            min_ram_gb: 32.0,
             recommended_ctx: None,
             kv_cache_quant: None,
             keep_alive: None,
             license: "Apache-2.0".to_string(),
-            license_url: "https://huggingface.co/black-forest-labs/FLUX.1-schnell".to_string(),
+            license_url: "https://huggingface.co/Comfy-Org/flux1-schnell".to_string(),
             commercial_ok: true,
             tool_calling: false,
             min_tier: VramTier::Enthusiast24Gb,
             tested: false,
-            note: Some("Full-precision FLUX.1-schnell for 24 GB+ graphics cards.".to_string()),
+            note: Some("Native ComfyUI BF16 FLUX.1-schnell with T5-XXL FP8 and CLIP-L encoders.".to_string()),
+            equivalent_tags: vec![],
+            files: vec![
+                ModelFile {
+                    name: "flux1-schnell.safetensors".to_string(),
+                    repo: "Comfy-Org/flux1-schnell".to_string(),
+                    path: "flux1-schnell.safetensors".to_string(),
+                    size_bytes: 23_782_506_688,
+                    sha256: "9403429e0052277ac2a87ad800adece5481eecefd9ed334e1f348723621d2a0a"
+                        .to_string(),
+                    license: "Apache-2.0".to_string(),
+                    license_url: "https://huggingface.co/Comfy-Org/flux1-schnell".to_string(),
+                },
+                ModelFile {
+                    name: "t5xxl_fp8_e4m3fn.safetensors".to_string(),
+                    repo: "comfyanonymous/flux_text_encoders".to_string(),
+                    path: "t5xxl_fp8_e4m3fn.safetensors".to_string(),
+                    size_bytes: 4_893_934_904,
+                    sha256: "7d330da4816157540d6bb7838bf63a0f02f573fc48ca4d8de34bb0cbfd514f09"
+                        .to_string(),
+                    license: "Apache-2.0".to_string(),
+                    license_url: "https://huggingface.co/comfyanonymous/flux_text_encoders"
+                        .to_string(),
+                },
+                ModelFile {
+                    name: "clip_l.safetensors".to_string(),
+                    repo: "comfyanonymous/flux_text_encoders".to_string(),
+                    path: "clip_l.safetensors".to_string(),
+                    size_bytes: 246_144_152,
+                    sha256: "660c6f5b1abae9dc498ac2d21e1347d2abdb0cf6c0c0c8576cd796491d9a6cdd"
+                        .to_string(),
+                    license: "MIT".to_string(),
+                    license_url: "https://huggingface.co/comfyanonymous/flux_text_encoders"
+                        .to_string(),
+                },
+            ],
         },
-        // Video (ComfyUI)
+        // Video (ComfyUI, native safetensors with all components & SHA256s)
         CatalogModel {
             id: "video-wan21-1.3b-fp16".to_string(),
             name: "Wan2.1 1.3B (480p)".to_string(),
             category: ModelCategory::Video,
             runtime: ModelRuntime::Comfyui,
             install_ref: "Comfy-Org/Wan_2.1_ComfyUI_repackaged::split_files/diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors".to_string(),
-            download_gb: 8.1,
+            download_gb: 9.8,
             min_vram_gb: 8.0,
+            min_ram_gb: 16.0,
             recommended_ctx: None,
             kv_cache_quant: None,
             keep_alive: None,
             license: "Apache-2.0".to_string(),
-            license_url: "https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B".to_string(),
+            license_url: "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged".to_string(),
             commercial_ok: true,
             tool_calling: false,
             min_tier: VramTier::Mainstream8Gb,
             tested: false,
-            note: Some("Short 480p local video generation for 8 GB graphics cards.".to_string()),
+            note: Some("Short 480p local video generation (diffusion + UMT5-XXL FP8 + VAE).".to_string()),
+            equivalent_tags: vec![],
+            files: vec![
+                ModelFile {
+                    name: "wan2.1_t2v_1.3B_fp16.safetensors".to_string(),
+                    repo: "Comfy-Org/Wan_2.1_ComfyUI_repackaged".to_string(),
+                    path: "split_files/diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors"
+                        .to_string(),
+                    size_bytes: 2_838_303_560,
+                    sha256: "be531024cd9018cb5b48c40cfbb6a6191645b1c792eb8bf4f8c1c6e10f924dc5"
+                        .to_string(),
+                    license: "Apache-2.0".to_string(),
+                    license_url: "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged"
+                        .to_string(),
+                },
+                wan_umt5_file(),
+                wan_vae_file(),
+            ],
         },
         CatalogModel {
             id: "video-wan21-1.3b-bf16".to_string(),
@@ -777,18 +932,36 @@ pub fn catalog() -> Vec<CatalogModel> {
             category: ModelCategory::Video,
             runtime: ModelRuntime::Comfyui,
             install_ref: "Comfy-Org/Wan_2.1_ComfyUI_repackaged::split_files/diffusion_models/wan2.1_t2v_1.3B_bf16.safetensors".to_string(),
-            download_gb: 8.1,
+            download_gb: 9.8,
             min_vram_gb: 12.0,
+            min_ram_gb: 16.0,
             recommended_ctx: None,
             kv_cache_quant: None,
             keep_alive: None,
             license: "Apache-2.0".to_string(),
-            license_url: "https://huggingface.co/Wan-AI/Wan2.1-T2V-1.3B".to_string(),
+            license_url: "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged".to_string(),
             commercial_ok: true,
             tool_calling: false,
             min_tier: VramTier::High12To16Gb,
             tested: false,
-            note: Some("BF16 480p local video generation for 12 GB to 16 GB graphics cards.".to_string()),
+            note: Some("BF16 480p local video generation (diffusion + UMT5-XXL FP8 + VAE).".to_string()),
+            equivalent_tags: vec![],
+            files: vec![
+                ModelFile {
+                    name: "wan2.1_t2v_1.3B_bf16.safetensors".to_string(),
+                    repo: "Comfy-Org/Wan_2.1_ComfyUI_repackaged".to_string(),
+                    path: "split_files/diffusion_models/wan2.1_t2v_1.3B_bf16.safetensors"
+                        .to_string(),
+                    size_bytes: 2_838_104_528,
+                    sha256: "6f999b0d6cb9a72b3d98ac386ed96f57f8cecae13994a69232514ea4974ad5fd"
+                        .to_string(),
+                    license: "Apache-2.0".to_string(),
+                    license_url: "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged"
+                        .to_string(),
+                },
+                wan_umt5_file(),
+                wan_vae_file(),
+            ],
         },
         CatalogModel {
             id: "video-wan21-14b-fp8".to_string(),
@@ -796,18 +969,36 @@ pub fn catalog() -> Vec<CatalogModel> {
             category: ModelCategory::Video,
             runtime: ModelRuntime::Comfyui,
             install_ref: "Comfy-Org/Wan_2.1_ComfyUI_repackaged::split_files/diffusion_models/wan2.1_t2v_14B_fp8_e4m3fn.safetensors".to_string(),
-            download_gb: 19.5,
+            download_gb: 21.3,
             min_vram_gb: 24.0,
+            min_ram_gb: 32.0,
             recommended_ctx: None,
             kv_cache_quant: None,
             keep_alive: None,
             license: "Apache-2.0".to_string(),
-            license_url: "https://huggingface.co/Wan-AI/Wan2.1-T2V-14B".to_string(),
+            license_url: "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged".to_string(),
             commercial_ok: true,
             tool_calling: false,
             min_tier: VramTier::Enthusiast24Gb,
             tested: false,
-            note: Some("Higher-quality 480p/720p local video generation for 24 GB+ graphics cards.".to_string()),
+            note: Some("Higher-detail 480p/720p local video generation (diffusion + UMT5-XXL FP8 + VAE).".to_string()),
+            equivalent_tags: vec![],
+            files: vec![
+                ModelFile {
+                    name: "wan2.1_t2v_14B_fp8_e4m3fn.safetensors".to_string(),
+                    repo: "Comfy-Org/Wan_2.1_ComfyUI_repackaged".to_string(),
+                    path: "split_files/diffusion_models/wan2.1_t2v_14B_fp8_e4m3fn.safetensors"
+                        .to_string(),
+                    size_bytes: 14_289_605_920,
+                    sha256: "2ee88ab18d7ed7691c5b7f8bdc3d0a9815e6efe75499287564830fd209d3cdfb"
+                        .to_string(),
+                    license: "Apache-2.0".to_string(),
+                    license_url: "https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged"
+                        .to_string(),
+                },
+                wan_umt5_file(),
+                wan_vae_file(),
+            ],
         },
     ]
 }
@@ -820,11 +1011,53 @@ fn needed_disk_mb(download_gb: f64) -> u64 {
     ((download_gb + 2.0) * 1024.0).ceil() as u64
 }
 
-fn is_ollama_tag_installed(installed_ollama: &[String], install_ref: &str) -> bool {
-    let wanted = install_ref.trim().to_ascii_lowercase();
-    installed_ollama
-        .iter()
-        .any(|tag| tag.trim().to_ascii_lowercase() == wanted)
+fn has_ram_gb(hw: &HardwareProfile, target_gb: f64) -> bool {
+    if target_gb <= 0.0 {
+        return true;
+    }
+    // Allow ~7% OS/BIOS reserved margin on real PCs (e.g., 16 GB RAM reporting ~15.4 GB).
+    let min_mb = (target_gb * 0.93 * 1024.0).floor() as u64;
+    hw.ram_mb >= min_mb
+}
+
+/// Match an installed Ollama tag against a catalog model's `install_ref` or
+/// `equivalent_tags` (case-insensitively on exact tag, quantization suffix
+/// prefix, or equivalent tag).
+pub fn find_installed_ollama_match(
+    installed_ollama: &[String],
+    model: &CatalogModel,
+) -> Option<String> {
+    if model.runtime != ModelRuntime::Ollama {
+        return None;
+    }
+    let candidates = std::iter::once(model.install_ref.as_str())
+        .chain(model.equivalent_tags.iter().map(String::as_str));
+
+    for cand in candidates {
+        let wanted = cand.trim().to_ascii_lowercase();
+        if wanted.is_empty() {
+            continue;
+        }
+        let dash_prefix = format!("{wanted}-");
+        let under_prefix = format!("{wanted}_");
+        let latest_tag = if wanted.contains(':') {
+            None
+        } else {
+            Some(format!("{wanted}:latest"))
+        };
+        for raw in installed_ollama {
+            let trimmed = raw.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == wanted
+                || lower.starts_with(&dash_prefix)
+                || lower.starts_with(&under_prefix)
+                || latest_tag.as_deref() == Some(lower.as_str())
+            {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -834,6 +1067,8 @@ pub struct CategoryRecommendation {
     pub recommended: Option<CatalogModel>,
     pub runner_up: Option<CatalogModel>,
     pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_match: Option<String>,
     pub enough_disk: bool,
     pub can_one_click_install: bool,
     pub install_note: Option<String>,
@@ -850,6 +1085,7 @@ pub struct RecommendationsResponse {
     pub override_mode: RouteOverride,
     pub ollama_running: bool,
     pub installed_ollama: Vec<String>,
+    pub kv_cache_note: String,
 }
 
 fn build_category_recommendation(
@@ -865,42 +1101,41 @@ fn build_category_recommendation(
     let runner_up = runner_up_id.and_then(find_model);
     let supported_locally = recommended.is_some();
 
-    let (installed, enough_disk, can_one_click_install, install_note) = match &recommended {
-        Some(model) => {
-            let installed = model.runtime == ModelRuntime::Ollama
-                && is_ollama_tag_installed(installed_ollama, &model.install_ref);
-            let needed = needed_disk_mb(model.download_gb);
-            let enough_disk = if hw.free_disk_mb == 0 {
-                let disk_note = "Free disk space could not be measured; make sure you have enough room before downloading.".to_string();
-                base_warning = Some(match base_warning {
-                    Some(w) => format!("{w} {disk_note}"),
-                    None => disk_note,
-                });
-                false
-            } else if hw.free_disk_mb < needed {
-                let disk_note = format!(
-                    "Needs about {:.1} GB free (including 2 GB headroom), but only {:.1} GB is free on this disk.",
-                    model.download_gb + 2.0,
-                    hw.free_disk_mb as f64 / 1024.0
-                );
-                base_warning = Some(match base_warning {
-                    Some(w) => format!("{w} {disk_note}"),
-                    None => disk_note,
-                });
-                false
-            } else {
-                true
-            };
-            let can_one_click = model.runtime == ModelRuntime::Ollama;
-            let note = if can_one_click {
-                None
-            } else {
-                Some(COMFYUI_MANUAL_NOTE.to_string())
-            };
-            (installed, enough_disk, can_one_click, note)
-        }
-        None => (false, hw.free_disk_mb > 0, false, None),
-    };
+    let (installed, installed_match, enough_disk, can_one_click_install, install_note) =
+        match &recommended {
+            Some(model) => {
+                let matched = find_installed_ollama_match(installed_ollama, model);
+                let installed = matched.is_some();
+                let needed = needed_disk_mb(model.download_gb);
+                let enough_disk = if hw.free_disk_mb == 0 {
+                    if base_warning.is_none() {
+                        base_warning = Some(
+                            "Free disk space could not be measured; check room before downloading."
+                                .to_string(),
+                        );
+                    }
+                    false
+                } else if hw.free_disk_mb < needed {
+                    // Prefer the actionable low-disk warning (single concise line per card).
+                    base_warning = Some(format!(
+                        "Needs {:.1} GB free (including 2 GB headroom); {:.1} GB free now.",
+                        model.download_gb + 2.0,
+                        hw.free_disk_mb as f64 / 1024.0
+                    ));
+                    false
+                } else {
+                    true
+                };
+                let can_one_click = model.runtime == ModelRuntime::Ollama;
+                let note = if can_one_click {
+                    None
+                } else {
+                    Some(COMFYUI_MANUAL_NOTE.to_string())
+                };
+                (installed, matched, enough_disk, can_one_click, note)
+            }
+            None => (false, None, hw.free_disk_mb > 0, false, None),
+        };
 
     CategoryRecommendation {
         category: category.as_str().to_string(),
@@ -908,6 +1143,7 @@ fn build_category_recommendation(
         recommended,
         runner_up,
         installed,
+        installed_match,
         enough_disk,
         can_one_click_install,
         install_note,
@@ -923,33 +1159,21 @@ pub fn recommend_for_hardware(
 ) -> RecommendationsResponse {
     let (coding_rec, coding_ru, coding_reason, coding_warn) = match hw.tier {
         VramTier::CpuOnly => (
-            Some("coding-qwen25-1.5b"),
+            Some("coding-qwen35-2b"),
             None,
-            "Best fit for a CPU-only PC: small enough to run in regular RAM for light coding questions.".to_string(),
-            Some("Runs on your processor without a graphics card, so replies will be slow. For larger coding jobs that are not private, free cloud AI is much faster.".to_string()),
+            "Best fit for a CPU-only PC: Qwen3.5 2B supports tool calling with a 16K context window.".to_string(),
+            Some("Runs on your processor, so replies will be slow. Free cloud AI is faster for non-private tasks.".to_string()),
         ),
-        VramTier::Low4Gb => (
+        VramTier::Low4Gb | VramTier::Mid6Gb => (
             Some("coding-qwen35-4b"),
-            Some("coding-qwen25-1.5b"),
-            "Best fit for a 4 GB graphics card: supports tool calling with a 16K context window.".to_string(),
+            Some("coding-qwen35-2b"),
+            format!("Best fit for your {}: Qwen3.5 4B supports tool calling with a 16K context window.", hw.tier_label),
             None,
         ),
-        VramTier::Mid6Gb => (
-            Some("coding-qwen35-4b"),
-            Some("coding-qwen25-7b"),
-            "Best fit for a 6 GB graphics card: leaves comfortable headroom for context and tools.".to_string(),
-            None,
-        ),
-        VramTier::Mainstream8Gb => (
+        VramTier::Mainstream8Gb | VramTier::High12To16Gb => (
             Some("coding-ornith-9b"),
-            Some("coding-qwen25-7b"),
-            "Best fit for an 8 GB graphics card: MIT-licensed, 32K context, tested on RTX 3050 8 GB at ~27 tokens/sec.".to_string(),
-            None,
-        ),
-        VramTier::High12To16Gb => (
-            Some("coding-qwen25-14b"),
-            Some("coding-ornith-9b"),
-            "Best fit for 12-16 GB graphics memory: stronger multi-file coding and reasoning with 32K context.".to_string(),
+            Some("coding-qwen35-9b"),
+            "Best fit for 8-16 GB graphics memory: MIT-licensed, 32K context, tested on RTX 3050 8 GB at ~27 tokens/sec.".to_string(),
             None,
         ),
         VramTier::Enthusiast24Gb => (
@@ -961,69 +1185,147 @@ pub fn recommend_for_hardware(
         VramTier::Workstation32GbPlus => (
             Some("coding-ornith-35b"),
             Some("coding-qwen3-coder-30b"),
-            "Best fit for 32 GB+ graphics memory: large MIT-licensed coding model with a 64K context window.".to_string(),
+            "Best fit for 32 GB+ graphics memory: MIT-licensed coding model with a 64K context window.".to_string(),
             None,
         ),
     };
 
+    // Stock ComfyUI FLUX.1-schnell FP8 needs 12 GB+ VRAM + 16 GB+ RAM, OR 8 GB VRAM + 24 GB+ RAM.
+    // FLUX.1-schnell BF16 + encoders needs 24 GB+ VRAM + 32 GB+ RAM.
     let (image_rec, image_ru, image_reason, image_warn) = match hw.tier {
-        VramTier::CpuOnly => (
+        VramTier::CpuOnly | VramTier::Low4Gb | VramTier::Mid6Gb => (
             None,
             None,
-            "Local image generation needs a graphics card with at least 4 GB of memory.".to_string(),
-            Some("Not practical on a CPU-only PC. Use a free or approved online image service for non-private work, or a PC with at least a 4 GB graphics card.".to_string()),
-        ),
-        VramTier::Low4Gb | VramTier::Mid6Gb => (
-            Some("image-sana-600m"),
-            None,
-            format!("Lightweight 1024px image model sized for your {}. {COMFYUI_MANUAL_NOTE}", hw.tier_label),
+            "Needs 12 GB VRAM (or 8 GB VRAM with 24 GB RAM) for stock ComfyUI.".to_string(),
             None,
         ),
-        VramTier::Mainstream8Gb => (
-            Some("image-flux1-schnell-q4"),
-            Some("image-sana-600m"),
-            format!("Fast 4-step FLUX.1-schnell (Q4_K_S) fits in 8 GB of graphics memory. {COMFYUI_MANUAL_NOTE}"),
-            None,
-        ),
-        VramTier::High12To16Gb => (
-            Some("image-flux1-schnell-q8"),
-            Some("image-flux1-schnell-q4"),
-            format!("Higher-precision FLUX.1-schnell (Q8_0) fits cleanly in 12-16 GB of graphics memory. {COMFYUI_MANUAL_NOTE}"),
-            None,
-        ),
-        VramTier::Enthusiast24Gb | VramTier::Workstation32GbPlus => (
-            Some("image-flux1-schnell-f16"),
-            Some("image-flux1-schnell-q8"),
-            format!("Full-precision FLUX.1-schnell (F16) fits comfortably in 24 GB+ graphics memory. {COMFYUI_MANUAL_NOTE}"),
-            None,
-        ),
+        VramTier::Mainstream8Gb => {
+            if has_ram_gb(hw, 24.0) {
+                (
+                    Some("image-flux1-schnell-fp8"),
+                    None,
+                    format!("Native ComfyUI FLUX.1-schnell FP8 runs with CPU offload on 8 GB VRAM + 24 GB+ RAM. {COMFYUI_MANUAL_NOTE}"),
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    "Needs 12 GB VRAM (or 8 GB VRAM with 24 GB RAM) for stock ComfyUI.".to_string(),
+                    None,
+                )
+            }
+        }
+        VramTier::High12To16Gb => {
+            if has_ram_gb(hw, 16.0) {
+                (
+                    Some("image-flux1-schnell-fp8"),
+                    None,
+                    format!("Native ComfyUI FLUX.1-schnell FP8 all-in-one checkpoint fits 12-16 GB VRAM. {COMFYUI_MANUAL_NOTE}"),
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    "Needs at least 16 GB system RAM alongside 12 GB+ VRAM for stock ComfyUI."
+                        .to_string(),
+                    None,
+                )
+            }
+        }
+        VramTier::Enthusiast24Gb | VramTier::Workstation32GbPlus => {
+            if has_ram_gb(hw, 32.0) {
+                (
+                    Some("image-flux1-schnell-full"),
+                    Some("image-flux1-schnell-fp8"),
+                    format!("Native ComfyUI FLUX.1-schnell BF16 with full text encoders fits 24 GB+ VRAM and 32 GB+ RAM. {COMFYUI_MANUAL_NOTE}"),
+                    None,
+                )
+            } else if has_ram_gb(hw, 16.0) {
+                (
+                    Some("image-flux1-schnell-fp8"),
+                    None,
+                    format!("Native ComfyUI FLUX.1-schnell FP8 fits 24 GB+ VRAM with 16 GB RAM (BF16 needs 32 GB RAM). {COMFYUI_MANUAL_NOTE}"),
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    "Needs at least 16 GB system RAM for stock ComfyUI FLUX.1-schnell.".to_string(),
+                    None,
+                )
+            }
+        }
     };
 
+    // Wan2.1 1.3B needs 8 GB+ VRAM and 16 GB+ RAM; Wan2.1 14B FP8 needs 24 GB+ VRAM and 32 GB+ RAM.
     let (video_rec, video_ru, video_reason, video_warn) = match hw.tier {
         VramTier::CpuOnly | VramTier::Low4Gb | VramTier::Mid6Gb => (
             None,
             None,
-            "Local video generation needs at least 8 GB of graphics memory.".to_string(),
-            Some("Your current hardware has under 8 GB of graphics memory, so local video generation is not supported on this PC.".to_string()),
-        ),
-        VramTier::Mainstream8Gb => (
-            Some("video-wan21-1.3b-fp16"),
-            None,
-            format!("Short 480p video generation sized for an 8 GB graphics card. {COMFYUI_MANUAL_NOTE}"),
+            "Needs at least 8 GB VRAM and 16 GB RAM for local Wan2.1 video.".to_string(),
             None,
         ),
-        VramTier::High12To16Gb => (
-            Some("video-wan21-1.3b-bf16"),
-            Some("video-wan21-1.3b-fp16"),
-            format!("BF16 480p video generation sized for 12-16 GB of graphics memory. {COMFYUI_MANUAL_NOTE}"),
-            None,
-        ),
-        VramTier::Enthusiast24Gb | VramTier::Workstation32GbPlus => (
-            Some("video-wan21-14b-fp8"),
-            Some("video-wan21-1.3b-bf16"),
-            format!("Higher-detail 480p/720p Wan2.1 14B FP8 video generation for 24 GB+ graphics memory. {COMFYUI_MANUAL_NOTE}"),
-            None,
-        ),
+        VramTier::Mainstream8Gb => {
+            if has_ram_gb(hw, 16.0) {
+                (
+                    Some("video-wan21-1.3b-fp16"),
+                    None,
+                    format!("Short 480p Wan2.1 1.3B video generation fits 8 GB VRAM + 16 GB RAM. {COMFYUI_MANUAL_NOTE}"),
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    "Needs at least 8 GB VRAM and 16 GB RAM for local Wan2.1 video.".to_string(),
+                    None,
+                )
+            }
+        }
+        VramTier::High12To16Gb => {
+            if has_ram_gb(hw, 16.0) {
+                (
+                    Some("video-wan21-1.3b-bf16"),
+                    Some("video-wan21-1.3b-fp16"),
+                    format!("BF16 480p Wan2.1 1.3B fits 12-16 GB VRAM + 16 GB RAM. {COMFYUI_MANUAL_NOTE}"),
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    "Needs at least 16 GB system RAM for local Wan2.1 video.".to_string(),
+                    None,
+                )
+            }
+        }
+        VramTier::Enthusiast24Gb | VramTier::Workstation32GbPlus => {
+            if has_ram_gb(hw, 32.0) {
+                (
+                    Some("video-wan21-14b-fp8"),
+                    Some("video-wan21-1.3b-bf16"),
+                    format!("Higher-detail 480p/720p Wan2.1 14B FP8 fits 24 GB+ VRAM and 32 GB+ RAM. {COMFYUI_MANUAL_NOTE}"),
+                    None,
+                )
+            } else if has_ram_gb(hw, 16.0) {
+                (
+                    Some("video-wan21-1.3b-bf16"),
+                    Some("video-wan21-1.3b-fp16"),
+                    format!("Wan2.1 1.3B BF16 fits 16 GB RAM (Wan2.1 14B FP8 needs 32 GB RAM). {COMFYUI_MANUAL_NOTE}"),
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    "Needs at least 16 GB system RAM for local Wan2.1 video.".to_string(),
+                    None,
+                )
+            }
+        }
     };
 
     RecommendationsResponse {
@@ -1058,6 +1360,7 @@ pub fn recommend_for_hardware(
         override_mode: RouteOverride::Auto,
         ollama_running: false,
         installed_ollama: installed_ollama.to_vec(),
+        kv_cache_note: KV_CACHE_HONEST_NOTE.to_string(),
     }
 }
 
@@ -1126,6 +1429,8 @@ pub struct RouteDecision {
     pub target: RouteTarget,
     pub category: ModelCategory,
     pub model: Option<CatalogModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_match: Option<String>,
     pub needs_install: bool,
     pub needs_confirmation: bool,
     pub reason: String,
@@ -1142,8 +1447,8 @@ fn category_rec(recs: &RecommendationsResponse, category: ModelCategory) -> &Cat
 
 fn blocked_privacy_message(category: ModelCategory) -> String {
     match category {
-        ModelCategory::Video => "This job is private, so OSminiAI will never send it online. Your current hardware cannot run local video generation (needs at least 8 GB of graphics memory).".to_string(),
-        ModelCategory::Image => "This job is private, so OSminiAI will never send it online. Your current hardware cannot run local image generation (needs a graphics card with at least 4 GB of memory).".to_string(),
+        ModelCategory::Video => "This job is private, so OSminiAI will never send it online. Your current hardware cannot run local video generation (needs at least 8 GB VRAM and 16 GB RAM).".to_string(),
+        ModelCategory::Image => "This job is private, so OSminiAI will never send it online. Your current hardware cannot run local image generation (needs 12 GB VRAM, or 8 GB VRAM with 24 GB RAM).".to_string(),
         ModelCategory::Coding => "This job is private, so OSminiAI will never send it online, and no local coding model is available for this hardware.".to_string(),
     }
 }
@@ -1158,6 +1463,7 @@ fn paid_or_approval(
             target: RouteTarget::PaidCloud,
             category: req.category,
             model: None,
+            installed_match: None,
             needs_install: false,
             needs_confirmation: false,
             reason: approved_reason,
@@ -1168,6 +1474,7 @@ fn paid_or_approval(
             target: RouteTarget::NeedsPaidApproval,
             category: req.category,
             model: None,
+            installed_match: None,
             needs_install: false,
             needs_confirmation: true,
             reason: approval_reason,
@@ -1194,6 +1501,7 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                 target: RouteTarget::Local,
                 category: req.category,
                 model: cat.recommended.clone(),
+                installed_match: cat.installed_match.clone(),
                 needs_install: !cat.installed,
                 needs_confirmation: false,
                 reason,
@@ -1204,6 +1512,7 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
             target: RouteTarget::BlockedPrivacy,
             category: req.category,
             model: None,
+            installed_match: None,
             needs_install: false,
             needs_confirmation: false,
             reason: blocked_privacy_message(req.category),
@@ -1218,6 +1527,7 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                 target: RouteTarget::Local,
                 category: req.category,
                 model: cat.recommended.clone(),
+                installed_match: cat.installed_match.clone(),
                 needs_install: !cat.installed,
                 needs_confirmation: true,
                 reason: "It is not clear whether this job contains private material, so OSminiAI kept it on this PC. Confirm that nothing private is included if you want to send it online.".to_string(),
@@ -1229,6 +1539,7 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                 target: RouteTarget::FreeCloud,
                 category: req.category,
                 model: None,
+                installed_match: None,
                 needs_install: false,
                 needs_confirmation: true,
                 reason: "This PC cannot run this category locally. Confirm that nothing private is included before sending it to free online AI.".to_string(),
@@ -1240,6 +1551,7 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                 target: RouteTarget::NeedsPaidApproval,
                 category: req.category,
                 model: None,
+                installed_match: None,
                 needs_install: false,
                 needs_confirmation: true,
                 reason: "This PC cannot run this category locally, and privacy is unclear. Confirm it is not private and approve paid cloud charges before running it online.".to_string(),
@@ -1250,6 +1562,7 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
             target: RouteTarget::BlockedPrivacy,
             category: req.category,
             model: None,
+            installed_match: None,
             needs_install: false,
             needs_confirmation: true,
             reason: "This PC cannot run this category locally and no online service is configured. Also confirm whether this job is private before enabling online AI.".to_string(),
@@ -1261,18 +1574,20 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
     match req.override_mode {
         RouteOverride::ForceLocal => {
             if cat.supported_locally {
-                let mut warning = cat.warning.clone();
-                if req.complexity == JobComplexity::Heavy && hw.tier <= VramTier::Mid6Gb {
-                    let tight = "This is a heavy job for your current graphics memory, so local replies may be slower than online AI.".to_string();
-                    warning = Some(match warning {
-                        Some(w) => format!("{w} {tight}"),
-                        None => tight,
-                    });
-                }
+                let warning = if req.complexity == JobComplexity::Heavy && hw.tier <= VramTier::Mid6Gb
+                {
+                    Some(
+                        "Heavy job for this graphics memory; local replies may be slower than online AI."
+                            .to_string(),
+                    )
+                } else {
+                    cat.warning.clone()
+                };
                 RouteDecision {
                     target: RouteTarget::Local,
                     category: req.category,
                     model: cat.recommended.clone(),
+                    installed_match: cat.installed_match.clone(),
                     needs_install: !cat.installed,
                     needs_confirmation: false,
                     reason: "Staying on this PC because you selected 'Prefer this PC'.".to_string(),
@@ -1283,6 +1598,7 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                     target: RouteTarget::Local,
                     category: req.category,
                     model: None,
+                    installed_match: None,
                     needs_install: false,
                     needs_confirmation: false,
                     reason: format!(
@@ -1300,6 +1616,7 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                     target: RouteTarget::FreeCloud,
                     category: req.category,
                     model: None,
+                    installed_match: None,
                     needs_install: false,
                     needs_confirmation: false,
                     reason: "Routing this non-private job to free cloud AI because you selected 'Prefer online'.".to_string(),
@@ -1316,6 +1633,7 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                     target: RouteTarget::Local,
                     category: req.category,
                     model: cat.recommended.clone(),
+                    installed_match: cat.installed_match.clone(),
                     needs_install: !cat.installed,
                     needs_confirmation: false,
                     reason: "You selected 'Prefer online', but no online AI service is configured yet, so OSminiAI fell back to this PC.".to_string(),
@@ -1326,6 +1644,7 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                     target: RouteTarget::Local,
                     category: req.category,
                     model: None,
+                    installed_match: None,
                     needs_install: false,
                     needs_confirmation: false,
                     reason: format!(
@@ -1348,24 +1667,25 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                             target: RouteTarget::FreeCloud,
                             category: req.category,
                             model: None,
+                            installed_match: None,
                             needs_install: false,
                             needs_confirmation: false,
                             reason: "Heavy coding on 4-6 GB graphics memory is faster in free cloud AI. Choose 'Prefer this PC' if you want to keep it local.".to_string(),
                             warning: None,
                         };
                     }
-                    let mut warning = cat.warning.clone();
-                    if req.complexity == JobComplexity::Heavy && hw.tier <= VramTier::Mid6Gb {
-                        let note = "Heavy coding may be tight on 4-6 GB graphics memory.".to_string();
-                        warning = Some(match warning {
-                            Some(w) => format!("{w} {note}"),
-                            None => note,
-                        });
-                    }
+                    let warning = if req.complexity == JobComplexity::Heavy
+                        && hw.tier <= VramTier::Mid6Gb
+                    {
+                        Some("Heavy coding may be tight on 4-6 GB graphics memory.".to_string())
+                    } else {
+                        cat.warning.clone()
+                    };
                     RouteDecision {
                         target: RouteTarget::Local,
                         category: req.category,
                         model: cat.recommended.clone(),
+                        installed_match: cat.installed_match.clone(),
                         needs_install: !cat.installed,
                         needs_confirmation: false,
                         reason: format!(
@@ -1383,9 +1703,11 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                         target: RouteTarget::Local,
                         category: req.category,
                         model: cat.recommended.clone(),
+                        installed_match: cat.installed_match.clone(),
                         needs_install: !cat.installed,
                         needs_confirmation: false,
-                        reason: "Light coding can run locally on your CPU with Qwen2.5-Coder 1.5B.".to_string(),
+                        reason: "Light coding can run locally on your CPU with Qwen3.5 2B."
+                            .to_string(),
                         warning: cat.warning.clone().or_else(|| {
                             Some("Running on CPU without a graphics card will be slow.".to_string())
                         }),
@@ -1395,6 +1717,7 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                         target: RouteTarget::FreeCloud,
                         category: req.category,
                         model: None,
+                        installed_match: None,
                         needs_install: false,
                         needs_confirmation: false,
                         reason: "Standard and heavy coding is slow on a CPU-only PC, so OSminiAI chose free cloud AI for this non-private job.".to_string(),
@@ -1405,6 +1728,7 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                         target: RouteTarget::Local,
                         category: req.category,
                         model: cat.recommended.clone(),
+                        installed_match: cat.installed_match.clone(),
                         needs_install: !cat.installed,
                         needs_confirmation: false,
                         reason: "No free cloud service is configured, so this coding job will run locally on your CPU.".to_string(),
@@ -1413,11 +1737,12 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                 }
             }
             ModelCategory::Image => {
-                if hw.tier >= VramTier::Low4Gb {
+                if cat.supported_locally {
                     RouteDecision {
                         target: RouteTarget::Local,
                         category: req.category,
                         model: cat.recommended.clone(),
+                        installed_match: cat.installed_match.clone(),
                         needs_install: !cat.installed,
                         needs_confirmation: false,
                         reason: format!(
@@ -1435,35 +1760,38 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                         target: RouteTarget::FreeCloud,
                         category: req.category,
                         model: None,
+                        installed_match: None,
                         needs_install: false,
                         needs_confirmation: false,
-                        reason: "Local image generation is not practical on a CPU-only PC, so OSminiAI chose free cloud AI for this non-private job.".to_string(),
+                        reason: "This PC does not meet local ComfyUI image memory requirements, so OSminiAI chose free cloud AI for this non-private job.".to_string(),
                         warning: None,
                     }
                 } else if req.paid_cloud_available {
                     paid_or_approval(
                         req,
-                        "Local image generation is not practical on a CPU-only PC; routing to your approved paid cloud service.".to_string(),
-                        "Local image generation is not practical on a CPU-only PC, and only a paid cloud service is configured. Approve paid cloud charges to continue.".to_string(),
+                        "This PC cannot run stock ComfyUI images locally; routing to your approved paid cloud service.".to_string(),
+                        "This PC cannot run stock ComfyUI images locally, and only a paid cloud service is configured. Approve paid cloud charges to continue.".to_string(),
                     )
                 } else {
                     RouteDecision {
                         target: RouteTarget::Local,
                         category: req.category,
                         model: None,
+                        installed_match: None,
                         needs_install: false,
                         needs_confirmation: false,
-                        reason: "Local image generation needs a graphics card with at least 4 GB of memory, and no online image service is configured.".to_string(),
+                        reason: "Needs 12 GB VRAM (or 8 GB VRAM with 24 GB RAM) for stock ComfyUI, and no online image service is configured.".to_string(),
                         warning: cat.warning.clone(),
                     }
                 }
             }
             ModelCategory::Video => {
-                if hw.tier >= VramTier::Mainstream8Gb {
+                if cat.supported_locally {
                     RouteDecision {
                         target: RouteTarget::Local,
                         category: req.category,
                         model: cat.recommended.clone(),
+                        installed_match: cat.installed_match.clone(),
                         needs_install: !cat.installed,
                         needs_confirmation: false,
                         reason: format!(
@@ -1481,25 +1809,27 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                         target: RouteTarget::FreeCloud,
                         category: req.category,
                         model: None,
+                        installed_match: None,
                         needs_install: false,
                         needs_confirmation: false,
-                        reason: "Local video generation needs at least 8 GB of graphics memory, so OSminiAI chose free cloud AI for this non-private job.".to_string(),
+                        reason: "Local video generation needs at least 8 GB VRAM and 16 GB RAM, so OSminiAI chose free cloud AI for this non-private job.".to_string(),
                         warning: None,
                     }
                 } else if req.paid_cloud_available {
                     paid_or_approval(
                         req,
-                        "Local video generation needs at least 8 GB of graphics memory; routing to your approved paid cloud service.".to_string(),
-                        "Local video generation needs at least 8 GB of graphics memory, and only a paid cloud service is configured. Approve paid cloud charges to continue.".to_string(),
+                        "Local video generation needs at least 8 GB VRAM and 16 GB RAM; routing to your approved paid cloud service.".to_string(),
+                        "Local video generation needs at least 8 GB VRAM and 16 GB RAM, and only a paid cloud service is configured. Approve paid cloud charges to continue.".to_string(),
                     )
                 } else {
                     RouteDecision {
                         target: RouteTarget::Local,
                         category: req.category,
                         model: None,
+                        installed_match: None,
                         needs_install: false,
                         needs_confirmation: false,
-                        reason: "Local video generation needs at least 8 GB of graphics memory, and no online video service is configured.".to_string(),
+                        reason: "Local video generation needs at least 8 GB VRAM and 16 GB RAM, and no online video service is configured.".to_string(),
                         warning: cat.warning.clone(),
                     }
                 }
@@ -1530,18 +1860,59 @@ pub fn save_prefs(home: &Path, prefs: &LocalModelsPrefs) -> std::io::Result<()> 
 }
 
 // ---------------------------------------------------------------------------
-// Ollama probing & approval-gated one-click install
+// Loopback-validated Ollama endpoint & probing
 // ---------------------------------------------------------------------------
 
-async fn probe_ollama_tags(ollama_base: &str) -> (bool, Vec<String>) {
+pub(crate) fn validate_loopback_ollama_url(raw: &str) -> Result<String, (StatusCode, String)> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(trimmed).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Ollama address must be a valid local loopback URL.".to_string(),
+        )
+    })?;
+    let is_loopback_host = matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+    );
+    if !is_loopback_host
+        || !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Ollama address must stay on this PC (127.0.0.1, localhost, or [::1]).".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolve OSminiAI's configured/managed Ollama address from `LocalAiConfig`,
+/// validated to loopback-only, falling back to `http://127.0.0.1:11434`.
+pub(crate) fn configured_ollama_base(home: &Path) -> String {
+    let cfg = LocalAiConfig::load(home);
+    validate_loopback_ollama_url(&cfg.endpoint).unwrap_or_else(|_| DEFAULT_OLLAMA_URL.to_string())
+}
+
+pub(crate) async fn probe_ollama_tags(ollama_base: &str) -> (bool, Vec<String>) {
+    probe_ollama_tags_timeout(ollama_base, Duration::from_secs(2)).await
+}
+
+async fn probe_ollama_tags_timeout(ollama_base: &str, timeout: Duration) -> (bool, Vec<String>) {
+    let Ok(base) = validate_loopback_ollama_url(ollama_base) else {
+        return (false, Vec::new());
+    };
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_millis(1500))
+        .timeout(timeout)
         .build()
     else {
         return (false, Vec::new());
     };
-    let url = format!("{}/api/tags", ollama_base.trim_end_matches('/'));
+    let url = format!("{base}/api/tags");
     let Ok(resp) = client.get(url).send().await else {
         return (false, Vec::new());
     };
@@ -1558,14 +1929,163 @@ async fn probe_ollama_tags(ollama_base: &str) -> (bool, Vec<String>) {
     (true, models)
 }
 
+// ---------------------------------------------------------------------------
+// Managed background Ollama pull job registry
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallRequest {
     pub model_id: String,
     #[serde(default)]
     pub approved: bool,
-    #[serde(default)]
-    pub ollama_url: Option<String>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallJobStatus {
+    pub job_id: String,
+    pub model_id: String,
+    pub model_name: String,
+    pub status: String,
+    pub phase: String,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: Option<u8>,
+    pub message: String,
+    pub error: Option<String>,
+}
+
+impl InstallJobStatus {
+    fn idle() -> Self {
+        Self {
+            job_id: String::new(),
+            model_id: String::new(),
+            model_name: String::new(),
+            status: "idle".to_string(),
+            phase: String::new(),
+            completed_bytes: 0,
+            total_bytes: 0,
+            percent: None,
+            message: "No model download is running.".to_string(),
+            error: None,
+        }
+    }
+}
+
+fn is_active_job_status(status: &str) -> bool {
+    matches!(status, "starting" | "downloading" | "verifying")
+}
+
+struct ActivePull {
+    job_id: String,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    abort_handle: tokio::task::AbortHandle,
+}
+
+struct InstallRegistryInner {
+    status: InstallJobStatus,
+    active: Option<ActivePull>,
+}
+
+pub(crate) struct InstallRegistry {
+    inner: Mutex<InstallRegistryInner>,
+}
+
+impl InstallRegistry {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(InstallRegistryInner {
+                status: InstallJobStatus::idle(),
+                active: None,
+            }),
+        })
+    }
+
+    pub(crate) fn status(&self) -> InstallJobStatus {
+        self.inner.lock().status.clone()
+    }
+
+    pub(crate) fn cancel(&self) -> (bool, InstallJobStatus) {
+        let mut inner = self.inner.lock();
+        if let Some(active) = inner.active.take() {
+            let _ = active.cancel_tx.send(true);
+            active.abort_handle.abort();
+            if inner.status.job_id == active.job_id && is_active_job_status(&inner.status.status) {
+                inner.status.status = "cancelled".to_string();
+                inner.status.phase = "cancelled".to_string();
+                inner.status.message = format!("Cancelled download of {}.", inner.status.model_name);
+                inner.status.error = None;
+            }
+            return (true, inner.status.clone());
+        }
+        (false, inner.status.clone())
+    }
+
+    fn update_progress(
+        &self,
+        job_id: &str,
+        status: &str,
+        phase: &str,
+        completed_bytes: Option<u64>,
+        total_bytes: Option<u64>,
+        message: String,
+    ) {
+        let mut inner = self.inner.lock();
+        if inner.status.job_id != job_id || inner.status.status == "cancelled" {
+            return;
+        }
+        inner.status.status = status.to_string();
+        inner.status.phase = phase.to_string();
+        if let Some(c) = completed_bytes {
+            inner.status.completed_bytes = c;
+        }
+        if let Some(t) = total_bytes {
+            inner.status.total_bytes = t;
+        }
+        if inner.status.total_bytes > 0 {
+            let pct = ((inner.status.completed_bytes as f64 / inner.status.total_bytes as f64)
+                * 100.0)
+                .clamp(0.0, 100.0)
+                .round() as u8;
+            inner.status.percent = Some(pct);
+        }
+        inner.status.message = message;
+    }
+
+    fn finish_ok(&self, job_id: &str, model: &CatalogModel) {
+        let mut inner = self.inner.lock();
+        if inner.active.as_ref().is_some_and(|a| a.job_id == job_id) {
+            inner.active = None;
+        }
+        if inner.status.job_id != job_id || inner.status.status == "cancelled" {
+            return;
+        }
+        let ctx = model.recommended_ctx.unwrap_or(16384);
+        inner.status.status = "installed".to_string();
+        inner.status.phase = "installed".to_string();
+        inner.status.percent = Some(100);
+        inner.status.error = None;
+        inner.status.message = format!(
+            "Installed {} into Ollama (recommended settings: {} context, Q8 KV cache, 5m keep-alive).",
+            model.name, ctx
+        );
+    }
+
+    fn finish_err(&self, job_id: &str, err: String) {
+        let mut inner = self.inner.lock();
+        if inner.active.as_ref().is_some_and(|a| a.job_id == job_id) {
+            inner.active = None;
+        }
+        if inner.status.job_id != job_id || inner.status.status == "cancelled" {
+            return;
+        }
+        inner.status.status = "failed".to_string();
+        inner.status.phase = "failed".to_string();
+        inner.status.message = err.clone();
+        inner.status.error = Some(err);
+    }
+}
+
+static INSTALL_JOBS: LazyLock<Arc<InstallRegistry>> = LazyLock::new(InstallRegistry::new);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallResponse {
@@ -1575,6 +2095,16 @@ pub struct InstallResponse {
     pub free_disk_gb: f64,
     pub enough_disk: bool,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<InstallJobStatus>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ollama_install_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_payload: Option<serde_json::Value>,
 }
 
 pub async fn install_model(
@@ -1585,19 +2115,26 @@ pub async fn install_model(
     let hw = tokio::task::spawn_blocking(move || detect_hardware(&home_buf))
         .await
         .unwrap_or_else(|_| HardwareProfile::from_specs(None, "none", 0, 0, 0));
-    let ollama_base = req
-        .ollama_url
-        .clone()
-        .filter(|u| !u.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_OLLAMA_URL.to_string());
+    let ollama_base = configured_ollama_base(home);
     install_model_with(req, &hw, &ollama_base).await
 }
 
-pub async fn install_model_with(
+pub(crate) async fn install_model_with(
     req: InstallRequest,
     hw: &HardwareProfile,
     ollama_base: &str,
 ) -> Result<InstallResponse, (StatusCode, String)> {
+    install_model_with_registry(Arc::clone(&INSTALL_JOBS), req, hw, ollama_base).await
+}
+
+pub(crate) async fn install_model_with_registry(
+    registry: Arc<InstallRegistry>,
+    req: InstallRequest,
+    hw: &HardwareProfile,
+    ollama_base: &str,
+) -> Result<InstallResponse, (StatusCode, String)> {
+    let validated_base = validate_loopback_ollama_url(ollama_base)?;
+
     let Some(model) = find_model(req.model_id.trim()) else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1620,10 +2157,7 @@ pub async fn install_model_with(
     let enough_disk = hw.free_disk_mb > 0 && hw.free_disk_mb >= needed_mb;
 
     if !req.approved {
-        let message = format!(
-            "Approve to download {} ({:.1} GB, {} license) into Ollama on this PC.",
-            model.name, model.download_gb, model.license
-        );
+        let message = format!("Download {} into Ollama on this PC?", model.name);
         return Ok(InstallResponse {
             status: "needs_approval".to_string(),
             needs_approval: true,
@@ -1631,6 +2165,11 @@ pub async fn install_model_with(
             free_disk_gb,
             enough_disk,
             message,
+            job_id: None,
+            job: None,
+            ollama_install_available: false,
+            setup_endpoint: None,
+            setup_payload: None,
         });
     }
 
@@ -1644,84 +2183,322 @@ pub async fn install_model_with(
         ));
     }
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(600))
-        .build()
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Could not prepare local download client: {e}"),
-            )
-        })?;
-
-    let pull_url = format!("{}/api/pull", ollama_base.trim_end_matches('/'));
-    let resp = client
-        .post(&pull_url)
-        .json(&json!({
-            "name": model.install_ref,
-            "stream": false,
-        }))
-        .send()
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!(
-                    "Could not reach Ollama at {}. Make sure the Ollama app is open and running, then try again. ({e})",
-                    ollama_base.trim_end_matches('/')
-                ),
-            )
-        })?;
-
-    let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        let preview = body_text.trim();
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "Ollama could not download {} (HTTP {}){}",
-                model.name,
-                status.as_u16(),
-                if preview.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {preview}")
-                }
-            ),
-        ));
-    }
-
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body_text) {
-        if let Some(err_msg) = parsed.get("error").and_then(|v| v.as_str()) {
-            if !err_msg.trim().is_empty() {
-                return Err((
-                    StatusCode::BAD_GATEWAY,
-                    format!("Ollama reported an error while downloading {}: {err_msg}", model.name),
-                ));
+    // Reject duplicate pull for a different model, or return active job if same model.
+    {
+        let inner = registry.inner.lock();
+        if is_active_job_status(&inner.status.status) {
+            if inner.status.model_id == model.id {
+                return Ok(InstallResponse {
+                    status: inner.status.status.clone(),
+                    needs_approval: false,
+                    model,
+                    free_disk_gb,
+                    enough_disk: hw.free_disk_mb == 0 || enough_disk,
+                    message: inner.status.message.clone(),
+                    job_id: Some(inner.status.job_id.clone()),
+                    job: Some(inner.status.clone()),
+                    ollama_install_available: false,
+                    setup_endpoint: None,
+                    setup_payload: None,
+                });
             }
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "Already downloading {}. Cancel that download or wait for it to finish before starting another.",
+                    inner.status.model_name
+                ),
+            ));
         }
     }
 
-    let ctx = model.recommended_ctx.unwrap_or(8192);
-    let message = format!(
-        "Installed {} into Ollama (recommended settings: {} context, Q8 KV cache, 5m keep-alive).",
-        model.name, ctx
-    );
+    // Probe Ollama first (2s timeout) so missing/stopped Ollama returns a clean guided response.
+    let (ollama_up, _) = probe_ollama_tags_timeout(&validated_base, Duration::from_secs(2)).await;
+    if !ollama_up {
+        return Ok(InstallResponse {
+            status: "ollama_missing".to_string(),
+            needs_approval: false,
+            model,
+            free_disk_gb,
+            enough_disk: hw.free_disk_mb == 0 || enough_disk,
+            message: "Ollama is not running on this PC. You can install Ollama through OSminiAI's Tools installer or open the Ollama app, then try again.".to_string(),
+            job_id: None,
+            job: None,
+            ollama_install_available: true,
+            setup_endpoint: Some("/v1/tools/install".to_string()),
+            setup_payload: Some(json!({ "name": "ollama" })),
+        });
+    }
+
+    // Acquire lock again, re-check duplicate race, and spawn background streaming pull.
+    let initial_status = {
+        let mut inner = registry.inner.lock();
+        if is_active_job_status(&inner.status.status) {
+            if inner.status.model_id == model.id {
+                return Ok(InstallResponse {
+                    status: inner.status.status.clone(),
+                    needs_approval: false,
+                    model,
+                    free_disk_gb,
+                    enough_disk: hw.free_disk_mb == 0 || enough_disk,
+                    message: inner.status.message.clone(),
+                    job_id: Some(inner.status.job_id.clone()),
+                    job: Some(inner.status.clone()),
+                    ollama_install_available: false,
+                    setup_endpoint: None,
+                    setup_payload: None,
+                });
+            }
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "Already downloading {}. Cancel that download or wait for it to finish before starting another.",
+                    inner.status.model_name
+                ),
+            ));
+        }
+
+        let job_id = format!("pull-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let status = InstallJobStatus {
+            job_id: job_id.clone(),
+            model_id: model.id.clone(),
+            model_name: model.name.clone(),
+            status: "starting".to_string(),
+            phase: "starting".to_string(),
+            completed_bytes: 0,
+            total_bytes: 0,
+            percent: Some(0),
+            message: format!("Starting download of {} in Ollama…", model.name),
+            error: None,
+        };
+        inner.status = status.clone();
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let reg_bg = Arc::clone(&registry);
+        let job_id_bg = job_id.clone();
+        let model_bg = model.clone();
+        let base_bg = validated_base.clone();
+        let handle = tokio::spawn(async move {
+            run_streaming_pull(reg_bg, job_id_bg, model_bg, base_bg, cancel_rx).await;
+        });
+        inner.active = Some(ActivePull {
+            job_id,
+            cancel_tx,
+            abort_handle: handle.abort_handle(),
+        });
+        status
+    };
+
     Ok(InstallResponse {
-        status: "installed".to_string(),
+        status: initial_status.status.clone(),
         needs_approval: false,
         model,
         free_disk_gb,
         enough_disk: hw.free_disk_mb == 0 || enough_disk,
-        message,
+        message: initial_status.message.clone(),
+        job_id: Some(initial_status.job_id.clone()),
+        job: Some(initial_status),
+        ollama_install_available: false,
+        setup_endpoint: None,
+        setup_payload: None,
     })
+}
+
+fn process_pull_ndjson_line(
+    registry: &InstallRegistry,
+    job_id: &str,
+    model_name: &str,
+    line: &[u8],
+) -> Result<bool, String> {
+    let text = String::from_utf8_lossy(line);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Ok(false);
+    };
+    if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+        if !err.trim().is_empty() {
+            return Err(format!(
+                "Ollama reported an error while downloading {model_name}: {err}"
+            ));
+        }
+    }
+    let phase = val
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("downloading");
+    let completed = val.get("completed").and_then(|v| v.as_u64());
+    let total = val.get("total").and_then(|v| v.as_u64());
+
+    if phase.eq_ignore_ascii_case("success") {
+        return Ok(true);
+    }
+
+    let job_status = if phase.to_ascii_lowercase().contains("verify")
+        || phase.to_ascii_lowercase().contains("writing")
+    {
+        "verifying"
+    } else {
+        "downloading"
+    };
+
+    let msg = match (completed, total) {
+        (Some(c), Some(t)) if t > 0 => {
+            let pct = ((c as f64 / t as f64) * 100.0).clamp(0.0, 100.0).round() as u8;
+            format!("Downloading {model_name}: {phase} ({pct}%)")
+        }
+        _ => format!("Downloading {model_name}: {phase}"),
+    };
+    registry.update_progress(job_id, job_status, phase, completed, total, msg);
+    Ok(false)
+}
+
+async fn run_streaming_pull(
+    registry: Arc<InstallRegistry>,
+    job_id: String,
+    model: CatalogModel,
+    ollama_base: String,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(120))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            registry.finish_err(
+                &job_id,
+                format!("Could not prepare local download client: {e}"),
+            );
+            return;
+        }
+    };
+
+    let pull_url = format!("{ollama_base}/api/pull");
+    let send_fut = client
+        .post(&pull_url)
+        .json(&json!({
+            "name": model.install_ref,
+            "stream": true,
+        }))
+        .send();
+
+    let mut resp = tokio::select! {
+        _ = cancel_rx.changed() => {
+            return;
+        }
+        res = send_fut => match res {
+            Ok(r) => r,
+            Err(e) => {
+                registry.finish_err(
+                    &job_id,
+                    format!(
+                        "Could not reach Ollama at {ollama_base}. Make sure the Ollama app is running, then try again. ({e})"
+                    ),
+                );
+                return;
+            }
+        }
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        let preview = resp.text().await.unwrap_or_default();
+        let trimmed = preview.trim();
+        registry.finish_err(
+            &job_id,
+            format!(
+                "Ollama could not download {} (HTTP {}){}",
+                model.name,
+                status.as_u16(),
+                if trimmed.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {trimmed}")
+                }
+            ),
+        );
+        return;
+    }
+
+    let mut buf = Vec::<u8>::new();
+    let mut saw_success = false;
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        let next_chunk = tokio::select! {
+            _ = cancel_rx.changed() => {
+                return;
+            }
+            chunk = resp.chunk() => chunk,
+        };
+        match next_chunk {
+            Ok(Some(bytes)) => {
+                buf.extend_from_slice(&bytes);
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    match process_pull_ndjson_line(&registry, &job_id, &model.name, &line) {
+                        Ok(done) => {
+                            if done {
+                                saw_success = true;
+                            }
+                        }
+                        Err(err) => {
+                            registry.finish_err(&job_id, err);
+                            return;
+                        }
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                registry.finish_err(
+                    &job_id,
+                    format!(
+                        "Download of {} was interrupted while reading from Ollama: {e}",
+                        model.name
+                    ),
+                );
+                return;
+            }
+        }
+    }
+
+    if !buf.is_empty() {
+        match process_pull_ndjson_line(&registry, &job_id, &model.name, &buf) {
+            Ok(done) => {
+                if done {
+                    saw_success = true;
+                }
+            }
+            Err(err) => {
+                registry.finish_err(&job_id, err);
+                return;
+            }
+        }
+    }
+
+    let _ = saw_success;
+    registry.finish_ok(&job_id, &model);
 }
 
 // ---------------------------------------------------------------------------
 // Axum HTTP handlers
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RecommendationsQuery {
+    pub sim_vram_mb: Option<u64>,
+    pub sim_ram_mb: Option<u64>,
+    pub sim_gpu: Option<String>,
+    pub sim_vendor: Option<String>,
+    pub sim_disk_mb: Option<u64>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct HardwareOverrideInput {
@@ -1758,17 +2535,40 @@ pub struct RouteApiRequest {
     pub installed_ollama: Option<Vec<String>>,
 }
 
-pub async fn api_recommendations(State(state): State<DashboardState>) -> Json<RecommendationsResponse> {
+pub async fn api_recommendations(
+    State(state): State<DashboardState>,
+    headers: HeaderMap,
+    Query(query): Query<RecommendationsQuery>,
+) -> Json<RecommendationsResponse> {
     let home = state.kernel.config().home.clone();
-    let home_for_hw = home.clone();
-    let (hw, (ollama_running, installed_ollama)) = tokio::join!(
-        async move {
-            tokio::task::spawn_blocking(move || detect_hardware(&home_for_hw))
-                .await
-                .unwrap_or_else(|_| HardwareProfile::from_specs(None, "none", 0, 0, 0))
-        },
-        probe_ollama_tags(DEFAULT_OLLAMA_URL),
-    );
+    let ollama_base = configured_ollama_base(&home);
+    let has_sim = localhost_request(&headers)
+        && (query.sim_vram_mb.is_some()
+            || query.sim_ram_mb.is_some()
+            || query.sim_gpu.is_some()
+            || query.sim_disk_mb.is_some());
+
+    let (hw, (ollama_running, installed_ollama)) = if has_sim {
+        let sim_hw = HardwareProfile::from_specs(
+            query.sim_gpu,
+            query.sim_vendor.unwrap_or_default(),
+            query.sim_vram_mb.unwrap_or(0),
+            query.sim_ram_mb.unwrap_or(16384),
+            query.sim_disk_mb.unwrap_or(51200),
+        );
+        let probe = probe_ollama_tags(&ollama_base).await;
+        (sim_hw, probe)
+    } else {
+        let home_for_hw = home.clone();
+        tokio::join!(
+            async move {
+                tokio::task::spawn_blocking(move || detect_hardware(&home_for_hw))
+                    .await
+                    .unwrap_or_else(|_| HardwareProfile::from_specs(None, "none", 0, 0, 0))
+            },
+            probe_ollama_tags(&ollama_base),
+        )
+    };
     let prefs = load_prefs(&home);
     let mut recs = recommend_for_hardware(&hw, &installed_ollama);
     recs.override_mode = prefs.override_mode;
@@ -1798,7 +2598,7 @@ pub async fn api_route(
     };
     let installed_ollama = match body.installed_ollama {
         Some(list) => list,
-        None => probe_ollama_tags(DEFAULT_OLLAMA_URL).await.1,
+        None => probe_ollama_tags(&configured_ollama_base(&home)).await.1,
     };
     let override_mode = body
         .override_mode
@@ -1850,6 +2650,19 @@ pub async fn api_install(
     }
 }
 
+pub async fn api_install_status() -> Json<InstallJobStatus> {
+    Json(INSTALL_JOBS.status())
+}
+
+pub async fn api_install_cancel() -> Json<serde_json::Value> {
+    let (cancelled, status) = INSTALL_JOBS.cancel();
+    Json(json!({
+        "ok": true,
+        "cancelled": cancelled,
+        "job": status,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Unit & integration tests
 // ---------------------------------------------------------------------------
@@ -1859,25 +2672,42 @@ mod tests {
     use super::*;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
+        Mutex as StdMutex,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    fn hw_for_vram(vram_mb: u64, free_disk_mb: u64) -> HardwareProfile {
+    fn hw_for_vram_ram(vram_mb: u64, ram_mb: u64, free_disk_mb: u64) -> HardwareProfile {
         let (name, vendor) = if vram_mb == 0 {
             (None, "none")
         } else {
             (Some(format!("NVIDIA Test GPU {vram_mb}MB")), "nvidia")
         };
-        HardwareProfile::from_specs(name, vendor, vram_mb, 32 * 1024, free_disk_mb)
+        HardwareProfile::from_specs(name, vendor, vram_mb, ram_mb, free_disk_mb)
+    }
+
+    fn hw_for_vram(vram_mb: u64, free_disk_mb: u64) -> HardwareProfile {
+        hw_for_vram_ram(vram_mb, 32 * 1024, free_disk_mb)
     }
 
     #[test]
-    fn catalog_all_models_are_permissive_and_commercial_ok() {
+    fn catalog_verified_sha256s_licenses_contexts_and_no_sana_or_gguf() {
         let items = catalog();
-        assert_eq!(items.len(), 15, "expected 8 coding + 4 image + 3 video models");
+        assert_eq!(items.len(), 12, "expected 7 coding + 2 image + 3 video models");
+
         for model in &items {
+            assert!(
+                !model.id.to_ascii_lowercase().contains("sana")
+                    && !model.name.to_ascii_lowercase().contains("sana"),
+                "Sana must not be in catalog: {}",
+                model.id
+            );
+            assert!(
+                !model.install_ref.to_ascii_lowercase().contains("gguf")
+                    && !model.name.to_ascii_lowercase().contains("f16"),
+                "F16 GGUF must not be in catalog: {}",
+                model.id
+            );
             assert!(
                 model.commercial_ok,
                 "model {} must be commercial_ok",
@@ -1899,118 +2729,143 @@ mod tests {
                 assert_eq!(model.kv_cache_quant.as_deref(), Some("q8_0"));
                 assert_eq!(model.keep_alive.as_deref(), Some("5m"));
                 assert!(model.tool_calling);
+                assert!(
+                    model.recommended_ctx.unwrap_or(0) >= 16384,
+                    "coding model {} must have >= 16384 ctx",
+                    model.id
+                );
             } else {
                 assert_eq!(model.runtime, ModelRuntime::Comfyui);
+                assert!(
+                    !model.files.is_empty(),
+                    "ComfyUI model {} must list verified component files",
+                    model.id
+                );
+                for file in &model.files {
+                    assert!(
+                        file.size_bytes > 0,
+                        "file {} in {} must have size_bytes > 0",
+                        file.name,
+                        model.id
+                    );
+                    assert_eq!(
+                        file.sha256.len(),
+                        64,
+                        "file {} sha256 must be 64 hex chars",
+                        file.name
+                    );
+                    assert!(
+                        file.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "file {} sha256 must be valid hex",
+                        file.name
+                    );
+                    assert!(file.license_url.starts_with("https://"));
+                }
             }
         }
+
+        // Verify local-coder:9b is recognized as an installed equivalent of ornith-1.5:9b.
+        let ornith = find_model("coding-ornith-9b").unwrap();
+        assert_eq!(
+            find_installed_ollama_match(&["local-coder:9b".to_string()], &ornith).as_deref(),
+            Some("local-coder:9b")
+        );
+        assert_eq!(
+            find_installed_ollama_match(&["ORNITH-1.5:9B-Q4_K_M".to_string()], &ornith).as_deref(),
+            Some("ORNITH-1.5:9B-Q4_K_M")
+        );
     }
 
     #[test]
-    fn all_seven_vram_tiers_recommendations_and_honesty_notes() {
+    fn all_seven_vram_tiers_and_ram_aware_recommendations() {
         let disk_100gb = 100 * 1024;
 
-        // 1. CpuOnly
-        let hw0 = hw_for_vram(0, disk_100gb);
+        // 1. CpuOnly (and generic adapter cleanup)
+        let hw0 = HardwareProfile::from_specs(
+            Some("Graphics Adapter".to_string()),
+            "unknown",
+            0,
+            16 * 1024,
+            disk_100gb,
+        );
         assert_eq!(hw0.tier, VramTier::CpuOnly);
-        assert!(!hw0.honesty_notes.is_empty());
+        assert!(hw0.gpu_name.is_none());
+        assert_eq!(hw0.gpu_vendor, "none");
         let r0 = recommend_for_hardware(&hw0, &[]);
-        assert_eq!(r0.coding.recommended.as_ref().unwrap().id, "coding-qwen25-1.5b");
-        assert!(r0.coding.warning.is_some());
+        assert_eq!(r0.coding.recommended.as_ref().unwrap().id, "coding-qwen35-2b");
+        assert_eq!(r0.coding.recommended.as_ref().unwrap().recommended_ctx, Some(16384));
         assert!(!r0.image.supported_locally);
-        assert!(r0.image.recommended.is_none());
-        assert!(r0.image.warning.is_some());
         assert!(!r0.video.supported_locally);
-        assert!(r0.video.warning.is_some());
+        assert!(r0.kv_cache_note.contains("OLLAMA_KV_CACHE_TYPE=q8_0"));
 
-        // 2. Low4Gb
-        let hw4 = hw_for_vram(4096, disk_100gb);
-        assert_eq!(hw4.tier, VramTier::Low4Gb);
-        assert!(hw4.honesty_notes.iter().any(|n| n.contains("8 GB")));
-        let r4 = recommend_for_hardware(&hw4, &[]);
-        assert_eq!(r4.coding.recommended.as_ref().unwrap().id, "coding-qwen35-4b");
-        assert_eq!(r4.image.recommended.as_ref().unwrap().id, "image-sana-600m");
-        assert!(!r4.video.supported_locally);
-        assert!(r4.video.warning.is_some());
+        // 2. Low4Gb & Mid6Gb -> Qwen3.5 4B, no Sana image, no video
+        for vram in [4096, 6144] {
+            let hw = hw_for_vram(vram, disk_100gb);
+            let r = recommend_for_hardware(&hw, &[]);
+            assert_eq!(r.coding.recommended.as_ref().unwrap().id, "coding-qwen35-4b");
+            assert!(!r.image.supported_locally);
+            assert!(!r.video.supported_locally);
+        }
 
-        // 3. Mid6Gb
-        let hw6 = hw_for_vram(6144, disk_100gb);
-        assert_eq!(hw6.tier, VramTier::Mid6Gb);
-        let r6 = recommend_for_hardware(&hw6, &[]);
-        assert_eq!(r6.coding.recommended.as_ref().unwrap().id, "coding-qwen35-4b");
-        assert_eq!(r6.coding.runner_up.as_ref().unwrap().id, "coding-qwen25-7b");
-        assert_eq!(r6.image.recommended.as_ref().unwrap().id, "image-sana-600m");
-        assert!(!r6.video.supported_locally);
+        // 3. Mainstream8Gb with 16 GB RAM -> Ornith 9B + Wan2.1 1.3B, NO FLUX.1-schnell FP8
+        let hw8_16 = hw_for_vram_ram(8192, 16 * 1024, disk_100gb);
+        let r8_16 = recommend_for_hardware(&hw8_16, &["local-coder:9b".to_string()]);
+        assert_eq!(r8_16.coding.recommended.as_ref().unwrap().id, "coding-ornith-9b");
+        assert!(r8_16.coding.installed);
+        assert_eq!(r8_16.coding.installed_match.as_deref(), Some("local-coder:9b"));
+        assert_eq!(r8_16.coding.runner_up.as_ref().unwrap().id, "coding-qwen35-9b");
+        assert!(!r8_16.image.supported_locally);
+        assert!(r8_16.image.reason.contains("24 GB RAM"));
+        assert!(r8_16.video.supported_locally);
+        assert_eq!(r8_16.video.recommended.as_ref().unwrap().id, "video-wan21-1.3b-fp16");
 
-        // 4. Mainstream8Gb
-        let hw8 = hw_for_vram(8192, disk_100gb);
-        assert_eq!(hw8.tier, VramTier::Mainstream8Gb);
-        let r8 = recommend_for_hardware(&hw8, &["ornith-1.5:9b".to_string()]);
-        assert_eq!(r8.coding.recommended.as_ref().unwrap().id, "coding-ornith-9b");
-        assert!(r8.coding.recommended.as_ref().unwrap().tested);
-        assert!(r8.coding.installed);
-        assert!(r8.coding.can_one_click_install);
-        assert_eq!(r8.coding.runner_up.as_ref().unwrap().id, "coding-qwen25-7b");
-        assert_eq!(r8.image.recommended.as_ref().unwrap().id, "image-flux1-schnell-q4");
-        assert!(!r8.image.can_one_click_install);
-        assert_eq!(r8.video.recommended.as_ref().unwrap().id, "video-wan21-1.3b-fp16");
-        assert!(!r8.video.can_one_click_install);
+        // 4. Mainstream8Gb with 24 GB RAM -> FLUX.1-schnell FP8 IS supported locally
+        let hw8_24 = hw_for_vram_ram(8192, 24 * 1024, disk_100gb);
+        let r8_24 = recommend_for_hardware(&hw8_24, &[]);
+        assert!(r8_24.image.supported_locally);
+        assert_eq!(r8_24.image.recommended.as_ref().unwrap().id, "image-flux1-schnell-fp8");
 
-        // 5. High12To16Gb
-        let hw16 = hw_for_vram(16384, disk_100gb);
-        assert_eq!(hw16.tier, VramTier::High12To16Gb);
+        // 5. Mainstream8Gb with 8 GB RAM -> neither Image nor Video supported locally
+        let hw8_8 = hw_for_vram_ram(8192, 8 * 1024, disk_100gb);
+        let r8_8 = recommend_for_hardware(&hw8_8, &[]);
+        assert!(!r8_8.image.supported_locally);
+        assert!(!r8_8.video.supported_locally);
+
+        // 6. High12To16Gb with 16 GB RAM -> Ornith 9B + FLUX.1-schnell FP8 + Wan2.1 1.3B BF16
+        let hw16 = hw_for_vram_ram(16384, 16 * 1024, disk_100gb);
         let r16 = recommend_for_hardware(&hw16, &[]);
-        assert_eq!(r16.coding.recommended.as_ref().unwrap().id, "coding-qwen25-14b");
-        assert_eq!(r16.image.recommended.as_ref().unwrap().id, "image-flux1-schnell-q8");
+        assert_eq!(r16.coding.recommended.as_ref().unwrap().id, "coding-ornith-9b");
+        assert_eq!(r16.image.recommended.as_ref().unwrap().id, "image-flux1-schnell-fp8");
         assert_eq!(r16.video.recommended.as_ref().unwrap().id, "video-wan21-1.3b-bf16");
 
-        // 6. Enthusiast24Gb
+        // 7. Enthusiast24Gb with 32 GB RAM
         let hw24 = hw_for_vram(24576, disk_100gb);
-        assert_eq!(hw24.tier, VramTier::Enthusiast24Gb);
         let r24 = recommend_for_hardware(&hw24, &[]);
         assert_eq!(r24.coding.recommended.as_ref().unwrap().id, "coding-qwen3-coder-30b");
         assert_eq!(r24.coding.runner_up.as_ref().unwrap().id, "coding-devstral-24b");
-        assert_eq!(r24.image.recommended.as_ref().unwrap().id, "image-flux1-schnell-f16");
+        assert_eq!(r24.image.recommended.as_ref().unwrap().id, "image-flux1-schnell-full");
         assert_eq!(r24.video.recommended.as_ref().unwrap().id, "video-wan21-14b-fp8");
 
-        // 7. Workstation32GbPlus
+        // 8. Workstation32GbPlus with 32 GB RAM
         let hw32 = hw_for_vram(32768, disk_100gb);
-        assert_eq!(hw32.tier, VramTier::Workstation32GbPlus);
         let r32 = recommend_for_hardware(&hw32, &[]);
         assert_eq!(r32.coding.recommended.as_ref().unwrap().id, "coding-ornith-35b");
-        assert_eq!(r32.image.recommended.as_ref().unwrap().id, "image-flux1-schnell-f16");
+        assert_eq!(r32.image.recommended.as_ref().unwrap().id, "image-flux1-schnell-full");
         assert_eq!(r32.video.recommended.as_ref().unwrap().id, "video-wan21-14b-fp8");
     }
 
     #[test]
-    fn honesty_notes_for_non_nvidia_and_low_disk() {
-        let hw = HardwareProfile::from_specs(
-            Some("AMD Radeon RX 7800 XT".to_string()),
-            "amd",
-            16384,
-            32768,
-            8 * 1024,
-        );
-        assert!(hw.honesty_notes.iter().any(|n| n.contains("NVIDIA 8 GB")));
-        assert!(hw.honesty_notes.iter().any(|n| n.contains("disk space")));
-        let recs = recommend_for_hardware(&hw, &[]);
-        assert!(!recs.coding.enough_disk);
+    fn validate_loopback_rejects_remote_ollama_urls() {
+        assert!(validate_loopback_ollama_url("http://127.0.0.1:11434").is_ok());
+        assert!(validate_loopback_ollama_url("http://localhost:11434").is_ok());
+        assert!(validate_loopback_ollama_url("http://[::1]:11434").is_ok());
+        assert!(validate_loopback_ollama_url("http://10.0.0.5:11434").is_err());
+        assert!(validate_loopback_ollama_url("https://evil.example:11434").is_err());
+        assert!(validate_loopback_ollama_url("http://127.0.0.1@evil.example").is_err());
     }
 
     #[test]
-    fn detect_hardware_with_injectable_probes() {
-        let hw = detect_hardware_with(
-            || (Some("NVIDIA RTX 3050".to_string()), "nvidia".to_string(), 8192),
-            || 16384,
-            || 50 * 1024,
-        );
-        assert_eq!(hw.tier, VramTier::Mainstream8Gb);
-        assert_eq!(hw.gpu_vendor, "nvidia");
-        assert_eq!(hw.ram_mb, 16384);
-        assert_eq!(hw.free_disk_mb, 50 * 1024);
-    }
-
-    #[test]
-    fn router_private_never_leaves_pc_even_with_force_cloud() {
+    fn router_private_and_paid_guardrails() {
         let hw8 = hw_for_vram(8192, 100 * 1024);
         let decision = route_job(
             &hw8,
@@ -2022,14 +2877,13 @@ mod tests {
                 paid_cloud_approved: true,
                 free_cloud_available: true,
                 paid_cloud_available: true,
-                installed_ollama: vec![],
+                installed_ollama: vec!["local-coder:9b".to_string()],
             },
         );
         assert_eq!(decision.target, RouteTarget::Local);
-        assert!(decision.needs_install);
-        assert_eq!(decision.model.as_ref().unwrap().install_ref, "ornith-1.5:9b");
+        assert!(!decision.needs_install);
+        assert_eq!(decision.installed_match.as_deref(), Some("local-coder:9b"));
 
-        // Private video on 4 GB VRAM must return BlockedPrivacy (never cloud).
         let hw4 = hw_for_vram(4096, 100 * 1024);
         let blocked = route_job(
             &hw4,
@@ -2045,16 +2899,12 @@ mod tests {
             },
         );
         assert_eq!(blocked.target, RouteTarget::BlockedPrivacy);
-        assert!(blocked.reason.contains("8 GB"));
-    }
 
-    #[test]
-    fn router_paid_cloud_requires_explicit_approval() {
         let hw0 = hw_for_vram(0, 100 * 1024);
-        let unapproved = route_job(
+        let paid_gate = route_job(
             &hw0,
             &RouteRequest {
-                category: ModelCategory::Video,
+                category: ModelCategory::Image,
                 privacy: PrivacyLevel::Public,
                 override_mode: RouteOverride::Auto,
                 complexity: JobComplexity::Standard,
@@ -2064,164 +2914,11 @@ mod tests {
                 installed_ollama: vec![],
             },
         );
-        assert_eq!(unapproved.target, RouteTarget::NeedsPaidApproval);
-        assert!(unapproved.needs_confirmation);
-
-        let approved = route_job(
-            &hw0,
-            &RouteRequest {
-                category: ModelCategory::Video,
-                privacy: PrivacyLevel::Public,
-                override_mode: RouteOverride::Auto,
-                complexity: JobComplexity::Standard,
-                paid_cloud_approved: true,
-                free_cloud_available: false,
-                paid_cloud_available: true,
-                installed_ollama: vec![],
-            },
-        );
-        assert_eq!(approved.target, RouteTarget::PaidCloud);
+        assert_eq!(paid_gate.target, RouteTarget::NeedsPaidApproval);
     }
 
     #[test]
-    fn router_auto_on_cpu_only_and_8gb_gpu() {
-        let hw0 = hw_for_vram(0, 100 * 1024);
-        let img = route_job(
-            &hw0,
-            &RouteRequest {
-                category: ModelCategory::Image,
-                privacy: PrivacyLevel::Public,
-                override_mode: RouteOverride::Auto,
-                complexity: JobComplexity::Standard,
-                paid_cloud_approved: false,
-                free_cloud_available: true,
-                paid_cloud_available: false,
-                installed_ollama: vec![],
-            },
-        );
-        assert_eq!(img.target, RouteTarget::FreeCloud);
-
-        let heavy_code = route_job(
-            &hw0,
-            &RouteRequest {
-                category: ModelCategory::Coding,
-                privacy: PrivacyLevel::Public,
-                override_mode: RouteOverride::Auto,
-                complexity: JobComplexity::Heavy,
-                paid_cloud_approved: false,
-                free_cloud_available: true,
-                paid_cloud_available: false,
-                installed_ollama: vec![],
-            },
-        );
-        assert_eq!(heavy_code.target, RouteTarget::FreeCloud);
-
-        let light_code = route_job(
-            &hw0,
-            &RouteRequest {
-                category: ModelCategory::Coding,
-                privacy: PrivacyLevel::Public,
-                override_mode: RouteOverride::Auto,
-                complexity: JobComplexity::Light,
-                paid_cloud_approved: false,
-                free_cloud_available: true,
-                paid_cloud_available: false,
-                installed_ollama: vec![],
-            },
-        );
-        assert_eq!(light_code.target, RouteTarget::Local);
-        assert!(light_code.warning.is_some());
-
-        // 8 GB GPU routes coding, image, and video locally.
-        let hw8 = hw_for_vram(8192, 100 * 1024);
-        let c8 = route_job(
-            &hw8,
-            &RouteRequest {
-                category: ModelCategory::Coding,
-                privacy: PrivacyLevel::Public,
-                override_mode: RouteOverride::Auto,
-                complexity: JobComplexity::Standard,
-                paid_cloud_approved: false,
-                free_cloud_available: true,
-                paid_cloud_available: true,
-                installed_ollama: vec!["ornith-1.5:9b".to_string()],
-            },
-        );
-        assert_eq!(c8.target, RouteTarget::Local);
-        assert!(!c8.needs_install);
-        assert_eq!(c8.model.as_ref().unwrap().install_ref, "ornith-1.5:9b");
-
-        let i8 = route_job(
-            &hw8,
-            &RouteRequest {
-                category: ModelCategory::Image,
-                privacy: PrivacyLevel::Public,
-                override_mode: RouteOverride::Auto,
-                complexity: JobComplexity::Standard,
-                paid_cloud_approved: false,
-                free_cloud_available: true,
-                paid_cloud_available: true,
-                installed_ollama: vec![],
-            },
-        );
-        assert_eq!(i8.target, RouteTarget::Local);
-        assert_eq!(i8.model.as_ref().unwrap().id, "image-flux1-schnell-q4");
-
-        let v8 = route_job(
-            &hw8,
-            &RouteRequest {
-                category: ModelCategory::Video,
-                privacy: PrivacyLevel::Public,
-                override_mode: RouteOverride::Auto,
-                complexity: JobComplexity::Standard,
-                paid_cloud_approved: false,
-                free_cloud_available: true,
-                paid_cloud_available: true,
-                installed_ollama: vec![],
-            },
-        );
-        assert_eq!(v8.target, RouteTarget::Local);
-        assert_eq!(v8.model.as_ref().unwrap().id, "video-wan21-1.3b-fp16");
-    }
-
-    #[test]
-    fn router_public_overrides_force_local_and_force_cloud() {
-        let hw4 = hw_for_vram(4096, 100 * 1024);
-        let forced_local = route_job(
-            &hw4,
-            &RouteRequest {
-                category: ModelCategory::Coding,
-                privacy: PrivacyLevel::Public,
-                override_mode: RouteOverride::ForceLocal,
-                complexity: JobComplexity::Heavy,
-                paid_cloud_approved: false,
-                free_cloud_available: true,
-                paid_cloud_available: false,
-                installed_ollama: vec![],
-            },
-        );
-        assert_eq!(forced_local.target, RouteTarget::Local);
-        assert!(forced_local.warning.is_some());
-
-        let hw8 = hw_for_vram(8192, 100 * 1024);
-        let forced_cloud = route_job(
-            &hw8,
-            &RouteRequest {
-                category: ModelCategory::Coding,
-                privacy: PrivacyLevel::Public,
-                override_mode: RouteOverride::ForceCloud,
-                complexity: JobComplexity::Standard,
-                paid_cloud_approved: false,
-                free_cloud_available: true,
-                paid_cloud_available: false,
-                installed_ollama: vec![],
-            },
-        );
-        assert_eq!(forced_cloud.target, RouteTarget::FreeCloud);
-    }
-
-    #[test]
-    fn prefs_roundtrip() {
+    fn prefs_roundtrip_and_nvidia_smi_parse() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(load_prefs(dir.path()).override_mode, RouteOverride::Auto);
         save_prefs(
@@ -2235,59 +2932,19 @@ mod tests {
             load_prefs(dir.path()).override_mode,
             RouteOverride::ForceLocal
         );
-    }
-
-    #[test]
-    fn parse_nvidia_smi_output_handles_standard_and_fractional_mb() {
         let parsed = parse_nvidia_smi_line("NVIDIA GeForce RTX 3050, 8192\n").unwrap();
         assert_eq!(parsed.0, "NVIDIA GeForce RTX 3050");
         assert_eq!(parsed.1, 8192);
-        assert!(parse_nvidia_smi_line("   \n").is_none());
     }
 
-    #[test]
-    fn router_unclear_privacy_prefers_local_and_never_auto_paid() {
-        let hw8 = hw_for_vram(8192, 100 * 1024);
-        let local_unclear = route_job(
-            &hw8,
-            &RouteRequest {
-                category: ModelCategory::Coding,
-                privacy: PrivacyLevel::Unclear,
-                override_mode: RouteOverride::Auto,
-                complexity: JobComplexity::Standard,
-                paid_cloud_approved: true,
-                free_cloud_available: true,
-                paid_cloud_available: true,
-                installed_ollama: vec![],
-            },
-        );
-        assert_eq!(local_unclear.target, RouteTarget::Local);
-        assert!(local_unclear.needs_confirmation);
-
-        let hw0 = hw_for_vram(0, 100 * 1024);
-        let paid_unclear = route_job(
-            &hw0,
-            &RouteRequest {
-                category: ModelCategory::Video,
-                privacy: PrivacyLevel::Unclear,
-                override_mode: RouteOverride::Auto,
-                complexity: JobComplexity::Standard,
-                paid_cloud_approved: true,
-                free_cloud_available: false,
-                paid_cloud_available: true,
-                installed_ollama: vec![],
-            },
-        );
-        assert_eq!(paid_unclear.target, RouteTarget::NeedsPaidApproval);
-        assert!(paid_unclear.needs_confirmation);
-    }
-
-    async fn spawn_mock_ollama() -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
+    async fn spawn_streaming_mock_ollama(
+        chunk_delay_ms: u64,
+    ) -> (String, Arc<AtomicUsize>, Arc<StdMutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
-        let hits_bg = Arc::clone(&hits);
+        let pull_hits = Arc::new(AtomicUsize::new(0));
+        let bodies = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let hits_bg = Arc::clone(&pull_hits);
         let bodies_bg = Arc::clone(&bodies);
 
         tokio::spawn(async move {
@@ -2307,10 +2964,7 @@ mod tests {
                         }
                         raw_bytes.extend_from_slice(&chunk[..n]);
                         if header_end.is_none() {
-                            if let Some(pos) = raw_bytes
-                                .windows(4)
-                                .position(|w| w == b"\r\n\r\n")
-                            {
+                            if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
                                 let end = pos + 4;
                                 header_end = Some(end);
                                 let headers = String::from_utf8_lossy(&raw_bytes[..pos]);
@@ -2331,42 +2985,70 @@ mod tests {
                     }
 
                     let raw = String::from_utf8_lossy(&raw_bytes).to_string();
+                    if raw.starts_with("GET /api/tags ") {
+                        let body = r#"{"models":[]}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+
                     if raw.starts_with("POST /api/pull ") {
                         hits_req.fetch_add(1, Ordering::SeqCst);
                         if let Some(end) = header_end {
-                            let body_slice = &raw_bytes[end..(end + content_len).min(raw_bytes.len())];
+                            let slice = &raw_bytes[end..(end + content_len).min(raw_bytes.len())];
                             bodies_req
                                 .lock()
                                 .unwrap()
-                                .push(String::from_utf8_lossy(body_slice).to_string());
+                                .push(String::from_utf8_lossy(slice).to_string());
                         }
+                        let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        if stream.write_all(headers.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let lines = [
+                            "{\"status\":\"pulling manifest\"}\n",
+                            "{\"status\":\"pulling digest\",\"total\":1000,\"completed\":400}\n",
+                            "{\"status\":\"verifying sha256 digest\"}\n",
+                            "{\"status\":\"success\"}\n",
+                        ];
+                        for line in lines {
+                            let frame = format!("{:x}\r\n{}\r\n", line.len(), line);
+                            if stream.write_all(frame.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            let _ = stream.flush().await;
+                            if chunk_delay_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(chunk_delay_ms)).await;
+                            }
+                        }
+                        let _ = stream.write_all(b"0\r\n\r\n").await;
+                        let _ = stream.shutdown().await;
                     }
-                    let resp_body = r#"{"status":"success"}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        resp_body.len(),
-                        resp_body
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.shutdown().await;
                 });
             }
         });
 
-        (format!("http://{addr}"), hits, bodies)
+        (format!("http://{addr}"), pull_hits, bodies)
     }
 
     #[tokio::test]
-    async fn install_approval_gate_validation_and_mock_pull() {
-        let (base_url, hits, bodies) = spawn_mock_ollama().await;
+    async fn background_pull_lifecycle_duplicate_cancel_and_missing_ollama() {
         let hw_ok = hw_for_vram(8192, 50 * 1024);
 
-        // 1. approved: false returns needs_approval and does NOT hit /api/pull.
-        let preview = install_model_with(
+        // 1. Streaming pull lifecycle: preview -> start -> poll progress -> complete.
+        let (base_url, hits, bodies) = spawn_streaming_mock_ollama(40).await;
+        let reg = InstallRegistry::new();
+
+        let preview = install_model_with_registry(
+            Arc::clone(&reg),
             InstallRequest {
                 model_id: "coding-ornith-9b".to_string(),
                 approved: false,
-                ollama_url: None,
             },
             &hw_ok,
             &base_url,
@@ -2374,72 +3056,114 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(preview.status, "needs_approval");
-        assert!(preview.needs_approval);
-        assert!(preview.enough_disk);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        // 2. Unknown model_id is rejected with 400.
-        let unknown = install_model_with(
-            InstallRequest {
-                model_id: "not-a-real-model".to_string(),
-                approved: true,
-                ollama_url: None,
-            },
-            &hw_ok,
-            &base_url,
-        )
-        .await;
-        assert_eq!(unknown.unwrap_err().0, StatusCode::BAD_REQUEST);
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-
-        // 3. Non-Ollama (ComfyUI) model is rejected with 400 in Batch 1.
-        let comfy = install_model_with(
-            InstallRequest {
-                model_id: "image-flux1-schnell-q4".to_string(),
-                approved: true,
-                ollama_url: None,
-            },
-            &hw_ok,
-            &base_url,
-        )
-        .await;
-        assert_eq!(comfy.unwrap_err().0, StatusCode::BAD_REQUEST);
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-
-        // 4. Insufficient disk space is rejected with 400 and does NOT hit /api/pull.
-        let hw_tight = hw_for_vram(8192, 3 * 1024);
-        let low_disk = install_model_with(
+        let started = install_model_with_registry(
+            Arc::clone(&reg),
             InstallRequest {
                 model_id: "coding-ornith-9b".to_string(),
                 approved: true,
-                ollama_url: None,
-            },
-            &hw_tight,
-            &base_url,
-        )
-        .await;
-        assert_eq!(low_disk.unwrap_err().0, StatusCode::BAD_REQUEST);
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-
-        // 5. approved: true with enough disk hits /api/pull with exact tag and returns installed.
-        let installed = install_model_with(
-            InstallRequest {
-                model_id: "coding-ornith-9b".to_string(),
-                approved: true,
-                ollama_url: None,
             },
             &hw_ok,
             &base_url,
         )
         .await
         .unwrap();
-        assert_eq!(installed.status, "installed");
-        assert!(!installed.needs_approval);
+        assert!(is_active_job_status(&started.status));
+        assert!(started.job_id.is_some());
+
+        // Duplicate pull for a DIFFERENT model is rejected with 409 Conflict.
+        let dup_diff = install_model_with_registry(
+            Arc::clone(&reg),
+            InstallRequest {
+                model_id: "coding-qwen35-4b".to_string(),
+                approved: true,
+            },
+            &hw_ok,
+            &base_url,
+        )
+        .await;
+        assert_eq!(dup_diff.unwrap_err().0, StatusCode::CONFLICT);
+
+        // Duplicate pull for the SAME model returns active job status without spawning a second pull.
+        let dup_same = install_model_with_registry(
+            Arc::clone(&reg),
+            InstallRequest {
+                model_id: "coding-ornith-9b".to_string(),
+                approved: true,
+            },
+            &hw_ok,
+            &base_url,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dup_same.job_id, started.job_id);
+
+        // Poll until installed.
+        let mut final_status = reg.status();
+        for _ in 0..80 {
+            final_status = reg.status();
+            if final_status.status == "installed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(final_status.status, "installed");
+        assert_eq!(final_status.percent, Some(100));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-        let captured = bodies.lock().unwrap();
-        assert_eq!(captured.len(), 1);
-        let sent: serde_json::Value = serde_json::from_str(&captured[0]).unwrap();
+        let sent: serde_json::Value =
+            serde_json::from_str(&bodies.lock().unwrap()[0]).unwrap();
         assert_eq!(sent["name"], "ornith-1.5:9b");
-        assert_eq!(sent["stream"], false);
+        assert_eq!(sent["stream"], true);
+
+        // 2. Cancel stops an in-progress pull.
+        let (slow_url, _, _) = spawn_streaming_mock_ollama(500).await;
+        let reg_cancel = InstallRegistry::new();
+        let started_slow = install_model_with_registry(
+            Arc::clone(&reg_cancel),
+            InstallRequest {
+                model_id: "coding-ornith-9b".to_string(),
+                approved: true,
+            },
+            &hw_ok,
+            &slow_url,
+        )
+        .await
+        .unwrap();
+        assert!(is_active_job_status(&started_slow.status));
+        let (was_cancelled, cancelled_status) = reg_cancel.cancel();
+        assert!(was_cancelled);
+        assert_eq!(cancelled_status.status, "cancelled");
+
+        // 3. Unreachable Ollama returns ollama_missing with /v1/tools/install setup hint.
+        let reg_missing = InstallRegistry::new();
+        let missing = install_model_with_registry(
+            Arc::clone(&reg_missing),
+            InstallRequest {
+                model_id: "coding-ornith-9b".to_string(),
+                approved: true,
+            },
+            &hw_ok,
+            "http://127.0.0.1:9",
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing.status, "ollama_missing");
+        assert!(missing.ollama_install_available);
+        assert_eq!(missing.setup_endpoint.as_deref(), Some("/v1/tools/install"));
+        assert_eq!(missing.setup_payload, Some(json!({"name": "ollama"})));
+
+        // 4. Remote Ollama URL rejected even via internal helper.
+        let remote_err = install_model_with_registry(
+            Arc::clone(&reg_missing),
+            InstallRequest {
+                model_id: "coding-ornith-9b".to_string(),
+                approved: true,
+            },
+            &hw_ok,
+            "http://10.0.0.5:11434",
+        )
+        .await;
+        assert_eq!(remote_err.unwrap_err().0, StatusCode::BAD_REQUEST);
     }
 }

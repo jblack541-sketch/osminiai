@@ -157,6 +157,39 @@ impl ApprovalGate {
         self.inner.lock().pending.iter().cloned().collect()
     }
 
+    /// Enqueue a pending approval request without blocking the caller.
+    /// Used for explicit per-job gates (such as paid cloud AI) that must always
+    /// require owner approval regardless of whether routine workspace approvals
+    /// are enabled.
+    pub fn enqueue_pending(
+        &self,
+        kind: &str,
+        summary: &str,
+        session: Option<&str>,
+        detail: serde_json::Value,
+    ) -> Result<ApprovalRequest> {
+        let timeout_ms = self.inner.lock().config.timeout_ms;
+        let id = format!("appr-{}", &Uuid::new_v4().to_string()[..8]);
+        let request = ApprovalRequest {
+            id,
+            kind: kind.to_string(),
+            summary: crate::secrets::Store::load(&self.home)?.text(summary),
+            session: session
+                .map(|s| crate::secrets::Store::load(&self.home).map(|store| store.text(s)))
+                .transpose()?,
+            detail: crate::secrets::scrub(&self.home, detail),
+            created_ms: now_ms(),
+            timeout_ms,
+            state: ApprovalState::Pending,
+        };
+        {
+            let mut inner = self.inner.lock();
+            inner.pending.push_back(request.clone());
+        }
+        self.cv.notify_all();
+        Ok(request)
+    }
+
     pub fn require(
         &self,
         kind: &str,

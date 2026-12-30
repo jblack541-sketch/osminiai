@@ -42,20 +42,144 @@ pub async fn exclude_agents(req: Request, next: Next) -> Result<Response, Status
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    if req.uri().path().starts_with("/api/approvals") && req.method() == "POST" {
-        if !localhost_request(h)
+    let path = req.uri().path();
+    let is_protected_post = req.method() == "POST"
+        && (path.starts_with("/api/approvals")
+            || path == "/api/local-models/install"
+            || path == "/api/local-models/install/cancel"
+            || path == "/api/local-models/prefs");
+    if is_protected_post {
+        if h.contains_key("x-osminiai-team")
+            || !localhost_request(h)
             || req
                 .extensions()
                 .get::<ConnectInfo<SocketAddr>>()
                 .is_some_and(|p| !p.0.ip().is_loopback())
             || h.get("origin").is_some_and(|v| {
-                v != format!("http://{}", h["host"].to_str().unwrap_or_default()).as_str()
+                let host = h
+                    .get("host")
+                    .and_then(|hv| hv.to_str().ok())
+                    .unwrap_or_default();
+                v != format!("http://{host}").as_str()
             })
         {
             return Err(StatusCode::FORBIDDEN);
         }
     }
     Ok(next.run(req).await)
+}
+
+#[cfg(test)]
+mod exclude_agents_tests {
+    use super::exclude_agents;
+    use axum::{
+        body::Body,
+        extract::ConnectInfo,
+        http::{Request, StatusCode},
+        middleware,
+        routing::post,
+        Router,
+    };
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    fn test_app() -> Router {
+        Router::new()
+            .route("/api/local-models/install", post(|| async { StatusCode::OK }))
+            .route(
+                "/api/local-models/install/cancel",
+                post(|| async { StatusCode::OK }),
+            )
+            .route("/api/local-models/prefs", post(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn(exclude_agents))
+    }
+
+    #[tokio::test]
+    async fn local_models_mutating_posts_reject_remote_bad_origin_team_and_agent_headers() {
+        for path in [
+            "/api/local-models/install",
+            "/api/local-models/install/cancel",
+            "/api/local-models/prefs",
+        ] {
+            // 1. Valid localhost + matching Origin + loopback peer -> 200 OK.
+            let mut ok_req = Request::post(path)
+                .header("host", "127.0.0.1:7000")
+                .header("origin", "http://127.0.0.1:7000")
+                .body(Body::empty())
+                .unwrap();
+            ok_req
+                .extensions_mut()
+                .insert(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()));
+            let ok_res = test_app().oneshot(ok_req).await.unwrap();
+            assert_eq!(ok_res.status(), StatusCode::OK, "valid request failed for {path}");
+
+            // 2. Remote peer ConnectInfo -> 403 Forbidden.
+            let mut remote_req = Request::post(path)
+                .header("host", "127.0.0.1:7000")
+                .header("origin", "http://127.0.0.1:7000")
+                .body(Body::empty())
+                .unwrap();
+            remote_req
+                .extensions_mut()
+                .insert(ConnectInfo("10.0.0.9:54321".parse::<SocketAddr>().unwrap()));
+            let remote_res = test_app().oneshot(remote_req).await.unwrap();
+            assert_eq!(
+                remote_res.status(),
+                StatusCode::FORBIDDEN,
+                "remote peer must be blocked for {path}"
+            );
+
+            // 3. Non-loopback Host -> 403 Forbidden.
+            let bad_host = Request::post(path)
+                .header("host", "192.168.1.50:7000")
+                .header("origin", "http://192.168.1.50:7000")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                test_app().oneshot(bad_host).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "non-loopback host must be blocked for {path}"
+            );
+
+            // 4. Bad Origin -> 403 Forbidden.
+            let bad_origin = Request::post(path)
+                .header("host", "127.0.0.1:7000")
+                .header("origin", "http://evil.example")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                test_app().oneshot(bad_origin).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "bad Origin must be blocked for {path}"
+            );
+
+            // 5. Agent header -> 403 Forbidden.
+            let agent_hdr = Request::post(path)
+                .header("host", "127.0.0.1:7000")
+                .header("origin", "http://127.0.0.1:7000")
+                .header("x-osminiai-agent", "1")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                test_app().oneshot(agent_hdr).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "agent header must be blocked for {path}"
+            );
+
+            // 6. Team header -> 403 Forbidden.
+            let team_hdr = Request::post(path)
+                .header("host", "127.0.0.1:7000")
+                .header("origin", "http://127.0.0.1:7000")
+                .header("x-osminiai-team", "1")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                test_app().oneshot(team_hdr).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "team header must be blocked for {path}"
+            );
+        }
+    }
 }
 
 fn local(peer: SocketAddr, h: &HeaderMap) -> Result<(), StatusCode> {

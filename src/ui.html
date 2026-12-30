@@ -281,6 +281,11 @@
           .lm-card .lm-warn { font-size:13px; color:#fcd34d; margin:0 }
           .lm-card .lm-note { font-size:13px; color:var(--muted); margin:0 }
           .lm-confirm { margin-top:6px; padding:10px; border-radius:8px; background:var(--surface-2); border:1px solid rgba(16,185,129,.45); display:grid; gap:6px; font-size:13px }
+          .lm-progress { display:grid; gap:6px; margin-top:4px }
+          .lm-progress[hidden] { display:none }
+          .lm-progress progress { width:100%; height:10px; accent-color:var(--emerald) }
+          #lm-active-pull { margin-top:8px; padding:10px; border-radius:8px; background:var(--surface); border:1px solid rgba(16,185,129,.45); display:grid; gap:6px; font-size:13px }
+          #lm-active-pull[hidden] { display:none }
           .lm-pref-row { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:10px 0 4px }
         </style>
         <div class="row"><h1>Free AI Stack</h1><button class="ghost" id="stack-refresh">Refresh</button><button class="primary" id="stack-start" hidden>Start switchboard</button></div>
@@ -364,7 +369,9 @@
               <span id="lm-pref-status" class="muted" style="font-size:13px"></span>
             </div>
             <p class="muted" style="margin:4px 0 0; font-size:13px">Private jobs always stay on this PC. Paid cloud services always ask for your OK first.</p>
+            <div id="lm-active-pull" hidden></div>
             <div id="lm-cards"></div>
+            <p id="lm-kv-note" class="muted" style="margin:8px 0 0; font-size:12px" hidden></p>
           </section>
 
           <details id="stack-models-details"><summary>AI models downloaded to this PC</summary>
@@ -519,6 +526,10 @@
           </div>
           <p class="muted">Each message also sends your recent conversation to this AI. The two checkboxes add parts of your shared files or Team chat. Unless you choose “Chat only”, the agent can also look up files and Team chat itself. For private work, choose private chat on this PC and “Chat only”.</p>
           <label>Instructions for this agent<textarea id="bot-role" style="min-height:90px"></textarea></label>
+          <div class="row">
+            <label><input type="checkbox" id="bot-private"> Private (stays on this PC — never sent online)</label>
+            <label><input type="checkbox" id="bot-local-router"> Auto (Local Models router)</label>
+          </div>
           <div class="row">
             <label><input type="checkbox" id="bot-feed"> Share Team chat with this agent</label>
             <label><input type="checkbox" id="bot-files"> Share workspace files with this agent</label>
@@ -1105,7 +1116,7 @@
       ]) {
         for (const target of ["bot-from","bot-presets"]) {
           button($(target),name,()=>{edit({id:target==="bot-presets"?editing:"",name,model:lanes[lane],tool_mode:access,
-            system_prompt:prompt,read_workspace_chat:true,read_workspace_files:true}); if (target==="bot-from") { mmReset(); mmRecommend().catch(e => { mmOut.textContent = e.message; }); } });
+            system_prompt:prompt,read_workspace_chat:true,read_workspace_files:true,private:lanes[lane]==="local-private"}); if (target==="bot-from") { mmReset(); mmRecommend().catch(e => { mmOut.textContent = e.message; }); } });
         }
       }
       function actions(row, steps) {
@@ -1213,13 +1224,102 @@
         if (!mb) return "Unknown";
         return (mb / 1024).toFixed(1) + " GB";
       }
+      function isGenericGpuName(name) {
+        const lower = String(name || "").trim().toLowerCase();
+        return !lower || lower === "graphics adapter" || lower === "vga"
+          || lower.includes("vga compatible") || lower.includes("microsoft basic display")
+          || lower.includes("microsoft basic render") || lower.includes("llvmpipe")
+          || lower.includes("virtio") || lower.includes("bochs") || lower.includes("qxl");
+      }
+      let lmPollTimer = null;
+      function stopLmPullPoll() {
+        if (lmPollTimer) { clearInterval(lmPollTimer); lmPollTimer = null; }
+      }
+      function isActivePullStatus(st) {
+        return st === "starting" || st === "downloading" || st === "verifying";
+      }
+      function renderActivePullBar(job) {
+        const bar = $("lm-active-pull");
+        if (!bar) return;
+        if (!job || !isActivePullStatus(job.status)) {
+          bar.hidden = true;
+          bar.replaceChildren();
+          return;
+        }
+        bar.hidden = false;
+        const head = document.createElement("div");
+        head.className = "row";
+        head.style.justifyContent = "space-between";
+        const title = document.createElement("strong");
+        title.textContent = job.message || ("Downloading " + (job.model_name || "model") + "…");
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "ghost";
+        cancelBtn.textContent = "Cancel download";
+        cancelBtn.onclick = async () => {
+          cancelBtn.disabled = true;
+          try {
+            await request("/api/local-models/install/cancel", "POST", {});
+            stopLmPullPoll();
+            bar.hidden = true;
+            toast("Download cancelled");
+            await refreshLocalModels();
+          } catch (err) {
+            toast(err.message || "Could not cancel download");
+            cancelBtn.disabled = false;
+          }
+        };
+        head.append(title, cancelBtn);
+        const progWrap = document.createElement("div");
+        progWrap.className = "lm-progress";
+        const prog = document.createElement("progress");
+        prog.max = 100;
+        if (typeof job.percent === "number") prog.value = job.percent;
+        progWrap.append(prog);
+        bar.replaceChildren(head, progWrap);
+      }
+      function startLmPullPoll(onUpdate) {
+        stopLmPullPoll();
+        const tick = async () => {
+          try {
+            const job = await api("/api/local-models/install/status");
+            renderActivePullBar(job);
+            if (onUpdate) onUpdate(job);
+            if (!isActivePullStatus(job.status)) {
+              stopLmPullPoll();
+              if (job.status === "installed") {
+                toast(job.message || "Model installed");
+                await refresh();
+              } else if (job.status === "cancelled") {
+                toast(job.message || "Download cancelled");
+              } else if (job.status === "failed") {
+                toast(job.error || job.message || "Download failed");
+              }
+            }
+          } catch {
+            stopLmPullPoll();
+          }
+        };
+        lmPollTimer = setInterval(tick, 1000);
+      }
       async function refreshLocalModels() {
-        const hwEl = $("lm-hardware"), warnEl = $("lm-warnings"), cardsEl = $("lm-cards"), selEl = $("lm-override");
+        const hwEl = $("lm-hardware"), warnEl = $("lm-warnings"), cardsEl = $("lm-cards"), selEl = $("lm-override"), kvEl = $("lm-kv-note");
         if (!hwEl || !cardsEl) return;
         try {
-          const data = await api("/api/local-models/recommendations");
+          const pageParams = new URLSearchParams(location.search);
+          const simParams = new URLSearchParams();
+          for (const key of ["sim_vram_mb", "sim_ram_mb", "sim_gpu", "sim_vendor", "sim_disk_mb"]) {
+            if (pageParams.has(key)) simParams.set(key, pageParams.get(key));
+          }
+          const recUrl = "/api/local-models/recommendations" + (simParams.toString() ? "?" + simParams.toString() : "");
+          const data = await api(recUrl);
           const hw = data.hardware || {};
-          const gpuText = hw.gpu_name ? hw.gpu_name + " (" + fmtMbGb(hw.vram_mb) + " graphics memory)" : (hw.tier_label || "CPU only");
+          const noGpu = hw.tier === "cpu_only" && (!hw.gpu_name || isGenericGpuName(hw.gpu_name) || !hw.vram_mb);
+          const gpuText = noGpu
+            ? "No graphics card found"
+            : hw.gpu_name
+              ? hw.gpu_name + (hw.vram_mb ? " (" + fmtMbGb(hw.vram_mb) + " graphics memory)" : "")
+              : (hw.tier_label || "No graphics card found");
           hwEl.textContent = "This PC: " + gpuText + " · RAM: " + fmtMbGb(hw.ram_mb) + " · Free disk: " + fmtMbGb(hw.free_disk_mb);
           const notes = Array.isArray(hw.honesty_notes) ? hw.honesty_notes : [];
           warnEl.replaceChildren(...notes.map(note => {
@@ -1229,6 +1329,10 @@
           }));
           warnEl.hidden = notes.length === 0;
           if (selEl && data.override_mode) selEl.value = data.override_mode;
+          if (kvEl) {
+            kvEl.textContent = data.kv_cache_note || "";
+            kvEl.hidden = !data.kv_cache_note;
+          }
 
           const specs = [
             ["Coding", data.coding],
@@ -1236,6 +1340,10 @@
             ["Video", data.video]
           ];
           cardsEl.replaceChildren(...specs.map(([title, rec]) => renderLocalModelCard(title, rec)));
+          api("/api/local-models/install/status").then(job => {
+            renderActivePullBar(job);
+            if (job && isActivePullStatus(job.status) && !lmPollTimer) startLmPullPoll();
+          }).catch(() => {});
         } catch (err) {
           hwEl.textContent = "Could not load local model recommendations right now.";
           warnEl.hidden = true;
@@ -1256,7 +1364,7 @@
           statusPill.textContent = "Not practical on this PC";
         } else if (rec.installed) {
           statusPill.className = "pill";
-          statusPill.textContent = "Installed";
+          statusPill.textContent = rec.installed_match ? "Installed (" + rec.installed_match + ")" : "Installed";
         } else {
           statusPill.className = "pill warn";
           statusPill.textContent = "Ready to install";
@@ -1280,22 +1388,17 @@
           meta.append(m.download_gb.toFixed(1) + " GB download · ", link);
           if (m.recommended_ctx) meta.append(" · " + Math.round(m.recommended_ctx / 1024) + "K context");
           card.append(meta);
-
-          if (m.note) {
-            const note = document.createElement("p");
-            note.className = "lm-note";
-            note.textContent = m.note;
-            card.append(note);
-          }
         }
 
-        if (rec && rec.reason) {
+        const summaryText = (rec && rec.reason) || (rec && rec.recommended && rec.recommended.note) || "";
+        if (summaryText) {
           const reason = document.createElement("p");
           reason.className = "lm-note";
-          reason.textContent = rec.reason;
+          reason.textContent = summaryText;
           card.append(reason);
         }
 
+        // At most one concise warning line per card.
         if (rec && rec.warning) {
           const warn = document.createElement("p");
           warn.className = "lm-warn";
@@ -1330,18 +1433,19 @@
               licLink.rel = "noopener noreferrer";
               licLink.textContent = m.license;
               const diskLabel = preview.free_disk_gb > 0 ? preview.free_disk_gb.toFixed(1) + " GB free" : "Free disk unknown";
-              details.append("Download size: " + m.download_gb.toFixed(1) + " GB · Disk: " + diskLabel + " · License: ", licLink);
+              details.append("Download size: " + m.download_gb.toFixed(1) + " GB · Free disk: " + diskLabel + " · License: ", licLink);
               box.append(msg, details);
-
-              if (!preview.enough_disk && preview.free_disk_gb > 0) {
-                const diskWarn = document.createElement("div");
-                diskWarn.className = "lm-warn";
-                diskWarn.textContent = "Not enough free disk space for this download (needs download size plus 2 GB headroom).";
-                box.append(diskWarn);
-              }
 
               const statusLine = document.createElement("div");
               statusLine.className = "lm-note";
+              const progWrap = document.createElement("div");
+              progWrap.className = "lm-progress";
+              progWrap.hidden = true;
+              const prog = document.createElement("progress");
+              prog.max = 100;
+              prog.value = 0;
+              progWrap.append(prog);
+
               const btns = document.createElement("div");
               btns.className = "row";
               const okBtn = document.createElement("button");
@@ -1352,13 +1456,78 @@
               cancelBtn.type = "button";
               cancelBtn.className = "ghost";
               cancelBtn.textContent = "Cancel";
+              const cancelPullBtn = document.createElement("button");
+              cancelPullBtn.type = "button";
+              cancelPullBtn.className = "ghost";
+              cancelPullBtn.textContent = "Cancel download";
+              cancelPullBtn.hidden = true;
+              const setupSlot = document.createElement("div");
+              setupSlot.className = "row";
 
               cancelBtn.onclick = () => { confirmSlot.replaceChildren(); btn.disabled = false; };
+              cancelPullBtn.onclick = async () => {
+                cancelPullBtn.disabled = true;
+                try {
+                  await request("/api/local-models/install/cancel", "POST", {});
+                  stopLmPullPoll();
+                  renderActivePullBar(null);
+                  progWrap.hidden = true;
+                  cancelPullBtn.hidden = true;
+                  statusLine.textContent = "Download cancelled.";
+                  okBtn.disabled = cancelBtn.disabled = false;
+                } catch (err) {
+                  statusLine.textContent = err.message || "Could not cancel download.";
+                  cancelPullBtn.disabled = false;
+                }
+              };
               okBtn.onclick = async () => {
                 okBtn.disabled = cancelBtn.disabled = true;
-                statusLine.textContent = "Downloading into Ollama… this can take a few minutes.";
+                setupSlot.replaceChildren();
+                statusLine.textContent = "Starting download in Ollama…";
                 try {
                   const done = await request("/api/local-models/install", "POST", { model_id: m.id, approved: true });
+                  if (done.status === "ollama_missing") {
+                    statusLine.textContent = done.message || "Ollama is not running on this PC.";
+                    okBtn.disabled = cancelBtn.disabled = false;
+                    if (done.ollama_install_available && done.setup_endpoint) {
+                      const installOllamaBtn = document.createElement("button");
+                      installOllamaBtn.type = "button";
+                      installOllamaBtn.className = "primary";
+                      installOllamaBtn.textContent = "Install Ollama via Tools";
+                      installOllamaBtn.onclick = async () => {
+                        installOllamaBtn.disabled = true;
+                        statusLine.textContent = "Installing Ollama through OSminiAI Tools…";
+                        try {
+                          await request(done.setup_endpoint, "POST", done.setup_payload || { name: "ollama" });
+                          statusLine.textContent = "Ollama setup started. Open Ollama once installed, then click Confirm download again.";
+                          toast("Ollama setup requested");
+                        } catch (err) {
+                          statusLine.textContent = err.message || "Could not start Ollama installer.";
+                          installOllamaBtn.disabled = false;
+                        }
+                      };
+                      setupSlot.replaceChildren(installOllamaBtn);
+                    }
+                    return;
+                  }
+                  if (isActivePullStatus(done.status)) {
+                    progWrap.hidden = false;
+                    cancelPullBtn.hidden = false;
+                    cancelPullBtn.disabled = false;
+                    statusLine.textContent = done.message || "Downloading in background…";
+                    renderActivePullBar(done.job);
+                    startLmPullPoll(job => {
+                      if (!job) return;
+                      if (typeof job.percent === "number") prog.value = job.percent;
+                      statusLine.textContent = job.message || job.status;
+                      if (!isActivePullStatus(job.status)) {
+                        progWrap.hidden = true;
+                        cancelPullBtn.hidden = true;
+                        okBtn.disabled = cancelBtn.disabled = false;
+                      }
+                    });
+                    return;
+                  }
                   statusLine.textContent = done.message || "Installed.";
                   toast(done.message || "Model installed");
                   await refresh();
@@ -1368,8 +1537,8 @@
                   okBtn.disabled = cancelBtn.disabled = false;
                 }
               };
-              btns.append(okBtn, cancelBtn);
-              box.append(btns, statusLine);
+              btns.append(okBtn, cancelBtn, cancelPullBtn);
+              box.append(btns, progWrap, statusLine, setupSlot);
               confirmSlot.replaceChildren(box);
             } catch (err) {
               toast(err.message || "Could not prepare download");
@@ -1430,6 +1599,8 @@
         if (!a) return;
         $("bot-info").textContent = (a.description ? a.description + " · " : "") + [a.model,a.base_url,"Shared context: "+([a.read_workspace_chat && "Team & feed",a.read_workspace_files && "workspace files"].filter(Boolean).join(", ") || "off")].join(" · ");
         $("bot-info").append(" ",pill("PC: "+modes[a.tool_mode]));
+        if (a.private) $("bot-info").append(" ",pill("Private · This PC only",true));
+        if (a.use_local_router || a.model === "auto") $("bot-info").append(" ",pill("Auto local-models router"));
         const url = current();
         const [history,{pending_approval:pending}] = await Promise.all([api(url+"/messages"),api(url+"/pending")]);
         if (a !== active()) return;
@@ -1553,6 +1724,8 @@
         $("bot-url").value = a.base_url || "";
         $("bot-url").hidden = $("bot-url").disabled = !!provider.value;
         choices(a.model || lanes[1]);
+        $("bot-private").checked = !!a.private;
+        $("bot-local-router").checked = !!a.use_local_router;
         $("bot-feed").checked = !!a.read_workspace_chat;
         $("bot-files").checked = !!a.read_workspace_files;
         form.hidden = false;
@@ -1645,6 +1818,7 @@
           description:$("bot-description").value.trim(),
           base_url:provider.value || $("bot-url").value.trim().replace(/\/+$/,""),
           model:selectedModel().trim(),api_key_env:$("bot-env").value.trim(),
+          private:$("bot-private").checked,use_local_router:$("bot-local-router").checked,
           read_workspace_chat:$("bot-feed").checked,read_workspace_files:$("bot-files").checked
         });
         await load(a.id);
@@ -1660,8 +1834,16 @@
         $("bot-submit").disabled = input.disabled = true;
         $("bot-status").textContent = "Waiting for reply…";
         try {
-          await request(url+"/chat","POST",{message:input.value,session:state.session});
-          if (url===current()) { input.value = ""; await thread(); }
+          const res = await request(url+"/chat","POST",{message:input.value,session:state.session});
+          if (url===current()) {
+            if (res && res.needs_paid_approval) {
+              $("bot-status").textContent = res.reply || "Paid cloud approval required in Approvals.";
+              toast(res.reply || "Paid cloud approval required");
+            } else {
+              input.value = "";
+              await thread();
+            }
+          }
           await proposals();
         } finally { $("bot-submit").disabled = input.disabled = false; }
       });
