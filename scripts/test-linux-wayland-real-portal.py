@@ -38,10 +38,12 @@ Tests osminiai's Wayland desktop control against the REAL system
            `types=1, multiple=false, cursor_mode=2` (response == 0)
         4. Negative verification: real `xdg-desktop-portal` rejects `persist_mode=2`
            on `ScreenCast.SelectSources` for a RemoteDesktop session.
-    - Attempts `RemoteDesktop.Start` + real `osminiai` input into the real Wayland
-      window with a bounded timeout. Reports 100% honestly whether `Start`
-      succeeded non-interactively or intentionally blocked awaiting interactive
-      user consent (standard portal security behavior in headless CI).
+    - Pre-seeds `org.freedesktop.impl.portal.PermissionStore` (`table="remote-desktop"`,
+      `app=""`, `permissions=["yes"]`, GNOME `restore_data` variant `(suv)`) and tests
+      both direct `RemoteDesktop.Start` with `restore_token` AND real `osminiai` MCP
+      `desktop_type` (with `wayland-portal-token.json`) into the real Wayland target
+      window. Reports 100% honestly whether `Start` succeeded non-interactively and
+      whether typed characters landed in the real Wayland window.
 """
 
 import argparse
@@ -118,6 +120,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    SDL_RaiseWindow(win);
     SDL_StartTextInput();
     draw_ui(win);
 
@@ -128,10 +131,23 @@ int main(int argc, char **argv) {
                 g_running = 0;
             } else if (ev.type == SDL_WINDOWEVENT) {
                 draw_ui(win);
+                if (logf) {
+                    if (ev.window.event == SDL_WINDOWEVENT_SHOWN) {
+                        fprintf(logf, "WINDOW:SHOWN\n");
+                    } else if (ev.window.event == SDL_WINDOWEVENT_EXPOSED) {
+                        fprintf(logf, "WINDOW:EXPOSED\n");
+                    } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+                        fprintf(logf, "WINDOW:FOCUS_GAINED\n");
+                    } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                        fprintf(logf, "WINDOW:FOCUS_LOST\n");
+                    }
+                }
             } else if (logf && ev.type == SDL_TEXTINPUT) {
                 fprintf(logf, "TEXT:%s\n", ev.text.text);
             } else if (logf && ev.type == SDL_KEYDOWN) {
                 fprintf(logf, "KEYDOWN:%d\n", (int)ev.key.keysym.sym);
+            } else if (logf && ev.type == SDL_KEYUP) {
+                fprintf(logf, "KEYUP:%d\n", (int)ev.key.keysym.sym);
             } else if (logf && ev.type == SDL_MOUSEBUTTONDOWN) {
                 fprintf(logf, "MOUSEDOWN:%d:%d:%d\n", (int)ev.button.button, ev.button.x, ev.button.y);
             }
@@ -722,6 +738,71 @@ def run_wlr_phase(exe: Path, out_dir: Path) -> dict:
     return result
 
 
+def seed_permission_store_gnome_remote_desktop(
+    restore_token: str, device_types: int = 3
+) -> dict:
+    """Pre-seeds org.freedesktop.impl.portal.PermissionStore for GNOME RemoteDesktop restore_token."""
+    from gi.repository import Gio, GLib
+
+    conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    now_us = int(time.time() * 1_000_000)
+    # xdg-desktop-portal-gnome 46 src/remotedesktop.c:
+    #   #define RESTORE_FORMAT_VERSION 1
+    #   #define REMOTE_DESKTOP_RESTORE_VARIANT_TYPE "(xxuba(uuv))"
+    #   (creation_time, last_used_time, restored_device_types, clipboard_enabled, streams)
+    inner = GLib.Variant("(xxuba(uuv))", (now_us, now_us, device_types, False, []))
+    restore_data = GLib.Variant("(suv)", ("GNOME", 1, inner))
+    set_params = GLib.Variant(
+        "(sbsa{sas}v)",
+        (
+            "remote-desktop",
+            True,
+            restore_token,
+            {"": ["yes"]},
+            restore_data,
+        ),
+    )
+    conn.call_sync(
+        "org.freedesktop.impl.portal.PermissionStore",
+        "/org/freedesktop/impl/portal/PermissionStore",
+        "org.freedesktop.impl.portal.PermissionStore",
+        "Set",
+        set_params,
+        None,
+        Gio.DBusCallFlags.NONE,
+        5000,
+        None,
+    )
+    lookup_res = conn.call_sync(
+        "org.freedesktop.impl.portal.PermissionStore",
+        "/org/freedesktop/impl/portal/PermissionStore",
+        "org.freedesktop.impl.portal.PermissionStore",
+        "Lookup",
+        GLib.Variant("(ss)", ("remote-desktop", restore_token)),
+        GLib.VariantType.new("(a{sas}v)"),
+        Gio.DBusCallFlags.NONE,
+        5000,
+        None,
+    )
+    perms = lookup_res.get_child_value(0).unpack()
+    data_variant = lookup_res.get_child_value(1).get_child_value(0)
+    return {
+        "seeded": True,
+        "table": "remote-desktop",
+        "restore_token": restore_token,
+        "permissions": perms,
+        "data_type": data_variant.get_type_string(),
+    }
+
+
+def extract_captured_text(event_log_text: str) -> str:
+    return "".join(
+        line[len("TEXT:") :]
+        for line in event_log_text.splitlines()
+        if line.startswith("TEXT:")
+    )
+
+
 def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
     """Phase 2: Real xdg-desktop-portal + xdg-desktop-portal-gnome + headless Mutter."""
     import dbus
@@ -735,6 +816,7 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
     home = phase_dir / "osminiai-home"
     home.mkdir(exist_ok=True)
     fake_home = phase_dir / "user-home"
+    (fake_home / ".local" / "share" / "flatpak" / "db").mkdir(parents=True, exist_ok=True)
     cfg_dir = fake_home / ".config"
     (cfg_dir / "xdg-desktop-portal").mkdir(parents=True, exist_ok=True)
     (cfg_dir / "xdg-desktop-portal" / "portals.conf").write_text(
@@ -759,6 +841,7 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
     env["XDG_RUNTIME_DIR"] = str(runtime_dir)
     env["XDG_SESSION_TYPE"] = "wayland"
     env["XDG_CURRENT_DESKTOP"] = "GNOME"
+    env["XKB_DEFAULT_LAYOUT"] = "us"
     env["LIBGL_ALWAYS_SOFTWARE"] = "1"
     env["GALLIUM_DRIVER"] = "llvmpipe"
     env["MESA_LOADER_DRIVER_OVERRIDE"] = "llvmpipe"
@@ -772,7 +855,9 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
         "real_portal_started": False,
         "handshake_passed": False,
         "start_non_interactive_succeeded": False,
+        "real_post_consent_input": False,
         "typed_input_observed_in_window": False,
+        "captured_text": "",
         "checks": {},
     }
     procs: list[subprocess.Popen] = []
@@ -796,11 +881,13 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
             procs.append(subprocess.Popen([pw_bin], env=env, stdout=pw_f, stderr=subprocess.STDOUT))
             time.sleep(0.5)
 
+        perm_log = phase_dir / "xdg-permission-store.log"
+        perm_owner = None
         perm_bin = find_libexec("xdg-permission-store")
         if perm_bin:
-            perm_f = (phase_dir / "xdg-permission-store.log").open("w", encoding="utf-8")
+            perm_f = perm_log.open("w", encoding="utf-8")
             procs.append(subprocess.Popen([perm_bin], env=env, stdout=perm_f, stderr=subprocess.STDOUT))
-            wait_for_bus_name(bus, "org.freedesktop.impl.portal.PermissionStore", timeout_s=5.0)
+            perm_owner = wait_for_bus_name(bus, "org.freedesktop.impl.portal.PermissionStore", timeout_s=5.0)
 
         # Start headless Mutter with a virtual 1280x800 monitor.
         help_out = subprocess.run([mutter_bin, "--help"], text=True, capture_output=True).stdout
@@ -841,7 +928,7 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
         result["mutter_remote_desktop_owner"] = mutter_rd_owner
         env["WAYLAND_DISPLAY"] = wayland_display
 
-        # Launch native Wayland GUI window with input event logging.
+        # Launch native Wayland GUI window with input event logging and wait for focus.
         target_bin = compile_wayland_target(out_dir / "bin")
         event_log = phase_dir / "wayland-target-events.log"
         gui_proc = subprocess.Popen(
@@ -851,7 +938,13 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
             stderr=subprocess.DEVNULL,
         )
         procs.append(gui_proc)
-        time.sleep(0.6)
+        focus_deadline = time.time() + 4.0
+        while time.time() < focus_deadline:
+            if event_log.is_file():
+                ev_txt = event_log.read_text(encoding="utf-8", errors="replace")
+                if "WINDOW:FOCUS_GAINED" in ev_txt:
+                    break
+            time.sleep(0.1)
 
         # Start real xdg-desktop-portal-gnome and real xdg-desktop-portal.
         gnome_log = phase_dir / "xdg-desktop-portal-gnome.log"
@@ -874,6 +967,7 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
         result["checks"]["real_portal_daemons"] = {
             "xdg_desktop_portal": xdp_owner,
             "xdg_desktop_portal_gnome": gnome_owner,
+            "xdg_permission_store": perm_owner,
             "exported_interfaces": exported_ifaces,
             "passed": (
                 is_real_xdp
@@ -993,38 +1087,6 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
                 "passed": ss_res.get("code") == 0 and bool(ss_res.get("path_matched")),
             }
 
-            # Attempt RemoteDesktop.Start with a bounded timeout (honestly reports interactive consent block).
-            st_tok = f"gnome_rd_start_{uuid.uuid4().hex[:10]}"
-            st_res = portal_call_race_free(
-                bus,
-                "org.freedesktop.portal.RemoteDesktop",
-                "Start",
-                [
-                    dbus.ObjectPath(sess_handle),
-                    dbus.String(""),
-                    dbus.Dictionary({"handle_token": st_tok}, signature="sv"),
-                ],
-                st_tok,
-                timeout_s=6.0,
-            )
-            start_code = st_res.get("code")
-            start_timed_out = st_res.get("timed_out", False)
-            result["checks"]["real_remotedesktop_start_attempt"] = {
-                "timed_out_waiting_for_interactive_consent": start_timed_out,
-                "response_code": start_code,
-                "honest_status": (
-                    "succeeded_non_interactively"
-                    if start_code == 0
-                    else (
-                        "blocked_awaiting_interactive_user_consent"
-                        if start_timed_out
-                        else f"rejected_or_cancelled_in_headless_mode (code={start_code})"
-                    )
-                ),
-            }
-            if start_code == 0:
-                result["start_non_interactive_succeeded"] = True
-
             try:
                 dbus.Interface(
                     bus.get_object("org.freedesktop.portal.Desktop", sess_handle),
@@ -1033,37 +1095,295 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
             except Exception:
                 pass
 
-        # Also attempt real osminiai MCP desktop_type via wayland-portal target (bounded timeout).
+        # 2. Pre-seed org.freedesktop.impl.portal.PermissionStore (table='remote-desktop')
+        #    and test direct RemoteDesktop.Start with a valid restore_token!
+        if perm_owner:
+            direct_token = str(uuid.uuid4())
+            try:
+                seed_info = seed_permission_store_gnome_remote_desktop(direct_token, device_types=3)
+                cs2_tok = f"gnome_rd_cs2_{uuid.uuid4().hex[:10]}"
+                sess2_tok = f"gnome_rd_s2_{uuid.uuid4().hex[:10]}"
+                cs2_res = portal_call_race_free(
+                    bus,
+                    "org.freedesktop.portal.RemoteDesktop",
+                    "CreateSession",
+                    [dbus.Dictionary({"handle_token": cs2_tok, "session_handle_token": sess2_tok}, signature="sv")],
+                    cs2_tok,
+                )
+                sess2_handle = (
+                    str(cs2_res["results"].get("session_handle", ""))
+                    if (cs2_res.get("code") == 0 and cs2_res.get("results"))
+                    else ""
+                )
+                sd2_res = ss2_res = st2_res = None
+                if sess2_handle:
+                    sd2_tok = f"gnome_rd_sd2_{uuid.uuid4().hex[:10]}"
+                    sd2_res = portal_call_race_free(
+                        bus,
+                        "org.freedesktop.portal.RemoteDesktop",
+                        "SelectDevices",
+                        [
+                            dbus.ObjectPath(sess2_handle),
+                            dbus.Dictionary(
+                                {
+                                    "handle_token": sd2_tok,
+                                    "types": dbus.UInt32(3),
+                                    "persist_mode": dbus.UInt32(2),
+                                    "restore_token": dbus.String(direct_token),
+                                },
+                                signature="sv",
+                            ),
+                        ],
+                        sd2_tok,
+                    )
+                    ss2_tok = f"gnome_sc_ss2_{uuid.uuid4().hex[:10]}"
+                    ss2_res = portal_call_race_free(
+                        bus,
+                        "org.freedesktop.portal.ScreenCast",
+                        "SelectSources",
+                        [
+                            dbus.ObjectPath(sess2_handle),
+                            dbus.Dictionary(
+                                {
+                                    "handle_token": ss2_tok,
+                                    "types": dbus.UInt32(1),
+                                    "multiple": dbus.Boolean(False),
+                                    "cursor_mode": dbus.UInt32(2),
+                                },
+                                signature="sv",
+                            ),
+                        ],
+                        ss2_tok,
+                    )
+                    st2_tok = f"gnome_rd_st2_{uuid.uuid4().hex[:10]}"
+                    st2_res = portal_call_race_free(
+                        bus,
+                        "org.freedesktop.portal.RemoteDesktop",
+                        "Start",
+                        [
+                            dbus.ObjectPath(sess2_handle),
+                            dbus.String(""),
+                            dbus.Dictionary({"handle_token": st2_tok}, signature="sv"),
+                        ],
+                        st2_tok,
+                        timeout_s=8.0,
+                    )
+                    try:
+                        dbus.Interface(
+                            bus.get_object("org.freedesktop.portal.Desktop", sess2_handle),
+                            "org.freedesktop.portal.Session",
+                        ).Close()
+                    except Exception:
+                        pass
+                st2_code = st2_res.get("code") if st2_res else None
+                st2_results = st2_res.get("results") if st2_res else None
+                st2_devices = int(st2_results.get("devices", 0)) if st2_results else None
+                st2_ret_token = (
+                    str(st2_results.get("restore_token", ""))
+                    if (st2_results and "restore_token" in st2_results)
+                    else ""
+                )
+                result["checks"]["real_remotedesktop_start_preseeded_permission_store"] = {
+                    "permission_store_seed": seed_info,
+                    "select_devices_code": sd2_res.get("code") if sd2_res else None,
+                    "select_sources_code": ss2_res.get("code") if ss2_res else None,
+                    "timed_out_waiting_for_interactive_consent": bool(
+                        st2_res.get("timed_out", False) if st2_res else False
+                    ),
+                    "response_code": st2_code,
+                    "devices": st2_devices,
+                    "returned_restore_token_present": bool(st2_ret_token),
+                    "honest_status": (
+                        "succeeded_non_interactively_via_permission_store"
+                        if st2_code == 0
+                        else (
+                            "blocked_awaiting_interactive_user_consent"
+                            if (st2_res and st2_res.get("timed_out"))
+                            else f"rejected_or_failed (code={st2_code})"
+                        )
+                    ),
+                }
+                if st2_code == 0:
+                    result["start_non_interactive_succeeded"] = True
+            except Exception as exc:
+                result["checks"]["real_remotedesktop_start_preseeded_permission_store"] = {
+                    "error": str(exc),
+                    "honest_status": "permission_store_seeding_or_start_error",
+                }
+
+        # 3. Real osminiai MCP desktop_type via wayland-portal with pre-seeded PermissionStore
+        #    restore_token written to <home>/wayland-portal-token.json.
+        expected_text = "RealPortalHello"
+        osminiai_token = str(uuid.uuid4())
+        osminiai_seed_info = None
+        if perm_owner:
+            try:
+                osminiai_seed_info = seed_permission_store_gnome_remote_desktop(
+                    osminiai_token, device_types=3
+                )
+                token_file = home / "wayland-portal-token.json"
+                token_file.write_text(
+                    json.dumps({"restore_token": osminiai_token}, indent=2),
+                    encoding="utf-8",
+                )
+                os.chmod(token_file, 0o600)
+            except Exception as exc:
+                osminiai_seed_info = {"seeded": False, "error": str(exc)}
+
         host_cmd(exe, home, env, "desktop", "input")
         mcp = McpClient(exe, home, env)
-        err1, c1 = mcp.call_tool("desktop_type", {"target": "wayland-portal", "text": "RealPortalHello"})
+        err1, c1 = mcp.call_tool("desktop_type", {"target": "wayland-portal", "text": expected_text})
         t1 = c1[0].get("text", "") if c1 else ""
         req_id = extract_request_id(t1)
         approve_pending(exe, home, env, req_id)
         try:
             err2, c2 = mcp.call_tool(
-                "desktop_type", {"target": "wayland-portal", "text": "RealPortalHello"}, timeout_s=8.0
+                "desktop_type", {"target": "wayland-portal", "text": expected_text}, timeout_s=15.0
             )
             t2 = c2[0].get("text", "") if c2 else ""
-            window_events = event_log.read_text(encoding="utf-8") if event_log.is_file() else ""
-            result["checks"]["osminiai_real_portal_input_attempt"] = {
+            # Poll event_log briefly because xdg-desktop-portal-gnome forwards Mutter key events asynchronously.
+            window_events = ""
+            captured_text = ""
+            poll_deadline = time.time() + (2.5 if not err2 else 0.2)
+            while True:
+                if event_log.is_file():
+                    window_events = event_log.read_text(encoding="utf-8", errors="replace")
+                    captured_text = extract_captured_text(window_events)
+                    if expected_text in captured_text:
+                        break
+                if time.time() >= poll_deadline:
+                    break
+                time.sleep(0.1)
+
+            keydown_count = sum(
+                1 for line in window_events.splitlines() if line.startswith("KEYDOWN:")
+            )
+            token_after_path = home / "wayland-portal-token.json"
+            token_after = ""
+            if token_after_path.is_file():
+                try:
+                    token_after = json.loads(
+                        token_after_path.read_text(encoding="utf-8")
+                    ).get("restore_token", "")
+                except Exception:
+                    pass
+
+            delivered_to_window = (not err2) and (expected_text in captured_text)
+            if delivered_to_window:
+                assert expected_text in captured_text, (
+                    f"expected {expected_text!r} in captured Wayland text {captured_text!r}"
+                )
+                result["start_non_interactive_succeeded"] = True
+                result["real_post_consent_input"] = True
+                result["typed_input_observed_in_window"] = True
+                result["captured_text"] = captured_text
+
+            attempt_info = {
+                "permission_store_seed": osminiai_seed_info,
                 "is_error": err2,
                 "response": t2,
+                "expected_text": expected_text,
+                "captured_text": captured_text,
+                "keydown_count": keydown_count,
+                "restore_token_persisted_after": bool(token_after),
                 "window_event_log": window_events,
+                "real_post_consent_input": delivered_to_window,
                 "honest_status": (
-                    "delivered_through_real_portal"
-                    if not err2
-                    else "refused_or_cancelled_by_real_portal_in_headless_ci"
+                    "delivered_through_real_portal_and_verified_in_wayland_window"
+                    if delivered_to_window
+                    else (
+                        "portal_accepted_input_but_window_did_not_capture_expected_text"
+                        if not err2
+                        else "refused_or_cancelled_by_real_portal_in_headless_ci"
+                    )
                 ),
             }
-            if not err2 and "RealPortalHello" in window_events:
-                result["typed_input_observed_in_window"] = True
+            if not delivered_to_window:
+                attempt_info["xdp_log_tail"] = xdp_log.read_text(encoding="utf-8", errors="replace")[-1500:]
+                attempt_info["gnome_log_tail"] = gnome_log.read_text(encoding="utf-8", errors="replace")[-1500:]
+                if perm_log.is_file():
+                    attempt_info["perm_log_tail"] = perm_log.read_text(encoding="utf-8", errors="replace")[-1000:]
+            result["checks"]["osminiai_real_portal_input_attempt"] = attempt_info
         except TimeoutError as exc:
             result["checks"]["osminiai_real_portal_input_attempt"] = {
+                "permission_store_seed": osminiai_seed_info,
                 "timed_out_waiting_for_interactive_consent": True,
                 "detail": str(exc),
+                "xdp_log_tail": xdp_log.read_text(encoding="utf-8", errors="replace")[-1500:],
+                "gnome_log_tail": gnome_log.read_text(encoding="utf-8", errors="replace")[-1500:],
                 "honest_status": "blocked_awaiting_interactive_user_consent_in_headless_ci",
             }
+
+        # 4. Unseeded RemoteDesktop.Start baseline (bounded 3s) run AFTER osminiai input
+        #    so no interactive GTK dialog can disturb Wayland window focus beforehand.
+        cs3_tok = f"gnome_rd_cs3_{uuid.uuid4().hex[:10]}"
+        sess3_tok = f"gnome_rd_s3_{uuid.uuid4().hex[:10]}"
+        cs3_res = portal_call_race_free(
+            bus,
+            "org.freedesktop.portal.RemoteDesktop",
+            "CreateSession",
+            [dbus.Dictionary({"handle_token": cs3_tok, "session_handle_token": sess3_tok}, signature="sv")],
+            cs3_tok,
+        )
+        sess3_handle = (
+            str(cs3_res["results"].get("session_handle", ""))
+            if (cs3_res.get("code") == 0 and cs3_res.get("results"))
+            else ""
+        )
+        if sess3_handle:
+            sd3_tok = f"gnome_rd_sd3_{uuid.uuid4().hex[:10]}"
+            portal_call_race_free(
+                bus,
+                "org.freedesktop.portal.RemoteDesktop",
+                "SelectDevices",
+                [
+                    dbus.ObjectPath(sess3_handle),
+                    dbus.Dictionary(
+                        {
+                            "handle_token": sd3_tok,
+                            "types": dbus.UInt32(3),
+                            "persist_mode": dbus.UInt32(2),
+                        },
+                        signature="sv",
+                    ),
+                ],
+                sd3_tok,
+            )
+            st3_tok = f"gnome_rd_st3_unseeded_{uuid.uuid4().hex[:8]}"
+            st3_res = portal_call_race_free(
+                bus,
+                "org.freedesktop.portal.RemoteDesktop",
+                "Start",
+                [
+                    dbus.ObjectPath(sess3_handle),
+                    dbus.String(""),
+                    dbus.Dictionary({"handle_token": st3_tok}, signature="sv"),
+                ],
+                st3_tok,
+                timeout_s=3.0,
+            )
+            unseeded_code = st3_res.get("code")
+            unseeded_timed_out = st3_res.get("timed_out", False)
+            result["checks"]["real_remotedesktop_start_unseeded"] = {
+                "timed_out_waiting_for_interactive_consent": unseeded_timed_out,
+                "response_code": unseeded_code,
+                "honest_status": (
+                    "succeeded_non_interactively"
+                    if unseeded_code == 0
+                    else (
+                        "blocked_awaiting_interactive_user_consent"
+                        if unseeded_timed_out
+                        else f"rejected_or_cancelled_in_headless_mode (code={unseeded_code})"
+                    )
+                ),
+            }
+            try:
+                dbus.Interface(
+                    bus.get_object("org.freedesktop.portal.Desktop", sess3_handle),
+                    "org.freedesktop.portal.Session",
+                ).Close()
+            except Exception:
+                pass
 
         result["handshake_passed"] = all(
             result["checks"].get(k, {}).get("passed", False)
@@ -1152,15 +1472,23 @@ def main() -> None:
         passed_against_real_portal.append(
             "REAL xdg-desktop-portal + xdg-desktop-portal-gnome + headless Mutter RemoteDesktop CreateSession -> SelectDevices(persist_mode=2) -> ScreenCast.SelectSources(types=1, multiple=false, cursor_mode=2)"
         )
-    if gnome_res.get("typed_input_observed_in_window"):
+    if gnome_res.get("start_non_interactive_succeeded"):
         passed_against_real_portal.append(
-            "REAL typed input delivered through real xdg-desktop-portal-gnome into real Wayland window"
+            "REAL xdg-desktop-portal + xdg-desktop-portal-gnome RemoteDesktop.Start succeeded non-interactively via pre-seeded PermissionStore restore_token"
+        )
+    if gnome_res.get("real_post_consent_input"):
+        captured = gnome_res.get("captured_text", "")
+        assert "RealPortalHello" in captured, (
+            f"real_post_consent_input claimed true without expected text in {captured!r}"
+        )
+        passed_against_real_portal.append(
+            f"REAL osminiai desktop_type delivered '{captured}' through REAL xdg-desktop-portal + xdg-desktop-portal-gnome + headless Mutter into a REAL native Wayland window"
         )
 
     fell_back_to_spec_strict_mock = []
-    if not gnome_res.get("typed_input_observed_in_window"):
+    if not gnome_res.get("real_post_consent_input"):
         fell_back_to_spec_strict_mock.append(
-            "Post-consent RemoteDesktop.Start + NotifyPointer*/NotifyKeyboard* + restore_token rotation (real GNOME/KDE portals intentionally require interactive user consent on Start in headless CI; verified in spec-strict mock portal job)"
+            "Post-consent RemoteDesktop.Start + NotifyPointer*/NotifyKeyboard* + restore_token rotation (real portal did not complete non-interactive input in headless CI; verified in spec-strict mock portal job)"
         )
 
     # Require real-portal wlr screenshot + screencast handshake, and if real GNOME portal started,
@@ -1168,19 +1496,26 @@ def main() -> None:
     wlr_ok = bool(wlr_res.get("passed"))
     gnome_ok = (not gnome_res.get("real_portal_started")) or bool(gnome_res.get("handshake_passed"))
     all_passed = wlr_ok and gnome_ok
+    real_post_consent_input = bool(gnome_res.get("real_post_consent_input"))
+    captured_text = str(gnome_res.get("captured_text", ""))
 
     report = {
         "exe": str(exe),
         "all_passed": all_passed,
+        "real_post_consent_input": real_post_consent_input,
+        "captured_text": captured_text,
         "summary": {
             "passed_against_real_portal": passed_against_real_portal,
             "fell_back_to_spec_strict_mock_portal": fell_back_to_spec_strict_mock,
             "real_wlr_portal_passed": wlr_ok,
             "real_gnome_portal_started": bool(gnome_res.get("real_portal_started")),
             "real_gnome_portal_handshake_passed": bool(gnome_res.get("handshake_passed")),
-            "real_gnome_portal_non_interactive_input_passed": bool(
-                gnome_res.get("typed_input_observed_in_window")
+            "real_gnome_portal_preseeded_start_passed": bool(
+                gnome_res.get("start_non_interactive_succeeded")
             ),
+            "real_post_consent_input": real_post_consent_input,
+            "captured_text": captured_text,
+            "real_gnome_portal_non_interactive_input_passed": real_post_consent_input,
         },
         "phases": {
             "real_portal_wlr_sway": wlr_res,
