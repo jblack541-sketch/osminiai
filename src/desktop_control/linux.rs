@@ -849,7 +849,10 @@ pub(super) fn input(op: &Operation, apps: &[PathBuf], permit: &super::Permit<'_>
                 return Err(blocked());
             }
             if let Some(uwin) = under_win.filter(|&id| id != 0) {
-                if !window_tree_contains(wid, uwin) {
+                // Reparenting EWMH window managers (e.g. Openbox) wrap the client window in a
+                // parent frame, so XQueryPointer / getmouselocation can report either a child
+                // widget of `wid` or the WM frame containing `wid`.
+                if !window_tree_contains(wid, uwin) && !window_tree_contains(uwin, wid) {
                     return Err(blocked());
                 }
             }
