@@ -199,3 +199,61 @@ Remote clients send bearer-authenticated JSON-RPC to `POST /mcp` on the feed por
 ## Windows desktop control
 
 Off by default and available only on Windows through local MCP. With the owner's permission:
+
+```powershell
+osminiai host desktop screenshot
+osminiai host desktop input
+osminiai host desktop off
+```
+
+Screenshot and input permissions last ten minutes. Call `desktop_windows` to list eligible windows, then copy a returned `target` into input requests. `desktop_screenshot` captures the primary screen. Input tools are `desktop_click`, `desktop_right_click`, `desktop_double_click`, `desktop_scroll`, `desktop_key` and `desktop_type` (single line, up to 256 characters).
+
+Notepad and Paint are built in. Add or remove a trusted executable with `osminiai host desktop-add PATH` and `osminiai host desktop-remove PATH`. Every capture or input needs separate approval and an identical retry within five minutes. Screenshots cannot be redacted. These controls are not a sandbox, and submitted Windows events cannot be recalled.
+
+**Do not use** desktop control for web pages or tasks that a command-line tool can do.
+
+## Desktop Mini and progress
+
+Start a dashboard or `osminiai serve` first.
+
+```sh
+osminiai companion say "Running tests" --agent Codex --ttl 60
+osminiai companion status
+osminiai companion clear --agent Codex
+```
+
+The command prints the Mini endpoint and current messages. MCP `companion_say` does the same. `osminiai companion watch --agent Codex -- COMMAND` forwards another command's progress. Messages are up to 240 characters; clear without `--agent` removes all external messages.
+
+**Do not use** Mini status for a reply that needs to be retained or for a question; use [Team](agent-team.md). Leave secrets out of messages and watched logs.
+
+## Local AI and the Free AI Stack
+
+```sh
+osminiai ai status
+osminiai ai summarize "Checked the page"
+```
+
+Local AI is off by default. `osminiai ai summarize` returns one line, using plain wording when local AI is unavailable. The owner can enable Ollama with `osminiai ai config --enable --model llama3.2` and disable it with `osminiai ai config --disable`. MCP: `local_ai_status`, `local_ai_summarize`, `local_ai_act`. If local AI makes no selection, `local_ai_act` returns the page map without clicking.
+
+OSminiAI brings all of this together as one AI workstation: your PC for agents, private chat and pictures; free cloud AI; a cloud graphics card for heavy jobs; and an optional free cloud server for when your PC is off. The assistant asks what you want to do and checks your computer, then sets up and tests only the parts you need, one at a time. Paste the same message later to continue. Only you make accounts, enter keys or a payment card, and approve costs. Guided cloud server setup is available via [free-ai-stack/cpu-box/CLOUD-SERVER-GUIDE.md](../free-ai-stack/cpu-box/CLOUD-SERVER-GUIDE.md). Picture-to-3D runs only as a single job the owner approves in **OSminiAI > Free AI Stack > Cloud GPU jobs** (picture-to-3D for agents is not connected yet).
+
+With [Free AI Stack](../free-ai-stack/README.md), your agent sends requests to a switchboard on this PC (the router). Start with one free cloud key or a downloaded Ollama chat model. Free cloud services may keep messages and take over for each other within their usage limits. Keep private, personal and adult work on this PC: private chat (`local-private`) never switches to the cloud. Open ComfyUI separately for local images. Use the `setup-free-stack` skill for the setup message. Enter keys only in the private `.env` file.
+
+Model recommendation for Agents: `POST /api/agents/recommend` on the local dashboard (default `http://127.0.0.1:7777`, or the port in `desktop.json`) with JSON `{"name","instructions","privacy","read_workspace_chat","read_workspace_files","tool_mode"}`. `privacy` is `"private"`, `"not-private"`, or empty when unknown. It returns `recommendation` (plain `label`, `model`, a short `reason`, `privacy_note`, `runner_up`, a `question` when privacy is unclear, `ready` and `setup_note`), the measured `setup`, and `test_plan`. It uses fixed rules on the PC, makes no AI call, and never changes a saved agent. Private, adult or unclear jobs get `local-private`; unclear jobs default to local and include one plain question. `POST /api/agents/recommend/test` with the same fields plus `sample`, `confirm: true` and optionally `allow_modal: true` sends one short sample to each suitable choice and returns answers side by side with times. It needs `confirm: true` after the person agrees to the request count in `test_plan.summary`. It never sends private or unclear jobs to cloud choices, and includes Modal only when `allow_modal` is true, because Modal uses paid credit. The Agents form shows the same feature as **Recommend a model** and **Test these models on my job**. Only the owner saves a model choice.
+
+The dashboard's built-in Agents panel can also chat with models through this router or Ollama. Its per-agent PC Access setting is off, read-only (default), ask or auto. The auto mode allows up to 8 tool steps per turn. Leave these settings to the owner.
+
+**Do not use** local AI when you only need a deterministic check, and do not enable it without the owner's request.
+
+Back to [the agent guide](agents.md).
+
+## In-app agents (Agents tab)
+
+The dashboard's Agents tab runs chat agents on the Free AI Stack, local Ollama or a configured provider. These notes are for the owner and for those in-app agents.
+
+- An in-app agent whose PC Access is not Off can call `agent_propose` with `name`, `instructions`, and optionally `description` and `model`. `model` must be a lane an existing agent already uses; leave it empty to use the proposing agent's own lane. Other fields, such as providers, keys, `tool_mode` or schedules, are rejected.
+- A proposal creates nothing. It appears in the Agents tab with its full details. The owner approves or denies each proposal there. Approval creates the agent as read-only, with no schedules, and with no more file or chat access than the proposing agent. The owner can change it afterwards in the Agents tab.
+- Only the owner's dashboard can approve or deny a proposal. Agents, remote bots and MCP clients cannot, whatever the agent's PC Access mode. Duplicate names, oversized text and more than six waiting proposals are rejected.
+- Agents are told to use `agent_propose` when asked to make agents, not to write scripts instead, and not to claim something is done unless a tool result shows it.
+- Each turn allows eight tool calls. After that the agent gets one final reply without tools to say what is done and what is left. If that reply is empty, the chat says the limit was reached, lists the tool calls that ran, and suggests sending "continue".
+- Each agent has an optional description (up to 200 characters), shown in the Agents tab.
