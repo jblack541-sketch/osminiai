@@ -30,7 +30,7 @@ ROLE=$(python3 -c 'import json;print(json.load(open("'"$OSMINIAI_HOME"'/servers/
 
 echo "== dashboard panel screenshot"
 PORT=$(python3 -c 'import json;print(7791)')
-URL="http://127.0.0.1:$PORT/ui#free-stack"
+URL="http://127.0.0.1:$PORT/#free-stack"
 if "$BIN" skills run page-snapshot --var url="$URL" --var output="$OUT/dashboard-servers.png" > "$OUT/snapshot.txt" 2>&1; then :; fi
 SHOT=$(find "$OSMINIAI_HOME" "$OUT" -name 'dashboard-servers.png' 2>/dev/null | head -1)
 if [ -z "$SHOT" ]; then
@@ -39,7 +39,8 @@ if [ -z "$SHOT" ]; then
 fi
 [ -n "$SHOT" ] && cp "$SHOT" "$OUT/dashboard-servers.png" 2>/dev/null
 [ -s "$OUT/dashboard-servers.png" ] && pass "dashboard screenshot saved ($(stat -c %s "$OUT/dashboard-servers.png") bytes)" || { bad "no dashboard screenshot"; cat "$OUT/snapshot.txt" "$OUT/snapshot2.txt" 2>/dev/null | tail -20; }
-curl -fsS "http://127.0.0.1:$PORT/ui" | grep -q 'Servers and your computers' && pass "dashboard page contains the Servers and your computers panel" || bad "panel missing from dashboard HTML"
+for path in / /ui; do echo "$path: $(curl -s -o /dev/null -w %{http_code} http://127.0.0.1:$PORT$path)"; done | tee "$OUT/ui-codes.txt"
+curl -fsS "http://127.0.0.1:$PORT/" | grep -q 'Servers and your computers' && pass "dashboard page contains the Servers and your computers panel" || bad "panel missing from dashboard HTML"
 curl -fsS "http://127.0.0.1:$PORT/api/servers" > "$OUT/api-servers.json" && grep -q '"options"' "$OUT/api-servers.json" && pass "dashboard /api/servers answers" || { bad "/api/servers"; cat "$OUT/api-servers.json"; }
 
 echo "== guide refresh after a simulated update"

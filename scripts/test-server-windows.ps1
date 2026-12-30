@@ -1,7 +1,7 @@
+param([string]$Bin, [string]$Out)
 $ErrorActionPreference = "Continue"
 # Real Windows startup task and a two-node send/pull on a Windows runner.
 #   test-server-windows.ps1 <osminiai.exe> <out dir>
-param([string]$Bin, [string]$Out)
 $Bin = (Resolve-Path $Bin).Path
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $fail = 0

@@ -142,7 +142,7 @@ grep -q '"supervisor"' "$OUT/peer-control.txt" && pass "container managed over t
 
 
 # user, size, memory, pairing files
-uid=$(docker exec "$NAME" sh -c 'for p in /proc/[0-9]*; do c=$(tr "\0" " " < $p/cmdline 2>/dev/null); case "$c" in *tini*) ;; python*supervise.py*) stat -c %u $p ;; esac; done' | head -1)
+uid=$(docker exec "$NAME" ps -eo uid,args | awk '$2 ~ /python/ && $3 ~ /supervise\.py$/ {print $1}' | head -1)
 echo "supervisor uid: $uid" | tee "$OUT/user.txt"
 [ "$uid" = 10001 ] && pass "container services run as the non-root user osminiai (uid 10001)" || bad "supervisor runs as uid $uid"
 docker logs "$NAME" 2>&1 | grep -q "running as user osminiai" && pass "supervisor reports it switched to user osminiai" || bad "no privilege drop message"
