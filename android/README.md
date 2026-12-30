@@ -62,7 +62,7 @@ OSMINIAI_MINI_SIGNING_PROPS to an absolute path to a Java properties file outsid
 the repository with those same four keys. Environment values take precedence.
 Keep credentials private. Run `./gradlew assembleRelease`. Missing credentials fail the build.
 
-## Unsigned release APK from CI, signed afterwards with the original key
+## Unsigned release APK from CI, signed afterwards with the Mini release key
 
 The `unsigned Mini release APK` job in the `release-dry-run` workflow builds the Mini **release** APK without any signing key and uploads
 it as the artifact `mini-unsigned-release-apk`. No signing secret is stored in
@@ -78,3 +78,25 @@ The script aligns and signs the APK with apksigner, then checks that the signing
 certificate SHA-256 matches the published Mini 1.9.9 APK. If it does not match,
 it refuses to write the output, because phones with 1.9.9 would reject an update
 signed by a different key. It never prints passwords.
+
+## Mini 1.9.18 on your phone
+
+> **Already have Mini on your phone? Uninstall the old app once, install 1.9.18, then scan the pairing code again. This is a one-time step.**
+
+Mini 1.9.18 is signed with a new signing key, so Android cannot install it over an older Mini.
+
+## Mini signing key (for bot teams)
+
+Mini 1.9.18 and later are signed with a new release key (RSA 4096, alias `osminiai-mini`).
+Public certificate SHA-256: `307c81a6f339bf65d57294052df90989f7e29cfa4ca95fb1491e3d1029459da7` (also pinned in `android/mini-release-cert-sha256.txt`).
+
+Where the key copies live (never commit or print them):
+
+1. Shared bot computer: `/home/box/.secrets/osminiai-mini-signing/` (folder 700, files 600): `osminiai-mini-release.p12`, `signing.properties`, `cert-sha256.txt`.
+2. Joe's PC, permanent backup: `C:\Users\jblac\OSminiAI-signing-backup\`, readable only by Joe's Windows user, with a README saying not to delete it.
+3. GitHub Actions environment `mini-release` on `jblack541-sketch/osminiai`, limited to `v*` tags: secrets `OSMINIAI_MINI_KEYSTORE_BASE64`, `OSMINIAI_MINI_STORE_PASSWORD`, `OSMINIAI_MINI_KEY_ALIAS`, `OSMINIAI_MINI_KEY_PASSWORD`.
+
+How to sign:
+
+- Normal releases: pushing a `v*` tag runs `release.yml`, whose `android-mini` job builds the release APK, signs it with the environment secrets, checks the certificate against the pinned fingerprint, and attaches `Mini-OSminiAI-companion-v<version>.apk` to the GitHub release. A mismatch fails the release.
+- By hand: download the `mini-unsigned-release-apk` artifact from the `release-dry-run` workflow, then run `OSMINIAI_MINI_SIGNING_PROPS=/home/box/.secrets/osminiai-mini-signing/signing.properties scripts/sign-mini-release-apk.sh Mini-OSminiAI-companion-unsigned.apk`. The script refuses to write output if the certificate does not match the pinned fingerprint.

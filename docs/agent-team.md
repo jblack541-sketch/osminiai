@@ -167,3 +167,7 @@ osminiai team context --search "release" --json
 - Context (in v1.9.15): the owner selects folders with `osminiai team context folder add /absolute/path` (`remove` to stop sharing a folder), sets a note with `osminiai team context note "Current project"`, and previews with `osminiai team context show`. MCP `team_context` takes optional `since` and `search` and reads the context of that MCP server's home.
 
 Back to [the agent guide](agents.md).
+
+## Mini 1.9.18 on your phone
+
+> **Already have Mini on your phone? Uninstall the old app once, install 1.9.18, then scan the pairing code again. This is a one-time step.**

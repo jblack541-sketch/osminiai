@@ -199,9 +199,98 @@ jobs:
           path: dist/releases/osminiai-v*-linux-arm64.tar.gz
           if-no-files-found: error
 
+  android-mini:
+    name: Mini Android APK (signed, release tags only)
+    if: github.repository == 'jblack541-sketch/osminiai' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    environment: mini-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Android SDK packages
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$(find "$SDK/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)"
+          yes | "$SDKMGR" --sdk_root="$SDK" --licenses >/dev/null || true
+          "$SDKMGR" --sdk_root="$SDK" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tailnet/go.mod
+          cache-dependency-path: tailnet/go.sum
+      - name: Build minitailnet.aar (required by the Gradle build)
+        env:
+          MOBILE_VERSION: v0.0.0-20261210021432-8278c22f72ca
+          OUT_DIR: ${{ runner.temp }}/tailnet
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          (cd tailnet && go install golang.org/x/mobile/cmd/gomobile@${MOBILE_VERSION} \
+            && go install golang.org/x/mobile/cmd/gobind@${MOBILE_VERSION})
+          gomobile init
+          bash tailnet/build.sh
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build the unsigned release APK (no secrets in this step)
+        working-directory: android
+        env:
+          OSMINIAI_MINI_ALLOW_UNSIGNED_RELEASE: "1"
+        run: |
+          unset OSMINIAI_MINI_KEYSTORE OSMINIAI_MINI_STORE_PASSWORD OSMINIAI_MINI_KEY_ALIAS OSMINIAI_MINI_KEY_PASSWORD OSMINIAI_MINI_SIGNING_PROPS
+          ./gradlew --no-daemon --stacktrace assembleRelease
+      - name: Sign with the Mini release key and check the pinned certificate
+        env:
+          KS_B64: ${{ secrets.OSMINIAI_MINI_KEYSTORE_BASE64 }}
+          OSMINIAI_MINI_STORE_PASSWORD: ${{ secrets.OSMINIAI_MINI_STORE_PASSWORD }}
+          OSMINIAI_MINI_KEY_ALIAS: ${{ secrets.OSMINIAI_MINI_KEY_ALIAS }}
+          OSMINIAI_MINI_KEY_PASSWORD: ${{ secrets.OSMINIAI_MINI_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for v in KS_B64 OSMINIAI_MINI_STORE_PASSWORD OSMINIAI_MINI_KEY_ALIAS OSMINIAI_MINI_KEY_PASSWORD; do
+            if [ -z "${!v}" ]; then echo "Missing Mini signing secret ($v); refusing to release an unsigned or wrongly signed APK." >&2; exit 1; fi
+          done
+          KS="$RUNNER_TEMP/mini-release.p12"
+          printf '%s' "$KS_B64" | base64 -d > "$KS"
+          chmod 600 "$KS"
+          APK=$(ls android/app/build/outputs/apk/release/*unsigned*.apk | head -n 1)
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then TAG="${{ inputs.tag }}"; fi
+          VER="${TAG#v}"
+          OUT="Mini-OSminiAI-companion-v${VER}.apk"
+          "$BT/zipalign" -p -f 4 "$APK" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$OSMINIAI_MINI_KEY_ALIAS" \
+            --ks-pass env:OSMINIAI_MINI_STORE_PASSWORD --key-pass env:OSMINIAI_MINI_KEY_PASSWORD \
+            --out "$OUT" "$RUNNER_TEMP/aligned.apk"
+          rm -f "$KS"
+          "$BT/apksigner" verify --verbose --print-certs "$OUT" > "$RUNNER_TEMP/verify.txt"
+          GOT=$(grep -i "SHA-256 digest" "$RUNNER_TEMP/verify.txt" | head -n 1 | awk '{print tolower($NF)}')
+          PIN=$(tr -d '[:space:]:' < android/mini-release-cert-sha256.txt | tr 'A-F' 'a-f')
+          echo "Signed certificate SHA-256: $GOT"
+          echo "Pinned certificate SHA-256: $PIN"
+          if [ -z "$GOT" ] || [ "$GOT" != "$PIN" ]; then
+            echo "Signing certificate does not match the pinned fingerprint; failing the release." >&2
+            exit 1
+          fi
+          "$BT/aapt2" dump badging "$OUT" | head -n 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mini-signed-release-apk
+          path: Mini-OSminiAI-companion-v*.apk
+          if-no-files-found: error
+
   publish:
     name: publish
-    needs: [linux, windows, linux-arm64]
+    needs: [linux, windows, linux-arm64, android-mini]
     runs-on: ubuntu-24.04
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     steps:
@@ -235,4 +324,6 @@ jobs:
             dist/releases/osminiai-v*-linux-arm64.tar.gz
             dist/releases/osminiai-v*-win64.zip
             dist/releases/SHA256SUMS.txt
+            artifacts/mini-signed-release-apk/Mini-OSminiAI-companion-v*.apk
+          body_path: RELEASE_NOTES.md
           generate_release_notes: true

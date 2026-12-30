@@ -44,7 +44,7 @@ Run <code>osminiai host key</code> with the same home to generate a new key. Kee
 <section><h2>Remote MCP</h2><strong>Plain HTTP shares the Remote Agent Feed token. UPnP/PCP may forward this port to the internet. Disable forwarding and prefer Tailscale.</strong>
 <p>Requires Remote Agent Feed. Private and loopback sources only. Token holders can run tools with your command and project permissions.</p>
 <label><input type="checkbox" id="remote">Allow remote MCP</label></section>
-<section id="phone-pairing"><h2>Phone / Pairing</h2><strong>Phone control is off by default for existing and newly paired phones.</strong>
+<section id="phone-pairing"><h2>Phone / Pairing</h2><p id="mini-reinstall-notice"><strong>Already have Mini on your phone? Uninstall the old app once, install 1.9.18, then scan the pairing code again. This is a one-time step.</strong></p><strong>Phone control is off by default for existing and newly paired phones.</strong>
 <p>Allows your paired Mini phone to review/decide approvals and start/stop agents on this computer (with explicit confirmation in the app). Never callable by agents.</p>
 <label><input type="checkbox" id="phoneControl">Allow paired phone approvals and agent controls</label></section>
 <section><h2>Named secrets</h2>Private files, stored in plaintext. Allowed programs can copy or transform secrets.

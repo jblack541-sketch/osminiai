@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sign the unsigned Mini release APK with the ORIGINAL Mini release key and check
-# that the signing certificate matches the published Mini 1.9.9 APK.
+# that the signing certificate matches the pinned Mini release key fingerprint.
 #
 # Usage:
 #   OSMINIAI_MINI_KEYSTORE=/path/to/key.jks OSMINIAI_MINI_KEY_ALIAS=alias \
@@ -11,7 +11,7 @@
 # a properties file kept outside the repository). Nothing secret is printed.
 set -euo pipefail
 
-EXPECT_CERT_SHA256="5f32750c7701b52f7463e76c83d1f38092651441cb4d24f8e4e382215825b792"
+EXPECT_CERT_SHA256="307c81a6f339bf65d57294052df90989f7e29cfa4ca95fb1491e3d1029459da7"
 IN="${1:?usage: sign-mini-release-apk.sh <unsigned.apk> [output.apk]}"
 OUT="${2:-Mini-OSminiAI-companion-v1.9.18.apk}"
 
@@ -57,11 +57,11 @@ trap 'rm -rf "$TMP"' EXIT
 "$APKSIGNER" verify --verbose --print-certs "$TMP/signed.apk" > "$TMP/verify.txt"
 GOT=$(grep -i "SHA-256 digest" "$TMP/verify.txt" | head -n 1 | awk '{print tolower($NF)}')
 echo "Signed certificate SHA-256: $GOT"
-echo "Mini 1.9.9 certificate SHA-256: $EXPECT_CERT_SHA256"
+echo "Pinned Mini release certificate SHA-256: $EXPECT_CERT_SHA256"
 if [ "$GOT" != "$EXPECT_CERT_SHA256" ]; then
-  echo "MISMATCH: this key is not the key that signed Mini 1.9.9. Phones with 1.9.9 would refuse the update. Output not written." >&2
+  echo "MISMATCH: this key is not the pinned Mini release key. Output not written." >&2
   exit 2
 fi
 cp "$TMP/signed.apk" "$OUT"
-echo "OK: certificate matches Mini 1.9.9. Wrote $OUT"
+echo "OK: certificate matches the pinned Mini release key. Wrote $OUT"
 sha256sum "$OUT"
