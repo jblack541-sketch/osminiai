@@ -106,10 +106,11 @@ def emulator_info():
 
 
 class HelperState:
-    def __init__(self, out_dir: Path, phone_local_url: str, phone_token: str):
+    def __init__(self, out_dir: Path, phone_local_url: str, phone_token: str, bot_token: str):
         self.out_dir = out_dir
         self.phone_local_url = phone_local_url
         self.phone_token = phone_token
+        self.bot_token = bot_token
         self.screenshots = {}
         self.verifications = {}
         self.approval_thread = None
@@ -251,7 +252,12 @@ def make_helper_handler(state: HelperState):
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path == "/trigger-team-post":
                 text = f"emulator-receive-{uuid.uuid4()}"
-                code, body = http_call("POST", LOCAL_URL + "/api/team/post", {"bot": "e2e-bot", "doing": text})
+                code, body = http_call(
+                    "POST",
+                    state.phone_local_url + "/api/team/post",
+                    {"bot": "e2e-bot", "doing": text},
+                    token=state.bot_token,
+                )
                 if code != 200 or not isinstance(body, dict) or not body.get("ok"):
                     return self.send_json(500, {"ok": False, "error": f"Team post failed ({code}): {body}"})
                 return self.send_json(200, {"ok": True, "text": text})
@@ -406,10 +412,15 @@ def main():
         if after_approvals != 200 or after_agents != 200:
             problems.append(f"expected 200 after host grant, got approvals={after_approvals} agents={after_agents}")
 
-        # 3. Seed bot for Files tab and DemoAgent for Agents tab.
+        # 3. Seed bot for Files tab, bot token for /api/team/post, and DemoAgent for Agents tab.
         code, body = http_call("POST", LOCAL_URL + "/api/team/route", {"bot": "e2e-bot", "on": False})
         if code != 200:
             raise SystemExit(f"failed to register e2e-bot ({code}): {body}")
+        code, team_state = http_call("POST", LOCAL_URL + "/api/team", {"action": "rotate"})
+        bot_token = team_state.get("token") if isinstance(team_state, dict) else None
+        if code != 200 or not bot_token:
+            raise SystemExit(f"failed to create team bot token ({code}): {team_state}")
+        print(f"::add-mask::{bot_token}", flush=True)
         py_exe = os.path.realpath(sys.executable)
         template = f"{py_exe} -c 'import time, sys; print(sys.argv[1], flush=True); time.sleep(60)' {{task}}"
         code, body = http_call("POST", LOCAL_URL + "/api/companion/custom", {"name": "DemoAgent", "template": template})
@@ -422,7 +433,7 @@ def main():
         print(f"::add-mask::{invite_code}", flush=True)
 
         # 4. Start helper HTTP server for screencap & server-side verification.
-        helper_state = HelperState(out_dir, phone_local_url, token)
+        helper_state = HelperState(out_dir, phone_local_url, token, bot_token)
         helper_server = http.server.ThreadingHTTPServer(("127.0.0.1", HELPER_PORT), make_helper_handler(helper_state))
         helper_thread = threading.Thread(target=helper_server.serve_forever, daemon=True)
         helper_thread.start()
