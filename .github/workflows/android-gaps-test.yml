@@ -1,0 +1,108 @@
+name: android-gaps-test
+
+on:
+  push:
+    branches:
+      - "wip/android-gaps"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: rust-server-tests (#24 files, #25 approvals and agents)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: New server unit and router-level integration tests
+        run: |
+          mkdir -p out
+          cargo test --locked --lib -- \
+            companion::team companion::remote modal_jobs approvals 2>&1 | tee out/cargo-test.log
+      - name: Build the real server binary used by the Android job
+        run: |
+          cargo build --locked --bin osminiai
+          cp target/debug/osminiai out/osminiai
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rust-server
+          path: out
+          if-no-files-found: warn
+
+  android:
+    name: android-apk-and-real-server-tests
+    needs: rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-server
+          path: rust-out
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Android platform and NDK (the NDK builds the phone's Tailscale AAR)
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tailnet/go.mod
+          cache-dependency-path: tailnet/go.sum
+      - name: Build minitailnet.aar (required by the Gradle build)
+        env:
+          MOBILE_VERSION: v0.0.0-20261210021432-8278c22f72ca
+          OUT_DIR: ${{ runner.temp }}/tailnet
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          (cd tailnet && go install golang.org/x/mobile/cmd/gomobile@${MOBILE_VERSION} \
+            && go install golang.org/x/mobile/cmd/gobind@${MOBILE_VERSION})
+          gomobile init
+          bash tailnet/build.sh
+          ls -l android/app/libs
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Start a real local osminiai server and pair a phone token
+        run: |
+          chmod +x rust-out/osminiai
+          python3 scripts/android-e2e-server.py rust-out/osminiai "$RUNNER_TEMP/e2e" "$GITHUB_ENV"
+      - name: Build the debug APK and run Android unit and real-server tests
+        working-directory: android
+        run: ./gradlew --no-daemon --stacktrace assembleDebug testDebugUnitTest
+      - name: Build test report JSON
+        if: always()
+        run: |
+          python3 scripts/android-gaps-report.py android-gaps-report.json \
+            --cargo-log rust-out/cargo-test.log \
+            --junit-dir android/app/build/test-results/testDebugUnitTest \
+            --apk android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Stop the server and keep its log
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/e2e/server.pid" ]; then kill "$(cat "$RUNNER_TEMP/e2e/server.pid")" || true; fi
+          mkdir -p e2e-logs && cp "$RUNNER_TEMP/e2e/server.log" e2e-logs/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-gaps-test-report
+          path: |
+            android-gaps-report.json
+            android/app/build/test-results/testDebugUnitTest/*.xml
+            e2e-logs
+          if-no-files-found: warn

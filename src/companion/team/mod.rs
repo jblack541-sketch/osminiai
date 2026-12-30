@@ -3,6 +3,7 @@
 pub(crate) mod archive;
 mod client;
 pub(crate) mod context;
+pub(crate) mod phone;
 pub mod voice;
 pub(crate) mod wake;
 use super::{discovery::now, launch};
@@ -1179,6 +1180,11 @@ pub(crate) struct SendMessage {
     reply_to: Option<String>,
 }
 pub(crate) async fn send(State(s): State<DashboardState>, Json(input): Json<SendMessage>) -> Reply {
+    send_inner(s, input, false).await
+}
+/// `general` lets the paired phone send documents and archives, which are vetted by
+/// `phone::vet_upload`; otherwise only pictures are accepted.
+async fn send_inner(s: DashboardState, input: SendMessage, general: bool) -> Reply {
     if (input.text.trim().is_empty() && input.files.is_empty())
         || input.files.len() > 4
         || (input.run.is_some() && !input.files.is_empty())
@@ -1215,7 +1221,11 @@ pub(crate) async fn send(State(s): State<DashboardState>, Json(input): Json<Send
         let bytes = STANDARD.decode(upload.data).map_err(|_| BAD)?;
         total += bytes.len();
         transfer::check(total, MAX).map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-        image(&bytes).ok_or(BAD)?;
+        if general {
+            phone::vet_upload(&upload.name, &bytes)?;
+        } else {
+            image(&bytes).ok_or(BAD)?;
+        }
         decoded.push((safe_name(&upload.name), bytes));
     }
     if let Some(run) = input.run {

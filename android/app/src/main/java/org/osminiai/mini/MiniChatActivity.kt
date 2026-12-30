@@ -371,6 +371,9 @@ private fun ChatScreen(filterFlow: MutableStateFlow<String?>) {
                         else Icon(Icons.Filled.Refresh, "Refresh")
                     }
                     IconButton(onClick = {
+                        context.startActivity(Intent(context, OwnerActivity::class.java))
+                    }) { Icon(Icons.Filled.AttachFile, "Files, approvals and agents") }
+                    IconButton(onClick = {
                         context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     }) { Icon(Icons.Filled.Settings, "Settings") }
                 },
@@ -732,8 +735,20 @@ private fun ChatAttachment(config: PairingConfig, store: PairingStore, cache: Lr
                            file: Attachment, onPreview: () -> Unit) {
     val context = LocalContext.current
     if (!file.image) {
+        val scope = rememberCoroutineScope()
         AttachmentBadge(Icons.Filled.AttachFile, "${file.name} · ${humanSize(file.size)}") {
-            Toast.makeText(context, "${file.name} — open it on your PC", Toast.LENGTH_SHORT).show()
+            // General files (PDF, text, zip, documents): download from the PC, then share.
+            scope.launch {
+                try {
+                    val bytes = withContext(Dispatchers.IO) {
+                        TeamApi(config).withFallback(config, store) { api, _ -> api.downloadFile(file.id) }
+                    }
+                    shareBytes(context, file.name, "application/octet-stream", bytes)
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    Toast.makeText(context, "Couldn't download ${file.name}: " + OwnerParser.message(e), Toast.LENGTH_LONG).show()
+                }
+            }
         }
         return
     }

@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-class ApiException(val code: Int, message: String) : IOException(message)
+class ApiException(val code: Int, message: String, val detail: String? = null) : IOException(message)
 
 /** Every address that was tried, with the error from that address. */
 class HostFailures(val failures: List<Pair<String, Throwable>>, val overall: Boolean = false) : IOException(
@@ -87,13 +87,13 @@ class TeamApi(private val config: PairingConfig, private val host: String = conf
         }
     }
 
-    private fun request(path: String) = Request.Builder()
+    internal fun request(path: String) = Request.Builder()
         .url(host.trimEnd('/') + path)
         .header("Authorization", "Bearer ${config.token}")
         .header("Accept", "application/json")
 
     // Keep cancellation attached to the call until the entire body has been read.
-    private suspend fun <T> execute(req: Request, base: OkHttpClient, read: (Response) -> T): T =
+    internal suspend fun <T> execute(req: Request, base: OkHttpClient, read: (Response) -> T): T =
         suspendCancellableCoroutine { cont ->
             val c = proxyInfo?.let { base.tunnel(it, req.url.host) } ?: base
             val transport = if (req.method == "POST") c.newBuilder()
@@ -115,7 +115,10 @@ class TeamApi(private val config: PairingConfig, private val host: String = conf
                     try {
                         response.use {
                             if (!cont.isActive) return
-                            if (!it.isSuccessful) throw ApiException(it.code, "HTTP ${it.code}")
+                            if (!it.isSuccessful) {
+                                val detail = OwnerParser.errorText(runCatching { it.body?.string() }.getOrNull().orEmpty())
+                                throw ApiException(it.code, "HTTP ${it.code}", detail)
+                            }
                             cont.resume(read(it))
                         }
                     } catch (e: Exception) {
@@ -206,7 +209,7 @@ class TeamApi(private val config: PairingConfig, private val host: String = conf
         /** Overall cap for one host attempt, including connect, send and read. */
         const val TRY_TIMEOUT_MS = 12_000L
 
-        private val JSON = "application/json; charset=utf-8".toMediaType()
+        internal val JSON = "application/json; charset=utf-8".toMediaType()
 
         val client: OkHttpClient by lazy {
             OkHttpClient.Builder()
