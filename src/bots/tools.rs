@@ -70,6 +70,11 @@ const WRITE: &[(&str, &str, &str)] = &[
         "Run installed browser or PC adapter",
         "tool params?",
     ),
+    (
+        "media_generate",
+        "Generate an image or short video locally through ComfyUI and save it into the workspace",
+        "category prompt negative_prompt? width? height? steps? length? custom_workflow?",
+    ),
 ];
 
 const LOCAL_CORE_TOOLS: &[&str] = &[
@@ -81,6 +86,7 @@ const LOCAL_CORE_TOOLS: &[&str] = &[
     "snapshot_create",
     "adapter_run",
     "offer_file",
+    "media_generate",
 ];
 
 pub(super) fn allowed(a: &Agent, name: &str) -> Option<bool> {
@@ -118,7 +124,11 @@ pub(super) fn schemas_for(a: &Agent, is_local_run: bool) -> Vec<Value> {
                 "args" => json!({"type":"array","items":{"type":"string"}}),
                 "params" => json!({"type":"object"}),
                 "extract_text" => json!({"type":"boolean"}),
+                "category" => json!({"type":"string","enum":["image","video"]}),
                 "max_results" => json!({"type":"integer","minimum":1,"maximum":5}),
+                "width" | "height" | "steps" | "length" => {
+                    json!({"type":"integer","minimum":1})
+                }
                 "timeout_ms" | "limit" | "offset_line" | "limit_lines" => {
                     json!({"type":"integer","minimum":0})
                 }
@@ -518,6 +528,63 @@ pub(super) async fn execute(
                 );
             }
             json!(run!(k.adapter_run(id, get("tool")?, params_val).await))
+        }
+        "media_generate" => {
+            let category_raw = get("category")?;
+            let category = match category_raw.trim().to_ascii_lowercase().as_str() {
+                "image" => crate::local_models::ModelCategory::Image,
+                "video" => crate::local_models::ModelCategory::Video,
+                other => {
+                    return Err(format!(
+                        "Invalid media category '{other}'. Use 'image' or 'video'."
+                    ));
+                }
+            };
+            let prompt = get("prompt")?.to_owned();
+            let negative_prompt = v["negative_prompt"].as_str().unwrap_or("").to_owned();
+            let width = v["width"].as_u64().and_then(|n| u32::try_from(n).ok());
+            let height = v["height"].as_u64().and_then(|n| u32::try_from(n).ok());
+            let steps = v["steps"].as_u64().and_then(|n| u32::try_from(n).ok());
+            let length = v["length"].as_u64().and_then(|n| u32::try_from(n).ok());
+            let custom_workflow = v["custom_workflow"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let session_obj = run!(k.session(id));
+            let workspace = session_obj.vfs.workspace().to_path_buf();
+            let effective_private = is_effective_private(agent);
+            let req = crate::local_models::MediaGenerateRequest {
+                category,
+                prompt,
+                negative_prompt,
+                model_id: None,
+                width,
+                height,
+                length,
+                steps,
+                seed: None,
+                private: effective_private,
+                privacy: Some(if effective_private {
+                    crate::local_models::PrivacyLevel::Private
+                } else {
+                    crate::local_models::PrivacyLevel::Public
+                }),
+                override_mode: None,
+                free_cloud_available: false,
+                paid_cloud_available: false,
+                hardware: None,
+                session: Some(id.to_string()),
+                custom_workflow,
+                custom_workflow_path: None,
+                prompt_node_id: None,
+                prompt_input_key: None,
+                negative_node_id: None,
+                negative_input_key: None,
+                seed_node_id: None,
+                seed_input_key: None,
+            };
+            crate::local_models::run_media_generate_sync(s, req, workspace).await?
         }
         "http_fetch" => {
             let r = run!(

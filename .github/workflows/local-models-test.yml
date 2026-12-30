@@ -26,6 +26,13 @@ jobs:
           sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
           rustup target add x86_64-pc-windows-gnu
           RUSTFLAGS="-D warnings" cargo check --locked --all-targets --target x86_64-pc-windows-gnu
+          cargo check --locked --all-targets --target x86_64-pc-windows-gnu
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osminiai-windows-exe
+          path: target/x86_64-pc-windows-gnu/debug/osminiai.exe
+          if-no-files-found: error
 
       - name: Build debug binary
         run: cargo build --locked
@@ -72,3 +79,18 @@ jobs:
           name: local-models-qa
           path: ${{ runner.temp }}/local-models-qa
           if-no-files-found: warn
+
+  windows-msvc-exe:
+    name: build-windows-msvc-exe
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build native Windows MSVC osminiai.exe
+        run: cargo build --locked --release --bin osminiai
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osminiai-windows-msvc
+          path: target/release/osminiai.exe
+          if-no-files-found: error
