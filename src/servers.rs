@@ -2123,7 +2123,7 @@ mod render_route_tests {
 
     #[test]
     fn render_paths_cannot_escape_the_job_folder() {
-        for bad in ["../x.blend", "/etc/passwd", "a/../../b", "C:\x", "foo:bar"] {
+        for bad in ["../x.blend", "/etc/passwd", "a/../../b", "C:bad", "foo:bar"] {
             assert!(render_path(bad).is_err(), "{bad}");
         }
         assert!(render_path("scene.blend").is_ok());
