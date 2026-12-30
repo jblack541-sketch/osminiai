@@ -1,0 +1,45 @@
+name: keep-login-windows
+
+on:
+  push:
+    branches:
+      - "wip/keep-login-signin"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUNTIME_BASE_URL: https://github.com/jblack541-sketch/osminiai/releases/download/osminibrowser-runtime-2026-12-28
+
+jobs:
+  windows-signin:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch pinned OSminiBrowser
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fSL --retry 3 "$RUNTIME_BASE_URL/osminibrowser-win64.zip" -o osminibrowser-win64.zip
+          echo "cf3318f84d19f80eee5eaf38a7c617489cb2696bc4ce7d9b010db9f40560b242  osminibrowser-win64.zip" | sha256sum -c -
+          python -m zipfile -e osminibrowser-win64.zip osminibrowser-win64
+          echo "OSMINIBROWSER_RUNTIME_DIR_WINDOWS=$RUNNER_TEMP/osminibrowser-win64" >> "$GITHUB_ENV"
+      - name: Package
+        shell: pwsh
+        run: scripts/package-release.ps1
+      - name: Test owner sign-in window and kept login persistence on Windows
+        shell: bash
+        run: |
+          zipfile="$(ls dist/releases/osminiai-v*-win64.zip | head -n 1)"
+          python -m zipfile -e "$zipfile" "$RUNNER_TEMP/win-signin-extract"
+          exe="$(find "$RUNNER_TEMP/win-signin-extract" -maxdepth 2 -name osminiai.exe | head -n 1)"
+          python scripts/test-keep-login-signin.py "$exe" "$RUNNER_TEMP/win-signin"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-signin-report
+          path: ${{ runner.temp }}/win-signin
+          if-no-files-found: warn

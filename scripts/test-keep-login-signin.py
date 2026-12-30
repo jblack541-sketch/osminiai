@@ -97,15 +97,60 @@ def page_text(binary, home, env, url, seen):
 
 def child_pids(pid):
     if os.name == 'nt':
-        out = subprocess.run(['wmic', 'process', 'where', f'ParentProcessId={pid}', 'get', 'ProcessId'], text=True, capture_output=True)
+        out = subprocess.run(
+            ['powershell', '-NoProfile', '-Command',
+             f'Get-CimInstance Win32_Process -Filter "ParentProcessId={pid}" | ForEach-Object {{ $_.ProcessId }}'],
+            text=True, capture_output=True)
         return [int(x) for x in out.stdout.split() if x.isdigit()]
     out = subprocess.run(['ps', '-o', 'pid=', '--ppid', str(pid)], text=True, capture_output=True)
     return [int(x) for x in out.stdout.split() if x.isdigit()]
 
-def close_own(proc):
-    if proc.poll() is not None:
-        return
-    kids = child_pids(proc.pid)
+def descendant_pids(pid):
+    found = []
+    stack = [pid]
+    seen = {pid}
+    while stack:
+        current = stack.pop()
+        for kid in child_pids(current):
+            if kid not in seen:
+                seen.add(kid)
+                found.append(kid)
+                stack.append(kid)
+    return found
+
+def profile_browser_pids(home):
+    """Browsers using this test's kept profile, including a de-elevated relaunch."""
+    marker = str(Path(home).resolve())
+    found = []
+    if os.name == 'nt':
+        out = subprocess.run(
+            ['powershell', '-NoProfile', '-Command',
+             "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine } | ForEach-Object { '{0}|{1}' -f $_.ProcessId, $_.CommandLine }"],
+            text=True, capture_output=True)
+        for line in out.stdout.splitlines():
+            if '|' not in line:
+                continue
+            pid, cmd = line.split('|', 1)
+            if pid.isdigit() and marker.lower() in cmd.lower() and 'browser-login-' in cmd.lower():
+                found.append(int(pid))
+    else:
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmd = (entry / 'cmdline').read_bytes().replace(b'\0', b' ').decode('utf-8', 'replace')
+            except OSError:
+                continue
+            if marker in cmd and 'browser-login-' in cmd:
+                found.append(int(entry.name))
+    return found
+
+def close_own(proc, home):
+    targets = descendant_pids(proc.pid) + profile_browser_pids(home)
+    kids = []
+    for kid in targets:
+        if kid not in kids and kid != proc.pid:
+            kids.append(kid)
     for kid in kids:
         if os.name == 'nt':
             subprocess.run(['taskkill', '/PID', str(kid)], check=False)
@@ -156,7 +201,7 @@ def main():
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     time.sleep(10)
-    close_own(proc)
+    close_own(proc, home)
     stdout, stderr = proc.communicate(timeout=20)
     report['signin_exit'] = proc.returncode
     report['signin_closed'] = 'kept profile' in (stdout + stderr)
