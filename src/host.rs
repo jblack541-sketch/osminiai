@@ -53,6 +53,16 @@ pub enum Action {
     KeepLogin { session: String },
     /// Delete retained browser data and disable retention
     ForgetLogins { session: String },
+    /// Open a visible browser window so the owner can sign in to a site, using this session's kept profile
+    SignIn {
+        session: String,
+        /// Page to open (http or https)
+        #[arg(long)]
+        url: String,
+        /// Hidden: debugging port used only by the automated sign-in test
+        #[arg(long, hide = true)]
+        debug_port: Option<u16>,
+    },
     /// List policy, pending host approvals and checkpoints
     Show,
     /// Bind an existing folder as writable at mounts/ALIAS
@@ -247,6 +257,9 @@ pub fn admin(home: &Path, action: Action) -> Result<Value> {
         Action::ForgetLogins { session } => {
             crate::adapters::profile::forget(home, &session)?;
             p.keep_login.remove(&session);
+        }
+        Action::SignIn { session, url, debug_port } => {
+            return sign_in(home, &session, &url, debug_port);
         }
         Action::Key => {
             let key = uuid::Uuid::new_v4().to_string();
@@ -460,4 +473,79 @@ fn platform_presets() {
         assert_eq!(preset_commands("shells", os).unwrap(), shells);
         assert!(preset_commands("unknown", os).is_err());
     }
+}
+
+/// Open a visible browser on the kept login profile so the owner can sign in.
+/// Cookies stay in the profile and are never read or printed here.
+pub fn sign_in(home: &Path, session: &str, url: &str, debug_port: Option<u16>) -> Result<Value> {
+    if std::env::var_os(crate::native::AGENT_MARKER).is_some() {
+        return Err(E::msg("Only the owner can open the sign-in window."));
+    }
+    if session.trim().is_empty() {
+        return Err(E::Invalid("missing session".into()));
+    }
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(E::msg("Use an http or https address."));
+    }
+    let p = load(home)?;
+    if !p.keep_login.contains(session) {
+        return Err(E::msg("Keep logins is off for this session. Turn it on first with Keep logins."));
+    }
+    let browser = headed_browser().ok_or_else(|| E::msg(
+        "No browser that can show a window was found. The bundled OSminiBrowser is headless-only. Install Chrome, Chromium or Edge, then try again.",
+    ))?;
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return Err(E::msg(
+            "This Linux computer has no desktop display, so a sign-in window cannot be shown here. Sign in on a computer with a screen.",
+        ));
+    }
+    let lease = crate::adapters::profile::login_profile(home, session)?;
+    let mut cmd = std::process::Command::new(&browser);
+    cmd.arg(format!("--user-data-dir={}", lease.dir.display()));
+    cmd.arg("--no-first-run");
+    cmd.arg("--no-default-browser-check");
+    cmd.arg("--new-window");
+    if let Some(port) = debug_port {
+        cmd.arg(format!("--remote-debugging-port={port}"));
+    }
+    cmd.arg(url);
+    let status = cmd.status().map_err(|e| E::msg(format!("Could not open the browser: {e}")))?;
+    drop(lease);
+    Ok(json!({
+        "ok": status.success(),
+        "session": session,
+        "browser": browser.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        "message": "The sign-in window closed. Saved logins stay in this session's kept profile for later jobs."
+    }))
+}
+
+fn headed_browser() -> Option<PathBuf> {
+    let mut names: Vec<PathBuf> = Vec::new();
+    if let Some(custom) = std::env::var_os("OSMINIAI_SIGNIN_BROWSER") {
+        names.push(PathBuf::from(custom));
+    }
+    #[cfg(windows)]
+    {
+        for base in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Some(root) = std::env::var_os(base) {
+                let root = PathBuf::from(root);
+                names.push(root.join(r"Google\Chrome\Application\chrome.exe"));
+                names.push(root.join(r"Microsoft\Edge\Application\msedge.exe"));
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for name in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"] {
+            if let Some(path) = std::env::var_os("PATH").and_then(|paths| {
+                std::env::split_paths(&paths).map(|d| d.join(name)).find(|p| p.is_file())
+            }) {
+                names.push(path);
+            }
+        }
+    }
+    names.into_iter().find(|p| {
+        p.is_file() && !p.file_name().map(|n| n.to_string_lossy().contains("headless")).unwrap_or(true)
+    })
 }

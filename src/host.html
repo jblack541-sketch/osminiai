@@ -31,7 +31,10 @@ Run <code>osminiai host key</code> with the same home to generate a new key. Kee
 <form id="secret" autocomplete="off"><input name="name" required placeholder="Secret name"><select name="kind"><option value="env">Command environment</option><option value="header">HTTP header</option></select>
 <input name="target" required placeholder="Command or https://host"><input name="key" required placeholder="Variable or header"><input name="value" type="password" required placeholder="Secret value"><button>Set secret</button></form><div id="secrets"></div></section>
 <section><h2>Keep browser logins</h2><strong>Anyone running tools as this session can use its signed-in accounts.</strong>
-<form id="login"><input required name="session" placeholder="Session ID"><button>Keep logins</button></form><div id="logins"></div></section>
+<form id="login"><input required name="session" placeholder="Session ID"><button>Keep logins</button></form>
+<form id="signin"><input required name="session" placeholder="Session ID"><input required name="url" placeholder="https://site.example" size="36"><button>Sign in to a site</button></form>
+<p>Sign in to a site opens a visible browser window on this session's kept profile. Close the window when you are done. The bundled OSminiBrowser cannot show a window, so this uses Chrome, Chromium or Edge installed on this computer. On Linux it needs a desktop screen. Saved cookies are not shown here.</p>
+<div id="logins"></div></section>
 <section><h2>Pending approvals</h2>Review the full action. Allow grants one identical retry within five minutes of the request.<div id="requests"></div></section>
 <section><h2>Writable projects</h2>
 <form id="bind"><input name="alias" required placeholder="Alias"><input name="path" required placeholder="Absolute folder path"><label><input type="checkbox" name="ask" checked>Ask before changes</label><button>Bind project</button></form>
@@ -78,7 +81,7 @@ async function send(payload){
  $('secrets').replaceChildren()
  for(const name of data.secrets)row('secrets',name,{Remove:{action:'remove_secret',name}})
  $('logins').replaceChildren()
- for(const session of p.keep_login)row('logins',session,{'Forget logins':{action:'forget_logins',session}})
+ for(const session of p.keep_login)row('logins',session,{'Sign in to a site':{action:'sign_in',session,url:($('signin').elements.url.value||'https://example.com')},'Forget logins':{action:'forget_logins',session}})
  $('commands').textContent=JSON.stringify(p.commands,null,2)
  const f=$('options').elements
  f.timeout_ms.value=p.timeout_ms??600000

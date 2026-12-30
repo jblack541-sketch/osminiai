@@ -781,6 +781,19 @@ for _scene in bpy.data.scenes:
         for _node in tree.nodes:
             if getattr(_node, "bl_idname", "") == "CompositorNodeOutputFile":
                 _node.base_path = _keep(_node.base_path)
+for _obj in bpy.data.objects:
+    for _mod in getattr(_obj, "modifiers", []):
+        _cache = getattr(_mod, "point_cache", None)
+        if _cache is not None and getattr(_cache, "filepath", None):
+            _cache.filepath = _keep(_cache.filepath)
+        if getattr(_mod, "filepath", None):
+            try:
+                _mod.filepath = _keep(_mod.filepath)
+            except Exception:
+                pass
+for _cache in getattr(bpy.data, "cache_files", []):
+    if getattr(_cache, "filepath", None):
+        _cache.filepath = _keep(_cache.filepath)
 "#
     ));
     script

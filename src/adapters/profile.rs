@@ -391,7 +391,7 @@ mod tests {
     }
 }
 
-pub(crate) fn login_profile(home: &Path, session: &str) -> Result<ProfileLease> {
+pub fn login_profile(home: &Path, session: &str) -> Result<ProfileLease> {
     let root = super::login::directory(home, session)?;
     crate::host::checked(&root, Path::new(PROFILE_LOCK_NAME))?;
     let lock = try_lock_profile(&root)?;

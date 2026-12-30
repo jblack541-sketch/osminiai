@@ -139,6 +139,12 @@ try {
   t = await text("servers-out");
   fs.writeFileSync(path.join(out, "panel-sync.txt"), t);
   record("sync through the panel", plainResult(t, /^Sync with node-b finished: \d+ sent, \d+ pulled, \d+ unchanged(?:, \d+ conflict\(s\) kept)?\.$/), t);
+  await evaluate('document.getElementById("servers-allow-render").click()');
+  const renderOn = await waitFor('(document.getElementById("servers-allow-render-state").textContent || "").includes("on")');
+  record("allow-render button turns remote rendering on", renderOn, await text("servers-allow-render-state"));
+  await evaluate('document.getElementById("servers-allow-render").click()');
+  const renderOff = await waitFor('(document.getElementById("servers-allow-render-state").textContent || "").includes("off")');
+  record("allow-render button turns remote rendering off", renderOff, await text("servers-allow-render-state"));
   await shot("dashboard-servers-after-clicks.png");
 } catch (e) {
   bad("dashboard panel check error: " + e.message);

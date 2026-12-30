@@ -158,3 +158,5 @@ Exit 3 means routing is off (the default); answer in your usual chat. Exit 1 mea
 | Other installation problems | Run `osminiai doctor --json`; it returns the failed check and a fix. |
 
 Most commands exit 0 on success, 1 on an operational failure and 2 on invalid CLI arguments. Where a command supports `--json`, read JSON from stdout; diagnostics go to stderr.
+
+- The owner can open a visible sign-in window with osminiai host sign-in <session> --url <address>, or Sign in to a site in Host settings. Agents cannot open that window. It uses Chrome, Chromium or Edge, because the bundled browser cannot show a window. On Linux it needs a desktop screen.
