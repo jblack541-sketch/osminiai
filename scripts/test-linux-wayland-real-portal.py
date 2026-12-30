@@ -1032,6 +1032,17 @@ def seed_permission_store_gnome_remote_desktop(
     }
 
 
+REAL_PORTAL_EXPECTED_TEXTS = ["RealPortalHello", "SecondCallOk", "ThirdCallOk"]
+
+
+def extract_inserted_text(event_log_text: str) -> str:
+    return "".join(
+        line[len("TEXT:") :]
+        for line in event_log_text.splitlines()
+        if line.startswith("TEXT:")
+    )
+
+
 def extract_captured_text(event_log_text: str) -> str:
     entry_texts = [
         line[len("ENTRY_TEXT:") :]
@@ -1040,11 +1051,7 @@ def extract_captured_text(event_log_text: str) -> str:
     ]
     if entry_texts:
         return entry_texts[-1]
-    return "".join(
-        line[len("TEXT:") :]
-        for line in event_log_text.splitlines()
-        if line.startswith("TEXT:")
-    )
+    return extract_inserted_text(event_log_text)
 
 
 def extract_stream_node_ids(results) -> list[int]:
@@ -1153,6 +1160,8 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
         "start_non_interactive_succeeded": False,
         "real_post_consent_input": False,
         "typed_input_observed_in_window": False,
+        "expected_texts": list(REAL_PORTAL_EXPECTED_TEXTS),
+        "captured_texts": [],
         "captured_text": "",
         "checks": {},
     }
@@ -1517,9 +1526,11 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
                     "honest_status": "permission_store_seeding_or_start_error",
                 }
 
-        # 3. Real osminiai MCP desktop_click (focus center) + desktop_type via wayland-portal
-        #    with pre-seeded PermissionStore restore_token written to <home>/wayland-portal-token.json.
-        expected_text = "RealPortalHello"
+        # 3. Real osminiai MCP desktop_click (focus center) + three consecutive desktop_type calls
+        #    via wayland-portal with pre-seeded PermissionStore restore_token written to
+        #    <home>/wayland-portal-token.json.
+        expected_texts = list(REAL_PORTAL_EXPECTED_TEXTS)
+        expected_combined = "".join(expected_texts)
         osminiai_token = str(uuid.uuid4())
         osminiai_seed_info = None
         if perm_owner:
@@ -1561,32 +1572,105 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
             t_click = c_click[0].get("text", "") if c_click else ""
             time.sleep(0.15)
 
-            err1, c1 = mcp.call_tool(
-                "desktop_type", {"target": "wayland-portal", "text": expected_text}
+            window_events_full = (
+                event_log.read_text(encoding="utf-8", errors="replace")
+                if event_log.is_file()
+                else ""
             )
-            t1 = c1[0].get("text", "") if c1 else ""
-            req_id = extract_request_id(t1)
-            approve_pending(exe, home, env, req_id)
-            err2, c2 = mcp.call_tool(
-                "desktop_type", {"target": "wayland-portal", "text": expected_text}, timeout_s=15.0
-            )
-            t2 = c2[0].get("text", "") if c2 else ""
-            # Poll event_log briefly because xdg-desktop-portal-gnome forwards Mutter key events asynchronously.
-            window_events_full = ""
-            window_events_osminiai = ""
-            captured_text = ""
-            poll_deadline = time.time() + (3.0 if not err2 else 0.2)
-            while True:
+            window_events_osminiai = window_events_full[log_offset_before_osminiai:]
+            type_calls: list[dict] = []
+            any_type_error = False
+            last_type_response = ""
+
+            for idx, expected_text in enumerate(expected_texts):
                 if event_log.is_file():
                     window_events_full = event_log.read_text(encoding="utf-8", errors="replace")
                     window_events_osminiai = window_events_full[log_offset_before_osminiai:]
-                    captured_text = extract_captured_text(window_events_osminiai)
-                    if expected_text in captured_text:
-                        break
-                if time.time() >= poll_deadline:
-                    break
-                time.sleep(0.1)
+                call_log_offset = len(window_events_full)
+                cumulative_before = extract_captured_text(window_events_osminiai)
 
+                err1, c1 = mcp.call_tool(
+                    "desktop_type", {"target": "wayland-portal", "text": expected_text}
+                )
+                t1 = c1[0].get("text", "") if c1 else ""
+                req_id = extract_request_id(t1)
+                approve_pending(exe, home, env, req_id)
+                err_i, c_i = mcp.call_tool(
+                    "desktop_type",
+                    {"target": "wayland-portal", "text": expected_text},
+                    timeout_s=15.0,
+                )
+                t_i = c_i[0].get("text", "") if c_i else ""
+                last_type_response = t_i
+                if err_i:
+                    any_type_error = True
+
+                # Poll event_log briefly because xdg-desktop-portal-gnome forwards Mutter key
+                # events asynchronously.
+                call_captured = ""
+                inserted_delta = ""
+                call_events = ""
+                poll_deadline = time.time() + (3.0 if not err_i else 0.2)
+                while True:
+                    if event_log.is_file():
+                        window_events_full = event_log.read_text(
+                            encoding="utf-8", errors="replace"
+                        )
+                        window_events_osminiai = window_events_full[log_offset_before_osminiai:]
+                        call_events = window_events_full[call_log_offset:]
+                        inserted_delta = extract_inserted_text(call_events)
+                        cumulative_now = extract_captured_text(window_events_osminiai)
+                        if cumulative_now.startswith(cumulative_before):
+                            call_captured = cumulative_now[len(cumulative_before) :]
+                        else:
+                            call_captured = inserted_delta
+                        if call_captured == expected_text and inserted_delta == expected_text:
+                            break
+                    if time.time() >= poll_deadline:
+                        break
+                    time.sleep(0.1)
+
+                # Brief settle re-read so any late/spurious trailing key event is included honestly.
+                if not err_i:
+                    time.sleep(0.1)
+                    if event_log.is_file():
+                        window_events_full = event_log.read_text(
+                            encoding="utf-8", errors="replace"
+                        )
+                        window_events_osminiai = window_events_full[log_offset_before_osminiai:]
+                        call_events = window_events_full[call_log_offset:]
+                        inserted_delta = extract_inserted_text(call_events)
+                        cumulative_now = extract_captured_text(window_events_osminiai)
+                        if cumulative_now.startswith(cumulative_before):
+                            call_captured = cumulative_now[len(cumulative_before) :]
+                        else:
+                            call_captured = inserted_delta
+
+                call_keydown_count = sum(
+                    1 for line in call_events.splitlines() if line.startswith("KEYDOWN:")
+                )
+                call_exact = (
+                    (not err_i)
+                    and (call_captured == expected_text)
+                    and (inserted_delta == expected_text)
+                )
+                type_calls.append(
+                    {
+                        "call_index": idx + 1,
+                        "expected_text": expected_text,
+                        "captured_text": call_captured,
+                        "inserted_text": inserted_delta,
+                        "exact_match": call_exact,
+                        "is_error": err_i,
+                        "response": t_i,
+                        "keydown_count": call_keydown_count,
+                    }
+                )
+                if err_i:
+                    break
+
+            captured_texts = [call["captured_text"] for call in type_calls]
+            captured_text = extract_captured_text(window_events_osminiai)
             keydown_count = sum(
                 1 for line in window_events_osminiai.splitlines() if line.startswith("KEYDOWN:")
             )
@@ -1603,15 +1687,25 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
                 except Exception:
                     pass
 
-            delivered_to_window = (not err2) and (expected_text in captured_text)
-            if delivered_to_window:
-                assert expected_text in captured_text, (
-                    f"expected {expected_text!r} in captured Wayland text {captured_text!r}"
+            all_three_exact = (
+                (not any_type_error)
+                and len(type_calls) == len(expected_texts)
+                and all(call["exact_match"] for call in type_calls)
+                and captured_texts == expected_texts
+                and captured_text == expected_combined
+            )
+            result["captured_texts"] = captured_texts
+            result["captured_text"] = captured_text
+            if all_three_exact:
+                assert captured_texts == expected_texts, (
+                    f"expected {expected_texts!r}, captured {captured_texts!r}"
+                )
+                assert captured_text == expected_combined, (
+                    f"expected combined {expected_combined!r}, captured {captured_text!r}"
                 )
                 result["start_non_interactive_succeeded"] = True
                 result["real_post_consent_input"] = True
                 result["typed_input_observed_in_window"] = True
-                result["captured_text"] = captured_text
 
             attempt_info = {
                 "target_toolkit": target_toolkit,
@@ -1619,27 +1713,31 @@ def run_gnome_phase(exe: Path, out_dir: Path) -> dict:
                 "permission_store_seed": osminiai_seed_info,
                 "focus_click_is_error": err_click,
                 "focus_click_response": t_click,
-                "is_error": err2,
-                "response": t2,
-                "expected_text": expected_text,
+                "is_error": any_type_error,
+                "response": last_type_response,
+                "expected_texts": expected_texts,
+                "captured_texts": captured_texts,
+                "expected_combined_text": expected_combined,
                 "captured_text": captured_text,
+                "type_calls": type_calls,
+                "all_three_exact": all_three_exact,
                 "keydown_count": keydown_count,
                 "mousedown_count": mousedown_count,
                 "focus_gained_seen": "WINDOW:FOCUS_GAINED" in window_events_full,
                 "restore_token_persisted_after": bool(token_after),
                 "window_event_log": window_events_full,
-                "real_post_consent_input": delivered_to_window,
+                "real_post_consent_input": all_three_exact,
                 "honest_status": (
-                    "delivered_through_real_portal_and_verified_in_wayland_window"
-                    if delivered_to_window
+                    "delivered_all_three_strings_through_real_portal_and_verified_in_wayland_window"
+                    if all_three_exact
                     else (
-                        "portal_accepted_input_but_window_did_not_capture_expected_text"
-                        if not err2
+                        "portal_accepted_input_but_window_did_not_capture_all_expected_strings_exactly"
+                        if not any_type_error
                         else "refused_or_cancelled_by_real_portal_in_headless_ci"
                     )
                 ),
             }
-            if not delivered_to_window:
+            if not all_three_exact:
                 # Diagnostic-only probe: check whether direct NotifyKeyboardKeycode reaches the window.
                 # Never counted toward real_post_consent_input.
                 diag_probe: dict = {"attempted": False}
@@ -1925,11 +2023,16 @@ def main() -> None:
         )
     if gnome_res.get("real_post_consent_input"):
         captured = gnome_res.get("captured_text", "")
-        assert "RealPortalHello" in captured, (
-            f"real_post_consent_input claimed true without expected text in {captured!r}"
+        captured_list = gnome_res.get("captured_texts", [])
+        expected_combined = "".join(REAL_PORTAL_EXPECTED_TEXTS)
+        assert captured_list == REAL_PORTAL_EXPECTED_TEXTS and captured == expected_combined, (
+            f"real_post_consent_input claimed true without exact expected strings "
+            f"(expected={REAL_PORTAL_EXPECTED_TEXTS!r}, captured_texts={captured_list!r}, captured={captured!r})"
         )
         passed_against_real_portal.append(
-            f"REAL osminiai desktop_type delivered '{captured}' through REAL xdg-desktop-portal + xdg-desktop-portal-gnome + headless Mutter into a REAL native Wayland window"
+            f"REAL osminiai desktop_type delivered all three strings {captured_list!r} "
+            f"through REAL xdg-desktop-portal + xdg-desktop-portal-gnome + headless Mutter "
+            f"into a REAL native Wayland window"
         )
 
     fell_back_to_spec_strict_mock = []
@@ -1945,11 +2048,14 @@ def main() -> None:
     all_passed = wlr_ok and gnome_ok
     real_post_consent_input = bool(gnome_res.get("real_post_consent_input"))
     captured_text = str(gnome_res.get("captured_text", ""))
+    captured_texts = list(gnome_res.get("captured_texts", []))
 
     report = {
         "exe": str(exe),
         "all_passed": all_passed,
         "real_post_consent_input": real_post_consent_input,
+        "expected_texts": list(REAL_PORTAL_EXPECTED_TEXTS),
+        "captured_texts": captured_texts,
         "captured_text": captured_text,
         "summary": {
             "passed_against_real_portal": passed_against_real_portal,
@@ -1961,6 +2067,8 @@ def main() -> None:
                 gnome_res.get("start_non_interactive_succeeded")
             ),
             "real_post_consent_input": real_post_consent_input,
+            "expected_texts": list(REAL_PORTAL_EXPECTED_TEXTS),
+            "captured_texts": captured_texts,
             "captured_text": captured_text,
             "real_gnome_portal_non_interactive_input_passed": real_post_consent_input,
         },

@@ -224,13 +224,17 @@ const STATE_RELEASED: u32 = 0;
 const STATE_PRESSED: u32 = 1;
 
 #[cfg(target_os = "linux")]
-const POST_START_SETTLE: Duration = Duration::from_millis(80);
+const POST_START_SETTLE: Duration = Duration::from_millis(200);
+#[cfg(target_os = "linux")]
+const POST_KEYBOARD_WARMUP_SETTLE: Duration = Duration::from_millis(180);
 #[cfg(target_os = "linux")]
 const INTER_KEY_DELAY: Duration = Duration::from_millis(10);
 #[cfg(target_os = "linux")]
 const POST_INPUT_SETTLE: Duration = Duration::from_millis(120);
 
 const XK_CONTROL_L: i32 = 0xffe3;
+#[cfg(target_os = "linux")]
+const XK_SHIFT_L: i32 = 0xffe1;
 const KEY_LEFTCTRL: i32 = 29;
 const KEY_LEFTSHIFT: i32 = 42;
 
@@ -1201,6 +1205,7 @@ struct CachedRemoteDesktop {
     streams: Vec<PortalStream>,
     last_pointer: Option<(f64, f64)>,
     last_input_at: Option<Instant>,
+    keyboard_warmed_up: bool,
     closed: bool,
 }
 
@@ -1449,6 +1454,7 @@ fn open_remote_desktop_session(
         streams: start_info.streams,
         last_pointer: None,
         last_input_at: None,
+        keyboard_warmed_up: false,
         closed: false,
     })
 }
@@ -1635,6 +1641,35 @@ fn send_key_sequence(
 }
 
 #[cfg(target_os = "linux")]
+fn warmup_virtual_keyboard(
+    session: &mut CachedRemoteDesktop,
+) -> std::result::Result<(), NotifyError> {
+    if session.keyboard_warmed_up {
+        return Ok(());
+    }
+    // Tap Left Shift (evdev KEY_LEFTSHIFT=42, falling back to XK_Shift_L=0xffe1
+    // only if NotifyKeyboardKeycode is unsupported) once per session so the
+    // compositor/portal finishes initializing its virtual keyboard and
+    // wl_keyboard/XKB state before the first real character without inserting
+    // any text into the target window.
+    match send_key_sequence(session, "NotifyKeyboardKeycode", &[KEY_LEFTSHIFT]) {
+        Ok(()) => {}
+        Err(NotifyError::SessionClosed(e)) => return Err(NotifyError::SessionClosed(e)),
+        Err(NotifyError::Other(_)) => {
+            match send_key_sequence(session, "NotifyKeyboardKeysym", &[XK_SHIFT_L]) {
+                Ok(()) | Err(NotifyError::Other(_)) => {}
+                Err(NotifyError::SessionClosed(e)) => {
+                    return Err(NotifyError::SessionClosed(e));
+                }
+            }
+        }
+    }
+    thread::sleep(POST_KEYBOARD_WARMUP_SETTLE);
+    session.keyboard_warmed_up = true;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn focus_sway_window(con_id: u64, target_hash: &str, apps: &[PathBuf]) -> Result<()> {
     let _ = run_swaymsg(&[&format!("[con_id={con_id}] focus")])?;
     for _ in 0..15 {
@@ -1783,6 +1818,7 @@ pub(super) fn input(op: &Operation, apps: &[PathBuf], permit: &super::Permit<'_>
                             message: format!("unsupported desktop key: {key}"),
                         })
                     })?;
+                    warmup_virtual_keyboard(session)?;
                     match send_key_sequence(session, "NotifyKeyboardKeysym", &syms) {
                         Ok(()) => Ok(()),
                         Err(NotifyError::SessionClosed(e)) => Err(NotifyError::SessionClosed(e)),
@@ -1803,6 +1839,7 @@ pub(super) fn input(op: &Operation, apps: &[PathBuf], permit: &super::Permit<'_>
                     }
                 }
                 Operation::Type { text, .. } => {
+                    warmup_virtual_keyboard(session)?;
                     let chars: Vec<char> = text.chars().collect();
                     for chunk in chars.chunks(32) {
                         if now() >= permit.expiry {
