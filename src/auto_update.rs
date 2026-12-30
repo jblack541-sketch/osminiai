@@ -692,6 +692,18 @@ fn apply_staged_with<F>(i: &Install, timeout: Duration, launch: F) -> Result<boo
 where
     F: FnOnce(&Path) -> std::io::Result<Option<i32>>,
 {
+    apply_staged_with_check(
+        i,
+        |bin, v| health_check_binary(bin, Some(v), timeout),
+        launch,
+    )
+}
+
+fn apply_staged_with_check<C, F>(i: &Install, check: C, launch: F) -> Result<bool>
+where
+    C: FnOnce(&Path, &str) -> Result<()>,
+    F: FnOnce(&Path) -> std::io::Result<Option<i32>>,
+{
     let mut lock = i.lock()?;
     let guard = lock.write()?;
     let mut state = i.state()?;
@@ -706,7 +718,7 @@ where
                 return Ok(true);
             }
             let staged_bin = i.staged_binary_path();
-            if let Err(err) = health_check_binary(&staged_bin, Some(&v), timeout) {
+            if let Err(err) = check(&staged_bin, &v) {
                 i.discard_staged();
                 state.staged = None;
                 i.save(&state)?;
@@ -819,22 +831,93 @@ mod tests {
         assert_eq!(fs::read(&i.exe).unwrap(), b"old");
     }
 
-    #[cfg(unix)]
+    fn test_bin_name() -> &'static str {
+        if cfg!(windows) {
+            "osminiai.exe"
+        } else {
+            "osminiai"
+        }
+    }
+
+    fn link_dir(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            assert!(Command::new("cmd.exe")
+                .creation_flags(0x08000000)
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+    }
+
+    fn write_script(dir: &Path, stem: &str, unix_body: &str, win_body: &str) -> PathBuf {
+        #[cfg(unix)]
+        {
+            let _ = win_body;
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join(stem);
+            fs::write(&path, unix_body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+        #[cfg(windows)]
+        {
+            let _ = unix_body;
+            let path = dir.join(format!("{stem}.cmd"));
+            fs::write(&path, win_body.replace("\r\n", "\n").replace('\n', "\r\n")).unwrap();
+            path
+        }
+    }
+
+    fn write_version_script(path: &Path, version: &str) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(path, format!("#!/bin/sh\necho 'osminiai {version}'\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            fs::write(path, format!("@echo off\r\necho osminiai {version}\r\n")).unwrap();
+        }
+    }
+
+    fn write_broken_binary(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(path, "#!/nonexistent/osminiai-bad-interpreter\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            fs::write(path, b"not a valid windows executable").unwrap();
+        }
+    }
+
     #[test]
     fn managed_locate_symlink_and_copy() {
+        let bin = test_bin_name();
         let tmp = tempfile::tempdir().unwrap();
-        let v1 = tmp.path().join("versions/1.8.6");
+        let v1 = tmp.path().join("versions").join("1.8.6");
         fs::create_dir_all(&v1).unwrap();
         fs::write(v1.join(".osminiai-version"), "1.8.6").unwrap();
-        fs::write(v1.join("osminiai"), "bin").unwrap();
+        fs::write(v1.join(bin), "bin").unwrap();
         let current = tmp.path().join("current");
-        std::os::unix::fs::symlink(&v1, &current).unwrap();
+        link_dir(&v1, &current);
 
-        let via_symlink = Install::from_exe(current.join("osminiai")).unwrap();
+        let via_symlink = Install::from_exe(current.join(bin)).unwrap();
         assert!(via_symlink.managed);
         assert_eq!(via_symlink.dir, dunce::canonicalize(tmp.path()).unwrap());
 
-        let via_version = Install::from_exe(v1.join("osminiai")).unwrap();
+        let via_version = Install::from_exe(v1.join(bin)).unwrap();
         assert!(via_version.managed);
         assert_eq!(via_version.dir, dunce::canonicalize(tmp.path()).unwrap());
 
@@ -843,39 +926,42 @@ mod tests {
         let cur2 = tmp2.path().join("current");
         fs::create_dir_all(&cur2).unwrap();
         fs::write(cur2.join(".osminiai-version"), "1.8.6").unwrap();
-        fs::write(cur2.join("osminiai"), "bin").unwrap();
-        let via_copy = Install::from_exe(cur2.join("osminiai")).unwrap();
+        fs::write(cur2.join(bin), "bin").unwrap();
+        let via_copy = Install::from_exe(cur2.join(bin)).unwrap();
         assert!(via_copy.managed);
         assert_eq!(via_copy.dir, dunce::canonicalize(tmp2.path()).unwrap());
     }
 
-    #[cfg(unix)]
     #[test]
     fn managed_stage_full_bundle_switch_and_deterministic_rollback_when_auto_off() {
-        use std::io::Cursor;
-        use std::os::unix::fs::PermissionsExt;
-
+        let bin = test_bin_name();
         let tmp = tempfile::tempdir().unwrap();
-        let v1 = tmp.path().join("versions/1.0.0");
-        let v_older = tmp.path().join("versions/0.9.0");
+        let v1 = tmp.path().join("versions").join("1.0.0");
+        let v_older = tmp.path().join("versions").join("0.9.0");
         for (path, v) in [(&v1, "1.0.0"), (&v_older, "0.9.0")] {
             fs::create_dir_all(path).unwrap();
             fs::write(path.join(".osminiai-version"), v).unwrap();
-            fs::write(path.join("osminiai"), v).unwrap();
+            fs::write(path.join(bin), v).unwrap();
         }
         let current = tmp.path().join("current");
-        std::os::unix::fs::symlink(&v1, &current).unwrap();
+        link_dir(&v1, &current);
 
-        // Build a full release tarball with osminibrowser/, symlink, skills/, vrooom/
-        let archive = tmp.path().join("osminiai-v2.0.0-linux-x86_64.tar.gz");
-        {
+        // Build a full release bundle with osminibrowser/, skills/, vrooom/
+        #[cfg(unix)]
+        let archive = {
+            use std::io::Cursor;
+            let archive = tmp.path().join("osminiai-v2.0.0-linux-x86_64.tar.gz");
             let file = fs::File::create(&archive).unwrap();
             let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
             let mut tar = tar::Builder::new(enc);
             let top = "osminiai-v2.0.0-linux-x86_64";
             for (rel, data, mode) in [
                 ("osminiai", b"2.0.0-bin".as_slice(), 0o755),
-                ("osminibrowser/headless_shell", b"browser-bin".as_slice(), 0o755),
+                (
+                    "osminibrowser/headless_shell",
+                    b"browser-bin".as_slice(),
+                    0o755,
+                ),
                 ("osminibrowser/libdemo.so.1", b"so-bytes".as_slice(), 0o644),
                 ("skills/page-snapshot.json", b"{}".as_slice(), 0o644),
                 ("vrooom/libvulkan_vrooom.so", b"vk-bytes".as_slice(), 0o755),
@@ -899,11 +985,37 @@ mod tests {
             )
             .unwrap();
             tar.finish().unwrap();
-        }
+            archive
+        };
+        #[cfg(windows)]
+        let (archive, win_browser_pe) = {
+            let mut pe = [0u8; 158];
+            pe[..2].copy_from_slice(b"MZ");
+            pe[60] = 64;
+            pe[64..66].copy_from_slice(b"PE");
+            pe[156] = 3; // IMAGE_SUBSYSTEM_WINDOWS_CUI
+            let archive = tmp.path().join("osminiai-v2.0.0-win64.zip");
+            let file = fs::File::create(&archive).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            let top = "osminiai-v2.0.0-win64";
+            for (rel, data) in [
+                ("osminiai.exe", b"2.0.0-bin".as_slice()),
+                ("osminibrowser/headless_shell.exe", pe.as_slice()),
+                ("skills/page-snapshot.json", b"{}".as_slice()),
+                ("vrooom/vulkan_vrooom.dll", b"vk-bytes".as_slice()),
+            ] {
+                zip.start_file(format!("{top}/{rel}"), options).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+            (archive, pe)
+        };
 
         let i = Install {
             dir: tmp.path().into(),
-            exe: v1.join("osminiai"),
+            exe: v1.join(bin),
             managed: true,
         };
         i.stage_bundle_from_archive(&archive, "2.0.0").unwrap();
@@ -916,31 +1028,50 @@ mod tests {
         i.switch(Some("2.0.0"), &mut state).unwrap();
         state.staged = None;
         assert_eq!(state.previous.as_deref(), Some("1.0.0"));
-        assert_eq!(fs::read(current.join("osminiai")).unwrap(), b"2.0.0-bin");
-        assert_eq!(
-            fs::read(current.join("osminibrowser/headless_shell")).unwrap(),
-            b"browser-bin"
-        );
-        assert_eq!(
-            fs::metadata(current.join("osminibrowser/headless_shell"))
+        assert_eq!(fs::read(current.join(bin)).unwrap(), b"2.0.0-bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::read(current.join("osminibrowser").join("headless_shell")).unwrap(),
+                b"browser-bin"
+            );
+            assert_eq!(
+                fs::metadata(current.join("osminibrowser").join("headless_shell"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o111,
+                0o111
+            );
+            assert!(current
+                .join("osminibrowser")
+                .join("libdemo.so")
+                .symlink_metadata()
                 .unwrap()
-                .permissions()
-                .mode()
-                & 0o111,
-            0o111
-        );
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                fs::read(current.join("osminibrowser").join("libdemo.so")).unwrap(),
+                b"so-bytes"
+            );
+            assert!(current
+                .join("vrooom")
+                .join("libvulkan_vrooom.so")
+                .is_file());
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                fs::read(current.join("osminibrowser").join("headless_shell.exe")).unwrap(),
+                win_browser_pe.as_slice()
+            );
+            assert!(current.join("vrooom").join("vulkan_vrooom.dll").is_file());
+        }
         assert!(current
-            .join("osminibrowser/libdemo.so")
-            .symlink_metadata()
-            .unwrap()
-            .file_type()
-            .is_symlink());
-        assert_eq!(
-            fs::read(current.join("osminibrowser/libdemo.so")).unwrap(),
-            b"so-bytes"
-        );
-        assert!(current.join("skills/page-snapshot.json").is_file());
-        assert!(current.join("vrooom/libvulkan_vrooom.so").is_file());
+            .join("skills")
+            .join("page-snapshot.json")
+            .is_file());
         // Older 0.9.0 was pruned while 1.0.0 (previous) was kept
         assert!(!v_older.exists());
         assert!(v1.exists());
@@ -948,10 +1079,10 @@ mod tests {
         // Turn auto-update off and add a decoy newer-mtime version 1.5.0; rollback MUST
         // deterministically pick state.previous ("1.0.0"), NOT mtime!
         state.enabled = false;
-        let decoy = tmp.path().join("versions/1.5.0");
+        let decoy = tmp.path().join("versions").join("1.5.0");
         fs::create_dir_all(&decoy).unwrap();
         fs::write(decoy.join(".osminiai-version"), "1.5.0").unwrap();
-        fs::write(decoy.join("osminiai"), "1.5.0").unwrap();
+        fs::write(decoy.join(bin), "1.5.0").unwrap();
         i.save(&state).unwrap();
 
         let mut loaded = i.state().unwrap();
@@ -961,66 +1092,82 @@ mod tests {
         assert_eq!(loaded.previous.as_deref(), Some("2.0.0"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn health_check_validates_good_broken_and_non_executable_binaries() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
-        let good = tmp.path().join("good");
-        fs::write(&good, "#!/bin/sh\necho 'osminiai 99.0.0'\n").unwrap();
-        fs::set_permissions(&good, fs::Permissions::from_mode(0o755)).unwrap();
+        let good = write_script(
+            tmp.path(),
+            "good",
+            "#!/bin/sh\necho 'osminiai 99.0.0'\n",
+            "@echo off\necho osminiai 99.0.0\n",
+        );
         health_check_binary(&good, Some("99.0.0"), Duration::from_secs(5)).unwrap();
         assert!(health_check_binary(&good, Some("98.0.0"), Duration::from_secs(5)).is_err());
 
-        let non_exec = tmp.path().join("non_exec");
-        fs::write(&non_exec, "#!/bin/sh\necho 'osminiai 99.0.0'\n").unwrap();
-        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(health_check_binary(&non_exec, Some("99.0.0"), Duration::from_secs(5)).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = tmp.path().join("non_exec");
+            fs::write(&non_exec, "#!/bin/sh\necho 'osminiai 99.0.0'\n").unwrap();
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                health_check_binary(&non_exec, Some("99.0.0"), Duration::from_secs(5)).is_err()
+            );
+        }
 
-        let bad_interp = tmp.path().join("bad_interp");
-        fs::write(&bad_interp, "#!/nonexistent/osminiai-bad-interpreter\n").unwrap();
-        fs::set_permissions(&bad_interp, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(health_check_binary(&bad_interp, Some("99.0.0"), Duration::from_secs(5)).is_err());
+        let broken = tmp.path().join(if cfg!(windows) {
+            "bad_bin.exe"
+        } else {
+            "bad_interp"
+        });
+        write_broken_binary(&broken);
+        assert!(health_check_binary(&broken, Some("99.0.0"), Duration::from_secs(5)).is_err());
 
-        let nonzero = tmp.path().join("nonzero");
-        fs::write(&nonzero, "#!/bin/sh\nexit 1\n").unwrap();
-        fs::set_permissions(&nonzero, fs::Permissions::from_mode(0o755)).unwrap();
+        let nonzero = write_script(
+            tmp.path(),
+            "nonzero",
+            "#!/bin/sh\nexit 1\n",
+            "@echo off\nexit /b 1\n",
+        );
         assert!(health_check_binary(&nonzero, Some("99.0.0"), Duration::from_secs(5)).is_err());
 
-        let missing = tmp.path().join("missing");
+        let missing = tmp.path().join(if cfg!(windows) {
+            "missing.exe"
+        } else {
+            "missing"
+        });
         assert!(health_check_binary(&missing, Some("99.0.0"), Duration::from_secs(5)).is_err());
 
-        let slow = tmp.path().join("slow");
-        fs::write(&slow, "#!/bin/sh\nsleep 5\necho 'osminiai 99.0.0'\n").unwrap();
-        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+        let slow = write_script(
+            tmp.path(),
+            "slow",
+            "#!/bin/sh\nsleep 5\necho 'osminiai 99.0.0'\n",
+            "@echo off\nping -n 6 127.0.0.1 >nul\necho osminiai 99.0.0\n",
+        );
         assert!(health_check_binary(&slow, Some("99.0.0"), Duration::from_millis(150)).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn broken_staged_update_is_discarded_without_switching() {
-        use std::os::unix::fs::PermissionsExt;
+        let bin = test_bin_name();
 
-        // Managed install with broken staged binary (bad interpreter)
+        // Managed install with broken staged binary (bad interpreter on Unix / invalid PE on Windows)
         let tmp = tempfile::tempdir().unwrap();
-        let v1 = tmp.path().join("versions/1.0.0");
+        let v1 = tmp.path().join("versions").join("1.0.0");
         let staged = tmp.path().join("staged");
         fs::create_dir_all(&v1).unwrap();
         fs::create_dir_all(&staged).unwrap();
         fs::write(v1.join(".osminiai-version"), "1.0.0").unwrap();
-        fs::write(v1.join("osminiai"), "#!/bin/sh\necho 'osminiai 1.0.0'\n").unwrap();
-        fs::set_permissions(v1.join("osminiai"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(v1.join(bin), b"old-managed-binary").unwrap();
         let current = tmp.path().join("current");
-        std::os::unix::fs::symlink(&v1, &current).unwrap();
+        link_dir(&v1, &current);
 
         fs::write(staged.join(".osminiai-version"), "99.0.0").unwrap();
-        fs::write(staged.join("osminiai"), "#!/nonexistent/osminiai-bad-interp\n").unwrap();
-        fs::set_permissions(staged.join("osminiai"), fs::Permissions::from_mode(0o755)).unwrap();
+        write_broken_binary(&staged.join(bin));
 
         let i = Install {
             dir: tmp.path().into(),
-            exe: v1.join("osminiai"),
+            exe: v1.join(bin),
             managed: true,
         };
         let state = State {
@@ -1045,16 +1192,18 @@ mod tests {
 
         // Unmanaged install with broken staged file
         let tmp_u = tempfile::tempdir().unwrap();
-        let exe_u = tmp_u.path().join("osminiai");
+        let exe_u = tmp_u.path().join(bin);
         fs::write(&exe_u, b"old-binary").unwrap();
-        let staged_u = tmp_u.path().join("staged");
-        fs::write(&staged_u, "#!/nonexistent/osminiai-bad-interp\n").unwrap();
-        fs::set_permissions(&staged_u, fs::Permissions::from_mode(0o755)).unwrap();
         let iu = Install {
             dir: tmp_u.path().into(),
             exe: exe_u.clone(),
             managed: false,
         };
+        let staged_u = tmp_u.path().join("staged");
+        if cfg!(windows) {
+            fs::create_dir(&staged_u).unwrap();
+        }
+        write_broken_binary(&iu.staged_binary_path());
         iu.save(&State {
             enabled: true,
             last_check: chrono::Utc::now().timestamp(),
@@ -1069,30 +1218,30 @@ mod tests {
         assert!(iu.state().unwrap().staged.is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn failed_launch_after_switch_automatically_rolls_back() {
-        use std::os::unix::fs::PermissionsExt;
-
         // Managed install: health check passes, simulated exec fails -> rolled back to 1.0.0
+        let script_name = if cfg!(windows) {
+            "osminiai.cmd"
+        } else {
+            "osminiai"
+        };
         let tmp = tempfile::tempdir().unwrap();
-        let v1 = tmp.path().join("versions/1.0.0");
+        let v1 = tmp.path().join("versions").join("1.0.0");
         let staged = tmp.path().join("staged");
         fs::create_dir_all(&v1).unwrap();
         fs::create_dir_all(&staged).unwrap();
         fs::write(v1.join(".osminiai-version"), "1.0.0").unwrap();
-        fs::write(v1.join("osminiai"), "#!/bin/sh\necho 'osminiai 1.0.0'\n").unwrap();
-        fs::set_permissions(v1.join("osminiai"), fs::Permissions::from_mode(0o755)).unwrap();
+        write_version_script(&v1.join(script_name), "1.0.0");
         let current = tmp.path().join("current");
-        std::os::unix::fs::symlink(&v1, &current).unwrap();
+        link_dir(&v1, &current);
 
         fs::write(staged.join(".osminiai-version"), "99.0.0").unwrap();
-        fs::write(staged.join("osminiai"), "#!/bin/sh\necho 'osminiai 99.0.0'\n").unwrap();
-        fs::set_permissions(staged.join("osminiai"), fs::Permissions::from_mode(0o755)).unwrap();
+        write_version_script(&staged.join(script_name), "99.0.0");
 
         let i = Install {
             dir: tmp.path().into(),
-            exe: v1.join("osminiai"),
+            exe: v1.join(script_name),
             managed: true,
         };
         i.save(&State {
@@ -1108,7 +1257,9 @@ mod tests {
             assert_eq!(
                 launched_path.canonicalize().unwrap(),
                 tmp.path()
-                    .join("versions/99.0.0/osminiai")
+                    .join("versions")
+                    .join("99.0.0")
+                    .join(script_name)
                     .canonicalize()
                     .unwrap()
             );
@@ -1120,21 +1271,36 @@ mod tests {
         .unwrap();
         assert!(handled);
         assert_eq!(current.canonicalize().unwrap(), v1.canonicalize().unwrap());
-        assert!(!tmp.path().join("versions/99.0.0").exists());
+        assert!(!tmp.path().join("versions").join("99.0.0").exists());
         assert!(i.state().unwrap().staged.is_none());
 
         // Unmanaged install: health check passes, simulated exec fails -> exe restored to old bytes
+        let bin = test_bin_name();
         let tmp_u = tempfile::tempdir().unwrap();
-        let exe_u = tmp_u.path().join("osminiai");
-        fs::write(&exe_u, b"#!/bin/sh\necho 'osminiai 1.0.0'\n").unwrap();
-        fs::set_permissions(&exe_u, fs::Permissions::from_mode(0o755)).unwrap();
-        let staged_u = tmp_u.path().join("staged");
-        fs::write(&staged_u, b"#!/bin/sh\necho 'osminiai 99.0.0'\n").unwrap();
-        fs::set_permissions(&staged_u, fs::Permissions::from_mode(0o755)).unwrap();
+        let exe_u = tmp_u.path().join(bin);
         let iu = Install {
             dir: tmp_u.path().into(),
             exe: exe_u.clone(),
             managed: false,
+        };
+        let staged_u = tmp_u.path().join("staged");
+        #[cfg(unix)]
+        let (old_bytes, new_bytes) = {
+            write_version_script(&exe_u, "1.0.0");
+            write_version_script(&iu.staged_binary_path(), "99.0.0");
+            (
+                fs::read(&exe_u).unwrap(),
+                fs::read(iu.staged_binary_path()).unwrap(),
+            )
+        };
+        #[cfg(windows)]
+        let (old_bytes, new_bytes) = {
+            let old = b"old-unmanaged-1.0.0".to_vec();
+            let new = b"new-unmanaged-99.0.0".to_vec();
+            fs::write(&exe_u, &old).unwrap();
+            fs::create_dir(&staged_u).unwrap();
+            fs::write(iu.staged_binary_path(), &new).unwrap();
+            (old, new)
         };
         iu.save(&State {
             enabled: true,
@@ -1143,19 +1309,38 @@ mod tests {
             previous: None,
         })
         .unwrap();
+        let expected_new = new_bytes.clone();
+        #[cfg(unix)]
         let handled_u = apply_staged_with(&iu, Duration::from_secs(5), |launched_path| {
-            assert_eq!(fs::read(launched_path).unwrap(), b"#!/bin/sh\necho 'osminiai 99.0.0'\n");
+            assert_eq!(fs::read(launched_path).unwrap(), expected_new);
             Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "simulated exec failure",
             ))
         })
         .unwrap();
+        #[cfg(windows)]
+        let handled_u = {
+            let expected_staged = iu.staged_binary_path();
+            apply_staged_with_check(
+                &iu,
+                |bin, v| {
+                    assert_eq!(bin, expected_staged);
+                    assert_eq!(v, "99.0.0");
+                    Ok(())
+                },
+                |launched_path| {
+                    assert_eq!(fs::read(launched_path).unwrap(), expected_new);
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated exec failure",
+                    ))
+                },
+            )
+            .unwrap()
+        };
         assert!(handled_u);
-        assert_eq!(
-            fs::read(&exe_u).unwrap(),
-            b"#!/bin/sh\necho 'osminiai 1.0.0'\n"
-        );
+        assert_eq!(fs::read(&exe_u).unwrap(), old_bytes);
         assert!(!staged_u.exists());
         assert!(iu.state().unwrap().staged.is_none());
     }

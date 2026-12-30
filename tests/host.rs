@@ -677,27 +677,46 @@ fn host_cli_edits_the_running_app_home() {
     drop(listener);
 }
 
+fn sleep_command(seconds: u32) -> (&'static str, Vec<String>) {
+    #[cfg(unix)]
+    {
+        ("sleep", vec![seconds.to_string()])
+    }
+    #[cfg(windows)]
+    {
+        (
+            "ping",
+            vec![
+                "-n".into(),
+                seconds.saturating_add(1).to_string(),
+                "127.0.0.1".into(),
+            ],
+        )
+    }
+}
+
 /// Background commands ignore the foreground timeout; foreground ones keep it.
-#[cfg(unix)]
 #[tokio::test]
 async fn background_commands_have_no_foreground_timeout() {
     let (_t, h, _p, k) = setup(false).await;
-    admin(&h, Action::Set { program: "sleep".into(), mode: Mode::Allow }).unwrap();
+    let (program, short_args) = sleep_command(2);
+    let (_, long_args) = sleep_command(30);
+    admin(&h, Action::Set { program: program.into(), mode: Mode::Allow }).unwrap();
     admin(&h, Action::Options { timeout_ms: Some(200), inherit_env: false, real_path: false }).unwrap();
     // Options without --timeout-ms keeps the configured value instead of forcing a default.
     admin(&h, Action::Options { timeout_ms: None, inherit_env: false, real_path: false }).unwrap();
     assert_eq!(show(&h)["policy"]["timeout_ms"], 200);
 
-    let fg = call(&k, "native_run", json!({"program":"sleep","args":["2"]})).await;
+    let fg = call(&k, "native_run", json!({"program":program,"args":short_args})).await;
     assert_eq!(fg["isError"], true, "{fg}");
     assert!(fg.to_string().contains("timeout"), "{fg}");
     // A caller cannot extend the configured foreground limit.
-    let fg = call(&k, "native_run", json!({"program":"sleep","args":["2"],"timeout_ms":60000})).await;
+    let fg = call(&k, "native_run", json!({"program":program,"args":short_args,"timeout_ms":60000})).await;
     assert!(fg.to_string().contains("timeout"), "{fg}");
 
-    let started = call(&k, "native_start", json!({"program":"sleep","args":["30"]})).await;
+    let started = call(&k, "native_start", json!({"program":program,"args":long_args})).await;
     let id: Value = serde_json::from_str(started["content"][0]["text"].as_str().unwrap()).unwrap();
-    let limited = call(&k, "native_start", json!({"program":"sleep","args":["30"],"timeout_ms":100})).await;
+    let limited = call(&k, "native_start", json!({"program":program,"args":long_args,"timeout_ms":100})).await;
     let limited: Value = serde_json::from_str(limited["content"][0]["text"].as_str().unwrap()).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(800)).await;
     let list = call(&k, "native_list", json!({})).await;
@@ -718,33 +737,33 @@ async fn background_commands_have_no_foreground_timeout() {
 }
 
 /// Approval records describe the timeout that will actually apply.
-#[cfg(unix)]
 #[tokio::test]
 async fn approval_records_effective_timeout() {
     let (_t, h, _p, k) = setup(false).await;
-    admin(&h, Action::Set { program: "sleep".into(), mode: Mode::Ask }).unwrap();
+    let (program, args) = sleep_command(0);
+    admin(&h, Action::Set { program: program.into(), mode: Mode::Ask }).unwrap();
     let requests = || show(&h)["requests"].as_object().unwrap().values().cloned().collect::<Vec<_>>();
     let pending = |background: bool| {
         requests().into_iter().find(|r| r["background"] == background).unwrap()
     };
-    call(&k, "native_run", json!({"program":"sleep","args":["0"]})).await;
+    call(&k, "native_run", json!({"program":program,"args":args})).await;
     assert_eq!(pending(false)["timeout_ms"], 600_000);
-    call(&k, "native_start", json!({"program":"sleep","args":["0"]})).await;
+    call(&k, "native_start", json!({"program":program,"args":args})).await;
     assert!(pending(true)["timeout_ms"].is_null(), "{:?}", requests());
 }
 
 /// Without a default timeout, the number of running background commands stays bounded.
-#[cfg(unix)]
 #[tokio::test]
 async fn background_commands_are_capped() {
     let (_t, h, _p, k) = setup(false).await;
-    admin(&h, Action::Set { program: "sleep".into(), mode: Mode::Allow }).unwrap();
+    let (program, args) = sleep_command(30);
+    admin(&h, Action::Set { program: program.into(), mode: Mode::Allow }).unwrap();
     let mut ids = vec![];
     for _ in 0..32 {
-        let r = call(&k, "native_start", json!({"program":"sleep","args":["30"]})).await;
+        let r = call(&k, "native_start", json!({"program":program,"args":args})).await;
         ids.push(serde_json::from_str::<Value>(r["content"][0]["text"].as_str().unwrap()).unwrap());
     }
-    let over = call(&k, "native_start", json!({"program":"sleep","args":["30"]})).await;
+    let over = call(&k, "native_start", json!({"program":program,"args":args})).await;
     assert_eq!(over["isError"], true, "{over}");
     assert!(over.to_string().contains("32 background processes already running"), "{over}");
     for id in ids {

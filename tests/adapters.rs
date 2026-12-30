@@ -1778,7 +1778,6 @@ async fn qa_adapter_schema_paths_and_budgets() {
     assert_eq!(fs::read(output.path().join("qa/shot.png")).unwrap(), b"image");
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn kernel_usage_captures_child_stderr_and_resets_streak() {
     let (dir, kernel, _, _) = boot_with_stubs().await;
@@ -1789,11 +1788,12 @@ async fn kernel_usage_captures_child_stderr_and_resets_streak() {
     )
     .unwrap();
     let stubs = dir.path().join("stubs");
-    write_stub(
-        &stubs,
-        "ffmpeg-stub",
-        "#!/bin/sh\necho broken >&2\necho TOKEN=hidden >&2\nexit 3\n",
-    );
+    let failing_stub = if cfg!(windows) {
+        "@echo off\necho broken>&2\necho TOKEN=hidden>&2\nexit /b 3\n"
+    } else {
+        "#!/bin/sh\necho broken >&2\necho TOKEN=hidden >&2\nexit 3\n"
+    };
+    write_stub(&stubs, "ffmpeg-stub", failing_stub);
     let run = || {
         kernel.adapter_run(
             "default",

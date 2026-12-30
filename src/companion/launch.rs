@@ -781,7 +781,6 @@ pub(crate) async fn log(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     #[tokio::test]
     async fn background_output_and_stop() {
         let dir = tempfile::tempdir().unwrap();
@@ -794,15 +793,17 @@ mod tests {
             companion: hub.clone(),
             updater: crate::updater::UpdateHub::new(home, false),
         };
-        let Json(result) = launch(
-            State(state.clone()),
-            Json(json!({"command":"sh -c 'echo first-$OSMINIAI_AGENT_COMMAND; echo second >&2; sleep 20 & wait'"})),
-        )
-        .await
-        .unwrap();
+        let command = if cfg!(windows) {
+            "cmd.exe /d /c 'echo first-%OSMINIAI_AGENT_COMMAND%& echo second>&2& ping -n 21 127.0.0.1'"
+        } else {
+            "sh -c 'echo first-$OSMINIAI_AGENT_COMMAND; echo second >&2; sleep 20 & wait'"
+        };
+        let Json(result) = launch(State(state.clone()), Json(json!({"command": command})))
+            .await
+            .unwrap();
         let id = result["id"].as_str().unwrap().to_owned();
         let mut bytes = String::new();
-        for _ in 0..100 {
+        for _ in 0..300 {
             let Json(chunk) = log(
                 State(state.clone()),
                 Path(id.clone()),
@@ -819,9 +820,9 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         let _ = stop(State(state), Path(id)).await.unwrap();
-        assert!(bytes.contains("first-1") && bytes.contains("second"));
+        assert!(bytes.contains("first-1") && bytes.contains("second"), "{bytes:?}");
         assert_eq!(hub.runs().lock()[0].status, "stopped");
-        for _ in 0..100 {
+        for _ in 0..300 {
             if hub.active_count() == 0 {
                 return;
             }
@@ -830,7 +831,6 @@ mod tests {
         panic!("child pipes stayed open");
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn saved_agent_logs_literal_task() {
         let dir = tempfile::tempdir().unwrap();
@@ -843,10 +843,22 @@ mod tests {
             companion: hub.clone(),
             updater: crate::updater::UpdateHub::new(home, false),
         };
+        #[cfg(unix)]
+        let template_cmd = "/usr/bin/printf '[%s]' {task}".to_string();
+        #[cfg(windows)]
+        let template_cmd = {
+            let script = dir.path().join("literal.js");
+            std::fs::write(
+                &script,
+                "WScript.StdOut.Write('[' + WScript.Arguments(0) + ']');\r\n",
+            )
+            .unwrap();
+            format!("cscript.exe //Nologo //B '{}' {{task}}", script.display())
+        };
         let _ = save_custom(
             State(state.clone()),
             Json(json!({
-                "name":"Literal", "template":"/usr/bin/printf '[%s]' {task}"
+                "name":"Literal", "template":template_cmd
             })),
         )
         .await
@@ -860,7 +872,7 @@ mod tests {
         )
         .await
         .unwrap();
-        for _ in 0..100 {
+        for _ in 0..500 {
             if hub.runs().lock()[0].status != "running" {
                 break;
             }
