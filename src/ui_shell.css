@@ -2793,3 +2793,5 @@ body.shell-ready.view-chat #bot-submit {
 }
 
 #update-pill[hidden] { display: none !important; }
+
+#shell-topbar #update-pill.shell-update-hidden { display: none !important; }
