@@ -2983,3 +2983,14 @@ body.shell-ready.view-chat #bot-thread article p {
 #shell-topbar #update-pill[data-update-visible="false"] {
   display: none !important;
 }
+
+/* Keep the narrow top bar on one row so the mobile details panel starts below it. */
+@media (max-width: 680px) {
+  body #shell-topbar { flex-wrap: nowrap; height: 52px; min-height: 52px; padding: 0 8px; gap: 5px; }
+  body #shell-topbar .shell-topbar-left { flex: 1 1 0; gap: 5px; }
+  body #shell-topbar .shell-topbar-av { display: none; }
+  body #shell-topbar .shell-topbar-right { flex: 0 0 auto; flex-wrap: nowrap; gap: 4px; }
+  body #shell-topbar #live { display: none; }
+  body #shell-topbar #session { width: 98px; min-width: 90px; max-width: 98px; padding: 0 24px 0 8px; background-position: right 7px center; }
+  body #shell-topbar #shell-toggle-details { padding: 5px 7px; }
+}
