@@ -1,9 +1,8 @@
 use crate::{companion::team, OsMiniError as E, Result};
 use serde_json::{json, Value};
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-};
+use std::{env, fs, path::Path};
+#[cfg(any(target_os = "linux", test))]
+use std::path::PathBuf;
 
 #[cfg(windows)]
 fn hidden_powershell() -> std::process::Command {

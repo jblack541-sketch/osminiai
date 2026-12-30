@@ -18,7 +18,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Run targeted unit tests for Batch 2 features on Linux
         run: |
-          cargo test --locked --lib -- wifi_firewall model_match install:: setup:: tools::
+          cargo test --locked --lib -- wifi_firewall model_match install:: setup:: tools:: auto_update::
 
   windows-unit-tests:
     runs-on: windows-latest
@@ -28,7 +28,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Run targeted unit tests for Batch 2 features on Windows
         run: |
-          cargo test --locked --lib -- wifi_firewall model_match install:: setup:: tools::
+          cargo test --locked --lib -- wifi_firewall model_match install:: setup:: tools:: auto_update::
 
   linux-arm64-gaps:
     runs-on: ubuntu-24.04-arm
@@ -77,7 +77,7 @@ jobs:
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\ev" | Out-Null
           $env:OSMINIAI_PREFIX = "$env:RUNNER_TEMP\inst"
           & scripts/install.ps1 -Version 1.9.17 -NoPath *>&1 | Tee-Object "$env:RUNNER_TEMP\ev\install-windows.log"
-          $exe = Join-Path $env:OSMINIAI_PREFIX "current\osminiai.exe"
+          $exe = Join-Path $env:OSMINIAI_PREFIX "OSminiAI\current\osminiai.exe"
           & $exe --version *>&1 | Tee-Object "$env:RUNNER_TEMP\ev\version-windows.log"
           & scripts/install.ps1 -Uninstall -NoPath *>&1 | Tee-Object "$env:RUNNER_TEMP\ev\uninstall-windows.log"
           if (Test-Path $exe) { throw "osminiai.exe still present after uninstall" }

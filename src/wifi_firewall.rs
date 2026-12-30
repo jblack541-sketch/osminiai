@@ -4,10 +4,10 @@
 const WARNING: &str = "Windows marks your Wi-Fi as Public, but the firewall allows Mini on Private networks only. On trusted Wi-Fi, go to Settings → Network & internet → Wi-Fi → your network → Private network, or allow TCP port 7429 for OSminiAI-Desktop on the Public profile. Built-in Tailscale works regardless.";
 
 #[cfg(any(target_os = "linux", test))]
-const LINUX_UFW_WARNING: &str = "Linux firewall (UFW) is active and does not appear to allow TCP port 7429. To connect from other devices on your network, allow TCP port 7429 (for example: sudo ufw allow 7429/tcp), or use built-in Tailscale which works regardless.";
+const LINUX_UFW_WARNING: &str = "Linux firewall (UFW) is active and does not appear to allow TCP port 7429. To connect from other devices on your network, allow TCP port 7429 in UFW, or use built-in Tailscale which works regardless.";
 
 #[cfg(any(target_os = "linux", test))]
-const LINUX_FIREWALLD_WARNING: &str = "Linux firewall (firewalld) is active and does not appear to allow TCP port 7429. To connect from other devices on your network, allow TCP port 7429 (for example: sudo firewall-cmd --add-port=7429/tcp --permanent && sudo firewall-cmd --reload), or use built-in Tailscale which works regardless.";
+const LINUX_FIREWALLD_WARNING: &str = "Linux firewall (firewalld) is active and does not appear to allow TCP port 7429. To connect from other devices on your network, allow TCP port 7429 in firewalld, or use built-in Tailscale which works regardless.";
 
 #[cfg(any(windows, test))]
 #[derive(serde::Deserialize)]

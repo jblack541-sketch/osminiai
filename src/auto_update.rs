@@ -580,6 +580,26 @@ impl Install {
     }
 }
 
+#[cfg(not(windows))]
+pub(crate) fn install_managed_archive(
+    target: &Path,
+    archive_path: &Path,
+    version: &str,
+) -> Result<bool> {
+    let install = Install::from_exe(target.to_path_buf())?;
+    if !install.managed {
+        return Ok(false);
+    }
+    let mut lock = install.lock()?;
+    let _guard = lock.write()?;
+    let mut state = install.state()?;
+    install.stage_bundle_from_archive(archive_path, version)?;
+    install.switch(Some(version), &mut state)?;
+    state.staged = None;
+    install.save(&state)?;
+    Ok(true)
+}
+
 pub fn control(mode: Option<&str>, machine: bool) -> Result<()> {
     let install = Install::locate()?;
     let mut lock = install.lock()?;

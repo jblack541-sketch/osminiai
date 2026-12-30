@@ -371,7 +371,13 @@ impl UpdateHub {
         let deferred = windows::bundle(&new_binary, &target, relaunch)?;
         #[cfg(not(windows))]
         let deferred = {
-            install_unix_release(&new_binary, &target)?;
+            if !crate::auto_update::install_managed_archive(
+                &target,
+                &downloaded.archive_path,
+                &info.version,
+            )? {
+                install_unix_release(&new_binary, &target)?;
+            }
             false
         };
         // Deferred files are staged beside their installed targets, outside work.

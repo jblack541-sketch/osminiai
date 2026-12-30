@@ -92,7 +92,7 @@ document.getElementById('out').textContent='clicked name='+document.getElementBy
     # #32: Windows shortcuts, desktop control, desktop binary check
     p_setup = subprocess.run([exe, '--home', str(home), '--no-update-check', 'setup', '--shortcut', '--autostart', '--json'], env=env, text=True, capture_output=True, timeout=60)
     p_unsetup = subprocess.run([exe, '--home', str(home), '--no-update-check', 'setup', '--uninstall', '--yes', '--json'], env=env, text=True, capture_output=True, timeout=60)
-    p_dc_on = subprocess.run([exe, '--home', str(home), '--no-update-check', 'host', 'desktop', 'on'], env=env, text=True, capture_output=True, timeout=30)
+    p_dc_on = subprocess.run([exe, '--home', str(home), '--no-update-check', 'host', 'desktop', 'screenshot'], env=env, text=True, capture_output=True, timeout=30)
     mcp_proc = subprocess.Popen([exe, '--home', str(home), '--no-update-check', '--no-mini', 'mcp'], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     dc_win_resp = ''
     try:

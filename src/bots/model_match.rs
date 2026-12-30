@@ -341,7 +341,6 @@ fn is_software_windows_adapter(name: &str) -> bool {
 pub(crate) fn parse_windows_gpu_output(text: &str) -> (bool, Option<f64>) {
     let mut found_real_gpu = false;
     let mut max_bytes: u64 = 0;
-    let mut unnamed_max_bytes: u64 = 0;
 
     for raw in text.lines() {
         let line = raw.trim();
@@ -354,12 +353,6 @@ pub(crate) fn parse_windows_gpu_output(text: &str) -> (bool, Option<f64>) {
             .unwrap_or((line, ""));
         let name = name_raw.trim();
         let bytes = mem_raw.trim().parse::<u64>().ok().filter(|&b| b > 0);
-        if name.is_empty() {
-            if let Some(b) = bytes {
-                unnamed_max_bytes = unnamed_max_bytes.max(b);
-            }
-            continue;
-        }
         if is_software_windows_adapter(name) {
             continue;
         }
@@ -372,11 +365,10 @@ pub(crate) fn parse_windows_gpu_output(text: &str) -> (bool, Option<f64>) {
     if !found_real_gpu {
         return (false, None);
     }
-    let best_bytes = max_bytes.max(unnamed_max_bytes);
-    if best_bytes == 0 {
+    if max_bytes == 0 {
         return (true, None);
     }
-    let gb = ((best_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) * 10.0).round() / 10.0;
+    let gb = ((max_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) * 10.0).round() / 10.0;
     (true, Some(gb))
 }
 
@@ -679,6 +671,7 @@ Intel(R) Arc(TM) A380 Graphics|6442450944
         // Empty input
         assert_eq!(parse_windows_gpu_output(""), (false, None));
         assert_eq!(parse_windows_gpu_output("   \n\n"), (false, None));
+        assert_eq!(parse_windows_gpu_output("|17179869184\n"), (false, None));
     }
 }
 
