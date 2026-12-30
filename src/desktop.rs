@@ -1,14 +1,28 @@
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 pub const DESKTOP_EXE_NAME: &str = "OSminiAI-Desktop.exe";
+#[cfg(not(windows))]
+pub const DESKTOP_EXE_NAME: &str = "osminiai-desktop";
 pub const DESKTOP_WINDOW_TITLE: &str = "OSminiAI";
+pub const DESKTOP_MINI_TITLE: &str = "OSminiAI Mini";
 pub const DESKTOP_WINDOW_WIDTH: f64 = 1180.0;
 pub const DESKTOP_WINDOW_HEIGHT: f64 = 780.0;
 
 pub fn desktop_exe_beside(cli_exe: &Path) -> Option<PathBuf> {
     let dir = cli_exe.parent()?;
     let candidate = dir.join(DESKTOP_EXE_NAME);
-    candidate.is_file().then_some(candidate)
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    #[cfg(not(windows))]
+    {
+        let fallback = dir.join("OSminiAI-Desktop");
+        if fallback.is_file() {
+            return Some(fallback);
+        }
+    }
+    None
 }
 
 pub fn should_handoff_to_desktop(args_len: usize, desktop_exe: Option<&Path>) -> bool {
@@ -56,7 +70,24 @@ mod tests {
             assert!(!should_handoff_to_desktop(1, Some(desktop.as_path())));
         }
         assert_eq!(DESKTOP_WINDOW_TITLE, "OSminiAI");
+        assert_eq!(DESKTOP_MINI_TITLE, "OSminiAI Mini");
         assert_eq!(DESKTOP_WINDOW_WIDTH, 1180.0);
         assert_eq!(DESKTOP_WINDOW_HEIGHT, 780.0);
+        if cfg!(windows) {
+            assert_eq!(DESKTOP_EXE_NAME, "OSminiAI-Desktop.exe");
+        } else {
+            assert_eq!(DESKTOP_EXE_NAME, "osminiai-desktop");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn linux_falls_back_to_legacy_desktop_binary_name() {
+        let dir = tempdir().unwrap();
+        let cli = dir.path().join("osminiai");
+        fs::write(&cli, b"cli").unwrap();
+        let legacy = dir.path().join("OSminiAI-Desktop");
+        fs::write(&legacy, b"gui").unwrap();
+        assert_eq!(desktop_exe_beside(&cli).as_deref(), Some(legacy.as_path()));
     }
 }

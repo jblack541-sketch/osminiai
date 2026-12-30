@@ -1198,8 +1198,11 @@ fn execute(o: Options, remove: bool) -> Result<String> {
         if !cfg!(windows) {
             bin = bin.canonicalize()?;
         }
-        if bin.file_stem().is_some_and(|s| s == "OSminiAI-Desktop") {
-            bin.set_file_name("osminiai.exe");
+        if bin
+            .file_stem()
+            .is_some_and(|s| s == "OSminiAI-Desktop" || s == "osminiai-desktop")
+        {
+            bin.set_file_name(format!("osminiai{}", env::consts::EXE_SUFFIX));
         }
     }
     let mut lines = vec![];

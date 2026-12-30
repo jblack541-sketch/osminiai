@@ -1,0 +1,69 @@
+name: linux-desktop-test
+
+on:
+  push:
+    branches:
+      - "wip/linux-desktop"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-desktop:
+    name: linux-desktop-x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux GTK3, WebKitGTK, Xvfb, Openbox, and D-Bus test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            pkg-config \
+            xvfb \
+            openbox \
+            dbus-x11 \
+            scrot \
+            imagemagick \
+            xdotool \
+            x11-utils \
+            python3-dbus \
+            python3-gi \
+            python3-pil
+
+      - name: Run desktop and setup unit tests
+        run: |
+          cargo test --locked --lib -- desktop cli::setup
+
+      - name: Build osminiai and osminiai-desktop with desktop-gui feature
+        run: |
+          cargo build --locked --bin osminiai --bin osminiai-desktop --features desktop-gui
+          cargo check --locked --all-targets --features desktop-gui
+
+      - name: Run Linux native desktop, Desktop Mini, and SNI tray E2E test
+        run: |
+          mkdir -p "$RUNNER_TEMP/linux-desktop-proof"
+          xvfb-run -a -s "-screen 0 1280x900x24" \
+            dbus-run-session -- \
+            python3 scripts/test-linux-desktop.py \
+              --cli-bin target/debug/osminiai \
+              --desktop-bin target/debug/osminiai-desktop \
+              --out-dir "$RUNNER_TEMP/linux-desktop-proof"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-desktop-proof
+          path: |
+            ${{ runner.temp }}/linux-desktop-proof/desktop-window.png
+            ${{ runner.temp }}/linux-desktop-proof/desktop-mini.png
+            ${{ runner.temp }}/linux-desktop-proof/linux-desktop-report.json
+            ${{ runner.temp }}/linux-desktop-proof/osminiai-desktop.log
+          if-no-files-found: warn
