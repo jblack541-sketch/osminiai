@@ -149,10 +149,10 @@ pub(super) struct Engine {
 impl Engine {
     pub(super) fn load(model: &Path, library: &Path) -> Result<Self, &'static str> {
         let library = library.canonicalize().map_err(|_| "ONNX Runtime missing")?;
-        static ORT_ENV: std::sync::OnceLock<std::sync::Arc<ort::environment::Environment>> =
+        static ORT_ENV: std::sync::OnceLock<ort::environment::Environment> =
             std::sync::OnceLock::new();
         let env = if let Some(existing) = ORT_ENV.get() {
-            existing.clone()
+            existing
         } else {
             let built = ort::init_from(library)
                 .map_err(|_| {
@@ -164,10 +164,10 @@ impl Engine {
                 })?
                 .build()
                 .map_err(|_| "ONNX Runtime unavailable")?;
-            let _ = ORT_ENV.set(built.clone());
-            ORT_ENV.get().cloned().unwrap_or(built)
+            let _ = ORT_ENV.set(built);
+            ORT_ENV.get().ok_or("ONNX Runtime unavailable")?
         };
-        let session = Session::builder(&env)
+        let session = Session::builder(env)
             .map_err(|_| "session unavailable")?
             .with_intra_threads(2)
             .map_err(|_| "thread setup failed")?
