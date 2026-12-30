@@ -226,7 +226,7 @@ impl LinuxDesktopDirs {
         let data_home = xdg_data_home
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| user_home.join(".local/share"));
+            .unwrap_or_else(|| user_home.join(".local").join("share"));
         let config_home = xdg_config_home
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
@@ -382,9 +382,9 @@ mod tests {
         apply_linux_desktop_entries(&dirs, exe, &osminiai_home, true, true, false, &mut result)
             .unwrap();
 
-        let app_file = user_home.join(".local/share/applications/osminiai.desktop");
+        let app_file = user_home.join(".local").join("share").join("applications").join("osminiai.desktop");
         let desktop_file = user_home.join("Desktop/osminiai.desktop");
-        let autostart_file = user_home.join(".config/autostart/osminiai.desktop");
+        let autostart_file = user_home.join(".config").join("autostart").join("osminiai.desktop");
 
         assert!(app_file.is_file());
         assert!(desktop_file.is_file());
