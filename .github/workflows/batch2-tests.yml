@@ -1,0 +1,106 @@
+name: batch2-tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "wip/batch2-gaps"
+    paths:
+      - ".github/workflows/batch2-tests.yml"
+      - "scripts/test-batch2-gaps.py"
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: "#20 One-line install and uninstall on Linux x86_64"
+        run: |
+          mkdir -p "$RUNNER_TEMP/ev"
+          bash scripts/install.sh --version 1.9.17 --prefix "$RUNNER_TEMP/inst" --no-modify-path | tee "$RUNNER_TEMP/ev/install-linux-x86_64.log"
+          "$RUNNER_TEMP/inst/bin/osminiai" --version | tee "$RUNNER_TEMP/ev/version-linux-x86_64.log"
+          bash scripts/install.sh --prefix "$RUNNER_TEMP/inst" --no-modify-path --uninstall | tee "$RUNNER_TEMP/ev/uninstall-linux-x86_64.log"
+          test ! -e "$RUNNER_TEMP/inst/bin/osminiai"
+          echo "UNINSTALL_VERIFIED=true" >> "$RUNNER_TEMP/ev/uninstall-linux-x86_64.log"
+      - name: "#10 CPU-only Ollama chat on Linux with tiny model"
+        run: |
+          bash scripts/install.sh --version 1.9.17 --prefix "$RUNNER_TEMP/ollama-app" --no-modify-path
+          curl -fsSL https://ollama.com/install.sh | sh
+          ollama serve > "$RUNNER_TEMP/ev/ollama-serve.log" 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:11434/api/tags >/dev/null && break; sleep 1; done
+          ollama pull smollm2:135m
+          python3 scripts/test-batch2-gaps.py linux-ollama "$RUNNER_TEMP/ollama-app/bin/osminiai" "$RUNNER_TEMP/ev/ollama" smollm2:135m
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch2-linux-x86_64
+          path: ${{ runner.temp }}/ev
+          if-no-files-found: warn
+
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: "#20 One-line install and uninstall on Linux ARM64"
+        run: |
+          mkdir -p "$RUNNER_TEMP/ev"
+          bash scripts/install.sh --version 1.9.17 --prefix "$RUNNER_TEMP/inst" --no-modify-path | tee "$RUNNER_TEMP/ev/install-linux-arm64.log"
+          "$RUNNER_TEMP/inst/bin/osminiai" --version | tee "$RUNNER_TEMP/ev/version-linux-arm64.log"
+          bash scripts/install.sh --prefix "$RUNNER_TEMP/inst" --no-modify-path --uninstall | tee "$RUNNER_TEMP/ev/uninstall-linux-arm64.log"
+          test ! -e "$RUNNER_TEMP/inst/bin/osminiai"
+          echo "UNINSTALL_VERIFIED=true" >> "$RUNNER_TEMP/ev/uninstall-linux-arm64.log"
+      - name: "#19 ARM real update and rollback (1.9.16 -> 1.9.17 -> rollback)"
+        run: |
+          bash scripts/install.sh --version 1.9.16 --prefix "$RUNNER_TEMP/rb" --no-modify-path | tee "$RUNNER_TEMP/ev/arm-rollback.log"
+          v0=$("$RUNNER_TEMP/rb/bin/osminiai" --version)
+          echo "BEFORE_UPDATE=$v0" | tee -a "$RUNNER_TEMP/ev/arm-rollback.log"
+          "$RUNNER_TEMP/rb/bin/osminiai" update --yes 2>&1 | tee -a "$RUNNER_TEMP/ev/arm-rollback.log"
+          v1=$("$RUNNER_TEMP/rb/bin/osminiai" --version)
+          echo "AFTER_UPDATE=$v1" | tee -a "$RUNNER_TEMP/ev/arm-rollback.log"
+          "$RUNNER_TEMP/rb/bin/osminiai" update --rollback 2>&1 | tee -a "$RUNNER_TEMP/ev/arm-rollback.log"
+          v2=$("$RUNNER_TEMP/rb/bin/osminiai" --version)
+          echo "AFTER_ROLLBACK=$v2" | tee -a "$RUNNER_TEMP/ev/arm-rollback.log"
+          echo "$v1" | grep -q "1.9.17"
+          echo "$v2" | grep -q "1.9.16"
+          echo "ARM_ROLLBACK_VERIFIED=true" | tee -a "$RUNNER_TEMP/ev/arm-rollback.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch2-linux-arm64
+          path: ${{ runner.temp }}/ev
+          if-no-files-found: warn
+
+  windows-x86_64:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: "#20 One-line install and uninstall on Windows"
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\ev" | Out-Null
+          $env:OSMINIAI_PREFIX = "$env:RUNNER_TEMP\inst"
+          & scripts/install.ps1 -Version 1.9.17 -NoPath *>&1 | Tee-Object "$env:RUNNER_TEMP\ev\install-windows.log"
+          & "$env:RUNNER_TEMP\inst\osminiai.exe" --version *>&1 | Tee-Object "$env:RUNNER_TEMP\ev\version-windows.log"
+          & scripts/install.ps1 -Uninstall -NoPath *>&1 | Tee-Object "$env:RUNNER_TEMP\ev\uninstall-windows.log"
+          if (Test-Path "$env:RUNNER_TEMP\inst\osminiai.exe") { throw "osminiai.exe still present after uninstall" }
+          "UNINSTALL_VERIFIED=true" | Add-Content "$env:RUNNER_TEMP\ev\uninstall-windows.log"
+      - name: "#7 Windows browser, #22 Windows Send, #32 Windows shortcuts & desktop control"
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/ev/win"
+          curl -fSL --retry 3 "https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.17/osminiai-v1.9.17-win64.zip" -o "$RUNNER_TEMP/win1917.zip"
+          python -m zipfile -e "$RUNNER_TEMP/win1917.zip" "$RUNNER_TEMP/win1917"
+          exe="$(find "$RUNNER_TEMP/win1917" -maxdepth 2 -name osminiai.exe | head -n 1)"
+          python scripts/test-batch2-gaps.py windows "$exe" "$RUNNER_TEMP/ev/win"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch2-windows-x86_64
+          path: ${{ runner.temp }}/ev
+          if-no-files-found: warn
