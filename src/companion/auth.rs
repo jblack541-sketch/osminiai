@@ -247,7 +247,7 @@ async fn start_server(s: &DashboardState, name: &str) -> Result<Json<Flow>, Stat
     if !matches!(name, "Ollama" | "LM Studio") {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let args = program(&Search::system(), name).ok_or(StatusCode::NOT_FOUND)?;
+    let args = program(&Search::for_home(&s.kernel.config().home), name).ok_or(StatusCode::NOT_FOUND)?;
     let mut cmd = tokio::process::Command::new(&args[0]);
     cmd.args(&args[1..])
         .env(crate::native::AGENT_MARKER, "1")
@@ -377,8 +377,9 @@ pub(crate) async fn list(State(s): State<DashboardState>) -> Json<Value> {
     tokio::spawn(async move {
         let mut tasks = tokio::task::JoinSet::new();
         // Scan the Windows program roots once for all concurrent checks.
-        let scan = tokio::task::spawn_blocking(|| {
-            let search = Search::system();
+        let home_for_scan = s.kernel.config().home.clone();
+        let scan = tokio::task::spawn_blocking(move || {
+            let search = Search::for_home(&home_for_scan);
             let mut programs = std::collections::HashMap::new();
             for name in METHODS
                 .iter()
@@ -455,7 +456,7 @@ pub(crate) async fn start(
                         .is_some_and(|a| a.eq_ignore_ascii_case("agy")))
         })
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let args = program(&Search::system(), m.name).ok_or(StatusCode::NOT_FOUND)?;
+    let args = program(&Search::for_home(&s.kernel.config().home), m.name).ok_or(StatusCode::NOT_FOUND)?;
     let provider = match input.get("provider").and_then(Value::as_str) {
         None | Some("OpenAI") => "OpenAI",
         Some("GitHub Copilot") => "GitHub Copilot",

@@ -141,8 +141,24 @@ impl Search {
                 PathBuf::from(prefix).join("bin")
             });
         }
+        s.add_portable_tools(&crate::config::default_home());
         s.bins.retain(|p| p.is_dir());
         s
+    }
+    pub fn for_home(osminiai_home: &Path) -> Self {
+        let mut s = Self::system();
+        s.add_portable_tools(osminiai_home);
+        s.bins.retain(|p| p.is_dir());
+        s
+    }
+    pub fn add_portable_tools(&mut self, osminiai_home: &Path) {
+        for tool in crate::tools::list_installed(osminiai_home) {
+            if let Some(dir) = Path::new(&tool.binary).parent() {
+                if !dir.as_os_str().is_empty() && !self.bins.iter().any(|p| p == dir) {
+                    self.bins.push(dir.to_path_buf());
+                }
+            }
+        }
     }
     pub fn user_bins(&mut self) {
         for dir in [
@@ -279,4 +295,36 @@ fn ollama_manifest_name() {
         model(home.path()).as_deref(),
         Some("abliterant/qwen3.5-rana:9b")
     );
+}
+
+#[cfg(test)]
+#[test]
+fn portable_tools_in_home_are_discovered() {
+    let home = tempfile::tempdir().unwrap();
+    let ollama_bin = home.path().join("tools/ollama/bin/ollama");
+    let node_bin = home.path().join("tools/node/node-v22-linux-x64/bin/node");
+    for (name, bin) in [("ollama", &ollama_bin), ("node", &node_bin)] {
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(bin, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manifest = serde_json::json!({
+            "name": name,
+            "path": home.path().join("tools").join(name).display().to_string(),
+            "binary": bin.display().to_string(),
+            "source": "test"
+        });
+        fs::write(
+            home.path().join("tools").join(name).join("osminiai-tool.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+    let mut search = Search::default();
+    search.add_portable_tools(home.path());
+    assert!(search.candidates("ollama").any(|p| p == ollama_bin));
+    assert!(search.candidates("node").any(|p| p == node_bin));
 }

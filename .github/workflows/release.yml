@@ -76,6 +76,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Cross-platform check
         run: cargo check --locked --all-targets --features desktop-gui
+      - name: Run Windows tests
+        run: cargo test --locked --all-targets
       - name: Fetch pinned browser
         shell: bash
         run: |

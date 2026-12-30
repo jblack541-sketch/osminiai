@@ -328,11 +328,67 @@ pub fn recommend(job: &Job, setup: &Setup) -> Recommendation {
     }
 }
 
+#[cfg(any(windows, test))]
+fn is_software_windows_adapter(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.contains("microsoft basic display adapter")
+        || lower.contains("microsoft basic render driver")
+        || lower.contains("microsoft remote display adapter")
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn parse_windows_gpu_output(text: &str) -> (bool, Option<f64>) {
+    let mut found_real_gpu = false;
+    let mut max_bytes: u64 = 0;
+    let mut unnamed_max_bytes: u64 = 0;
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (name_raw, mem_raw) = line
+            .split_once('|')
+            .or_else(|| line.split_once('\t'))
+            .unwrap_or((line, ""));
+        let name = name_raw.trim();
+        let bytes = mem_raw.trim().parse::<u64>().ok().filter(|&b| b > 0);
+        if name.is_empty() {
+            if let Some(b) = bytes {
+                unnamed_max_bytes = unnamed_max_bytes.max(b);
+            }
+            continue;
+        }
+        if is_software_windows_adapter(name) {
+            continue;
+        }
+        found_real_gpu = true;
+        if let Some(b) = bytes {
+            max_bytes = max_bytes.max(b);
+        }
+    }
+
+    if !found_real_gpu {
+        return (false, None);
+    }
+    let best_bytes = max_bytes.max(unnamed_max_bytes);
+    if best_bytes == 0 {
+        return (true, None);
+    }
+    let gb = ((best_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) * 10.0).round() / 10.0;
+    (true, Some(gb))
+}
+
 fn gpu_memory() -> (bool, Option<f64>) {
-    let out = Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
-        .output();
-    if let Ok(o) = out {
+    let mut nvidia = Command::new("nvidia-smi");
+    nvidia.args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        nvidia.creation_flags(0x0800_0000);
+    }
+    if let Ok(o) = nvidia.output() {
         if o.status.success() {
             let text = String::from_utf8_lossy(&o.stdout);
             if let Some(mb) = text
@@ -344,10 +400,41 @@ fn gpu_memory() -> (bool, Option<f64>) {
             }
         }
     }
-    let gpu = std::env::var_os("OSMINIAI_NO_GPU").is_none()
-        && (cfg!(windows) || Path::new("/dev/dri").exists());
-    // Windows without nvidia-smi: assume a graphics card may exist but memory is unknown.
-    (gpu && !cfg!(windows), None)
+    if std::env::var_os("OSMINIAI_NO_GPU").is_some() {
+        return (false, None);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const SCRIPT: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+Get-CimInstance Win32_VideoController | ForEach-Object {
+    "$($_.Name)|$($_.AdapterRAM)"
+}
+Get-ItemProperty 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\*' | ForEach-Object {
+    $n = $_.DriverDesc
+    if (-not $n) { $n = $_.'HardwareInformation.AdapterString' }
+    $m = $_.'HardwareInformation.qwMemorySize'
+    if ($m -is [byte[]]) { $m = [BitConverter]::ToUInt64($m, 0) }
+    if ($n -or $m) { "$n|$m" }
+}
+"#;
+        if let Ok(o) = Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .output()
+        {
+            if o.status.success() {
+                return parse_windows_gpu_output(&String::from_utf8_lossy(&o.stdout));
+            }
+        }
+        (false, None)
+    }
+    #[cfg(not(windows))]
+    {
+        (Path::new("/dev/dri").exists(), None)
+    }
 }
 
 /// Check what is set up and responding. Read-only, local requests only.
@@ -549,6 +636,49 @@ mod tests {
         assert!(!plan.to_string().contains("burst-llm"));
         let p = job("Private notes");
         assert_eq!(test_plan(&p, &setup_all(), true)["requests"], 1);
+    }
+
+    #[test]
+    fn parse_windows_gpu_output_detects_amd_intel_and_large_vram() {
+        // AMD Radeon with 8 GB VRAM
+        assert_eq!(
+            parse_windows_gpu_output("AMD Radeon RX 6600|8589934592\n"),
+            (true, Some(8.0))
+        );
+        // Intel Arc with AdapterRAM capped at ~4 GB and registry qwMemorySize at 16 GB
+        let intel = "\
+Intel(R) Arc(TM) A770 Graphics|4293918720
+Intel(R) Arc(TM) A770 Graphics|17179869184
+";
+        assert_eq!(parse_windows_gpu_output(intel), (true, Some(16.0)));
+        // Larger discrete GPU wins over integrated GPU
+        let dual = "\
+Intel(R) UHD Graphics 770|134217728
+AMD Radeon RX 7900 XTX|4293918720
+AMD Radeon RX 7900 XTX|25769803776
+";
+        assert_eq!(parse_windows_gpu_output(dual), (true, Some(24.0)));
+        // Real GPU with missing VRAM reports (true, None)
+        assert_eq!(
+            parse_windows_gpu_output("AMD Radeon(TM) Graphics|\n"),
+            (true, None)
+        );
+        // Software adapters are ignored
+        let software_only = "\
+Microsoft Basic Display Adapter|0
+Microsoft Basic Render Driver|1073741824
+Microsoft Remote Display Adapter|2147483648
+";
+        assert_eq!(parse_windows_gpu_output(software_only), (false, None));
+        // Real GPU alongside software adapter still detected
+        let mixed = "\
+Microsoft Basic Display Adapter|4294967296
+Intel(R) Arc(TM) A380 Graphics|6442450944
+";
+        assert_eq!(parse_windows_gpu_output(mixed), (true, Some(6.0)));
+        // Empty input
+        assert_eq!(parse_windows_gpu_output(""), (false, None));
+        assert_eq!(parse_windows_gpu_output("   \n\n"), (false, None));
     }
 }
 

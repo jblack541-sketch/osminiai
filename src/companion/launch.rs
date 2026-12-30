@@ -215,7 +215,7 @@ pub(crate) async fn save_custom(
 
 pub(crate) async fn coders(State(state): State<DashboardState>) -> Reply {
     let scan = tokio::task::spawn_blocking(move || {
-        let search = Search::system();
+        let search = Search::for_home(&state.kernel.config().home);
         let mut agents = vec![];
         for &(name, cli, config) in TOOLS {
             if let Some(a) = search.inspect(name, cli, config) {
@@ -265,7 +265,7 @@ pub(crate) async fn launch(State(state): State<DashboardState>, Json(input): Jso
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or(BAD)?;
-        let search = Search::system();
+        let search = Search::for_home(&state.kernel.config().home);
         if let Some(line) = state.companion.prefs().custom_agents.get(agent) {
             let parts = template(line).ok_or(BAD)?;
             let path = resolve(&search, &parts[0]).ok_or(BAD)?;

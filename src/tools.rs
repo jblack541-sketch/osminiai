@@ -227,6 +227,25 @@ pub fn builtin_catalog() -> Vec<ToolCatalogEntry> {
             None,
         ),
         catalog_entry(
+            "ollama",
+            "Run private AI models locally on this computer.",
+            Some("ollama/ollama"),
+            Some("ollama-linux-amd64.tar.zst"),
+            Some("ollama-linux-arm64.tar.zst"),
+            None,
+            Some("sha256sum.txt"),
+            Some("sha256sum.txt"),
+            None,
+            Some("bin/ollama"),
+            Some("ollama.exe"),
+            None,
+            &["--version", "list"],
+            Some("Ollama.Ollama"),
+            None,
+            Some("ollama"),
+            None,
+        ),
+        catalog_entry(
             "node",
             "JavaScript runtime for local tools and scripts.",
             None,
@@ -1090,6 +1109,8 @@ pub fn extract_archive(archive: &Path, dest: &Path, tool_name: &str) -> Result<(
         extract_tar_gz(archive, dest)
     } else if name.ends_with(".tar.xz") || name.ends_with(".txz") {
         extract_tar_xz(archive, dest)
+    } else if name.ends_with(".tar.zst") || name.ends_with(".tzst") {
+        extract_tar_zst(archive, dest)
     } else if name.ends_with(".7z") {
         extract_7z(archive, dest)
     } else {
@@ -1144,6 +1165,57 @@ fn extract_tar_xz(archive: &Path, dest: &Path) -> Result<()> {
     lzma_rs::xz_decompress(&mut reader, &mut tar_bytes)
         .map_err(|e| OsMiniError::Invalid(format!("tar.xz decompress failed: {e}")))?;
     extract_tar_reader(Cursor::new(tar_bytes), dest)
+}
+
+fn extract_tar_zst(archive: &Path, dest: &Path) -> Result<()> {
+    extract_tar_zst_with("zstd", archive, dest)
+}
+
+fn extract_tar_zst_with(program: &str, archive: &Path, dest: &Path) -> Result<()> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.arg("-dc")
+        .arg(archive)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            OsMiniError::NotFound(
+                "zstd is required to extract .tar.zst archives; install zstd (for example: apt install zstd, dnf install zstd, or pacman -S zstd) and try again"
+                    .into(),
+            )
+        } else {
+            OsMiniError::Io(e)
+        }
+    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| OsMiniError::Other("failed to capture zstd stdout".into()))?;
+    let extract_result = extract_tar_reader(stdout, dest);
+    if extract_result.is_err() {
+        let _ = child.kill();
+    }
+    let mut stderr_buf = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut stderr_buf);
+    }
+    let status = child.wait()?;
+    extract_result?;
+    if !status.success() {
+        let detail = stderr_buf.trim();
+        return Err(OsMiniError::Invalid(if detail.is_empty() {
+            format!("zstd decompression failed with {status}")
+        } else {
+            format!("zstd decompression failed: {detail}")
+        }));
+    }
+    Ok(())
 }
 
 fn extract_tar_reader<R: Read>(reader: R, dest: &Path) -> Result<()> {
@@ -1547,7 +1619,16 @@ mod tests {
     #[test]
     fn builtin_catalog_patterns_cover_linux_arm64_and_refuse_blender() {
         let catalog = builtin_catalog();
-        for name in ["ffmpeg", "uv", "node", "jq", "ripgrep", "yt-dlp", "imagemagick"] {
+        for name in [
+            "ffmpeg",
+            "uv",
+            "node",
+            "ollama",
+            "jq",
+            "ripgrep",
+            "yt-dlp",
+            "imagemagick",
+        ] {
             let entry = catalog.iter().find(|item| item.name == name).unwrap();
             let asset = asset_for_os(entry, ToolOs::LinuxArm64)
                 .unwrap_or_else(|| panic!("{name} missing linux-arm64 asset"));
@@ -1585,5 +1666,85 @@ mod tests {
         );
         let node = catalog.iter().find(|item| item.name == "node").unwrap();
         assert_eq!(node.resolver.as_deref(), Some(NODEJS_RESOLVER));
+        let ollama = catalog.iter().find(|item| item.name == "ollama").unwrap();
+        assert_eq!(ollama.github_repo.as_deref(), Some("ollama/ollama"));
+        assert_eq!(
+            asset_for_os(ollama, ToolOs::LinuxX86_64).as_deref(),
+            Some("ollama-linux-amd64.tar.zst")
+        );
+        assert_eq!(
+            asset_for_os(ollama, ToolOs::LinuxArm64).as_deref(),
+            Some("ollama-linux-arm64.tar.zst")
+        );
+        assert_eq!(
+            checksum_for_os(ollama, ToolOs::LinuxX86_64).as_deref(),
+            Some("sha256sum.txt")
+        );
+        assert_eq!(
+            checksum_for_os(ollama, ToolOs::LinuxArm64).as_deref(),
+            Some("sha256sum.txt")
+        );
+        assert_eq!(
+            bin_for_os(ollama, ToolOs::LinuxX86_64).as_deref(),
+            Some("bin/ollama")
+        );
+        assert_eq!(
+            bin_for_os(ollama, ToolOs::LinuxArm64).as_deref(),
+            Some("bin/ollama")
+        );
+    }
+
+    #[test]
+    fn extract_tar_zst_reports_missing_zstd_clearly() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("ollama-linux-amd64.tar.zst");
+        fs::write(&archive, b"not-a-real-archive").unwrap();
+        let dest = dir.path().join("out");
+        fs::create_dir_all(&dest).unwrap();
+        let err = extract_tar_zst_with("osminiai-nonexistent-zstd-binary", &archive, &dest)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.to_lowercase().contains("install zstd"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn extract_tar_zst_unpacks_archive_when_zstd_available() {
+        if !command_exists("zstd") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let tar_path = dir.path().join("sample.tar");
+        let zst_path = dir.path().join("sample.tar.zst");
+        {
+            let file = File::create(&tar_path).unwrap();
+            let mut builder = tar::Builder::new(file);
+            let payload = b"#!/bin/sh\necho ollama\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "bin/ollama", &payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let status = std::process::Command::new("zstd")
+            .args(["-q", "-f"])
+            .arg(&tar_path)
+            .arg("-o")
+            .arg(&zst_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let dest = dir.path().join("out");
+        fs::create_dir_all(&dest).unwrap();
+        extract_archive(&zst_path, &dest, "ollama").unwrap();
+        let extracted = dest.join("bin/ollama");
+        assert!(extracted.is_file());
+        assert_eq!(fs::read(&extracted).unwrap(), b"#!/bin/sh\necho ollama\n");
     }
 }

@@ -3,7 +3,10 @@ use crate::dashboard::DashboardState;
 use axum::{extract::State, http::StatusCode, Json};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{path::PathBuf, process::Stdio};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 use tokio::process::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -11,6 +14,8 @@ enum Installer {
     Npm(&'static str),
     #[cfg(windows)]
     Winget(&'static str),
+    #[cfg(any(target_os = "linux", test))]
+    PortableTool(&'static str),
     Aider,
 }
 use Installer::*;
@@ -30,6 +35,10 @@ const INSTALLERS: &[(&str, Installer)] = &[
     ("Ollama", Winget("Ollama.Ollama")),
     #[cfg(windows)]
     ("Node LTS", Winget("OpenJS.NodeJS.LTS")),
+    #[cfg(target_os = "linux")]
+    ("Ollama", PortableTool("ollama")),
+    #[cfg(target_os = "linux")]
+    ("Node LTS", PortableTool("node")),
 ];
 
 #[derive(Default, Clone, Serialize)]
@@ -44,16 +53,29 @@ struct Tools {
     winget: Option<PathBuf>,
     uv: Option<PathBuf>,
     pipx: Option<PathBuf>,
+    #[cfg(any(target_os = "linux", test))]
+    exe: Option<PathBuf>,
+    #[cfg(any(target_os = "linux", test))]
+    home: Option<PathBuf>,
 }
 impl Tools {
-    fn detect() -> Self {
-        let search = Search::system();
+    fn detect(home: &Path) -> Self {
+        let search = Search::for_home(home);
         let find = |name: &str| search.candidates(name).find(|p| p.is_absolute());
         let node = find("node");
         let npm = node
             .as_ref()
-            .and_then(|p| Some(p.parent()?.join("node_modules/npm/bin/npm-cli.js")))
-            .filter(|p| p.is_file())
+            .and_then(|p| {
+                let dir = p.parent()?;
+                [
+                    Some(dir.join("node_modules/npm/bin/npm-cli.js")),
+                    dir.parent()
+                        .map(|parent| parent.join("lib/node_modules/npm/bin/npm-cli.js")),
+                ]
+                .into_iter()
+                .flatten()
+                .find(|candidate| candidate.is_file())
+            })
             .or_else(|| find("npm"));
         Self {
             node,
@@ -61,6 +83,10 @@ impl Tools {
             winget: find("winget"),
             uv: find("uv"),
             pipx: find("pipx"),
+            #[cfg(any(target_os = "linux", test))]
+            exe: std::env::current_exe().ok(),
+            #[cfg(any(target_os = "linux", test))]
+            home: Some(home.to_path_buf()),
         }
     }
     fn command(&self, installer: Installer) -> Option<Command> {
@@ -103,6 +129,16 @@ impl Tools {
                 ]);
                 c
             }
+            #[cfg(any(target_os = "linux", test))]
+            PortableTool(name) => {
+                let exe = self.exe.as_ref()?;
+                let home = self.home.as_ref()?;
+                let mut c = Command::new(exe);
+                c.arg("--home")
+                    .arg(home)
+                    .args(["--no-update-check", "tools", "install", name]);
+                c
+            }
             Aider => {
                 let mut c = if let Some(uv) = &self.uv {
                     let mut c = Command::new(uv);
@@ -126,8 +162,8 @@ impl Tools {
     }
 }
 
-pub(crate) async fn list() -> Json<Value> {
-    let tools = Tools::detect();
+pub(crate) async fn list(State(s): State<DashboardState>) -> Json<Value> {
+    let tools = Tools::detect(&s.kernel.config().home);
     let agents: Vec<_> = INSTALLERS
         .iter()
         .filter(|(_, installer)| {
@@ -164,7 +200,7 @@ pub(crate) async fn start(
         .as_str()
         .and_then(lookup)
         .ok_or((StatusCode::BAD_REQUEST, "No installer for this agent"))?;
-    let mut cmd = Tools::detect()
+    let mut cmd = Tools::detect(&s.kernel.config().home)
         .command(installer)
         .ok_or((StatusCode::BAD_REQUEST, "Installer unavailable"))?;
     let initial = Status {
@@ -208,7 +244,19 @@ fn installer_lookup_is_fixed() {
     assert_eq!(lookup("Continue").unwrap().1, Npm("@continuedev/cli"));
     assert!(lookup("Codex --force").is_none());
     assert!(lookup("LM Studio").is_none());
-    assert_eq!(lookup("Ollama").is_some(), cfg!(windows));
+    assert_eq!(
+        lookup("Ollama").is_some(),
+        cfg!(windows) || cfg!(target_os = "linux")
+    );
+    assert_eq!(
+        lookup("Node LTS").is_some(),
+        cfg!(windows) || cfg!(target_os = "linux")
+    );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(lookup("Ollama").unwrap().1, PortableTool("ollama"));
+        assert_eq!(lookup("Node LTS").unwrap().1, PortableTool("node"));
+    }
 }
 
 #[test]
@@ -219,6 +267,8 @@ fn installer_arguments_are_separate() {
         winget: None,
         uv: None,
         pipx: None,
+        exe: None,
+        home: None,
     };
     let cmd = tools.command(lookup("Codex").unwrap().1).unwrap();
     assert!(cmd
@@ -238,5 +288,44 @@ fn installer_arguments_are_separate() {
         "tool",
         "install",
         "aider-chat"
+    ]));
+}
+
+#[test]
+fn portable_tool_command_uses_current_exe_and_home() {
+    let mut tools = Tools {
+        node: None,
+        npm: None,
+        winget: None,
+        uv: None,
+        pipx: None,
+        exe: None,
+        home: Some("/tmp/my osminiai home".into()),
+    };
+    assert!(tools.command(PortableTool("ollama")).is_none());
+    tools.exe = Some("/opt/osminiai/osminiai".into());
+    let cmd = tools.command(PortableTool("ollama")).unwrap();
+    assert_eq!(cmd.as_std().get_program(), "/opt/osminiai/osminiai");
+    assert!(cmd.as_std().get_args().eq([
+        "--home",
+        "/tmp/my osminiai home",
+        "--no-update-check",
+        "tools",
+        "install",
+        "ollama"
+    ]));
+    assert!(cmd
+        .as_std()
+        .get_envs()
+        .any(|(key, value)| key == crate::native::AGENT_MARKER && value == Some("1".as_ref())));
+
+    let node_cmd = tools.command(PortableTool("node")).unwrap();
+    assert!(node_cmd.as_std().get_args().eq([
+        "--home",
+        "/tmp/my osminiai home",
+        "--no-update-check",
+        "tools",
+        "install",
+        "node"
     ]));
 }

@@ -1,6 +1,9 @@
 use crate::{companion::team, OsMiniError as E, Result};
 use serde_json::{json, Value};
-use std::{env, fs, path::Path};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 #[cfg(windows)]
 fn hidden_powershell() -> std::process::Command {
@@ -109,6 +112,37 @@ pub(super) async fn run(
     if cfg!(windows) {
         result["path"] = json!(user_path(if uninstall { "remove" } else { "install" })?);
     }
+    #[cfg(target_os = "linux")]
+    if shortcut || autostart || uninstall {
+        let exe = env::current_exe()?;
+        let abs_home = std::path::absolute(home)?;
+        let user_home = env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(env::home_dir)
+            .ok_or_else(|| E::msg("Could not determine user home directory"))?;
+        let xdg_data_home = env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let xdg_config_home = env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let dirs = LinuxDesktopDirs::from_env(
+            &user_home,
+            xdg_data_home.as_deref(),
+            xdg_config_home.as_deref(),
+        );
+        apply_linux_desktop_entries(
+            &dirs,
+            &exe,
+            &abs_home,
+            shortcut,
+            autostart,
+            uninstall,
+            &mut result,
+        )?;
+    }
+    #[cfg(not(target_os = "linux"))]
     for (key, requested, folder) in [
         ("shortcut", shortcut, "DesktopDirectory"),
         ("start_menu", shortcut, "Programs"),
@@ -174,4 +208,263 @@ pub(super) async fn run(
         println!("Setup complete {result}")
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct LinuxDesktopDirs {
+    applications: PathBuf,
+    desktop: PathBuf,
+    autostart: PathBuf,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxDesktopDirs {
+    fn from_env(
+        user_home: &Path,
+        xdg_data_home: Option<&Path>,
+        xdg_config_home: Option<&Path>,
+    ) -> Self {
+        let data_home = xdg_data_home
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| user_home.join(".local/share"));
+        let config_home = xdg_config_home
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| user_home.join(".config"));
+        Self {
+            applications: data_home.join("applications"),
+            desktop: user_home.join("Desktop"),
+            autostart: config_home.join("autostart"),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn desktop_exec_arg(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let needs_quote = raw.is_empty()
+        || raw.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '\\' | '`' | '$' | '>' | '<' | '~' | '|' | '&' | ';' | '*' | '?'
+                        | '#' | '(' | ')'
+                )
+        });
+    let mut escaped = String::with_capacity(raw.len() + 2);
+    if needs_quote {
+        escaped.push('"');
+    }
+    for ch in raw.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            '%' => escaped.push_str("%%"),
+            _ => escaped.push(ch),
+        }
+    }
+    if needs_quote {
+        escaped.push('"');
+    }
+    escaped
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn desktop_entry_content(exe: &Path, home: &Path, autostart: bool) -> String {
+    let exec = format!("{} --home {}", desktop_exec_arg(exe), desktop_exec_arg(home));
+    let mut content = format!(
+        "[Desktop Entry]\nType=Application\nVersion=1.0\nName=OSminiAI\nComment=Lightweight local workstation for AI agents\nExec={exec}\nTerminal=false\nCategories=Development;Utility;\n"
+    );
+    if autostart {
+        content.push_str("X-GNOME-Autostart-enabled=true\n");
+    }
+    content
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn write_desktop_file(path: &Path, content: &str, executable: bool) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content)?;
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    let _ = executable;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn remove_if_present(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn apply_linux_desktop_entries(
+    dirs: &LinuxDesktopDirs,
+    exe: &Path,
+    osminiai_home: &Path,
+    shortcut: bool,
+    autostart: bool,
+    uninstall: bool,
+    result: &mut Value,
+) -> Result<()> {
+    let app_file = dirs.applications.join("osminiai.desktop");
+    let desktop_file = dirs.desktop.join("osminiai.desktop");
+    let autostart_file = dirs.autostart.join("osminiai.desktop");
+
+    if uninstall {
+        let mut removed_paths = Vec::new();
+        for path in [&app_file, &desktop_file, &autostart_file] {
+            if remove_if_present(path)? {
+                removed_paths.push(path.to_path_buf());
+            }
+        }
+        result["start_menu"] = json!("removed");
+        result["shortcut"] = json!("removed");
+        result["autostart"] = json!("removed");
+        result["removed_paths"] = json!(removed_paths);
+        return Ok(());
+    }
+
+    let mut created_paths = Vec::new();
+    if shortcut {
+        let content = desktop_entry_content(exe, osminiai_home, false);
+        write_desktop_file(&app_file, &content, false)?;
+        result["start_menu"] = json!("installed");
+        result["start_menu_path"] = json!(&app_file);
+        created_paths.push(app_file);
+
+        if dirs.desktop.is_dir() {
+            write_desktop_file(&desktop_file, &content, true)?;
+            result["shortcut"] = json!("installed");
+            result["shortcut_path"] = json!(&desktop_file);
+            created_paths.push(desktop_file);
+        } else {
+            result["shortcut"] = json!("skipped");
+        }
+    }
+    if autostart {
+        let content = desktop_entry_content(exe, osminiai_home, true);
+        write_desktop_file(&autostart_file, &content, false)?;
+        result["autostart"] = json!("installed");
+        result["autostart_path"] = json!(&autostart_file);
+        created_paths.push(autostart_file);
+    }
+    if !created_paths.is_empty() {
+        result["paths"] = json!(created_paths);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_desktop_entries_create_and_uninstall_with_default_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_home = tmp.path().join("home");
+        fs::create_dir_all(user_home.join("Desktop")).unwrap();
+        let dirs = LinuxDesktopDirs::from_env(&user_home, None, None);
+        let exe = Path::new("/opt/osminiai/osminiai");
+        let osminiai_home = tmp.path().join("my data/.osminiai");
+
+        let mut result = json!({"ok": true, "home": &osminiai_home});
+        apply_linux_desktop_entries(&dirs, exe, &osminiai_home, true, true, false, &mut result)
+            .unwrap();
+
+        let app_file = user_home.join(".local/share/applications/osminiai.desktop");
+        let desktop_file = user_home.join("Desktop/osminiai.desktop");
+        let autostart_file = user_home.join(".config/autostart/osminiai.desktop");
+
+        assert!(app_file.is_file());
+        assert!(desktop_file.is_file());
+        assert!(autostart_file.is_file());
+        assert_eq!(result["start_menu"], "installed");
+        assert_eq!(result["shortcut"], "installed");
+        assert_eq!(result["autostart"], "installed");
+        assert_eq!(result["start_menu_path"], json!(&app_file));
+        assert_eq!(result["shortcut_path"], json!(&desktop_file));
+        assert_eq!(result["autostart_path"], json!(&autostart_file));
+        let paths = result["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 3);
+
+        let app_text = fs::read_to_string(&app_file).unwrap();
+        assert!(app_text.contains("[Desktop Entry]"));
+        assert!(app_text.contains("Name=OSminiAI"));
+        assert!(app_text.contains(&format!(
+            "Exec=/opt/osminiai/osminiai --home \"{}\"",
+            osminiai_home.display()
+        )));
+        assert!(!app_text.contains("X-GNOME-Autostart-enabled=true"));
+
+        let autostart_text = fs::read_to_string(&autostart_file).unwrap();
+        assert!(autostart_text.contains("X-GNOME-Autostart-enabled=true"));
+
+        let mut uninstall_result = json!({"ok": true, "home": &osminiai_home});
+        apply_linux_desktop_entries(
+            &dirs,
+            exe,
+            &osminiai_home,
+            false,
+            false,
+            true,
+            &mut uninstall_result,
+        )
+        .unwrap();
+
+        assert!(!app_file.exists());
+        assert!(!desktop_file.exists());
+        assert!(!autostart_file.exists());
+        assert_eq!(uninstall_result["start_menu"], "removed");
+        assert_eq!(uninstall_result["shortcut"], "removed");
+        assert_eq!(uninstall_result["autostart"], "removed");
+        assert_eq!(uninstall_result["removed_paths"].as_array().unwrap().len(), 3);
+
+        // Second uninstall is clean and idempotent.
+        let mut second = json!({"ok": true, "home": &osminiai_home});
+        apply_linux_desktop_entries(&dirs, exe, &osminiai_home, false, false, true, &mut second)
+            .unwrap();
+        assert_eq!(second["removed_paths"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn linux_desktop_entries_respect_xdg_dirs_and_skip_missing_desktop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_home = tmp.path().join("home");
+        fs::create_dir_all(&user_home).unwrap();
+        let xdg_data = tmp.path().join("xdg-data");
+        let xdg_config = tmp.path().join("xdg-config");
+        let dirs = LinuxDesktopDirs::from_env(&user_home, Some(&xdg_data), Some(&xdg_config));
+
+        let mut result = json!({"ok": true});
+        apply_linux_desktop_entries(
+            &dirs,
+            Path::new("/usr/local/bin/osminiai"),
+            Path::new("/var/lib/osminiai"),
+            true,
+            true,
+            false,
+            &mut result,
+        )
+        .unwrap();
+
+        assert!(xdg_data.join("applications/osminiai.desktop").is_file());
+        assert!(xdg_config.join("autostart/osminiai.desktop").is_file());
+        assert!(!user_home.join("Desktop/osminiai.desktop").exists());
+        assert_eq!(result["start_menu"], "installed");
+        assert_eq!(result["shortcut"], "skipped");
+        assert_eq!(result["autostart"], "installed");
+        assert_eq!(result["paths"].as_array().unwrap().len(), 2);
+    }
 }
