@@ -130,7 +130,7 @@ if (!ready) {
 pass("OSminiAI dashboard running on :" + UI_PORT);
 
 // Seed a workspace file and a Connected external agent in Team
-await fetch(`http://127.0.0.1:${UI_PORT}/api/vfs/write`, {
+await fetch(`http://127.0.0.1:${UI_PORT}/v1/vfs/file`, {
   method: "POST",
   headers: { "Content-Type": "application/json", "Origin": `http://127.0.0.1:${UI_PORT}` },
   body: JSON.stringify({ session: "default", path: "shop/inventory.csv", content: "item,price\nBlue Vase,45\n" })
@@ -293,11 +293,8 @@ try {
   })()`);
   await sleep(500);
   const privShareCheck = await ev(`(() => {
-    const panel = document.getElementById("shell-agent-panel");
-    const feedInputs = [...panel.querySelectorAll('input[type="checkbox"]')].filter(i => {
-      const row = i.closest("label, .shell-sw-row, .shell-access-toggle, div");
-      return row && /Share Team chat/i.test(row.textContent || "");
-    });
+    const ovFeed = document.getElementById("shell-ov-feed");
+    const feedInputs = ovFeed ? [ovFeed] : [];
     const gpuMenuOpen = document.getElementById("shell-composer-menu-btn");
     if (gpuMenuOpen) gpuMenuOpen.click();
     const menu = document.getElementById("shell-composer-menu");
@@ -404,14 +401,17 @@ try {
     await ev(`document.getElementById(${JSON.stringify(openId)}).click()`);
     await sleep(500);
     const vis = await ev(`!document.getElementById(${JSON.stringify(viewId)}).hidden && document.getElementById("shell-ai-home").hidden`);
-    if (vis) pass("AI setup box opens dedicated sub-view: " + label);
-    if (viewId === "shell-pc-view") {
-      const hasComfyUi = await ev(`!!document.getElementById("shell-comfy-setup") && !!document.getElementById("shell-comfy-dir-input") && !!document.getElementById("shell-wf-save")`);
-      if (hasComfyUi) pass("This PC sub-view shows ComfyUI folder and custom workflow setup UI");
-      else bad("This PC ComfyUI setup UI missing");
-      await shot("stage2-d-this-pc.png");
+    if (vis) {
+      pass("AI setup box opens dedicated sub-view: " + label);
+      if (viewId === "shell-pc-view") {
+        const hasComfyUi = await ev(`!!document.getElementById("shell-comfy-setup") && !!document.getElementById("shell-comfy-dir-input") && !!document.getElementById("shell-wf-save")`);
+        if (hasComfyUi) pass("This PC sub-view shows ComfyUI folder and custom workflow setup UI");
+        else bad("This PC ComfyUI setup UI missing");
+        await shot("stage2-d-this-pc.png");
+      }
+    } else {
+      bad("Sub-view did not open properly: " + label);
     }
-    else bad("Sub-view did not open properly: " + label);
     if (viewId === "shell-gpu-view") {
       const gpuInfo = await ev(`(() => {
         const v = document.getElementById("shell-gpu-view");
