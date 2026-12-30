@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 import re
+import shutil
 import socketserver
 import subprocess
 import sys
@@ -176,9 +177,9 @@ def main():
     try:
         # Helper to run screenshot + DOM capture via osminiai adapters run
         def capture(name, path, cpu_renderer, expect_substr):
-            shot_vfs = f"/{name}.png"
+            shot_vfs = f"{name}.png"
             shot_host = out_dir / f"{name}.png"
-            dom_vfs = f"/{name}.html"
+            dom_vfs = f"{name}.html"
             cmd_shot = [
                 str(osminiai_bin), "--home", str(home_dir),
                 "adapters", "run", "headless_browser_screenshot",
@@ -194,13 +195,13 @@ def main():
             if rc1 != 0:
                 raise SystemExit(f"{name} screenshot failed (rc={rc1}):\nSTDOUT:{out1}\nSTDERR:{err1}")
 
-            # Export screenshot from VFS to out_dir
-            rc_exp, out_exp, err_exp, _ = run_cmd([
-                str(osminiai_bin), "--home", str(home_dir),
-                "vfs", "export", shot_vfs, str(shot_host),
-            ])
-            if rc_exp != 0 or not shot_host.is_file() or shot_host.stat().st_size < 1000:
-                raise SystemExit(f"{name} vfs export failed (rc={rc_exp}): {err_exp}")
+            # Locate screenshot inside the session VFS under home_dir and copy to out_dir
+            matches = list(home_dir.rglob(shot_vfs))
+            if not matches:
+                raise SystemExit(f"{name}: screenshot {shot_vfs} not found under {home_dir}")
+            shutil.copy2(matches[0], shot_host)
+            if not shot_host.is_file() or shot_host.stat().st_size < 1000:
+                raise SystemExit(f"{name}: screenshot too small ({shot_host.stat().st_size}B)")
 
             # Capture DOM to verify rendered text / WebGL renderer string
             cmd_dom = [
@@ -218,13 +219,13 @@ def main():
                 raise SystemExit(f"{name} dom failed (rc={rc2}):\nSTDOUT:{out2}\nSTDERR:{err2}")
 
             dom_host = out_dir / f"{name}.html"
-            rc_dexp, _, err_dexp, _ = run_cmd([
+            rc_dexp, dom_text, err_dexp, _ = run_cmd([
                 str(osminiai_bin), "--home", str(home_dir),
-                "vfs", "export", dom_vfs, str(dom_host),
+                "vfs", "read", dom_vfs,
             ])
             if rc_dexp != 0:
-                raise SystemExit(f"{name} dom export failed: {err_dexp}")
-            dom_text = dom_host.read_text(errors="replace")
+                raise SystemExit(f"{name} vfs read failed: {err_dexp}")
+            dom_host.write_text(dom_text)
 
             unmasked = ""
             m = re.search(r"UNMASKED_RENDERER:\s*([^<\n]+)", dom_text)
@@ -258,9 +259,3 @@ def main():
         capture("webgl-swiftshader", "/webgl.html", "swiftshader", "SwiftShader")
     finally:
         httpd.shutdown()
-
-    (out_dir / "test-report.json").write_text(json.dumps(report, indent=2) + "\n")
-    print("=== ALL ARM64 RUNTIME QA CHECKS PASSED ===")
-
-if __name__ == "__main__":
-    main()
