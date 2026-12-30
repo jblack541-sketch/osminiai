@@ -58,9 +58,41 @@ def run(binary, home, args, env, check=True):
     return p
 
 
-def page_text(binary, home, env, url):
-    p = run(binary, home, ['--session', 'demo', 'adapters', 'run', 'headless_browser_dump_dom', '--url', url], env)
-    return p.stdout
+def browser_processes():
+    """Command lines of browser processes running now. Does not read cookies."""
+    found = []
+    if os.name == 'nt':
+        out = subprocess.run(
+            ['powershell', '-NoProfile', '-Command',
+             "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'chrome|headless|msedge|chromium' } | ForEach-Object { $_.ExecutablePath }"],
+            text=True, capture_output=True)
+        found = [line.strip() for line in out.stdout.splitlines() if line.strip()]
+    else:
+        for entry in Path('/proc').iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmd = (entry / 'cmdline').read_bytes().split(b'\0')[0].decode('utf-8', 'replace')
+            except OSError:
+                continue
+            name = Path(cmd).name.lower()
+            if any(token in name for token in ('chrome', 'headless', 'chromium', 'msedge')):
+                found.append(cmd)
+    return sorted(set(found))
+
+
+def page_text(binary, home, env, url, seen):
+    proc = subprocess.Popen(
+        [binary, '--home', str(home), '--session', 'demo', 'adapters', 'run', 'headless_browser_dump_dom', '--url', url],
+        env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    while proc.poll() is None:
+        seen.update(browser_processes())
+        time.sleep(0.05)
+    stdout, stderr = proc.communicate(timeout=30)
+    if proc.returncode:
+        raise RuntimeError((stdout + stderr)[-1500:])
+    return stdout
 
 
 def child_pids(pid):
@@ -129,11 +161,16 @@ def main():
     report['signin_exit'] = proc.returncode
     report['signin_closed'] = 'kept profile' in (stdout + stderr)
 
-    after = page_text(binary, home, env, base + '/')
+    seen = set()
+    after = page_text(binary, home, env, base + '/', seen)
     report['persistent_cookie_survived'] = 'persistent=yes' in after
     report['session_cookie_survived'] = 'session=yes' in after
     run(binary, home, ['host', 'forget-logins', 'demo'], env)
-    cleared = page_text(binary, home, env, base + '/')
+    cleared = page_text(binary, home, env, base + '/', seen)
+    bundled = Path(binary).resolve().parent / 'osminibrowser'
+    report['later_read_browsers'] = sorted(seen)
+    report['bundled_browser_beside_binary'] = str(bundled) if bundled.is_dir() else ''
+    report['later_read_used_bundled'] = any('osminibrowser' in item.replace('\\', '/').lower() for item in seen)
     report['forgotten'] = 'persistent=no' in cleared and 'session=no' in cleared
     report['pass'] = bool(report['agent_blocked'] and report['persistent_cookie_survived'] and report['forgotten'])
     (out / 'signin-report.json').write_text(json.dumps(report, indent=2) + '\n')
