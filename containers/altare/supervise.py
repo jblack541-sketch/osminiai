@@ -325,6 +325,13 @@ def drop_privileges():
     DATA.mkdir(parents=True, exist_ok=True)
     subprocess.run(["chown", "-R", f"{pw.pw_uid}:{pw.pw_gid}", str(DATA)])
     os.environ["HOME"] = pw.pw_dir
+    # The login note for AI tools lives in /etc/profile.d, which only root can write.
+    note_dir = Path("/etc/profile.d")
+    if note_dir.is_dir():
+        try:
+            os.chown(note_dir, pw.pw_uid, pw.pw_gid)
+        except Exception:
+            pass
     try:
         os.setgroups([])
         os.setgid(pw.pw_gid)

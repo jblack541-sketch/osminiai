@@ -26,7 +26,7 @@ if ((Test-Path $agents) -and ((Get-Content $agents -Raw) -match "Use OSminiAI fi
 Write-Output "== two nodes on Windows"
 $homeB = Join-Path $Out "homeB"
 New-Item -ItemType Directory -Force -Path $homeB | Out-Null
-[IO.File]::WriteAllText((Join-Path $homeB "companion.json"), "{\"remote_enabled\": true, \"remote_port\": 7439}")
+[IO.File]::WriteAllText((Join-Path $homeB 'companion.json'), '{"remote_enabled": true, "remote_port": 7439}')
 $env:OSMINIAI_FEED_BIND = "127.0.0.1"
 & $Bin --home $homeB servers link-code --json *> (Join-Path $Out "b-link.json")
 $pb = Start-Process -FilePath $Bin -ArgumentList @("--home", $homeB, "--no-mini", "--no-update-check", "ui", "--port", "7793") -PassThru -WindowStyle Hidden

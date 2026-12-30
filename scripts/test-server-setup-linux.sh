@@ -8,20 +8,23 @@ BIN=$(realpath "$1"); OUT=$(realpath -m "$2"); ROOT=$(cd "$(dirname "$0")/.." &&
 mkdir -p "$OUT"; fail=0
 pass() { echo "[PASS] $*"; }
 bad() { echo "[FAIL] $*"; fail=1; }
-export HOME="$OUT/user"; mkdir -p "$HOME"
+# Keep the runner's real HOME: the systemd user manager reads units from it.
+REAL_HOME="$HOME"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+echo "HOME=$HOME XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"; ls -ld "$XDG_RUNTIME_DIR" || true
 export OSMINIAI_HOME="$OUT/home"
 unset OSMINIAI_SERVER_LINK_KEY
 
 echo "== systemd user service"
 "$BIN" servers setup --yes --port 7791 --json > "$OUT/setup.json" 2>&1; cat "$OUT/setup.json"
-UNIT="$HOME/.config/systemd/user/osminiai-server.service"
+UNIT="$REAL_HOME/.config/systemd/user/osminiai-server.service"
 [ -f "$UNIT" ] && pass "setup wrote the systemd user unit" || bad "unit file missing"
 for i in $(seq 1 30); do systemctl --user is-active osminiai-server.service >/dev/null 2>&1 && curl -fsS http://127.0.0.1:7791/health >/dev/null 2>&1 && break; sleep 1; done
-systemctl --user is-active osminiai-server.service && pass "osminiai-server.service is active" || { bad "service not active"; systemctl --user status osminiai-server.service --no-pager || true; journalctl --user -u osminiai-server.service --no-pager | tail -30 || true; }
+systemctl --user status osminiai-server.service --no-pager > "$OUT/unit-status.txt" 2>&1; cat "$OUT/unit-status.txt"; systemctl --user is-active osminiai-server.service && pass "osminiai-server.service is active" || { bad "service not active"; systemctl --user status osminiai-server.service --no-pager || true; journalctl --user -u osminiai-server.service --no-pager | tail -30 || true; }
 systemctl --user is-enabled osminiai-server.service && pass "service is enabled at boot" || bad "service not enabled"
 curl -fsS http://127.0.0.1:7791/health >/dev/null && pass "dashboard answers on port 7791" || bad "dashboard not answering"
 ss -ltnp 2>/dev/null | grep -E ':7429 ' || true
-[ -f "$HOME/AGENTS.md" ] && grep -q "Use OSminiAI first" "$HOME/AGENTS.md" && pass "setup wrote ~/AGENTS.md" || bad "setup did not write ~/AGENTS.md"
+[ -f "$REAL_HOME/AGENTS.md" ] && grep -q "Use OSminiAI first" "$REAL_HOME/AGENTS.md" && pass "setup wrote ~/AGENTS.md" || bad "setup did not write ~/AGENTS.md"
 ROLE=$(python3 -c 'import json;print(json.load(open("'"$OSMINIAI_HOME"'/servers/node.json"))["role"])' 2>/dev/null)
 [ "$ROLE" = "spare-server" ] && pass "role is spare-server" || bad "role is $ROLE"
 
@@ -40,7 +43,7 @@ curl -fsS "http://127.0.0.1:$PORT/ui" | grep -q 'Servers and your computers' && 
 curl -fsS "http://127.0.0.1:$PORT/api/servers" > "$OUT/api-servers.json" && grep -q '"options"' "$OUT/api-servers.json" && pass "dashboard /api/servers answers" || { bad "/api/servers"; cat "$OUT/api-servers.json"; }
 
 echo "== guide refresh after a simulated update"
-G="$HOME/AGENTS.md"
+G="$REAL_HOME/AGENTS.md"
 python3 - "$G" "$OSMINIAI_HOME/servers/guides.json" <<'PY'
 import hashlib, json, sys
 p, rec = sys.argv[1], sys.argv[2]
@@ -55,8 +58,8 @@ for i in $(seq 1 30); do curl -fsS http://127.0.0.1:7791/health >/dev/null 2>&1 
 sleep 2
 if grep -q "old text from the previous version" "$G"; then bad "guide not refreshed after simulated update"; else grep -q "Use OSminiAI first" "$G" && pass "unchanged guide refreshed to the current text after restart" || bad "guide lost"; fi
 # edited guide must be kept
-echo "my own edit" >> "$HOME/CLAUDE.md"
-python3 - "$HOME/CLAUDE.md" <<'PY'
+echo "my own edit" >> "$REAL_HOME/CLAUDE.md"
+python3 - "$REAL_HOME/CLAUDE.md" <<'PY'
 import sys
 p=sys.argv[1]; t=open(p).read().replace("Use OSminiAI first", "Use OSminiAI first (old)")
 open(p,"w").write(t)
@@ -64,7 +67,7 @@ PY
 systemctl --user restart osminiai-server.service
 for i in $(seq 1 30); do curl -fsS http://127.0.0.1:7791/health >/dev/null 2>&1 && break; sleep 1; done
 sleep 2
-grep -q "my own edit" "$HOME/CLAUDE.md" && grep -q "(old)" "$HOME/CLAUDE.md" && pass "guide edited by the user is left alone" || bad "edited guide was overwritten"
+grep -q "my own edit" "$REAL_HOME/CLAUDE.md" && grep -q "(old)" "$HOME/CLAUDE.md" && pass "guide edited by the user is left alone" || bad "edited guide was overwritten"
 
 echo "== remove setup"
 "$BIN" servers remove-setup --yes --json > "$OUT/remove.json" 2>&1; cat "$OUT/remove.json"
@@ -75,9 +78,9 @@ echo "== guides step of setup-ubuntu-arm.sh"
 SR="$OUT/oracle-server"; mkdir -p "$SR/bin" "$SR/home"; cp "$BIN" "$SR/bin/osminiai"
 sed -n '/^# Guides for any AI that logs in/,/^fi$/p' "$ROOT/free-ai-stack/cpu-box/setup-ubuntu-arm.sh" > "$OUT/guides-step.sh"
 cat "$OUT/guides-step.sh"
-SERVER_ROOT="$SR" HOME="$HOME" bash "$OUT/guides-step.sh" > "$OUT/guides-step.txt" 2>&1; cat "$OUT/guides-step.txt"
+SERVER_ROOT="$SR" HOME="$REAL_HOME" bash "$OUT/guides-step.sh" > "$OUT/guides-step.txt" 2>&1; cat "$OUT/guides-step.txt"
 grep -q "Wrote the guides" "$OUT/guides-step.txt" && pass "setup-ubuntu-arm.sh guides step ran" || bad "guides step failed"
-for f in "$HOME/AGENTS.md" "$SR/AGENTS.md" "$SR/CLAUDE.md" "$SR/home/README-OSMINIAI.txt"; do
+for f in "$REAL_HOME/AGENTS.md" "$SR/AGENTS.md" "$SR/CLAUDE.md" "$SR/home/README-OSMINIAI.txt"; do
   [ -f "$f" ] && grep -q "Use OSminiAI first" "$f" && pass "cloud setup wrote $f" || bad "cloud setup missing $f"
 done
 python3 -c 'import json;print(json.load(open("'"$SR"'/home/servers/node.json"))["role"])' | grep -q oracle && pass "cloud setup set role oracle" || bad "role not oracle"
