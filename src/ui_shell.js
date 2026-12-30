@@ -1303,7 +1303,7 @@
         var out = step && step.output && typeof step.output === "object" ? step.output : {};
         var action = String(step && step.action || "");
         var id = String(step && step.id || "");
-        var target = id ? formatSkillName(id) : "";
+        var target = id ? (id.toLowerCase() === "comfyui" ? "ComfyUI" : formatSkillName(id)) : "";
         var ok = step && step.ok !== false;
         if (action === "http_fetch" || action === "http_get" || action === "http_request") {
           var status = Number(out.status || 0);
@@ -2313,6 +2313,7 @@
             var pend = await fetchJson("/api/agents/" + encodeURIComponent(a.id) + "/pending");
             var pa = pend && pend.pending_approval;
             if (pa && pa.id) {
+              if (window.rememberChatToolApproval) window.rememberChatToolApproval(a.id, pa);
               shellState.agentToolPending = {
                 id: pa.id,
                 kind: "agent_tool",

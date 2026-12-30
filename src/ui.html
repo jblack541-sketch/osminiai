@@ -1174,7 +1174,7 @@
         const denied = !step.ok && /user denied|denied by (?:the )?user|action denied|user declined/i.test(output);
         const writing = ["vfs_write", "write_file", "vfs_append", "edit_file", "vfs_delete"].includes(tool);
         // Write arguments can be truncated before the path; the output usually contains it.
-        const path = toolField(step, ["path", "file_path", "workspace_path"], writing);
+        let path = typeof step.path === "string" && step.path ? step.path : toolField(step, ["path", "file_path", "workspace_path"], writing);
         const name = path ? (path.split(/[\\/]/).pop() || path) : "";
         const short = value => {
           const s = String(value || "").replace(/\s+/g, " ").trim();
@@ -1238,6 +1238,33 @@
         if (!step.ok) return {label: "Couldn't " + verb, state: "failed"};
         return {label: past, state: "done"};
       }
+
+      function completeToolSteps(agentId, m) {
+        const steps=m.tool_steps || [];
+        let remembered=[];
+        try { remembered=JSON.parse(localStorage.getItem("shell-tool-paths") || "[]"); } catch (_) {}
+        return steps.map(step=>{
+          if (step.path || toolField(step,["path","file_path","workspace_path"])) return step;
+          const summary=String(step.args_summary || "");
+          const match=remembered.slice().reverse().find(r=>r.agentId===agentId && r.tool===step.tool && summary && (r.full.startsWith(summary) || summary.startsWith(r.full)));
+          if(match) return {...step,path:match.path};
+          const writes=steps.filter(x=>x.ok && ["vfs_write","write_file","vfs_append","edit_file"].includes(x.tool));
+          if(writes.length===1 && writes[0]===step && Array.isArray(m.files) && m.files.length===1) return {...step,path:m.files[0]};
+          return step;
+        });
+      }
+      window.rememberChatToolApproval = function(agentId,pending) {
+        if(!pending || !pending.args) return;
+        const path=pending.args.path || pending.args.file_path;
+        if(typeof path!=="string" || !path) return;
+        try {
+          let list=JSON.parse(localStorage.getItem("shell-tool-paths") || "[]");
+          if(!Array.isArray(list)) list=[];
+          if(list.some(x=>x.id===pending.id)) return;
+          list.push({id:pending.id,agentId,tool:pending.tool,path,full:JSON.stringify(pending.args)});
+          localStorage.setItem("shell-tool-paths",JSON.stringify(list.slice(-100)));
+        } catch (_) {}
+      };
 
       function actions(row, steps) {
         for (const step of steps || []) {
@@ -1786,7 +1813,7 @@
           body.className = "chat-message-text";
           body.textContent = m.content;
           row.append(pill(m.role==="user"?"You":a.name,m.role==="assistant"));
-          actions(row,m.tool_steps);
+          actions(row,completeToolSteps(a.id,m));
           const parts = m.role === "user" ? splitChatAttachments(m.content) : null;
           if (parts && parts.files.length) {
             body.textContent = parts.text;
@@ -1827,6 +1854,7 @@
           card.className = "card";
           const question = document.createElement("p");
           question.textContent = chatAttachmentSummary(pending.message);
+          window.rememberChatToolApproval(a.id,pending);
           card.append(question);
           actions(card,pending.tool_steps);
           title.textContent = "Confirm "+pending.tool+" · "+pending.summary;
@@ -2077,7 +2105,7 @@ $("bot-input").addEventListener("keydown", event => {
             } else {
               input.value = "";
               await thread();
-              if (custom && custom.resend && window.scrollChatToNewest) window.scrollChatToNewest();
+              if (window.scrollChatToNewest) window.scrollChatToNewest();
               if (url === current()) {
                 const box = $("bot-thread");
                 box.scrollTop = box.scrollHeight;
