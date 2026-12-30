@@ -57,7 +57,9 @@ jobs:
         if: always()
         with:
           name: streamed-signin-linux
-          path: ${{ runner.temp }}/signin-e2e/signin-e2e-report.json
+          path: |
+            ${{ runner.temp }}/signin-e2e/signin-e2e-report.json
+            ${{ runner.temp }}/signin-e2e/signin-modal.png
           if-no-files-found: warn
 
   windows:
@@ -106,5 +108,7 @@ jobs:
         if: always()
         with:
           name: streamed-signin-windows
-          path: ${{ runner.temp }}/signin-e2e/signin-e2e-report.json
+          path: |
+            ${{ runner.temp }}/signin-e2e/signin-e2e-report.json
+            ${{ runner.temp }}/signin-e2e/signin-modal.png
           if-no-files-found: warn
