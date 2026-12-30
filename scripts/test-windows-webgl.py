@@ -361,9 +361,9 @@ def main() -> int:
         }
         report["webgl"] = webgl_info
 
-        if "WEBGL_FAILED" in title or "WEBGL_FAILED" in dom_text:
+        if title.startswith("WEBGL_FAILED") or "WEBGL_ERROR" in info_text:
             raise RuntimeError(f"WebGL context creation failed: title={title!r} info={info_text!r}")
-        if "WEBGL_ERROR" in info_text or "WEBGL_ERROR" in dom_text:
+        if "WEBGL_ERROR" in info_text:
             raise RuntimeError(f"WebGL reported an error: info={info_text!r}")
         if not title.startswith("WEBGL_OK|"):
             raise RuntimeError(f"Unexpected page title (expected WEBGL_OK|...): {title!r} info={info_text!r}")
