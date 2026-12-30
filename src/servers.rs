@@ -1317,8 +1317,7 @@ pub fn options() -> Value {
     json!({"ok": true, "options": [
         {"order": 1, "name": "Your own spare PC or laptop", "group": "your own computers", "card": "No card", "billing": "Nothing to pay except electricity", "duration": "As long as you keep it on", "how": "osminiai servers setup --yes on that computer"},
         {"order": 2, "name": "Another computer you own (desktop, mini PC)", "group": "your own computers", "card": "No card", "billing": "Nothing to pay except electricity", "duration": "As long as you keep it on", "how": "Same as a spare PC"},
-        {"order": 3, "name": "Altare container (Always Free)", "group": "free cloud", "card": "No card", "billing": "No billing on Always Free unless you buy extras or turn on automatic top-up", "duration": "No end date listed; small host, no uptime promise. Free limits: 4 GiB RAM, 125% CPU, 15 GiB disk, 1 app. Before hosting works, the owner must verify a phone (Altare Android app, or iPhone/iPad at https://console.altare.gg/verify-phone) or make a purchase, and starting apps also needs a linked Matador account", "how": "Run the OSminiAI Altare image as a Docker App with data folder /data (see free-ai-stack/servers/ALTARE.md)"},
-        {"order": 4, "name": "Oracle Cloud Always Free", "group": "free cloud", "card": "Card asked only to check identity", "billing": "Free Arm allowance; do not upgrade to a paid account", "duration": "No end date, but Oracle may reclaim a server that sits idle for 7 days", "how": "free-ai-stack/cpu-box/CLOUD-SERVER-GUIDE.md"}
+        {"order": 3, "name": "Oracle Cloud Always Free", "group": "free cloud", "card": "Card asked only to check identity", "billing": "Free Arm allowance; do not upgrade to a paid account", "duration": "No end date, but Oracle may reclaim a server that sits idle for 7 days", "how": "free-ai-stack/cpu-box/CLOUD-SERVER-GUIDE.md"}
     ], "note": "Your own computers come first. OSminiAI never creates accounts, enters card details or upgrades plans."})
 }
 
@@ -1509,7 +1508,7 @@ pub enum Action {
         /// File that holds the link code
         #[arg(long)]
         code_file: PathBuf,
-        /// Server kind: spare, altare, oracle, pc
+        /// Server kind: spare, oracle, pc
         #[arg(long, default_value = "")]
         kind: String,
         /// Use this address instead of the one in the code
@@ -1588,7 +1587,7 @@ pub enum Action {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
-    /// Name this computer and set its role (pc, spare-server, altare, oracle)
+    /// Name this computer and set its role (pc, spare-server, oracle)
     Name {
         #[arg(long)]
         name: Option<String>,

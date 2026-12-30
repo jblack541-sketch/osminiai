@@ -187,7 +187,8 @@ def main():
         ok("no MCP config created for absent CLIs", not (gh / ".claude.json").exists())
         g = cli(A, "guide").stdout
         ok("osminiai guide prints the agent guide", "OSminiAI agent guide" in g and "servers send" in g and "install.sh" in g and "page-map" in g)
-        ok("servers options lists own computers first", cli(A, "servers", "options").stdout.index("spare PC") < cli(A, "servers", "options").stdout.index("Altare"))
+        ok("servers options lists own computers first", cli(A, "servers", "options").stdout.index("spare PC") < cli(A, "servers", "options").stdout.index("Oracle"))
+        ok("servers options does not list Altare", "altare" not in cli(A, "servers", "options").stdout.lower())
         pre = json.loads(cli(A, "servers", "preflight", "--json").stdout)
         ok("preflight reports memory, disk and arch", pre["memory_bytes"] and pre["arch"], f"{pre['memory']} RAM, {pre['disk_free']} free")
         plan = json.loads(cli(A, "servers", "setup", "--json").stdout)

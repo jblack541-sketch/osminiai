@@ -6,18 +6,18 @@ Use these commands to turn a computer into an always-on OSminiAI server, connect
 
 ## Check and set up a server
 
-- `osminiai servers options`: list server choices, your own computers first, then free cloud options (Altare, Oracle), with card, billing and time limits.
+- `osminiai servers options`: list server choices, your own computers first, then the free cloud option (Oracle), with card, billing and time limits.
 - `osminiai servers preflight`: check memory, disk and processor type. It warns below about 2 GB of memory.
 - `osminiai servers sleep-check`: show whether sleep or hibernate could stop this computer, and how to turn it off.
 - `osminiai servers setup`: show what setting up this computer as an always-on server would do. Add `--yes` to install it (Linux: systemd user service; Windows: startup task) and `--port <PORT>` to pick the dashboard port.
 - `osminiai servers remove-setup --yes`: remove the startup service. OSminiAI and your data stay.
-- `osminiai servers name --name <NAME> --role <ROLE>`: name this computer and set its role (`pc`, `spare-server`, `altare`, `oracle`).
+- `osminiai servers name --name <NAME> --role <ROLE>`: name this computer and set its role (`pc`, `spare-server`, `oracle`).
 - `osminiai servers root --add <NAME>=<FOLDER>`: share an extra folder under a name, so transfers can use `<NAME>:path`.
 
 ## Connect servers
 
 - `osminiai servers link-code`: make a private link code for this computer, saved to `servers/link-code.txt` in the data folder (not printed). `--rotate` makes a new key; computers paired with the old key must pair again. Move the code to the other computer privately.
-- `osminiai servers add --name <NAME> --code-file <FILE>`: connect to another server or PC with its link code. Optional `--kind spare|altare|oracle|pc` and `--url <URL>` to use another address.
+- `osminiai servers add --name <NAME> --code-file <FILE>`: connect to another server or PC with its link code. Optional `--kind spare|oracle|pc` and `--url <URL>` to use another address.
 - `osminiai servers list`: show this computer, connected servers and whether each is online.
 - `osminiai servers forget --name <NAME>`: forget a connected server. No files are deleted.
 
@@ -33,7 +33,7 @@ Paths on a server are inside its data folder, or `<root>:path` for a shared fold
 
 ## Manage a server without SSH
 
-- `osminiai servers control --on <NAME> [status|logs|restart]`: check or restart a connected server's services, for example an Altare container.
+- `osminiai servers control --on <NAME> [status|logs|restart]`: check or restart a connected server's services, for example a spare-PC server.
 - `osminiai servers allow-control <on|off>`: allow or block remote restarts of this computer's services.
 
 ## Guides for AI tools

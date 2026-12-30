@@ -1,4 +1,4 @@
-# Servers: your spare PC, Altare, Oracle, and moving files between them
+# Servers: your spare PC, Oracle, and moving files between them
 
 Plain guide for people. OSminiAI can keep your agents running while your main PC is off. Your own computers come first.
 
@@ -7,7 +7,6 @@ Plain guide for people. OSminiAI can keep your agents running while your main PC
 | Choice | Card | Billing | How long |
 | --- | --- | --- | --- |
 | Your own spare PC or laptop | No card | Nothing except electricity | As long as it stays on |
-| Altare container (Always Free) | No card | No billing unless you buy extras or turn on automatic top-up | No end date listed; small host, no uptime promise. Free limits: 4 GiB RAM, 125% CPU, 15 GiB disk, 1 app. Before hosting works, the owner must verify a phone (Altare Android app, or iPhone/iPad at https://console.altare.gg/verify-phone) or make a purchase, and starting apps also needs a linked Matador account |
 | Oracle Cloud Always Free | Card asked only to check who you are | Free Arm allowance; do not upgrade to paid | No end date, but Oracle may reclaim a server idle for 7 days |
 
 See the list any time: `osminiai servers options`. OSminiAI never creates accounts, types card details or upgrades plans.
@@ -41,7 +40,7 @@ Every computer or server gets its own private **link key**. Nothing is opened to
 | Sync a folder | `osminiai servers sync --with spare --local backups --remote backups --mode two-way` |
 | Back up agent data to this PC | `osminiai servers backup --from spare` |
 | Look at files on a server | `osminiai servers files --on spare --path agents` |
-| Manage a container without SSH | `osminiai servers control --on altare status` (also `logs`, `restart`) |
+| Check or restart a connected server | `osminiai servers control --on spare status` (also `logs`, `restart`) |
 
 - Paths are inside the OSminiAI data folder unless you share another folder with `osminiai servers root --add name=/folder` and use `name:path`.
 - Transfers go in pieces, show progress, continue where they stopped if interrupted, and every file is checked with SHA-256.
@@ -49,7 +48,7 @@ Every computer or server gets its own private **link key**. Nothing is opened to
 - Link keys, saved connections and .env files cannot be written over the link.
 - The dashboard panel **Servers and your computers** does the same things.
 
-Back up agent data before a server is deleted, a trial ends, or a container is removed.
+Back up agent data before a server is deleted or a trial ends.
 
 ## AI guides on servers
 

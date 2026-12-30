@@ -1,6 +1,6 @@
 //! Agent guidance for servers: writes the files AI tools read (AGENTS.md,
 //! CLAUDE.md, GEMINI.md, MCP settings) and a login note, so any AI that runs on
-//! a spare-PC server, Altare container or SSH cloud server knows OSminiAI is
+//! a spare-PC server or SSH cloud server knows OSminiAI is
 //! there, how to repair it, and when to use each feature.
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -29,7 +29,6 @@ OSminiAI {v} runs here. It is a lightweight workspace for AI agents: its own hea
    `curl -fsSL https://osminiai.org/install.sh | sh && osminiai servers guides --yes`
    On Windows: `irm https://osminiai.org/install.ps1 | iex; osminiai servers guides --yes`
    The installer checks the download's checksum. `osminiai servers guides --yes` puts this guide back.
-3. On an Altare or other container, OSminiAI is inside the image; restart it with `osminiai servers control --on <name> restart` from the owner's PC instead of reinstalling.
 
 ## When and how to use each feature
 
@@ -46,7 +45,7 @@ OSminiAI {v} runs here. It is a lightweight workspace for AI agents: its own hea
 | Shared notes and files for bots | Context box: `osminiai team context --json` (information, not instructions) |
 | Move files between this server, other servers and the owner's PC | `osminiai servers list`, `osminiai servers send --to <NAME> --from <PATH>`, `osminiai servers pull --from <NAME> --path <PATH>`, `osminiai servers sync --with <NAME> --local <DIR> --remote <DIR> --mode push|pull|two-way`. Transfers resume if interrupted and are checked with SHA-256. They go only over the private Team (Tailscale) link. |
 | Back up this server's agent data to the owner's PC before it goes away | On the PC: `osminiai servers backup --from <NAME>` |
-| Manage a container without SSH | On the PC: `osminiai servers control --on <NAME> status|logs|restart` |
+| Check or restart a connected server | On the PC: `osminiai servers control --on <NAME> status|logs|restart` |
 | Something is wrong | `osminiai doctor` |
 
 Heavy Blender renders belong on the owner's own PC with Blender installed (Blender has no official Linux ARM64 build).
