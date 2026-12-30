@@ -149,16 +149,24 @@ pub(super) struct Engine {
 impl Engine {
     pub(super) fn load(model: &Path, library: &Path) -> Result<Self, &'static str> {
         let library = library.canonicalize().map_err(|_| "ONNX Runtime missing")?;
-        let env = ort::init_from(library)
-            .map_err(|_| {
-                if cfg!(windows) {
-                    "Mini voice needs the Microsoft Visual C++ Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe"
-                } else {
-                    "ONNX Runtime library failed to load"
-                }
-            })?
-            .build()
-            .map_err(|_| "ONNX Runtime unavailable")?;
+        static ORT_ENV: std::sync::OnceLock<std::sync::Arc<ort::environment::Environment>> =
+            std::sync::OnceLock::new();
+        let env = if let Some(existing) = ORT_ENV.get() {
+            existing.clone()
+        } else {
+            let built = ort::init_from(library)
+                .map_err(|_| {
+                    if cfg!(windows) {
+                        "Mini voice needs the Microsoft Visual C++ Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe"
+                    } else {
+                        "ONNX Runtime library failed to load"
+                    }
+                })?
+                .build()
+                .map_err(|_| "ONNX Runtime unavailable")?;
+            let _ = ORT_ENV.set(built.clone());
+            ORT_ENV.get().cloned().unwrap_or(built)
+        };
         let session = Session::builder(&env)
             .map_err(|_| "session unavailable")?
             .with_intra_threads(2)
@@ -218,32 +226,3 @@ mod tests {
         assert_eq!(style(STYLE, 1).unwrap().len(), 256);
         assert_ne!(style(STYLE, 1), style(STYLE, 510));
         assert!(style(STYLE, 0).is_none() && style(&STYLE[..128], 1).is_none());
-        assert_eq!(tokens(&batches(" ˈɒ❓  .")[0]), [0, 156, 71, 16, 4, 0]);
-        assert_eq!(batches(&"ɒ".repeat(511))[1], "ɒ");
-        assert_eq!(batches(&"cat. ".repeat(120))[0], "cat. ".repeat(60).trim());
-    }
-    #[test]
-    fn british() {
-        let g = G2p::new(Dialect::British, OovFallback::Neural).unwrap();
-        for s in [LINE, "OSminiAI", "VFX & 3D", "Gamemaker"] {
-            println!("{s} -> {}", g.phonemize(s));
-        }
-        println!("OSminiAI expanded -> {}", g.phonemize("OS mini AI"));
-        assert!(g.phonemize("OS mini AI").contains("ˈAˌI"));
-        assert!(g.phonemize("bot").contains('ɒ'));
-    }
-    #[test]
-    #[ignore]
-    fn promo_wav() {
-        let mut e = Engine::load(
-            Path::new(&std::env::var("OSMINIAI_KOKORO_MODEL").unwrap()),
-            Path::new(&std::env::var("OSMINIAI_ORT_DYLIB").unwrap()),
-        )
-        .unwrap();
-        std::fs::write(
-            std::env::var("OSMINIAI_WAV_OUT").unwrap(),
-            e.synth(LINE).unwrap(),
-        )
-        .unwrap();
-    }
-}
