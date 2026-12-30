@@ -37,14 +37,17 @@ android {
         keyPassword = signingValue("OSMINIAI_MINI_KEY_PASSWORD")
     }
     val configured = releaseKey.run { listOf(storeFile, storePassword, keyAlias, keyPassword).all { it != null } }
+    // CI can build an unsigned release APK (OSMINIAI_MINI_ALLOW_UNSIGNED_RELEASE=1) to be
+    // signed later with the original Mini release key. Without this flag, missing credentials fail the build.
+    val allowUnsigned = System.getenv("OSMINIAI_MINI_ALLOW_UNSIGNED_RELEASE") == "1" && !configured
     tasks.matching { it.name == "preReleaseBuild" }.configureEach {
         doFirst {
-            check(configured) { "Missing Mini release signing credentials. Set OSMINIAI_MINI_KEYSTORE, OSMINIAI_MINI_STORE_PASSWORD, OSMINIAI_MINI_KEY_ALIAS and OSMINIAI_MINI_KEY_PASSWORD or OSMINIAI_MINI_SIGNING_PROPS." }
+            check(configured || allowUnsigned) { "Missing Mini release signing credentials. Set OSMINIAI_MINI_KEYSTORE, OSMINIAI_MINI_STORE_PASSWORD, OSMINIAI_MINI_KEY_ALIAS and OSMINIAI_MINI_KEY_PASSWORD or OSMINIAI_MINI_SIGNING_PROPS." }
         }
     }
     buildTypes {
         release {
-            signingConfig = releaseKey
+            signingConfig = if (allowUnsigned) null else releaseKey
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }

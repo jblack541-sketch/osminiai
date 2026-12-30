@@ -61,3 +61,21 @@ OSMINIAI_MINI_KEY_ALIAS and OSMINIAI_MINI_KEY_PASSWORD. Alternatively set
 OSMINIAI_MINI_SIGNING_PROPS to an absolute path to a Java properties file outside
 the repository with those same four keys. Environment values take precedence.
 Keep credentials private. Run `./gradlew assembleRelease`. Missing credentials fail the build.
+
+## Unsigned release APK from CI, signed afterwards with the original key
+
+The GitHub workflow `android-unsigned-release-apk` (run it manually from the
+Actions tab) builds the Mini **release** APK without any signing key and uploads
+it as the artifact `mini-unsigned-release-apk`. No signing secret is stored in
+GitHub.
+
+Sign that APK on a trusted machine that has the original Mini release key:
+
+    OSMINIAI_MINI_KEYSTORE=/path/to/key OSMINIAI_MINI_KEY_ALIAS=alias \
+    OSMINIAI_MINI_STORE_PASSWORD=... OSMINIAI_MINI_KEY_PASSWORD=... \
+    scripts/sign-mini-release-apk.sh Mini-OSminiAI-companion-unsigned.apk
+
+The script aligns and signs the APK with apksigner, then checks that the signing
+certificate SHA-256 matches the published Mini 1.9.9 APK. If it does not match,
+it refuses to write the output, because phones with 1.9.9 would reject an update
+signed by a different key. It never prints passwords.
