@@ -213,6 +213,22 @@ pub fn router_with_signin(
             post(dashboard::local_ai_summarize),
         )
         .route("/api/local-ai/config", post(dashboard::local_ai_config))
+        .route(
+            "/api/local-models/recommendations",
+            get(crate::local_models::api_recommendations),
+        )
+        .route(
+            "/api/local-models/route",
+            post(crate::local_models::api_route),
+        )
+        .route(
+            "/api/local-models/prefs",
+            post(crate::local_models::api_prefs),
+        )
+        .route(
+            "/api/local-models/install",
+            post(crate::local_models::api_install),
+        )
         .route("/v1/browser/page-map", post(dashboard::browser_page_map))
         .with_state(dashboard_state);
 
@@ -242,6 +258,7 @@ async fn track_activity(State(hub): State<CompanionHub>, request: Request, next:
         || path.starts_with("/api/recorder")
         || path.starts_with("/api/approvals")
         || path.starts_with("/api/local-ai")
+        || path.starts_with("/api/local-models")
         || path == "/api/shutdown");
     if track {
         hub.begin_request();

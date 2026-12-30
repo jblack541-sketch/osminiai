@@ -1,0 +1,48 @@
+name: local-models-test
+
+on:
+  push:
+    branches:
+      - "wip/local-models"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-and-ui:
+    name: rust-tests-windows-check-and-ui
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust tests with -D warnings
+        run: RUSTFLAGS="-D warnings" cargo test --locked --all-targets
+
+      - name: Windows cross-check
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+          RUSTFLAGS="-D warnings" cargo check --locked --all-targets --target x86_64-pc-windows-gnu
+
+      - name: Build debug binary
+        run: cargo build --locked
+
+      - name: Install Playwright Python (uses system Chrome or Chromium)
+        run: |
+          python3 -m pip install --break-system-packages playwright
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            python3 -m playwright install chromium
+          fi
+
+      - name: Test Local Models API and Dashboard UI
+        run: python3 scripts/test-local-models-ui.py target/debug/osminiai "$RUNNER_TEMP/local-models-qa"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: local-models-qa
+          path: ${{ runner.temp }}/local-models-qa
+          if-no-files-found: warn

@@ -11,6 +11,7 @@ pub mod companion;
 pub mod config;
 pub mod dashboard;
 pub mod local_ai;
+pub mod local_models;
 pub mod recorder;
 pub mod demo;
 pub mod desktop;
