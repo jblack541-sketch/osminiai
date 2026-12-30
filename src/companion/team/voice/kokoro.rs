@@ -226,3 +226,32 @@ mod tests {
         assert_eq!(style(STYLE, 1).unwrap().len(), 256);
         assert_ne!(style(STYLE, 1), style(STYLE, 510));
         assert!(style(STYLE, 0).is_none() && style(&STYLE[..128], 1).is_none());
+        assert_eq!(tokens(&batches(" ˈɒ❓  .")[0]), [0, 156, 71, 16, 4, 0]);
+        assert_eq!(batches(&"ɒ".repeat(511))[1], "ɒ");
+        assert_eq!(batches(&"cat. ".repeat(120))[0], "cat. ".repeat(60).trim());
+    }
+    #[test]
+    fn british() {
+        let g = G2p::new(Dialect::British, OovFallback::Neural).unwrap();
+        for s in [LINE, "OSminiAI", "VFX & 3D", "Gamemaker"] {
+            println!("{s} -> {}", g.phonemize(s));
+        }
+        println!("OSminiAI expanded -> {}", g.phonemize("OS mini AI"));
+        assert!(g.phonemize("OS mini AI").contains("ˈAˌI"));
+        assert!(g.phonemize("bot").contains('ɒ'));
+    }
+    #[test]
+    #[ignore]
+    fn promo_wav() {
+        let mut e = Engine::load(
+            Path::new(&std::env::var("OSMINIAI_KOKORO_MODEL").unwrap()),
+            Path::new(&std::env::var("OSMINIAI_ORT_DYLIB").unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            std::env::var("OSMINIAI_WAV_OUT").unwrap(),
+            e.synth(LINE).unwrap(),
+        )
+        .unwrap();
+    }
+}
