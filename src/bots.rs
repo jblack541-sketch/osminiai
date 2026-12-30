@@ -2171,20 +2171,20 @@ mod tests {
             assert_eq!(msg.contains("start-router"), hint == "start-router");
         }
     }
-    fn ask() -> Ask {
+    pub(super) fn ask() -> Ask {
         Ask {
             message: "inspect".into(),
             session: None,
         }
     }
-    fn done() -> Response {
+    pub(super) fn done() -> Response {
         Ok(json!({"choices":[{"message":{"content":"done"}}]}))
     }
-    fn calls(items: Vec<(&str, Value)>) -> Response {
+    pub(super) fn calls(items: Vec<(&str, Value)>) -> Response {
         let list:Vec<_>=items.into_iter().enumerate().map(|(i,(name,args))|json!({"id":i.to_string(),"function":{"name":name,"arguments":args}})).collect();
         Ok(json!({"choices":[{"message":{"tool_calls":list}}]}))
     }
-    async fn setup(s: &DashboardState, mode: &str) -> String {
+    pub(super) async fn setup(s: &DashboardState, mode: &str) -> String {
         create(
             State(s.clone()),
             Json(Agent {
@@ -3808,6 +3808,7 @@ mod local_models_run_tests {
         );
 
         // Verify persisted assistant messages in agent history carry the `files` array.
+        use super::tests::{ask, calls, done, setup};
         let tmp = tempfile::tempdir().unwrap();
         let s = crate::companion::team::tests::state(tmp.path()).await;
         let id = setup(&s, "auto").await;
