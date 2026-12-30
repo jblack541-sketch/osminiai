@@ -12,7 +12,7 @@ import threading
 import time
 from pathlib import Path
 
-NORMAL_HTML = """<!doctype html>
+NORMAL_HTML = r"""<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
@@ -39,7 +39,7 @@ NORMAL_HTML = """<!doctype html>
 </html>
 """
 
-WEBGL_HTML = """<!doctype html>
+WEBGL_HTML = r"""<!doctype html>
 <html>
 <head>
 <meta charset="utf-8">
@@ -226,16 +226,21 @@ def main():
                 dom_text = out2
             dom_host.write_text(dom_text, encoding="utf-8")
 
+            info_text = dom_text
+            m_info = re.search(r'<div id="info"[^>]*>(.*?)</div>', dom_text, re.S)
+            if m_info:
+                info_text = m_info.group(1)
             unmasked = ""
-            m = re.search(r"UNMASKED_RENDERER:\s*([^<\n]+)", dom_text)
+            m = re.search(r"UNMASKED_RENDERER:\s*([^<\n]+)", info_text)
             if m:
                 unmasked = m.group(1).strip()
             center_px = ""
-            m2 = re.search(r"CENTER_PIXEL_RGBA:\s*([^<\n]+)", dom_text)
+            m2 = re.search(r"CENTER_PIXEL_RGBA:\s*([^<\n]+)", info_text)
             if m2:
                 center_px = m2.group(1).strip()
 
-            if expect_substr and expect_substr.lower() not in dom_text.lower():
+            search_target = info_text if m_info else dom_text
+            if expect_substr and expect_substr.lower() not in search_target.lower():
                 raise SystemExit(
                     f"{name}: expected {expect_substr!r} in DOM, got unmasked={unmasked!r}\nstderr={err1}\n{err2}"
                 )
