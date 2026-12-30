@@ -631,6 +631,24 @@ pub(crate) fn install_managed_archive(
     let mut lock = install.lock()?;
     let _guard = lock.write()?;
     let mut state = install.state()?;
+    let current_ver = fs::read_to_string(install.dir.join("current/.osminiai-version"))
+        .ok()
+        .map(|s| s.trim().to_string());
+    if current_ver.as_deref() == Some(version) {
+        let tmp = tempfile::tempdir_in(&install.dir)?;
+        let out = tmp.path().join("out");
+        let new_binary = extract_osminiai_binary(archive_path, &out)?;
+        let current_target = install.dir.join("current").join(
+            install
+                .exe
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("osminiai")),
+        );
+        install_unix_release(&new_binary, &current_target)?;
+        state.staged = None;
+        install.save(&state)?;
+        return Ok(true);
+    }
     install.stage_bundle_from_archive(archive_path, version)?;
     install.switch(Some(version), &mut state)?;
     state.staged = None;
@@ -1270,5 +1288,75 @@ mod tests {
         install.switch(None, &mut state).unwrap();
         assert_eq!(fs::read(&cli_path).unwrap(), b"1.0.0-cli");
         assert_eq!(fs::read(&desktop_path).unwrap(), b"1.0.0-desktop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_upgrade_1_9_17_to_1_9_18_installs_executable_desktop_binary_and_repairs() {
+        use std::io::Cursor;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let v17 = tmp.path().join("versions/1.9.17");
+        fs::create_dir_all(&v17).unwrap();
+        fs::write(v17.join(".osminiai-version"), "1.9.17").unwrap();
+        fs::write(v17.join("osminiai"), b"1.9.17-cli").unwrap();
+        fs::set_permissions(v17.join("osminiai"), fs::Permissions::from_mode(0o755)).unwrap();
+        let current = tmp.path().join("current");
+        std::os::unix::fs::symlink(&v17, &current).unwrap();
+        assert!(crate::desktop::desktop_exe_beside(&current.join("osminiai")).is_none());
+
+        // Build a 1.9.18 Linux release archive containing both osminiai and osminiai-desktop (+x).
+        let archive = tmp.path().join("osminiai-v1.9.18-linux-x86_64.tar.gz");
+        {
+            let file = fs::File::create(&archive).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let top = "osminiai-v1.9.18-linux-x86_64";
+            for (rel, data) in [
+                ("osminiai", b"1.9.18-cli".as_slice()),
+                ("osminiai-desktop", b"1.9.18-desktop".as_slice()),
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o755);
+                h.set_cksum();
+                tar.append_data(&mut h, format!("{top}/{rel}"), Cursor::new(data))
+                    .unwrap();
+            }
+            tar.finish().unwrap();
+        }
+
+        // Simulate 1.9.17 managed updater applying the 1.9.18 archive.
+        assert!(install_managed_archive(&current.join("osminiai"), &archive, "1.9.18").unwrap());
+        let desktop_beside = crate::desktop::desktop_exe_beside(&current.join("osminiai"))
+            .expect("osminiai-desktop must be found beside current/osminiai after 1.9.17 -> 1.9.18");
+        assert_eq!(desktop_beside, current.join("osminiai-desktop"));
+        assert_eq!(fs::read(&desktop_beside).unwrap(), b"1.9.18-desktop");
+        assert_eq!(
+            fs::metadata(&desktop_beside).unwrap().permissions().mode() & 0o111,
+            0o111
+        );
+        assert_eq!(
+            crate::desktop::preferred_desktop_launch_exe(&tmp.path().join("versions/1.9.18/osminiai")),
+            current.join("osminiai-desktop")
+        );
+
+        // Same-version repair (--force / missing osminiai-desktop) must restore osminiai-desktop cleanly.
+        fs::remove_file(&desktop_beside).unwrap();
+        assert!(crate::desktop::desktop_exe_beside(&current.join("osminiai")).is_none());
+        assert!(install_managed_archive(&current.join("osminiai"), &archive, "1.9.18").unwrap());
+        assert_eq!(fs::read(&desktop_beside).unwrap(), b"1.9.18-desktop");
+        assert_eq!(
+            fs::metadata(&desktop_beside).unwrap().permissions().mode() & 0o111,
+            0o111
+        );
+
+        // Rollback back to 1.9.17 still works even though 1.9.17 did not ship osminiai-desktop.
+        let install = Install::from_exe(current.join("osminiai")).unwrap();
+        let mut state = install.state().unwrap();
+        install.switch(None, &mut state).unwrap();
+        assert_eq!(current.canonicalize().unwrap(), v17.canonicalize().unwrap());
+        assert_eq!(fs::read(current.join("osminiai")).unwrap(), b"1.9.17-cli");
     }
 }

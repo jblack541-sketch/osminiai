@@ -215,14 +215,17 @@ enum Commands {
         #[arg(long)]
         json: bool,
         /// Control background updates
-        #[arg(long,value_parser=["on","off","status"],conflicts_with_all=["check","rollback"])]
+        #[arg(long,value_parser=["on","off","status"],conflicts_with_all=["check","rollback","force"])]
         auto: Option<String>,
         /// Restore the previous installation
-        #[arg(long, conflicts_with = "check")]
+        #[arg(long, conflicts_with_all = ["check", "force"])]
         rollback: bool,
         /// Only check whether a newer version is available
-        #[arg(long)]
+        #[arg(long, conflicts_with = "force")]
         check: bool,
+        /// Reinstall the latest release even if already on the latest version (repairs missing desktop/bundle files)
+        #[arg(long)]
+        force: bool,
     },
     /// Show environment diagnostics (graphics/CPU renderer readiness)
     Doctor {
@@ -1136,18 +1139,20 @@ async fn dispatch(cli: Cli, home: PathBuf, code: &mut i32) -> osminiai::Result<(
             json,
             ..
         } => setup::run(&home, shortcut, autostart, voice, json, uninstall).await,
-        Commands::Update { check, json, .. } => {
+        Commands::Update {
+            check, json, force, ..
+        } => {
             if json {
                 let hub = osminiai::updater::UpdateHub::new(home.clone(), false);
                 let status = if check {
                     hub.check_now().await?
                 } else {
-                    hub.install_latest().await?
+                    hub.install_latest_with_options(force).await?
                 };
                 println!("{}", serde_json::json!({"ok":true,"status":status}));
                 Ok(())
             } else {
-                osminiai::updater::run_cli_update(&home, check).await
+                osminiai::updater::run_cli_update_with_options(&home, check, force).await
             }
         }
         Commands::Doctor { json } => {
@@ -1208,7 +1213,17 @@ fn maybe_handoff_to_desktop() -> osminiai::Result<bool> {
     };
     let desktop = osminiai::desktop::desktop_exe_beside(&cli_exe);
     match osminiai::desktop::desktop_handoff_decision(args_len, desktop.as_deref()) {
-        osminiai::desktop::DesktopHandoff::Skip => Ok(false),
+        osminiai::desktop::DesktopHandoff::Skip => {
+            #[cfg(target_os = "linux")]
+            if let Some(notice) = osminiai::desktop::linux_missing_desktop_binary_notice(
+                args_len,
+                desktop.as_deref(),
+                osminiai::desktop::linux_display_available(),
+            ) {
+                eprintln!("{notice}");
+            }
+            Ok(false)
+        }
         osminiai::desktop::DesktopHandoff::Fallback(message) => {
             eprintln!("{message}");
             Ok(false)
@@ -2483,9 +2498,27 @@ mod tests {
 
         let install = Cli::try_parse_from(["osminiai", "update"]).unwrap();
         match install.command {
-            Some(Commands::Update { check, .. }) => assert!(!check),
+            Some(Commands::Update { check, force, .. }) => {
+                assert!(!check);
+                assert!(!force);
+            }
             other => panic!("expected update, got {other:?}"),
         }
+
+        let force_install =
+            Cli::try_parse_from(["osminiai", "update", "--yes", "--force"]).unwrap();
+        match force_install.command {
+            Some(Commands::Update {
+                yes, check, force, ..
+            }) => {
+                assert!(yes);
+                assert!(!check);
+                assert!(force);
+            }
+            other => panic!("expected update --yes --force, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["osminiai", "update", "--check", "--force"]).is_err());
+        assert!(Cli::try_parse_from(["osminiai", "update", "--rollback", "--force"]).is_err());
 
         let ui = Cli::try_parse_from(["osminiai", "ui", "--no-update-check", "--no-open"]).unwrap();
         match ui.command {

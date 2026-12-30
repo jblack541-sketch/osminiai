@@ -117,19 +117,21 @@ pub fn draw_text(image: &mut RgbaImage, text: &str, mut x: i32, y: i32, scale: u
     }
 }
 
+/// Centered middle dot (`·`, `•`) in the 5x7 glyph grid (rows 2..4, centered at col 2).
+const MIDDLE_DOT_GLYPH: [u8; 7] = [0x00, 0x00, 0x04, 0x0E, 0x04, 0x00, 0x00];
+
+fn glyph_for(ch: char) -> [u8; 7] {
+    match ch {
+        '·' | '•' => MIDDLE_DOT_GLYPH,
+        '…' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0b10101],
+        '—' | '–' => GLYPHS['-' as usize - 32],
+        ' '..='~' => GLYPHS[ch as usize - 32],
+        _ => GLYPHS['?' as usize - 32],
+    }
+}
+
 fn draw_char(image: &mut RgbaImage, ch: char, x: i32, y: i32, scale: u32, color: [u8; 4]) {
-    let idx = if (' '..='~').contains(&ch) {
-        ch as usize - 32
-    } else if ch == '·' {
-        '.' as usize - 32
-    } else {
-        '?' as usize - 32
-    };
-    let glyph = if ch == '…' {
-        [0, 0, 0, 0, 0, 0, 0b10101]
-    } else {
-        GLYPHS[idx.min(GLYPHS.len() - 1)]
-    };
+    let glyph = glyph_for(ch);
     for (row, bits) in glyph.iter().enumerate() {
         for col in 0..5 {
             if bits & (1 << (4 - col)) != 0 {
@@ -145,5 +147,22 @@ fn draw_char(image: &mut RgbaImage, ch: char, x: i32, y: i32, scale: u32, color:
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn middle_dot_glyph_is_centered_and_distinct_from_period() {
+        let dot = glyph_for('·');
+        let period = glyph_for('.');
+        assert_ne!(dot, period);
+        assert_eq!(dot[0], 0);
+        assert_eq!(dot[1], 0);
+        assert_ne!(dot[3], 0, "middle dot must light the center row");
+        assert_eq!(dot[5], 0, "middle dot must not sit on the baseline like '.'");
+        assert_eq!(glyph_for('—'), glyph_for('-'));
     }
 }

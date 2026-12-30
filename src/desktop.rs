@@ -119,23 +119,49 @@ pub fn linux_has_dri_render_node() -> bool {
     })
 }
 
-/// Configure WebKitGTK environment variables before GTK / WebKitGTK initialization so
-/// `osminiai-desktop` does not paint blank white/black surfaces under Xvfb, software GL,
-/// VMs, containers, or NVIDIA/Wayland DMABUF bugs. Respects explicit user overrides.
-#[cfg(target_os = "linux")]
-pub fn configure_linux_webkit_env() {
-    if std::env::var_os(WEBKIT_DISABLE_DMABUF_RENDERER_ENV).is_none() {
-        std::env::set_var(WEBKIT_DISABLE_DMABUF_RENDERER_ENV, "1");
+pub fn linux_webkit_env_plan(
+    existing_dmabuf: Option<&OsStr>,
+    existing_compositing: Option<&OsStr>,
+    libgl_software: Option<&OsStr>,
+    gallium_driver: Option<&OsStr>,
+    mesa_loader: Option<&OsStr>,
+    has_dri_render_node: bool,
+) -> Vec<(&'static str, &'static str)> {
+    let mut vars = Vec::new();
+    if existing_dmabuf.is_none() {
+        vars.push((WEBKIT_DISABLE_DMABUF_RENDERER_ENV, "1"));
     }
-    if std::env::var_os(WEBKIT_DISABLE_COMPOSITING_MODE_ENV).is_none()
+    if existing_compositing.is_none()
         && linux_software_rendering_from(
-            std::env::var_os("LIBGL_ALWAYS_SOFTWARE").as_deref(),
-            std::env::var_os("GALLIUM_DRIVER").as_deref(),
-            std::env::var_os("MESA_LOADER_DRIVER_OVERRIDE").as_deref(),
-            linux_has_dri_render_node(),
+            libgl_software,
+            gallium_driver,
+            mesa_loader,
+            has_dri_render_node,
         )
     {
-        std::env::set_var(WEBKIT_DISABLE_COMPOSITING_MODE_ENV, "1");
+        vars.push((WEBKIT_DISABLE_COMPOSITING_MODE_ENV, "1"));
+    }
+    vars
+}
+
+/// Configure WebKitGTK environment variables before GTK / WebKitGTK initialization so
+/// `osminiai-desktop` does not paint blank white/black surfaces under Xvfb, software GL,
+/// VMs, containers, or NVIDIA/Wayland DMABUF bugs.
+///
+/// Only disables WebKit compositing mode under software GL / headless environments (so real
+/// hardware-accelerated composited desktops keep GPU compositing and transparency), and
+/// always respects explicit user overrides.
+#[cfg(target_os = "linux")]
+pub fn configure_linux_webkit_env() {
+    for (key, value) in linux_webkit_env_plan(
+        std::env::var_os(WEBKIT_DISABLE_DMABUF_RENDERER_ENV).as_deref(),
+        std::env::var_os(WEBKIT_DISABLE_COMPOSITING_MODE_ENV).as_deref(),
+        std::env::var_os("LIBGL_ALWAYS_SOFTWARE").as_deref(),
+        std::env::var_os("GALLIUM_DRIVER").as_deref(),
+        std::env::var_os("MESA_LOADER_DRIVER_OVERRIDE").as_deref(),
+        linux_has_dri_render_node(),
+    ) {
+        std::env::set_var(key, value);
     }
 }
 
@@ -252,6 +278,21 @@ pub fn linux_desktop_launch_failed_message(err: &std::io::Error) -> String {
     format!(
         "Desktop window unavailable (could not start {DESKTOP_EXE_NAME}: {err}); using the web dashboard instead."
     )
+}
+
+/// Notice printed on graphical Linux desktops when `osminiai` is launched bare without
+/// `osminiai-desktop` beside it (e.g. after an unmanaged single-binary upgrade from v1.9.17).
+pub fn linux_missing_desktop_binary_notice(
+    args_len: usize,
+    desktop_exe: Option<&Path>,
+    has_display: bool,
+) -> Option<String> {
+    if args_len > 1 || desktop_exe.is_some() || !has_display {
+        return None;
+    }
+    Some(format!(
+        "Desktop app binary ({DESKTOP_EXE_NAME}) was not found beside osminiai (common after upgrading from v1.9.17). Run `osminiai update --yes` (or `osminiai update --yes --force`) to install it; using the web dashboard for now."
+    ))
 }
 
 pub fn evaluate_linux_desktop_handoff(
@@ -709,6 +750,50 @@ mod tests {
             Some(OsStr::new("swrast")),
             true
         ));
+    }
+
+    #[test]
+    fn linux_webkit_env_plan_keeps_compositing_enabled_on_hardware_gpu_and_respects_overrides() {
+        // Real hardware-accelerated Linux desktop: keep compositing mode enabled!
+        let hw = linux_webkit_env_plan(None, None, None, None, None, true);
+        assert_eq!(hw, vec![(WEBKIT_DISABLE_DMABUF_RENDERER_ENV, "1")]);
+
+        // Headless / Xvfb / software GL: disable compositing mode as well to avoid blank renders.
+        let xvfb = linux_webkit_env_plan(None, None, None, None, None, false);
+        assert_eq!(
+            xvfb,
+            vec![
+                (WEBKIT_DISABLE_DMABUF_RENDERER_ENV, "1"),
+                (WEBKIT_DISABLE_COMPOSITING_MODE_ENV, "1"),
+            ]
+        );
+        let sw_gl = linux_webkit_env_plan(None, None, Some(OsStr::new("1")), None, None, true);
+        assert_eq!(sw_gl, xvfb);
+
+        // Explicit user overrides must never be overwritten.
+        let overridden = linux_webkit_env_plan(
+            Some(OsStr::new("0")),
+            Some(OsStr::new("0")),
+            Some(OsStr::new("1")),
+            None,
+            None,
+            false,
+        );
+        assert!(overridden.is_empty(), "{overridden:?}");
+    }
+
+    #[test]
+    fn linux_missing_desktop_binary_notice_guides_1_9_17_upgrade_users() {
+        let desktop = Path::new("/opt/osminiai/osminiai-desktop");
+        assert!(linux_missing_desktop_binary_notice(2, None, true).is_none());
+        assert!(linux_missing_desktop_binary_notice(1, Some(desktop), true).is_none());
+        assert!(linux_missing_desktop_binary_notice(1, None, false).is_none());
+
+        let msg = linux_missing_desktop_binary_notice(1, None, true)
+            .expect("graphical Linux install missing osminiai-desktop should get repair guidance");
+        assert!(msg.contains(DESKTOP_EXE_NAME), "{msg}");
+        assert!(msg.contains("osminiai update --yes"), "{msg}");
+        assert!(msg.contains("--force"), "{msg}");
     }
 
     #[cfg(unix)]
