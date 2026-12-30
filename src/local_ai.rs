@@ -194,6 +194,7 @@ impl LocalAiClient {
     }
 
     async fn generate_with(&self, config: &LocalAiConfig, prompt: &str) -> Result<String> {
+        let _ollama_guard = crate::local_models::OllamaRunGuard::enter();
         let client = http_client(config.timeout_ms)?;
         let url = format!("{}/api/generate", config.endpoint.trim_end_matches('/'));
         let body = json!({

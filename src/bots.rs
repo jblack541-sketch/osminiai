@@ -1541,8 +1541,13 @@ async fn drive<F: std::future::Future<Output = Response>>(
                         .snapshot_create(&t.session, Some("before-agent-tool"));
                     t.snapshot = true;
                 }
+                let tool_timeout = if name == "media_generate" {
+                    Duration::from_secs(600)
+                } else {
+                    Duration::from_secs(125)
+                };
                 tokio::time::timeout(
-                    Duration::from_secs(125),
+                    tool_timeout,
                     tools::execute(s, &t.session, &secrets.text(&a.name), name, args, a),
                 )
                 .await
@@ -1624,7 +1629,16 @@ async fn drive<F: std::future::Future<Output = Response>>(
         if let Some(k) = active_key {
             req = req.bearer_auth(k)
         }
-        let mut data = match send(req).await {
+        let ollama_guard = if use_ollama_native
+            || (active_base_url == STACK && active_model.eq_ignore_ascii_case("local-private"))
+        {
+            Some(crate::local_models::OllamaRunGuard::enter())
+        } else {
+            None
+        };
+        let send_result = send(req).await;
+        drop(ollama_guard);
+        let mut data = match send_result {
             Ok(v) => v,
             Err((code, msg)) => {
                 if active_local_run
@@ -2375,6 +2389,7 @@ mod local_models_run_tests {
             &s.kernel.config().home,
             &LocalModelsPrefs {
                 override_mode: RouteOverride::ForceLocal,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2444,6 +2459,7 @@ mod local_models_run_tests {
             &s.kernel.config().home,
             &LocalModelsPrefs {
                 override_mode: RouteOverride::ForceLocal,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2492,6 +2508,7 @@ mod local_models_run_tests {
             &s.kernel.config().home,
             &LocalModelsPrefs {
                 override_mode: RouteOverride::ForceCloud,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2556,6 +2573,7 @@ mod local_models_run_tests {
             &s.kernel.config().home,
             &LocalModelsPrefs {
                 override_mode: RouteOverride::ForceCloud,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2622,6 +2640,7 @@ mod local_models_run_tests {
             &s.kernel.config().home,
             &LocalModelsPrefs {
                 override_mode: RouteOverride::ForceCloud,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2788,6 +2807,7 @@ mod local_models_run_tests {
             &s.kernel.config().home,
             &LocalModelsPrefs {
                 override_mode: RouteOverride::Auto,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3036,6 +3056,7 @@ mod local_models_run_tests {
             &s.kernel.config().home,
             &LocalModelsPrefs {
                 override_mode: RouteOverride::ForceCloud,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3237,6 +3258,7 @@ mod local_models_run_tests {
             &s.kernel.config().home,
             &LocalModelsPrefs {
                 override_mode: RouteOverride::ForceLocal,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3417,5 +3439,67 @@ mod local_models_run_tests {
         .0;
         assert_eq!(res["context"]["feed"], 0);
         assert!(!system_prompt_seen.contains("team_canary_message_123"));
+    }
+
+    #[tokio::test]
+    async fn ollama_run_guard_tracks_active_calls_and_media_generate_tool_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::companion::team::tests::state(tmp.path()).await;
+
+        let local_auto = create(
+            State(s.clone()),
+            Json(Agent {
+                name: "Media Bot".into(),
+                base_url: OLLAMA.into(),
+                model: "ornith-1.5:9b".into(),
+                tool_mode: "auto".into(),
+                private: true,
+                ..Agent::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let local_ro = Agent {
+            tool_mode: "read-only".into(),
+            ..local_auto.clone()
+        };
+
+        assert_eq!(tools::allowed(&local_auto, "media_generate"), Some(true));
+        assert!(tools::allowed(&local_ro, "media_generate").is_none());
+        let local_schemas = tools::schemas_for(&local_auto, true);
+        assert!(
+            local_schemas
+                .iter()
+                .any(|t| t["function"]["name"] == "media_generate"),
+            "media_generate must be in LOCAL_CORE_TOOLS schemas for auto agents"
+        );
+
+        let mut saw_active_during_send = false;
+        let res = converse_with_env(
+            s.clone(),
+            local_auto.id.clone(),
+            Ask {
+                message: "ping".into(),
+                session: None,
+            },
+            Some(rtx_3050_env(false, false, vec!["ornith-1.5:9b"])),
+            |_| {
+                saw_active_during_send = crate::local_models::ACTIVE_OLLAMA_RUNS
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    >= 1;
+                std::future::ready(Ok(json!({
+                    "message": { "role": "assistant", "content": "pong" }
+                })))
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(res["reply"], "pong");
+        assert!(
+            saw_active_during_send,
+            "OllamaRunGuard must increment ACTIVE_OLLAMA_RUNS during Ollama inference"
+        );
     }
 }
