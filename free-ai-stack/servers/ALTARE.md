@@ -11,7 +11,9 @@ The image is published to GitHub Container Registry by the `publish-altare-image
 
 ## What Altare's docs say (checked Dec 30, 2026)
 - Docker Apps run images for **linux/amd64**. A multi-platform image uses its amd64 build. The Docker Apps page says Docker Apps are available on all plans.
-- Always Free limits differ between Altare pages: the pricing page says 4 GiB RAM, 15 GiB app disk and 1 app slot; the docs plans page says 6 GB memory and 10 GB disk. Plan for the smaller numbers.
+- Always Free limits, confirmed in the Altare console on Dec 30, 2026: 4 GiB RAM, 125% CPU, 15 GiB disk, 1 app. (The docs plans page says 6 GB memory and 10 GB disk; the console figures are the ones to plan with.)
+- **Hosting is locked until the owner verifies a phone** (Altare Android app, or iPhone/iPad at https://console.altare.gg/verify-phone) **or makes a purchase**.
+- **Starting apps also needs a linked Matador account.**
 - The app needs enough disk for the unpacked image, with room to unpack a new one.
 - Set **Data folder** to `/data`. Only that folder is kept when the image is deployed again.
 - **Port**: leave empty for workers, or set it to the health port. If a port is set, Altare gives the app a public HTTPS address. Our image answers only `/health` there, never the dashboard.

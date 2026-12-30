@@ -124,7 +124,7 @@ try {
   };
   let t = await runOp("send", "agents/panel-demo", "received/panel-demo");
   fs.writeFileSync(path.join(out, "panel-send.txt"), t);
-  record("send through the panel", /"ok": true/.test(t), "");
+  record("send through the panel", /"verified": true/.test(t) && /"files": [1-9]/.test(t), "");
   t = await runOp("backup", "", "");
   fs.writeFileSync(path.join(out, "panel-backup.txt"), t);
   record("backup through the panel", /"ok": true/.test(t), "");

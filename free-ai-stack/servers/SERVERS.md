@@ -7,7 +7,7 @@ Plain guide for people. OSminiAI can keep your agents running while your main PC
 | Choice | Card | Billing | How long |
 | --- | --- | --- | --- |
 | Your own spare PC or laptop | No card | Nothing except electricity | As long as it stays on |
-| Altare container (Always Free) | No card | No billing unless you buy extras or turn on automatic top-up | No end date listed; small host, no uptime promise |
+| Altare container (Always Free) | No card | No billing unless you buy extras or turn on automatic top-up | No end date listed; small host, no uptime promise. Free limits: 4 GiB RAM, 125% CPU, 15 GiB disk, 1 app. Before hosting works, the owner must verify a phone (Altare Android app, or iPhone/iPad at https://console.altare.gg/verify-phone) or make a purchase, and starting apps also needs a linked Matador account |
 | Oracle Cloud Always Free | Card asked only to check who you are | Free Arm allowance; do not upgrade to paid | No end date, but Oracle may reclaim a server idle for 7 days |
 
 See the list any time: `osminiai servers options`. OSminiAI never creates accounts, types card details or upgrades plans.
