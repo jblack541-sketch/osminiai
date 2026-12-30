@@ -2,7 +2,7 @@ use gtk::cairo::{Format, ImageSurface, Operator};
 use gtk::gdk;
 use gtk::gio;
 use gtk::glib;
-use gtk::glib::translate::{from_glib_full, FromGlibPtrNone, IntoGlib, ToGlibPtr};
+use gtk::glib::translate::{from_glib_full, FromGlibPtrNone, ToGlibPtr};
 use gtk::prelude::*;
 use osminiai::companion::compositor::premultiply_bgra;
 use osminiai::companion::hub::Focus;
