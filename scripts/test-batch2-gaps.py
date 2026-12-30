@@ -188,7 +188,7 @@ def run_linux_e2e(exe, out_dir):
     class FeedH(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *a, **k): super().__init__(*a, directory=str(feed), **k)
         def do_GET(self):
-            if self.path == '/latest':
+            if self.path.endswith('/latest'):
                 base_url = f'http://127.0.0.1:{self.server.server_port}'
                 body = json.dumps({'tag_name': 'v1.9.99', 'assets': [
                     {'name': arch_name, 'browser_download_url': f'{base_url}/{arch_name}'},
