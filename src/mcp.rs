@@ -30,6 +30,7 @@ impl McpServer {
             _ = tokio::signal::ctrl_c() => Ok(()),
         };
         self.kernel.processes().stop_all();
+        crate::desktop_control::shutdown();
         result
     }
 

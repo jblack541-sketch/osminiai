@@ -874,6 +874,15 @@ fn sasl_authenticate(stream: &mut UnixStream) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn is_relevant_portal_signal(msg: &DbusMessage) -> bool {
+    matches!(
+        (msg.interface.as_deref(), msg.member.as_deref()),
+        (Some("org.freedesktop.portal.Request"), Some("Response"))
+            | (Some("org.freedesktop.portal.Session"), Some("Closed"))
+    )
+}
+
+#[cfg(target_os = "linux")]
 pub(super) struct DbusConnection {
     stream: UnixStream,
     next_serial: u32,
@@ -1054,7 +1063,9 @@ impl DbusConnection {
                 message: format!("D-Bus read error for {interface}.{member}: {e}"),
             })?;
             if msg.msg_type == MSG_SIGNAL {
-                self.pending_signals.push_back(msg);
+                if is_relevant_portal_signal(&msg) {
+                    self.pending_signals.push_back(msg);
+                }
                 continue;
             }
             if msg.reply_serial != Some(serial) {
@@ -1133,7 +1144,7 @@ impl DbusConnection {
                     if msg.msg_type == MSG_SIGNAL && matches(&msg) {
                         return Ok(msg);
                     }
-                    if msg.msg_type == MSG_SIGNAL {
+                    if msg.msg_type == MSG_SIGNAL && is_relevant_portal_signal(&msg) {
                         self.pending_signals.push_back(msg);
                     }
                 }
@@ -1200,7 +1211,7 @@ impl DbusConnection {
                         break;
                     }
                     if let Ok(msg) = decode_message(&full) {
-                        if msg.msg_type == MSG_SIGNAL {
+                        if msg.msg_type == MSG_SIGNAL && is_relevant_portal_signal(&msg) {
                             self.pending_signals.push_back(msg);
                         }
                     }
@@ -1220,11 +1231,15 @@ impl DbusConnection {
         if closed {
             return true;
         }
-        self.pending_signals.iter().any(|m| {
+        if let Some(pos) = self.pending_signals.iter().position(|m| {
             m.interface.as_deref() == Some("org.freedesktop.portal.Session")
                 && m.member.as_deref() == Some("Closed")
                 && m.path.as_deref() == Some(session_path)
-        })
+        }) {
+            self.pending_signals.remove(pos);
+            return true;
+        }
+        false
     }
 }
 
@@ -1252,6 +1267,7 @@ mod tests {
         assert!(parse_bus_addresses("nonce-tcp:host=localhost").is_empty());
         assert_eq!(sender_token_from_unique_name(":1.42"), "1_42");
         assert_eq!(sender_token_from_unique_name(":1.1234"), "1_1234");
+        assert_eq!(sender_token_from_unique_name(":1.2.3"), "1_2_3");
     }
 
     #[test]

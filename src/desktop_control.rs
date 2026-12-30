@@ -176,6 +176,11 @@ pub(crate) fn app(home: &Path, path: PathBuf, add: bool) -> Result<Value> {
     })
 }
 
+pub(crate) fn shutdown() {
+    #[cfg(target_os = "linux")]
+    wayland::close_cached_session();
+}
+
 pub(crate) fn configure(home: &Path, power: &str) -> Result<Value> {
     if !cfg!(any(windows, target_os = "linux")) && power != "off" {
         return Err(unsupported());
@@ -475,10 +480,17 @@ pub(crate) fn call(home: &Path, name: &str, args: Value) -> Result<Value> {
     use policy::Operation::*;
     let mut action = json!({"tool":name,"args":args});
     let op = policy::parse(&action)?;
-    let (generation, apps) = locked(home, |s, _| {
+    let (generation, apps) = match locked(home, |s, _| {
         s.deadline(&op)?;
         Ok((s.generation, s.apps.clone()))
-    })?;
+    }) {
+        Ok(v) => v,
+        Err(e) => {
+            #[cfg(target_os = "linux")]
+            wayland::close_cached_session();
+            return Err(e);
+        }
+    };
     #[cfg(windows)]
     let _dpi = win::PhysicalPixels::enter()?;
     #[cfg(target_os = "linux")]

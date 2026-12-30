@@ -117,16 +117,31 @@ int main(void) {
 """
 
 PORTAL_HARNESS_PY = r'''#!/usr/bin/env python3
-"""Faithful org.freedesktop.portal.Desktop test harness on the session D-Bus.
+"""Spec-strict org.freedesktop.portal.Desktop test harness on the session D-Bus.
 
 Implements org.freedesktop.portal.Screenshot (backed by real `grim` capture
-against the live headless Sway compositor) and org.freedesktop.portal.RemoteDesktop
-(enforcing real D-Bus sender ownership, unicast Request::Response signals,
-Session::Close / Session::Closed, and sender disconnect cleanup).
+against the live headless Sway compositor), org.freedesktop.portal.RemoteDesktop
+(v2), and org.freedesktop.portal.ScreenCast (v4), enforcing real xdg-desktop-portal
+1.18+ rules:
+  - Requires valid handle_token on every request method and emits Request::Response
+    synchronously BEFORE returning the method reply to catch signal-race bugs
+    (clients that subscribe after the call will miss the signal).
+  - Enforces CreateSession -> RemoteDesktop.SelectDevices -> ScreenCast.SelectSources
+    -> RemoteDesktop.Start order on the same session_handle.
+  - Rejects RemoteDesktop.Start if SelectDevices or ScreenCast.SelectSources was
+    omitted.
+  - Rejects persist_mode != 0 or restore_token on ScreenCast.SelectSources for a
+    RemoteDesktop session (matching xdg-desktop-portal src/screen-cast.c).
+  - Issues single-use restore_token values when persist_mode == 2 on SelectDevices
+    and verifies restore_token replay & rotation on recreated sessions.
+  - Rejects NotifyPointerMotionAbsolute with unknown stream IDs (such as 0).
+  - Enforces real D-Bus sender ownership, Session::Close / Session::Closed, and
+    sender disconnect cleanup.
 """
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -143,10 +158,13 @@ PORTAL_BUS = "org.freedesktop.portal.Desktop"
 PORTAL_PATH = "/org/freedesktop/portal/desktop"
 SCREENSHOT_IFACE = "org.freedesktop.portal.Screenshot"
 REMOTE_DESKTOP_IFACE = "org.freedesktop.portal.RemoteDesktop"
+SCREENCAST_IFACE = "org.freedesktop.portal.ScreenCast"
 REQUEST_IFACE = "org.freedesktop.portal.Request"
 SESSION_IFACE = "org.freedesktop.portal.Session"
 PROPS_IFACE = "org.freedesktop.DBus.Properties"
 CONTROL_IFACE = "org.osminiai.PortalTestControl"
+
+TOKEN_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
 def sender_token(sender: str) -> str:
@@ -188,6 +206,7 @@ class PortalDesktop(dbus.service.Object):
         self.events = []
         self.sessions = {}
         self.session_objs = {}
+        self.valid_restore_tokens = set()
         bus.add_signal_receiver(
             self._on_name_owner_changed,
             dbus_interface="org.freedesktop.DBus",
@@ -205,7 +224,18 @@ class PortalDesktop(dbus.service.Object):
                         "owner": str(old_owner),
                     })
 
-    def _emit_request_response(self, request_path: str, dest: str, code: int, results: dict):
+    def _require_handle_token(self, opts: dict, method_name: str) -> str:
+        tok = opts.get("handle_token")
+        if not isinstance(tok, str) or not TOKEN_RE.match(tok):
+            raise dbus.exceptions.DBusException(
+                f"{method_name} requires a valid handle_token for race-free Request::Response subscription",
+                name="org.freedesktop.DBus.Error.InvalidArgs",
+            )
+        return tok
+
+    def _emit_request_response_now(self, request_path: str, dest: str, code: int, results: dict):
+        # Emit synchronously BEFORE the method returns so any client that
+        # subscribes AFTER calling the method misses the signal and fails.
         sig = dbus.lowlevel.SignalMessage(request_path, REQUEST_IFACE, "Response")
         sig.set_destination(dest)
         sig.append(
@@ -214,13 +244,14 @@ class PortalDesktop(dbus.service.Object):
             signature="ua{sv}",
         )
         self.bus.send_message(sig)
-        return False
+        self.bus.flush()
 
     def _emit_session_closed(self, session_path: str, dest: str):
         sig = dbus.lowlevel.SignalMessage(session_path, SESSION_IFACE, "Closed")
         sig.set_destination(dest)
         sig.append(dbus.Dictionary({}, signature="sv"), signature="a{sv}")
         self.bus.send_message(sig)
+        self.bus.flush()
 
     def close_session(self, session_path: str, sender=None, reason="closed"):
         info = self.sessions.get(session_path)
@@ -265,8 +296,13 @@ class PortalDesktop(dbus.service.Object):
                 return dbus.UInt32(2, variant_level=1)
             if name == "AvailableDeviceTypes":
                 return dbus.UInt32(3, variant_level=1)
-            if name == "SupportedPersistModes":
+        if iface == SCREENCAST_IFACE:
+            if name == "version":
+                return dbus.UInt32(4, variant_level=1)
+            if name == "AvailableSourceTypes":
                 return dbus.UInt32(3, variant_level=1)
+            if name == "AvailableCursorModes":
+                return dbus.UInt32(7, variant_level=1)
         raise dbus.exceptions.DBusException(
             f"Unknown property {iface}.{name}",
             name="org.freedesktop.DBus.Error.InvalidArgs",
@@ -281,14 +317,19 @@ class PortalDesktop(dbus.service.Object):
             return dbus.Dictionary({
                 "version": dbus.UInt32(2),
                 "AvailableDeviceTypes": dbus.UInt32(3),
-                "SupportedPersistModes": dbus.UInt32(3),
+            }, signature="sv")
+        if iface == SCREENCAST_IFACE:
+            return dbus.Dictionary({
+                "version": dbus.UInt32(4),
+                "AvailableSourceTypes": dbus.UInt32(3),
+                "AvailableCursorModes": dbus.UInt32(7),
             }, signature="sv")
         return dbus.Dictionary({}, signature="sv")
 
     @dbus.service.method(SCREENSHOT_IFACE, in_signature="sa{sv}", out_signature="o", sender_keyword="sender")
     def Screenshot(self, parent_window, options, sender=None):
         opts = unwrap_py(options)
-        tok = opts.get("handle_token") or uuid.uuid4().hex
+        tok = self._require_handle_token(opts, "Screenshot")
         req_path = f"/org/freedesktop/portal/desktop/request/{sender_token(str(sender))}/{tok}"
         fd, tmp_name = tempfile.mkstemp(prefix="osminiai-wayland-portal-", suffix=".png", dir="/tmp")
         os.close(fd)
@@ -304,38 +345,33 @@ class PortalDesktop(dbus.service.Object):
             "grim_stderr": p.stderr.strip(),
         })
         if ok:
-            GLib.timeout_add(
-                15,
-                self._emit_request_response,
+            self._emit_request_response_now(
                 req_path,
                 str(sender),
                 0,
                 {"uri": dbus.String(f"file://{tmp_name}")},
             )
         else:
-            GLib.timeout_add(
-                15,
-                self._emit_request_response,
-                req_path,
-                str(sender),
-                2,
-                {},
-            )
+            self._emit_request_response_now(req_path, str(sender), 2, {})
         return dbus.ObjectPath(req_path)
 
     @dbus.service.method(REMOTE_DESKTOP_IFACE, in_signature="a{sv}", out_signature="o", sender_keyword="sender")
     def CreateSession(self, options, sender=None):
         opts = unwrap_py(options)
-        tok = opts.get("handle_token") or uuid.uuid4().hex
+        tok = self._require_handle_token(opts, "RemoteDesktop.CreateSession")
         sess_tok = opts.get("session_handle_token") or uuid.uuid4().hex
         st = sender_token(str(sender))
         req_path = f"/org/freedesktop/portal/desktop/request/{st}/{tok}"
         session_path = f"/org/freedesktop/portal/desktop/session/{st}/{sess_tok}"
         self.sessions[session_path] = {
             "owner": str(sender),
-            "selected": False,
+            "devices_selected": False,
+            "sources_selected": False,
+            "persist_mode": 0,
+            "restored": False,
             "started": False,
             "closed": False,
+            "stream_id": 101,
         }
         if session_path not in self.session_objs:
             self.session_objs[session_path] = SessionObject(self.bus, session_path, self)
@@ -345,8 +381,7 @@ class PortalDesktop(dbus.service.Object):
             "session_handle": session_path,
             "options": opts,
         })
-        GLib.idle_add(
-            self._emit_request_response,
+        self._emit_request_response_now(
             req_path,
             str(sender),
             0,
@@ -357,54 +392,144 @@ class PortalDesktop(dbus.service.Object):
     @dbus.service.method(REMOTE_DESKTOP_IFACE, in_signature="oa{sv}", out_signature="o", sender_keyword="sender")
     def SelectDevices(self, session_handle, options, sender=None):
         spath, info = self._require_session(session_handle, sender, require_started=False)
+        if info["started"] or info["devices_selected"]:
+            raise dbus.exceptions.DBusException(
+                "SelectDevices can only be called once before Start",
+                name="org.freedesktop.DBus.Error.Failed",
+            )
         opts = unwrap_py(options)
-        tok = opts.get("handle_token") or uuid.uuid4().hex
+        tok = self._require_handle_token(opts, "RemoteDesktop.SelectDevices")
         req_path = f"/org/freedesktop/portal/desktop/request/{sender_token(str(sender))}/{tok}"
-        info["selected"] = True
+        persist_mode = int(opts.get("persist_mode", 0))
+        if persist_mode not in (0, 1, 2):
+            raise dbus.exceptions.DBusException(
+                f"Invalid persist_mode {persist_mode}",
+                name="org.freedesktop.DBus.Error.InvalidArgs",
+            )
+        info["persist_mode"] = persist_mode
+        supplied_token = opts.get("restore_token")
+        restored = False
+        if isinstance(supplied_token, str) and supplied_token in self.valid_restore_tokens:
+            self.valid_restore_tokens.remove(supplied_token)
+            restored = True
+        info["restored"] = restored
+        info["devices_selected"] = True
         self.events.append({
             "method": "SelectDevices",
             "sender": str(sender),
             "session_handle": spath,
             "options": opts,
+            "restored": restored,
         })
-        GLib.timeout_add(10, self._emit_request_response, req_path, str(sender), 0, {})
+        self._emit_request_response_now(req_path, str(sender), 0, {})
+        return dbus.ObjectPath(req_path)
+
+    @dbus.service.method(SCREENCAST_IFACE, in_signature="oa{sv}", out_signature="o", sender_keyword="sender")
+    def SelectSources(self, session_handle, options, sender=None):
+        spath, info = self._require_session(session_handle, sender, require_started=False)
+        if info["started"] or info["sources_selected"]:
+            raise dbus.exceptions.DBusException(
+                "ScreenCast.SelectSources can only be called once before Start",
+                name="org.freedesktop.DBus.Error.Failed",
+            )
+        if not info["devices_selected"]:
+            raise dbus.exceptions.DBusException(
+                "RemoteDesktop.SelectDevices must be called before ScreenCast.SelectSources",
+                name="org.freedesktop.DBus.Error.Failed",
+            )
+        opts = unwrap_py(options)
+        tok = self._require_handle_token(opts, "ScreenCast.SelectSources")
+        # Enforce real xdg-desktop-portal 1.18 src/screen-cast.c rule:
+        # Remote desktop sessions cannot pass persist_mode != 0 or restore_token here.
+        if int(opts.get("persist_mode", 0)) != 0 or "restore_token" in opts:
+            raise dbus.exceptions.DBusException(
+                "Remote desktop sessions cannot persist via ScreenCast.SelectSources",
+                name="org.freedesktop.DBus.Error.InvalidArgs",
+            )
+        if "cursor_mode" in opts and int(opts["cursor_mode"]) not in (1, 2, 4):
+            raise dbus.exceptions.DBusException(
+                f"Invalid cursor_mode {opts['cursor_mode']}",
+                name="org.freedesktop.DBus.Error.InvalidArgs",
+            )
+        req_path = f"/org/freedesktop/portal/desktop/request/{sender_token(str(sender))}/{tok}"
+        info["sources_selected"] = True
+        self.events.append({
+            "method": "ScreenCast.SelectSources",
+            "sender": str(sender),
+            "session_handle": spath,
+            "options": opts,
+        })
+        self._emit_request_response_now(req_path, str(sender), 0, {})
         return dbus.ObjectPath(req_path)
 
     @dbus.service.method(REMOTE_DESKTOP_IFACE, in_signature="osa{sv}", out_signature="o", sender_keyword="sender")
     def Start(self, session_handle, parent_window, options, sender=None):
         spath, info = self._require_session(session_handle, sender, require_started=False)
+        if info["started"]:
+            raise dbus.exceptions.DBusException(
+                "Session already started",
+                name="org.freedesktop.DBus.Error.Failed",
+            )
+        if not info["devices_selected"]:
+            raise dbus.exceptions.DBusException(
+                "SelectDevices must be called before Start",
+                name="org.freedesktop.DBus.Error.Failed",
+            )
+        if not info["sources_selected"]:
+            raise dbus.exceptions.DBusException(
+                "ScreenCast.SelectSources must be called before RemoteDesktop.Start to obtain streams",
+                name="org.freedesktop.DBus.Error.Failed",
+            )
         opts = unwrap_py(options)
-        tok = opts.get("handle_token") or uuid.uuid4().hex
+        tok = self._require_handle_token(opts, "RemoteDesktop.Start")
         req_path = f"/org/freedesktop/portal/desktop/request/{sender_token(str(sender))}/{tok}"
         info["started"] = True
+        stream_props = dbus.Dictionary(
+            {
+                "position": dbus.Struct((dbus.Int32(0), dbus.Int32(0)), signature="ii"),
+                "size": dbus.Struct((dbus.Int32(1280), dbus.Int32(800)), signature="ii"),
+                "source_type": dbus.UInt32(1),
+            },
+            signature="sv",
+        )
+        streams = dbus.Array(
+            [dbus.Struct((dbus.UInt32(info["stream_id"]), stream_props), signature="ua{sv}")],
+            signature="(ua{sv})",
+        )
+        results = {
+            "devices": dbus.UInt32(3),
+            "streams": streams,
+        }
+        issued_token = None
+        if info["persist_mode"] == 2:
+            issued_token = f"rtok_{uuid.uuid4().hex}"
+            self.valid_restore_tokens.add(issued_token)
+            results["restore_token"] = dbus.String(issued_token)
         self.events.append({
             "method": "Start",
             "sender": str(sender),
             "session_handle": spath,
             "parent_window": str(parent_window),
             "options": opts,
+            "restored": info["restored"],
+            "issued_restore_token": issued_token,
         })
-        stream_props = dbus.Dictionary(
-            {"size": dbus.Struct((dbus.Int32(1280), dbus.Int32(800)), signature="ii")},
-            signature="sv",
-        )
-        streams = dbus.Array(
-            [dbus.Struct((dbus.UInt32(101), stream_props), signature="ua{sv}")],
-            signature="(ua{sv})",
-        )
-        GLib.timeout_add(
-            10,
-            self._emit_request_response,
-            req_path,
-            str(sender),
-            0,
-            {"devices": dbus.UInt32(3), "streams": streams},
-        )
+        self._emit_request_response_now(req_path, str(sender), 0, results)
         return dbus.ObjectPath(req_path)
 
     @dbus.service.method(REMOTE_DESKTOP_IFACE, in_signature="oa{sv}udd", out_signature="", sender_keyword="sender")
     def NotifyPointerMotionAbsolute(self, session_handle, options, stream, x, y, sender=None):
-        spath, _ = self._require_session(session_handle, sender, require_started=True)
+        spath, info = self._require_session(session_handle, sender, require_started=True)
+        if int(stream) != info["stream_id"]:
+            raise dbus.exceptions.DBusException(
+                f"Unknown ScreenCast stream node_id {int(stream)} (expected {info['stream_id']})",
+                name="org.freedesktop.DBus.Error.InvalidArgs",
+            )
+        if float(x) < 0 or float(y) < 0 or float(x) >= 1280 or float(y) >= 800:
+            raise dbus.exceptions.DBusException(
+                "Pointer coordinates out of stream bounds",
+                name="org.freedesktop.DBus.Error.InvalidArgs",
+            )
         self.events.append({
             "method": "NotifyPointerMotionAbsolute",
             "sender": str(sender),
@@ -774,7 +899,7 @@ def main() -> None:
                 "Real dbus-daemon session bus (dbus-run-session) and osminiai pure-Rust D-Bus 1.0 client",
             ],
             "mocked_components": [
-                "org.freedesktop.portal.Desktop D-Bus test harness on the session bus (backs Screenshot with real grim capture and implements CreateSession/SelectDevices/Start/Notify* + Session::Close/Closed + sender ownership)",
+                "Spec-strict org.freedesktop.portal.Desktop D-Bus test harness on the session bus (backs Screenshot with real grim capture; enforces CreateSession -> SelectDevices -> ScreenCast.SelectSources -> Start order; rejects persist_mode/restore_token on ScreenCast.SelectSources per xdg-desktop-portal 1.18+; emits Request::Response synchronously before method return to catch signal races; issues/rotates single-use restore_tokens; rejects bogus stream IDs like 0; enforces Session::Close/Closed & sender ownership)",
             ],
             "why_portal_harness_needed": (
                 "xdg-desktop-portal-wlr does not implement org.freedesktop.portal.RemoteDesktop, "
@@ -1127,6 +1252,7 @@ def main() -> None:
         events_after_inputs = json.loads(portal_control_call("GetEvents"))
         create_evs = [e for e in events_after_inputs if e.get("method") == "CreateSession"]
         select_evs = [e for e in events_after_inputs if e.get("method") == "SelectDevices"]
+        sources_evs = [e for e in events_after_inputs if e.get("method") == "ScreenCast.SelectSources"]
         start_evs = [e for e in events_after_inputs if e.get("method") == "Start"]
         motion_evs = [e for e in events_after_inputs if e.get("method") == "NotifyPointerMotionAbsolute"]
         btn_evs = [e for e in events_after_inputs if e.get("method") == "NotifyPointerButton"]
@@ -1135,22 +1261,40 @@ def main() -> None:
 
         first_session = create_evs[0]["session_handle"] if create_evs else ""
         first_sender = create_evs[0]["sender"] if create_evs else ""
+        first_restore_token = start_evs[0].get("issued_restore_token") if start_evs else None
 
         pressed_keysyms = [e["keysym"] for e in key_evs if e.get("state") == 1]
         expected_typed_syms = [ord(ch) for ch in expected_text]
         # Sequence should be: typed chars, Return (0xff0d), Control_L (0xffe3), 'a' (0x0061)
         expected_full_syms = expected_typed_syms + [0xFF0D, 0xFFE3, 0x0061]
 
+        handshake_order = [
+            e.get("method")
+            for e in events_after_inputs
+            if e.get("session_handle") == first_session
+            and e.get("method") in ("CreateSession", "SelectDevices", "ScreenCast.SelectSources", "Start")
+        ]
+
         all_reused_same_session = (
             len(create_evs) == 1
             and len(select_evs) == 1
+            and len(sources_evs) == 1
             and len(start_evs) == 1
+            and handshake_order == ["CreateSession", "SelectDevices", "ScreenCast.SelectSources", "Start"]
             and all(
                 e.get("session_handle") == first_session and e.get("sender") == first_sender
-                for e in (select_evs + start_evs + motion_evs + btn_evs + axis_evs + key_evs)
+                for e in (select_evs + sources_evs + start_evs + motion_evs + btn_evs + axis_evs + key_evs)
             )
         )
         select_opts = select_evs[0]["options"] if select_evs else {}
+        sources_opts = sources_evs[0]["options"] if sources_evs else {}
+
+        token_file = home / "wayland-portal-token.json"
+        saved_token_after_first = (
+            json.loads(token_file.read_text(encoding="utf-8")).get("restore_token")
+            if token_file.is_file()
+            else None
+        )
 
         input_ops = [click_res, rclick_res, dclick_res, scroll_res, type_res, enter_res, ctrla_res]
         report["checks"]["remote_desktop_input_and_session_reuse"] = {
@@ -1163,9 +1307,12 @@ def main() -> None:
                 "key_enter": enter_res,
                 "key_ctrl_a": ctrla_res,
             },
+            "handshake_order": handshake_order,
             "create_session_count": len(create_evs),
             "select_devices_options": select_opts,
+            "select_sources_options": sources_opts,
             "start_count": len(start_evs),
+            "restore_token_saved_on_disk": bool(first_restore_token) and saved_token_after_first == first_restore_token,
             "reused_single_session_and_sender": all_reused_same_session,
             "motion_abs_count": len(motion_evs),
             "motion_stream_ids": sorted({e["stream"] for e in motion_evs}),
@@ -1181,7 +1328,14 @@ def main() -> None:
                 )
                 and all_reused_same_session
                 and select_opts.get("types") == 3
-                and select_opts.get("persist_mode") == 1
+                and select_opts.get("persist_mode") == 2
+                and sources_opts.get("types") == 1
+                and sources_opts.get("multiple") is False
+                and sources_opts.get("cursor_mode") == 2
+                and "persist_mode" not in sources_opts
+                and "restore_token" not in sources_opts
+                and bool(first_restore_token)
+                and saved_token_after_first == first_restore_token
                 and len(motion_evs) >= 4
                 and all(e["stream"] == 101 and e["x"] == cx and e["y"] == cy for e in motion_evs)
                 and [e["button"] for e in btn_evs if e.get("state") == 1] == [272, 273, 272, 272]
@@ -1191,13 +1345,23 @@ def main() -> None:
             ),
         }
 
-        # 8. Session recreation after portal emits Session::Closed.
+        # 8. Session recreation after portal emits Session::Closed + restore_token replay & rotation.
         portal_control_call("ForceCloseSessions")
         tab_res = gated_input(mcp, "desktop_key", {"target": target_id, "key": "Tab"})
         events_after_recreate = json.loads(portal_control_call("GetEvents"))
         create_evs2 = [e for e in events_after_recreate if e.get("method") == "CreateSession"]
+        select_evs2 = [e for e in events_after_recreate if e.get("method") == "SelectDevices"]
+        sources_evs2 = [e for e in events_after_recreate if e.get("method") == "ScreenCast.SelectSources"]
+        start_evs2 = [e for e in events_after_recreate if e.get("method") == "Start"]
         key_evs2 = [e for e in events_after_recreate if e.get("method") == "NotifyKeyboardKeysym"]
         second_session = create_evs2[1]["session_handle"] if len(create_evs2) >= 2 else ""
+        second_select_ev = select_evs2[1] if len(select_evs2) >= 2 else {}
+        second_restore_token = start_evs2[1].get("issued_restore_token") if len(start_evs2) >= 2 else None
+        saved_token_after_second = (
+            json.loads(token_file.read_text(encoding="utf-8")).get("restore_token")
+            if token_file.is_file()
+            else None
+        )
         tab_on_second = any(
             e.get("session_handle") == second_session and e.get("keysym") == 0xFF09 and e.get("state") == 1
             for e in key_evs2
@@ -1205,14 +1369,30 @@ def main() -> None:
         report["checks"]["session_recreation_after_close"] = {
             "tab_result": tab_res,
             "create_session_count": len(create_evs2),
+            "select_sources_count": len(sources_evs2),
             "new_session_different": bool(second_session) and second_session != first_session,
+            "replayed_previous_restore_token": (
+                second_select_ev.get("options", {}).get("restore_token") == first_restore_token
+                and bool(second_select_ev.get("restored"))
+            ),
+            "rotated_restore_token_saved": (
+                bool(second_restore_token)
+                and second_restore_token != first_restore_token
+                and saved_token_after_second == second_restore_token
+            ),
             "tab_delivered_on_new_session": tab_on_second,
             "passed": (
                 tab_res["unapproved_refused"]
                 and tab_res["approved_succeeded"]
                 and len(create_evs2) == 2
+                and len(sources_evs2) == 2
                 and bool(second_session)
                 and second_session != first_session
+                and second_select_ev.get("options", {}).get("restore_token") == first_restore_token
+                and bool(second_select_ev.get("restored"))
+                and bool(second_restore_token)
+                and second_restore_token != first_restore_token
+                and saved_token_after_second == second_restore_token
                 and tab_on_second
             ),
         }
@@ -1232,23 +1412,81 @@ def main() -> None:
             ),
         }
 
-        # 10. Power OFF revokes leases immediately.
+        # 10. Power OFF revokes leases immediately and closes cached portal session cleanly.
         p_off = host_cmd(exe, home, wl_env, "desktop", "off")
         off_err_w, off_c_w = mcp.call_tool("desktop_windows", {})
         off_txt_w = off_c_w[0].get("text", "") if off_c_w else ""
         off_err_s, off_c_s = mcp.call_tool("desktop_screenshot", {})
         off_txt_s = off_c_s[0].get("text", "") if off_c_s else ""
+        events_after_off2 = json.loads(portal_control_call("GetEvents"))
+        client_closed_session = any(
+            e.get("method") == "Session.Close" and e.get("session_handle") == second_session
+            for e in events_after_off2
+        )
         report["checks"]["power_off_revocation"] = {
             "off_exit": p_off.returncode,
             "windows_refused": off_err_w and ("disabled or expired" in off_txt_w),
             "screenshot_refused": off_err_s and ("disabled or expired" in off_txt_s),
+            "cached_session_closed_cleanly": client_closed_session,
             "passed": (
                 p_off.returncode == 0
                 and off_err_w
                 and ("disabled or expired" in off_txt_w)
                 and off_err_s
                 and ("disabled or expired" in off_txt_s)
+                and client_closed_session
             ),
+        }
+
+        # 11. Negative spec-strictness check: prove mock portal rejects Start without
+        # ScreenCast.SelectSources and rejects persist_mode on ScreenCast.SelectSources.
+        import dbus as _dbus
+
+        _bus = _dbus.SessionBus()
+        _proxy = _bus.get_object("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop")
+        _rd = _dbus.Interface(_proxy, "org.freedesktop.portal.RemoteDesktop")
+        _sc = _dbus.Interface(_proxy, "org.freedesktop.portal.ScreenCast")
+        _st = _bus.get_unique_name().lstrip(":").replace(".", "_")
+        _sess_tok = "neg_check_sess"
+        _sess_path = f"/org/freedesktop/portal/desktop/session/{_st}/{_sess_tok}"
+        _rd.CreateSession({
+            "handle_token": "neg_create",
+            "session_handle_token": _sess_tok,
+        })
+        _rd.SelectDevices(_dbus.ObjectPath(_sess_path), {
+            "handle_token": "neg_seldev",
+            "types": _dbus.UInt32(3),
+            "persist_mode": _dbus.UInt32(2),
+        })
+        start_without_sources_rejected = False
+        try:
+            _rd.Start(_dbus.ObjectPath(_sess_path), "", {"handle_token": "neg_start"})
+        except _dbus.exceptions.DBusException as exc:
+            start_without_sources_rejected = "SelectSources" in str(exc)
+
+        persist_on_screencast_rejected = False
+        try:
+            _sc.SelectSources(_dbus.ObjectPath(_sess_path), {
+                "handle_token": "neg_selsrc",
+                "types": _dbus.UInt32(1),
+                "multiple": _dbus.Boolean(False),
+                "persist_mode": _dbus.UInt32(2),
+            })
+        except _dbus.exceptions.DBusException as exc:
+            persist_on_screencast_rejected = "cannot persist" in str(exc)
+
+        try:
+            _dbus.Interface(
+                _bus.get_object("org.freedesktop.portal.Desktop", _sess_path),
+                "org.freedesktop.portal.Session",
+            ).Close()
+        except Exception:
+            pass
+
+        report["checks"]["mock_portal_spec_strictness"] = {
+            "start_without_select_sources_rejected": start_without_sources_rejected,
+            "persist_mode_on_screencast_select_sources_rejected": persist_on_screencast_rejected,
+            "passed": start_without_sources_rejected and persist_on_screencast_rejected,
         }
 
         report["portal_event_count"] = len(json.loads(portal_control_call("GetEvents")))
@@ -1280,6 +1518,7 @@ def main() -> None:
         "session_recreation_after_close",
         "generic_wayland_portal_target_input",
         "power_off_revocation",
+        "mock_portal_spec_strictness",
     ]
     all_passed = (
         all(report["checks"].get(k, {}).get("passed", False) for k in required_checks)

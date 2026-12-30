@@ -1,16 +1,20 @@
 //! Linux Wayland desktop control backend using `xdg-desktop-portal`
-//! (`org.freedesktop.portal.Screenshot` and `org.freedesktop.portal.RemoteDesktop`),
-//! plus optional Sway IPC (`swaymsg` when `SWAYSOCK` is set) for window listing
-//! and focus verification.
+//! (`org.freedesktop.portal.Screenshot`, `org.freedesktop.portal.RemoteDesktop`,
+//! and `org.freedesktop.portal.ScreenCast`), plus optional Sway IPC (`swaymsg`
+//! when `SWAYSOCK` is set) for window listing and focus verification.
 
 use super::{
     policy::Operation,
     wayland_dbus::DbusValue,
 };
 use crate::{OsMiniError as E, Result};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
+    fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -24,12 +28,9 @@ use super::{
 #[cfg(target_os = "linux")]
 use base64::{engine::general_purpose::STANDARD, Engine};
 #[cfg(target_os = "linux")]
-use parking_lot::Mutex;
-#[cfg(target_os = "linux")]
 use serde_json::json;
 #[cfg(target_os = "linux")]
 use std::{
-    fs,
     io::ErrorKind,
     process::{Command, Stdio},
     thread,
@@ -41,21 +42,178 @@ pub(super) const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 pub(super) const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 pub(super) const SCREENSHOT_IFACE: &str = "org.freedesktop.portal.Screenshot";
 pub(super) const REMOTE_DESKTOP_IFACE: &str = "org.freedesktop.portal.RemoteDesktop";
-#[cfg(target_os = "linux")]
-const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
+pub(super) const SCREENCAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
+pub(super) const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 #[cfg(target_os = "linux")]
 const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 
 pub(super) const PORTAL_TARGET_ID: &str = "wayland-portal";
 
-#[cfg(target_os = "linux")]
-const DEVICE_KEYBOARD: u32 = 1;
-#[cfg(target_os = "linux")]
-const DEVICE_POINTER: u32 = 2;
-#[cfg(target_os = "linux")]
-const DEVICE_KEYBOARD_AND_POINTER: u32 = DEVICE_KEYBOARD | DEVICE_POINTER;
-#[cfg(target_os = "linux")]
-const PERSIST_APPLICATION: u32 = 1;
+pub(super) const DEVICE_KEYBOARD: u32 = 1;
+pub(super) const DEVICE_POINTER: u32 = 2;
+pub(super) const DEVICE_KEYBOARD_AND_POINTER: u32 = DEVICE_KEYBOARD | DEVICE_POINTER;
+pub(super) const PERSIST_REVOKED: u32 = 2;
+
+pub(super) const SOURCE_TYPE_MONITOR: u32 = 1;
+pub(super) const CURSOR_MODE_HIDDEN: u32 = 1;
+pub(super) const CURSOR_MODE_EMBEDDED: u32 = 2;
+pub(super) const CURSOR_MODE_METADATA: u32 = 4;
+
+const PORTAL_TOKEN_FILE: &str = "wayland-portal-token.json";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PortalTokenFile {
+    restore_token: String,
+}
+
+static SAVED_RESTORE_TOKEN: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+
+pub(super) fn predicted_request_path(sender_token: &str, handle_token: &str) -> String {
+    format!("/org/freedesktop/portal/desktop/request/{sender_token}/{handle_token}")
+}
+
+pub(super) fn request_response_match_rule(request_path: &str) -> String {
+    format!(
+        "type='signal',sender='{PORTAL_BUS}',interface='{REQUEST_IFACE}',member='Response',path='{request_path}'"
+    )
+}
+
+pub(super) fn build_select_devices_options(
+    handle_token: &str,
+    rd_version: u32,
+    available_device_types: u32,
+    restore_token: Option<&str>,
+) -> DbusValue {
+    let requested = if available_device_types == 0 {
+        DEVICE_KEYBOARD_AND_POINTER
+    } else {
+        let masked = available_device_types & DEVICE_KEYBOARD_AND_POINTER;
+        if masked != 0 {
+            masked
+        } else {
+            DEVICE_KEYBOARD_AND_POINTER
+        }
+    };
+    let mut entries = vec![
+        ("handle_token", DbusValue::String(handle_token.to_owned())),
+        ("types", DbusValue::Uint32(requested)),
+    ];
+    if rd_version >= 2 {
+        entries.push(("persist_mode", DbusValue::Uint32(PERSIST_REVOKED)));
+        if let Some(tok) = restore_token.map(str::trim).filter(|s| !s.is_empty()) {
+            entries.push(("restore_token", DbusValue::String(tok.to_owned())));
+        }
+    }
+    DbusValue::dict_sv(entries)
+}
+
+/// Builds `org.freedesktop.portal.ScreenCast.SelectSources` options for a
+/// combined RemoteDesktop + ScreenCast session.
+///
+/// Per the xdg-desktop-portal spec (and enforced in xdg-desktop-portal 1.18+
+/// `src/screen-cast.c`), persistence for combined RemoteDesktop + ScreenCast
+/// sessions is managed exclusively via `RemoteDesktop.SelectDevices` — passing
+/// `persist_mode` or `restore_token` to `ScreenCast.SelectSources` on a
+/// RemoteDesktop session is rejected with InvalidArgument.
+pub(super) fn build_select_sources_options(
+    handle_token: &str,
+    sc_version: u32,
+    available_source_types: u32,
+    available_cursor_modes: u32,
+) -> DbusValue {
+    let source_types = if available_source_types == 0
+        || (available_source_types & SOURCE_TYPE_MONITOR) != 0
+    {
+        SOURCE_TYPE_MONITOR
+    } else {
+        available_source_types
+    };
+    let mut entries = vec![
+        ("handle_token", DbusValue::String(handle_token.to_owned())),
+        ("types", DbusValue::Uint32(source_types)),
+        ("multiple", DbusValue::Bool(false)),
+    ];
+    if sc_version >= 2 {
+        let cursor_mode = if available_cursor_modes == 0
+            || (available_cursor_modes & CURSOR_MODE_EMBEDDED) != 0
+        {
+            Some(CURSOR_MODE_EMBEDDED)
+        } else if (available_cursor_modes & CURSOR_MODE_HIDDEN) != 0 {
+            Some(CURSOR_MODE_HIDDEN)
+        } else if (available_cursor_modes & CURSOR_MODE_METADATA) != 0 {
+            Some(CURSOR_MODE_METADATA)
+        } else {
+            None
+        };
+        if let Some(mode) = cursor_mode {
+            entries.push(("cursor_mode", DbusValue::Uint32(mode)));
+        }
+    }
+    DbusValue::dict_sv(entries)
+}
+
+pub(super) fn load_restore_token(home: &Path) -> Option<String> {
+    let root = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    {
+        let guard = SAVED_RESTORE_TOKEN.lock();
+        if let Some((ref cached_home, ref tok)) = *guard {
+            if cached_home == &root && !tok.trim().is_empty() {
+                return Some(tok.clone());
+            }
+        }
+    }
+    let path = crate::host::checked(&root, Path::new(PORTAL_TOKEN_FILE)).ok()?;
+    let bytes = fs::read(&path).ok()?;
+    let parsed: PortalTokenFile = serde_json::from_slice(&bytes).ok()?;
+    let tok = parsed.restore_token.trim().to_owned();
+    if tok.is_empty() {
+        return None;
+    }
+    *SAVED_RESTORE_TOKEN.lock() = Some((root, tok.clone()));
+    Some(tok)
+}
+
+pub(super) fn save_restore_token(home: &Path, token: Option<&str>) {
+    let root = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    let clean = token.map(str::trim).filter(|s| !s.is_empty());
+    {
+        let mut guard = SAVED_RESTORE_TOKEN.lock();
+        match clean {
+            Some(tok) => *guard = Some((root.clone(), tok.to_owned())),
+            None => {
+                if guard.as_ref().is_some_and(|(h, _)| h == &root) {
+                    *guard = None;
+                }
+            }
+        }
+    }
+    let Ok(path) = crate::host::checked(&root, Path::new(PORTAL_TOKEN_FILE)) else {
+        return;
+    };
+    match clean {
+        Some(tok) => {
+            if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&root) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = tmp
+                        .as_file()
+                        .set_permissions(fs::Permissions::from_mode(0o600));
+                }
+                if let Ok(payload) = serde_json::to_vec_pretty(&PortalTokenFile {
+                    restore_token: tok.to_owned(),
+                }) {
+                    if tmp.write_all(&payload).is_ok() {
+                        let _ = tmp.persist(&path);
+                    }
+                }
+            }
+        }
+        None => {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
 
 pub(super) const BTN_LEFT: i32 = 0x110;
 pub(super) const BTN_RIGHT: i32 = 0x111;
@@ -220,7 +378,10 @@ pub(super) fn extract_session_handle(resp: &PortalResponse, fallback_path: &str)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PortalStream {
     pub node_id: u32,
+    pub position: Option<(i32, i32)>,
     pub size: Option<(i32, i32)>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub source_type: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,8 +389,23 @@ pub(super) struct StartInfo {
     #[cfg_attr(not(test), allow(dead_code))]
     pub devices: Option<u32>,
     pub streams: Vec<PortalStream>,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub restore_token: Option<String>,
+}
+
+fn parse_i32_pair(val: &DbusValue, require_positive: bool) -> Option<(i32, i32)> {
+    let DbusValue::Struct(dims) = val.unwrap_variant() else {
+        return None;
+    };
+    let a = dims
+        .first()
+        .and_then(|v| v.as_i32().or_else(|| v.as_u32().and_then(|u| i32::try_from(u).ok())))?;
+    let b = dims
+        .get(1)
+        .and_then(|v| v.as_i32().or_else(|| v.as_u32().and_then(|u| i32::try_from(u).ok())))?;
+    if require_positive && (a <= 0 || b <= 0) {
+        return None;
+    }
+    Some((a, b))
 }
 
 pub(super) fn extract_start_info(resp: &PortalResponse) -> Result<StartInfo> {
@@ -251,34 +427,33 @@ pub(super) fn extract_start_info(resp: &PortalResponse) -> Result<StartInfo> {
         .results
         .get("restore_token")
         .and_then(DbusValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let mut streams = Vec::new();
     if let Some(DbusValue::Array(_, entries)) = resp.results.get("streams").map(DbusValue::unwrap_variant) {
         for entry in entries {
             if let DbusValue::Struct(fields) = entry.unwrap_variant() {
                 if let Some(node_id) = fields.first().and_then(DbusValue::as_u32) {
-                    let size = fields
-                        .get(1)
-                        .and_then(DbusValue::as_dict_sv)
-                        .and_then(|props| {
-                            if let Some(DbusValue::Struct(dims)) =
-                                props.get("size").map(DbusValue::unwrap_variant)
-                            {
-                                let w = dims
-                                    .first()
-                                    .and_then(|v| v.as_i32().or_else(|| v.as_u32().and_then(|u| i32::try_from(u).ok())));
-                                let h = dims
-                                    .get(1)
-                                    .and_then(|v| v.as_i32().or_else(|| v.as_u32().and_then(|u| i32::try_from(u).ok())));
-                                match (w, h) {
-                                    (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            }
-                        });
-                    streams.push(PortalStream { node_id, size });
+                    let props = fields.get(1).and_then(DbusValue::as_dict_sv);
+                    let position = props
+                        .as_ref()
+                        .and_then(|p| p.get("position"))
+                        .and_then(|v| parse_i32_pair(v, false));
+                    let size = props
+                        .as_ref()
+                        .and_then(|p| p.get("size"))
+                        .and_then(|v| parse_i32_pair(v, true));
+                    let source_type = props
+                        .as_ref()
+                        .and_then(|p| p.get("source_type"))
+                        .and_then(DbusValue::as_u32);
+                    streams.push(PortalStream {
+                        node_id,
+                        position,
+                        size,
+                        source_type,
+                    });
                 }
             }
         }
@@ -288,6 +463,48 @@ pub(super) fn extract_start_info(resp: &PortalResponse) -> Result<StartInfo> {
         streams,
         restore_token,
     })
+}
+
+/// Maps global logical coordinates `(x, y)` to `(stream_node_id, local_x, local_y)`
+/// using the streams returned by `RemoteDesktop.Start`.
+///
+/// Returns `Ok(None)` when `streams` is empty so callers never fabricate stream
+/// id `0`, and `Err(())` when all streams report bounds that exclude `(x, y)`.
+pub(super) fn resolve_pointer_stream(
+    streams: &[PortalStream],
+    x: i32,
+    y: i32,
+) -> std::result::Result<Option<(u32, f64, f64)>, ()> {
+    if streams.is_empty() {
+        return Ok(None);
+    }
+    for stream in streams {
+        let (px, py) = stream.position.unwrap_or((0, 0));
+        if let Some((sw, sh)) = stream.size {
+            let max_x = px.saturating_add(sw);
+            let max_y = py.saturating_add(sh);
+            if x >= px && x < max_x && y >= py && y < max_y {
+                return Ok(Some((
+                    stream.node_id,
+                    f64::from(x - px),
+                    f64::from(y - py),
+                )));
+            }
+        }
+    }
+    for stream in streams {
+        if stream.size.is_none() {
+            let (px, py) = stream.position.unwrap_or((0, 0));
+            if x >= px && y >= py {
+                return Ok(Some((
+                    stream.node_id,
+                    f64::from(x - px),
+                    f64::from(y - py),
+                )));
+            }
+        }
+    }
+    Err(())
 }
 
 /// Maps every allowed `desktop_key` name to X11/XKB keysym sequence(s) for
@@ -731,14 +948,11 @@ fn portal_request(
     handle_token: &str,
     timeout: Duration,
 ) -> Result<PortalResponse> {
-    let expected_path = format!(
-        "/org/freedesktop/portal/desktop/request/{}/{handle_token}",
-        conn.sender_token()
-    );
-    let rule = format!(
-        "type='signal',interface='{REQUEST_IFACE}',member='Response'"
-    );
-    conn.add_match(&rule)?;
+    let expected_path = predicted_request_path(&conn.sender_token(), handle_token);
+    let expected_rule = request_response_match_rule(&expected_path);
+    // Subscribe to the exact predicted Request::Response object path BEFORE
+    // calling the portal method so fast responses cannot race ahead of our match.
+    conn.add_match(&expected_rule)?;
 
     let call_res = conn.call_method_raw(
         PORTAL_BUS,
@@ -752,15 +966,24 @@ fn portal_request(
         Ok(vals) => vals
             .first()
             .and_then(DbusValue::as_str)
+            .filter(|s| s.starts_with('/'))
             .unwrap_or(&expected_path)
             .to_owned(),
         Err(err) => {
-            conn.remove_match(&rule);
+            conn.remove_match(&expected_rule);
             return Err(E::msg(format!(
                 "xdg-desktop-portal {interface}.{method} failed: {err}"
             )));
         }
     };
+
+    let mut extra_rule = None;
+    if actual_path != expected_path {
+        let r = request_response_match_rule(&actual_path);
+        if conn.add_match(&r).is_ok() {
+            extra_rule = Some(r);
+        }
+    }
 
     let sig_res = conn.wait_for_signal(timeout, |msg| {
         msg.interface.as_deref() == Some(REQUEST_IFACE)
@@ -768,8 +991,25 @@ fn portal_request(
             && (msg.path.as_deref() == Some(actual_path.as_str())
                 || msg.path.as_deref() == Some(expected_path.as_str()))
     });
-    conn.remove_match(&rule);
-    let sig = sig_res?;
+    if let Some(ref r) = extra_rule {
+        conn.remove_match(r);
+    }
+    conn.remove_match(&expected_rule);
+    let sig = match sig_res {
+        Ok(sig) => sig,
+        Err(err) => {
+            // Dismiss any pending portal dialog cleanly on timeout/error.
+            let _ = conn.call_method_raw(
+                PORTAL_BUS,
+                &actual_path,
+                REQUEST_IFACE,
+                "Close",
+                &[],
+                Duration::from_secs(1),
+            );
+            return Err(err);
+        }
+    };
     parse_request_response(&sig.body)
 }
 
@@ -835,49 +1075,82 @@ pub(super) fn capture(permit: &super::Permit<'_>) -> Result<Value> {
 
 #[cfg(target_os = "linux")]
 struct CachedRemoteDesktop {
+    home: PathBuf,
     generation: uuid::Uuid,
     wayland_display: String,
     dbus_address: String,
     conn: DbusConnection,
     session_handle: String,
-    stream_node_id: Option<u32>,
-    stream_size: Option<(i32, i32)>,
+    closed_rule: String,
+    streams: Vec<PortalStream>,
     last_pointer: Option<(f64, f64)>,
+    closed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl CachedRemoteDesktop {
+    fn close(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let _ = self.conn.call_method_raw(
+            PORTAL_BUS,
+            &self.session_handle,
+            SESSION_IFACE,
+            "Close",
+            &[],
+            Duration::from_secs(1),
+        );
+        if !self.closed_rule.is_empty() {
+            self.conn.remove_match(&self.closed_rule);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CachedRemoteDesktop {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 #[cfg(target_os = "linux")]
 static CACHED_SESSION: Mutex<Option<CachedRemoteDesktop>> = Mutex::new(None);
 
 #[cfg(target_os = "linux")]
-fn close_session_handle(session: &mut CachedRemoteDesktop) {
-    let _ = session.conn.call_method_raw(
+pub(super) fn close_cached_session() {
+    let mut guard = CACHED_SESSION.lock();
+    if let Some(mut session) = guard.take() {
+        session.close();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn close_raw_session(conn: &mut DbusConnection, session_handle: &str, closed_rule: &str) {
+    let _ = conn.call_method_raw(
         PORTAL_BUS,
-        &session.session_handle,
+        session_handle,
         SESSION_IFACE,
         "Close",
         &[],
         Duration::from_secs(1),
     );
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn close_cached_session() {
-    let mut guard = CACHED_SESSION.lock();
-    if let Some(mut session) = guard.take() {
-        close_session_handle(&mut session);
+    if !closed_rule.is_empty() {
+        conn.remove_match(closed_rule);
     }
 }
 
 #[cfg(target_os = "linux")]
-fn query_supported_persist_modes(conn: &mut DbusConnection) -> u32 {
+fn query_portal_u32_prop(conn: &mut DbusConnection, interface: &str, prop: &str) -> u32 {
     conn.call_method_raw(
         PORTAL_BUS,
         PORTAL_PATH,
         "org.freedesktop.DBus.Properties",
         "Get",
         &[
-            DbusValue::String(REMOTE_DESKTOP_IFACE.into()),
-            DbusValue::String("SupportedPersistModes".into()),
+            DbusValue::String(interface.to_owned()),
+            DbusValue::String(prop.to_owned()),
         ],
         Duration::from_secs(2),
     )
@@ -888,6 +1161,7 @@ fn query_supported_persist_modes(conn: &mut DbusConnection) -> u32 {
 
 #[cfg(target_os = "linux")]
 fn open_remote_desktop_session(
+    home: &Path,
     generation: uuid::Uuid,
     wayland_display: String,
     dbus_address: String,
@@ -896,9 +1170,9 @@ fn open_remote_desktop_session(
     let mut conn = DbusConnection::connect_session()
         .map_err(|e| E::msg(missing_portal_msg(REMOTE_DESKTOP_IFACE, &e.to_string())))?;
     let rd_version = check_portal_interface(&mut conn, REMOTE_DESKTOP_IFACE)?;
-    let supported_persist = query_supported_persist_modes(&mut conn);
+    let available_devices = query_portal_u32_prop(&mut conn, REMOTE_DESKTOP_IFACE, "AvailableDeviceTypes");
 
-    // 1. CreateSession
+    // 1. RemoteDesktop.CreateSession
     let create_tok = make_token("osminiai_rd_create");
     let session_tok = make_token("osminiai_rd_sess");
     let fallback_session_path = format!(
@@ -920,51 +1194,90 @@ fn open_remote_desktop_session(
     let session_handle = extract_session_handle(&create_resp, &fallback_session_path)?;
 
     let closed_rule = format!(
-        "type='signal',interface='{SESSION_IFACE}',member='Closed',path='{session_handle}'"
+        "type='signal',sender='{PORTAL_BUS}',interface='{SESSION_IFACE}',member='Closed',path='{session_handle}'"
     );
     let _ = conn.add_match(&closed_rule);
 
-    // 2. SelectDevices (keyboard + pointer, persist_mode when supported)
+    // 2. RemoteDesktop.SelectDevices (keyboard + pointer, persist_mode=2, saved restore_token)
+    let saved_token = load_restore_token(home);
     let select_tok = make_token("osminiai_rd_select");
-    let mut select_entries = vec![
-        ("handle_token", DbusValue::String(select_tok.clone())),
-        ("types", DbusValue::Uint32(DEVICE_KEYBOARD_AND_POINTER)),
-    ];
-    if rd_version >= 2 || (supported_persist & PERSIST_APPLICATION) != 0 {
-        select_entries.push(("persist_mode", DbusValue::Uint32(PERSIST_APPLICATION)));
-    }
-    let select_resp = portal_request(
+    let select_opts = build_select_devices_options(
+        &select_tok,
+        rd_version,
+        available_devices,
+        saved_token.as_deref(),
+    );
+    let select_resp = match portal_request(
         &mut conn,
         REMOTE_DESKTOP_IFACE,
         "SelectDevices",
-        &[
-            DbusValue::ObjectPath(session_handle.clone()),
-            DbusValue::dict_sv(select_entries),
-        ],
+        &[DbusValue::ObjectPath(session_handle.clone()), select_opts],
         &select_tok,
         timeout,
-    )?;
+    ) {
+        Ok(resp) => resp,
+        Err(err) => {
+            if saved_token.is_some() {
+                save_restore_token(home, None);
+            }
+            close_raw_session(&mut conn, &session_handle, &closed_rule);
+            return Err(err);
+        }
+    };
     if select_resp.code != 0 {
-        let _ = conn.call_method_raw(
-            PORTAL_BUS,
-            &session_handle,
-            SESSION_IFACE,
-            "Close",
-            &[],
-            Duration::from_secs(1),
-        );
+        if saved_token.is_some() {
+            save_restore_token(home, None);
+        }
+        close_raw_session(&mut conn, &session_handle, &closed_rule);
         return Err(E::msg(format!(
             "org.freedesktop.portal.RemoteDesktop SelectDevices failed (response code {})",
             select_resp.code
         )));
     }
 
-    // 3. Start
+    // 3. ScreenCast.SelectSources on the SAME session_handle BEFORE RemoteDesktop.Start
+    // so the portal returns stream node_id + logical size/position for NotifyPointerMotionAbsolute.
+    if let Ok(sc_version) = check_portal_interface(&mut conn, SCREENCAST_IFACE) {
+        let available_sources =
+            query_portal_u32_prop(&mut conn, SCREENCAST_IFACE, "AvailableSourceTypes");
+        let available_cursors =
+            query_portal_u32_prop(&mut conn, SCREENCAST_IFACE, "AvailableCursorModes");
+        let sources_tok = make_token("osminiai_sc_sources");
+        let sources_opts = build_select_sources_options(
+            &sources_tok,
+            sc_version,
+            available_sources,
+            available_cursors,
+        );
+        let sources_resp = match portal_request(
+            &mut conn,
+            SCREENCAST_IFACE,
+            "SelectSources",
+            &[DbusValue::ObjectPath(session_handle.clone()), sources_opts],
+            &sources_tok,
+            timeout,
+        ) {
+            Ok(resp) => resp,
+            Err(err) => {
+                close_raw_session(&mut conn, &session_handle, &closed_rule);
+                return Err(err);
+            }
+        };
+        if sources_resp.code != 0 {
+            close_raw_session(&mut conn, &session_handle, &closed_rule);
+            return Err(E::msg(format!(
+                "org.freedesktop.portal.ScreenCast SelectSources failed (response code {})",
+                sources_resp.code
+            )));
+        }
+    }
+
+    // 4. RemoteDesktop.Start
     let start_tok = make_token("osminiai_rd_start");
     let start_opts = DbusValue::dict_sv(vec![
         ("handle_token", DbusValue::String(start_tok.clone())),
     ]);
-    let start_resp = portal_request(
+    let start_resp = match portal_request(
         &mut conn,
         REMOTE_DESKTOP_IFACE,
         "Start",
@@ -975,32 +1288,41 @@ fn open_remote_desktop_session(
         ],
         &start_tok,
         timeout,
-    )?;
+    ) {
+        Ok(resp) => resp,
+        Err(err) => {
+            close_raw_session(&mut conn, &session_handle, &closed_rule);
+            return Err(err);
+        }
+    };
     let start_info = match extract_start_info(&start_resp) {
         Ok(info) => info,
         Err(e) => {
-            let _ = conn.call_method_raw(
-                PORTAL_BUS,
-                &session_handle,
-                SESSION_IFACE,
-                "Close",
-                &[],
-                Duration::from_secs(1),
-            );
+            close_raw_session(&mut conn, &session_handle, &closed_rule);
             return Err(e);
         }
     };
 
-    let first_stream = start_info.streams.first();
+    // Restore tokens are single-use: save the replacement token if provided,
+    // otherwise clear any stale token we just consumed.
+    if let Some(ref new_tok) = start_info.restore_token {
+        save_restore_token(home, Some(new_tok));
+    } else if saved_token.is_some() {
+        save_restore_token(home, None);
+    }
+
+    let home_canon = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
     Ok(CachedRemoteDesktop {
+        home: home_canon,
         generation,
         wayland_display,
         dbus_address,
         conn,
         session_handle,
-        stream_node_id: first_stream.map(|s| s.node_id),
-        stream_size: first_stream.and_then(|s| s.size),
+        closed_rule,
+        streams: start_info.streams,
         last_pointer: None,
+        closed: false,
     })
 }
 
@@ -1052,23 +1374,43 @@ fn move_pointer(
     x: i32,
     y: i32,
 ) -> std::result::Result<(), NotifyError> {
-    let stream_id = session.stream_node_id.unwrap_or(0);
     let xf = f64::from(x);
     let yf = f64::from(y);
-    let abs_args = vec![
-        DbusValue::ObjectPath(session.session_handle.clone()),
-        DbusValue::dict_sv(vec![]),
-        DbusValue::Uint32(stream_id),
-        DbusValue::Double(xf),
-        DbusValue::Double(yf),
-    ];
-    match notify_call(session, "NotifyPointerMotionAbsolute", &abs_args) {
-        Ok(()) => {
-            session.last_pointer = Some((xf, yf));
-            Ok(())
+    match resolve_pointer_stream(&session.streams, x, y) {
+        Err(()) => Err(NotifyError::Other(DbusCallError {
+            error_name: "local.OutOfBounds".into(),
+            message: "coordinates out of Wayland stream bounds".into(),
+        })),
+        Ok(Some((stream_id, lx, ly))) => {
+            let abs_args = vec![
+                DbusValue::ObjectPath(session.session_handle.clone()),
+                DbusValue::dict_sv(vec![]),
+                DbusValue::Uint32(stream_id),
+                DbusValue::Double(lx),
+                DbusValue::Double(ly),
+            ];
+            match notify_call(session, "NotifyPointerMotionAbsolute", &abs_args) {
+                Ok(()) => {
+                    session.last_pointer = Some((xf, yf));
+                    Ok(())
+                }
+                Err(NotifyError::SessionClosed(e)) => Err(NotifyError::SessionClosed(e)),
+                Err(NotifyError::Other(_)) => {
+                    let (px, py) = session.last_pointer.unwrap_or((0.0, 0.0));
+                    let rel_args = vec![
+                        DbusValue::ObjectPath(session.session_handle.clone()),
+                        DbusValue::dict_sv(vec![]),
+                        DbusValue::Double(xf - px),
+                        DbusValue::Double(yf - py),
+                    ];
+                    notify_call(session, "NotifyPointerMotion", &rel_args)?;
+                    session.last_pointer = Some((xf, yf));
+                    Ok(())
+                }
+            }
         }
-        Err(NotifyError::SessionClosed(e)) => Err(NotifyError::SessionClosed(e)),
-        Err(NotifyError::Other(_)) => {
+        Ok(None) => {
+            // Portal returned no ScreenCast streams: never fabricate stream id 0.
             let (px, py) = session.last_pointer.unwrap_or((0.0, 0.0));
             let rel_args = vec![
                 DbusValue::ObjectPath(session.session_handle.clone()),
@@ -1215,6 +1557,10 @@ pub(super) fn input(op: &Operation, apps: &[PathBuf], permit: &super::Permit<'_>
 
     let wayland_display = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
     let dbus_address = std::env::var("DBUS_SESSION_BUS_ADDRESS").unwrap_or_default();
+    let home_canon = permit
+        .home
+        .canonicalize()
+        .unwrap_or_else(|_| permit.home.to_path_buf());
 
     let mut guard = CACHED_SESSION.lock();
     for attempt in 0..2 {
@@ -1222,7 +1568,8 @@ pub(super) fn input(op: &Operation, apps: &[PathBuf], permit: &super::Permit<'_>
         let remaining_secs = permit.expiry.saturating_sub(now()).clamp(1, 45);
         let needs_new = match guard.as_mut() {
             Some(s)
-                if s.generation == permit.generation
+                if s.home == home_canon
+                    && s.generation == permit.generation
                     && s.wayland_display == wayland_display
                     && s.dbus_address == dbus_address =>
             {
@@ -1232,9 +1579,10 @@ pub(super) fn input(op: &Operation, apps: &[PathBuf], permit: &super::Permit<'_>
         };
         if needs_new {
             if let Some(mut old) = guard.take() {
-                close_session_handle(&mut old);
+                old.close();
             }
             let fresh = open_remote_desktop_session(
+                permit.home,
                 permit.generation,
                 wayland_display.clone(),
                 dbus_address.clone(),
@@ -1253,14 +1601,6 @@ pub(super) fn input(op: &Operation, apps: &[PathBuf], permit: &super::Permit<'_>
         let session = guard.as_mut().unwrap();
         let exec_res: std::result::Result<(), NotifyError> = (|| {
             if let Some((x, y)) = op.point() {
-                if let Some((sw, sh)) = session.stream_size {
-                    if x < 0 || y < 0 || x >= sw || y >= sh {
-                        return Err(NotifyError::Other(DbusCallError {
-                            error_name: "local.OutOfBounds".into(),
-                            message: "coordinates out of Wayland stream bounds".into(),
-                        }));
-                    }
-                }
                 move_pointer(session, x, y)?;
                 match op {
                     Operation::Click { .. } | Operation::Right { .. } => {
@@ -1351,7 +1691,7 @@ pub(super) fn input(op: &Operation, apps: &[PathBuf], permit: &super::Permit<'_>
             Ok(()) => return Ok(json!({"type": "text", "text": "Input submitted"})),
             Err(NotifyError::SessionClosed(reason)) => {
                 if let Some(mut dead) = guard.take() {
-                    close_session_handle(&mut dead);
+                    dead.close();
                 }
                 if attempt == 1 {
                     return Err(E::msg(format!(
@@ -1457,7 +1797,7 @@ mod tests {
             "/org/freedesktop/portal/desktop/session/1_42/fb"
         );
 
-        // Start response with devices, restore_token, and streams
+        // Start response with devices, restore_token, and streams (position + size + source_type)
         let start_body = vec![
             DbusValue::Uint32(0),
             DbusValue::dict_sv(vec![
@@ -1467,16 +1807,48 @@ mod tests {
                     "streams",
                     DbusValue::Array(
                         "(ua{sv})".into(),
-                        vec![DbusValue::Struct(vec![
-                            DbusValue::Uint32(42),
-                            DbusValue::dict_sv(vec![(
-                                "size",
-                                DbusValue::Struct(vec![
-                                    DbusValue::Int32(1280),
-                                    DbusValue::Int32(800),
+                        vec![
+                            DbusValue::Struct(vec![
+                                DbusValue::Uint32(42),
+                                DbusValue::dict_sv(vec![
+                                    (
+                                        "position",
+                                        DbusValue::Struct(vec![
+                                            DbusValue::Int32(0),
+                                            DbusValue::Int32(0),
+                                        ]),
+                                    ),
+                                    (
+                                        "size",
+                                        DbusValue::Struct(vec![
+                                            DbusValue::Int32(1280),
+                                            DbusValue::Int32(800),
+                                        ]),
+                                    ),
+                                    ("source_type", DbusValue::Uint32(SOURCE_TYPE_MONITOR)),
                                 ]),
-                            )]),
-                        ])],
+                            ]),
+                            DbusValue::Struct(vec![
+                                DbusValue::Uint32(99),
+                                DbusValue::dict_sv(vec![
+                                    (
+                                        "position",
+                                        DbusValue::Struct(vec![
+                                            DbusValue::Int32(1280),
+                                            DbusValue::Int32(0),
+                                        ]),
+                                    ),
+                                    (
+                                        "size",
+                                        DbusValue::Struct(vec![
+                                            DbusValue::Int32(1920),
+                                            DbusValue::Int32(1080),
+                                        ]),
+                                    ),
+                                    ("source_type", DbusValue::Uint32(SOURCE_TYPE_MONITOR)),
+                                ]),
+                            ]),
+                        ],
                     ),
                 ),
             ]),
@@ -1487,11 +1859,109 @@ mod tests {
         assert_eq!(info.restore_token.as_deref(), Some("tok-abc"));
         assert_eq!(
             info.streams,
-            vec![PortalStream {
-                node_id: 42,
-                size: Some((1280, 800)),
-            }]
+            vec![
+                PortalStream {
+                    node_id: 42,
+                    position: Some((0, 0)),
+                    size: Some((1280, 800)),
+                    source_type: Some(SOURCE_TYPE_MONITOR),
+                },
+                PortalStream {
+                    node_id: 99,
+                    position: Some((1280, 0)),
+                    size: Some((1920, 1080)),
+                    source_type: Some(SOURCE_TYPE_MONITOR),
+                },
+            ]
         );
+
+        // Stream coordinate mapping (single + multi-monitor + out of bounds + empty)
+        assert_eq!(
+            resolve_pointer_stream(&info.streams, 300, 200),
+            Ok(Some((42, 300.0, 200.0)))
+        );
+        assert_eq!(
+            resolve_pointer_stream(&info.streams, 1380, 150),
+            Ok(Some((99, 100.0, 150.0)))
+        );
+        assert_eq!(resolve_pointer_stream(&info.streams, 4000, 100), Err(()));
+        assert_eq!(resolve_pointer_stream(&[], 100, 100), Ok(None));
+    }
+
+    #[test]
+    fn builds_spec_compliant_portal_match_rules_options_and_restore_tokens() {
+        assert_eq!(SCREENCAST_IFACE, "org.freedesktop.portal.ScreenCast");
+        let path = predicted_request_path("1_42", "osminiai_req_1");
+        assert_eq!(
+            path,
+            "/org/freedesktop/portal/desktop/request/1_42/osminiai_req_1"
+        );
+        let rule = request_response_match_rule(&path);
+        assert!(rule.contains("type='signal'"));
+        assert!(rule.contains("sender='org.freedesktop.portal.Desktop'"));
+        assert!(rule.contains("interface='org.freedesktop.portal.Request'"));
+        assert!(rule.contains("member='Response'"));
+        assert!(rule.contains("path='/org/freedesktop/portal/desktop/request/1_42/osminiai_req_1'"));
+
+        // SelectDevices options include persist_mode=2 and restore_token on v2+
+        let dev_opts = build_select_devices_options("tok_dev", 2, 7, Some("saved-tok-1"))
+            .as_dict_sv()
+            .unwrap();
+        assert_eq!(dev_opts["handle_token"].as_str(), Some("tok_dev"));
+        assert_eq!(dev_opts["types"].as_u32(), Some(DEVICE_KEYBOARD_AND_POINTER));
+        assert_eq!(dev_opts["persist_mode"].as_u32(), Some(PERSIST_REVOKED));
+        assert_eq!(dev_opts["restore_token"].as_str(), Some("saved-tok-1"));
+
+        let dev_opts_v1 = build_select_devices_options("tok_v1", 1, 3, Some("ignored"))
+            .as_dict_sv()
+            .unwrap();
+        assert!(!dev_opts_v1.contains_key("persist_mode"));
+        assert!(!dev_opts_v1.contains_key("restore_token"));
+
+        // ScreenCast.SelectSources on RemoteDesktop session MUST NOT pass persist_mode/restore_token
+        let src_opts = build_select_sources_options("tok_src", 4, 3, 7)
+            .as_dict_sv()
+            .unwrap();
+        assert_eq!(src_opts["handle_token"].as_str(), Some("tok_src"));
+        assert_eq!(src_opts["types"].as_u32(), Some(SOURCE_TYPE_MONITOR));
+        assert_eq!(src_opts["multiple"], DbusValue::Bool(false));
+        assert_eq!(src_opts["cursor_mode"].as_u32(), Some(CURSOR_MODE_EMBEDDED));
+        assert!(!src_opts.contains_key("persist_mode"));
+        assert!(!src_opts.contains_key("restore_token"));
+
+        // Fallback cursor mode when Embedded (2) is not advertised
+        let src_hidden = build_select_sources_options("tok_h", 2, 1, CURSOR_MODE_HIDDEN)
+            .as_dict_sv()
+            .unwrap();
+        assert_eq!(src_hidden["cursor_mode"].as_u32(), Some(CURSOR_MODE_HIDDEN));
+        let src_meta = build_select_sources_options("tok_m", 2, 1, CURSOR_MODE_METADATA)
+            .as_dict_sv()
+            .unwrap();
+        assert_eq!(src_meta["cursor_mode"].as_u32(), Some(CURSOR_MODE_METADATA));
+
+        // Restore token disk + memory persistence under OSMINIAI_HOME
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load_restore_token(dir.path()), None);
+        save_restore_token(dir.path(), Some("restore-token-1"));
+        assert_eq!(
+            load_restore_token(dir.path()).as_deref(),
+            Some("restore-token-1")
+        );
+        // Clear in-memory cache and verify reload from disk
+        *SAVED_RESTORE_TOKEN.lock() = None;
+        assert_eq!(
+            load_restore_token(dir.path()).as_deref(),
+            Some("restore-token-1")
+        );
+        // Replace with rotated token and then clear
+        save_restore_token(dir.path(), Some("restore-token-2"));
+        assert_eq!(
+            load_restore_token(dir.path()).as_deref(),
+            Some("restore-token-2")
+        );
+        save_restore_token(dir.path(), None);
+        assert_eq!(load_restore_token(dir.path()), None);
+        assert!(!dir.path().join(PORTAL_TOKEN_FILE).exists());
     }
 
     #[test]
