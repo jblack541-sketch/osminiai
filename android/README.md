@@ -64,8 +64,7 @@ Keep credentials private. Run `./gradlew assembleRelease`. Missing credentials f
 
 ## Unsigned release APK from CI, signed afterwards with the original key
 
-The GitHub workflow `android-unsigned-release-apk` (run it manually from the
-Actions tab) builds the Mini **release** APK without any signing key and uploads
+The `unsigned Mini release APK` job in the `release-dry-run` workflow builds the Mini **release** APK without any signing key and uploads
 it as the artifact `mini-unsigned-release-apk`. No signing secret is stored in
 GitHub.
 
