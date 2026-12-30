@@ -38,11 +38,26 @@ pub struct ValidatedComfyInstall {
     pub layout: ComfyLayout,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnsureComfyOutcome {
     AlreadyRunning,
+    AlreadyRunningAt(String),
     StartedByUs { layout: ComfyLayout },
 }
+
+impl EnsureComfyOutcome {
+    pub fn effective_url<'a>(&'a self, requested_base: &'a str) -> &'a str {
+        match self {
+            EnsureComfyOutcome::AlreadyRunningAt(url) => url.as_str(),
+            EnsureComfyOutcome::AlreadyRunning | EnsureComfyOutcome::StartedByUs { .. } => {
+                requested_base
+            }
+        }
+    }
+}
+
+pub const COMFYUI_DEFAULT_URL: &str = "http://127.0.0.1:8188";
+pub const COMFYUI_DESKTOP_URL: &str = "http://127.0.0.1:8000";
 
 struct ManagedComfy {
     child: Child,
@@ -351,6 +366,47 @@ async fn probe_comfyui_ready(base_url: &str) -> bool {
         .is_ok_and(|r| r.status().is_success())
 }
 
+/// Probe a candidate ComfyUI Desktop URL (`http://127.0.0.1:8000` by default) and require
+/// valid ComfyUI `/system_stats` JSON containing both `"system"` and `"devices"` keys so
+/// unrelated HTTP servers on port 8000 are never mistaken for ComfyUI Desktop.
+pub async fn probe_comfyui_desktop_ready(base_url: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(PROBE_TIMEOUT)
+        .timeout(PROBE_TIMEOUT)
+        .build()
+    else {
+        return false;
+    };
+    let Ok(resp) = client
+        .get(format!("{base_url}/system_stats"))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(val) = resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    val.get("system").is_some() && val.get("devices").is_some()
+}
+
+/// Probe for an already-running ComfyUI instance at `default_base`, and if `default_base` is
+/// the standard `http://127.0.0.1:8188`, also probe ComfyUI Desktop's official port `8000`.
+pub async fn probe_running_comfyui_url(default_base: &str) -> Option<String> {
+    let (normalized, _) = validate_loopback_comfyui_url(default_base).ok()?;
+    if probe_comfyui_ready(&normalized).await {
+        return Some(normalized);
+    }
+    if normalized == COMFYUI_DEFAULT_URL && probe_comfyui_desktop_ready(COMFYUI_DESKTOP_URL).await {
+        return Some(COMFYUI_DESKTOP_URL.to_string());
+    }
+    None
+}
+
 /// Build the launch command for a validated ComfyUI installation without opening a browser.
 pub(crate) fn build_comfyui_command(
     install: &ValidatedComfyInstall,
@@ -473,6 +529,45 @@ pub fn touch_managed_comfyui() {
     }
 }
 
+/// Returns `true` if OSminiAI started a managed ComfyUI process and it has already exited
+/// (e.g., crashed mid-job with an access violation or OOM kill).
+/// Returns `false` if ComfyUI is still running or was not started by OSminiAI.
+pub fn managed_comfyui_exited() -> bool {
+    let Ok(mut guard) = managed_slot().lock() else {
+        return false;
+    };
+    if let Some(ref mut managed) = *guard {
+        return matches!(managed.child.try_wait(), Ok(Some(_)));
+    }
+    false
+}
+
+/// Returns `true` if OSminiAI currently owns a live managed ComfyUI child process.
+pub fn is_managed_comfyui_running() -> bool {
+    let Ok(mut guard) = managed_slot().lock() else {
+        return false;
+    };
+    if let Some(ref mut managed) = *guard {
+        return matches!(managed.child.try_wait(), Ok(None));
+    }
+    false
+}
+
+#[cfg(test)]
+pub(crate) fn set_managed_child_for_test(child: Child, base_url: String) {
+    if let Ok(mut guard) = managed_slot().lock() {
+        if let Some(mut old) = guard.replace(ManagedComfy {
+            child,
+            last_used: Instant::now(),
+            layout: ComfyLayout::GitVenv,
+            base_url,
+        }) {
+            let _ = old.child.kill();
+            let _ = old.child.wait();
+        }
+    }
+}
+
 /// Kill and wait ONLY on the ComfyUI process that OSminiAI itself started.
 /// Complete no-op if ComfyUI was started by the user or is not managed by us.
 pub fn stop_managed_comfyui() {
@@ -506,8 +601,14 @@ where
 {
     let home_owned = home.to_path_buf();
     let saved_owned = saved_dir.map(ToString::to_string);
-    ensure_comfyui_running_with(
+    let secondary_desktop = if comfyui_base.trim().trim_end_matches('/') == COMFYUI_DEFAULT_URL {
+        Some(COMFYUI_DESKTOP_URL)
+    } else {
+        None
+    };
+    ensure_comfyui_running_with_secondary(
         comfyui_base,
+        secondary_desktop,
         startup_timeout,
         on_starting,
         move || discover_validated_comfyui(&home_owned, saved_owned.as_deref()),
@@ -521,6 +622,7 @@ where
     .await
 }
 
+#[allow(dead_code)]
 async fn ensure_comfyui_running_with<F, D, S>(
     comfyui_base: &str,
     startup_timeout: Duration,
@@ -534,10 +636,45 @@ where
     D: FnOnce() -> Option<ValidatedComfyInstall>,
     S: FnOnce(&ValidatedComfyInstall, u16) -> Result<Child, String>,
 {
+    ensure_comfyui_running_with_secondary(
+        comfyui_base,
+        None,
+        startup_timeout,
+        on_starting,
+        discover_fn,
+        spawn_fn,
+        poll_interval,
+    )
+    .await
+}
+
+async fn ensure_comfyui_running_with_secondary<F, D, S>(
+    comfyui_base: &str,
+    secondary_desktop_base: Option<&str>,
+    startup_timeout: Duration,
+    on_starting: F,
+    discover_fn: D,
+    spawn_fn: S,
+    poll_interval: Duration,
+) -> Result<EnsureComfyOutcome, String>
+where
+    F: FnOnce(),
+    D: FnOnce() -> Option<ValidatedComfyInstall>,
+    S: FnOnce(&ValidatedComfyInstall, u16) -> Result<Child, String>,
+{
     let (normalized_base, port) = validate_loopback_comfyui_url(comfyui_base)?;
+    let normalized_secondary = match secondary_desktop_base {
+        Some(sec) => Some(validate_loopback_comfyui_url(sec)?.0),
+        None => None,
+    };
 
     if probe_comfyui_ready(&normalized_base).await {
         return Ok(EnsureComfyOutcome::AlreadyRunning);
+    }
+    if let Some(ref sec) = normalized_secondary {
+        if probe_comfyui_desktop_ready(sec).await {
+            return Ok(EnsureComfyOutcome::AlreadyRunningAt(sec.clone()));
+        }
     }
 
     let _guard = launch_lock().lock().await;
@@ -545,6 +682,11 @@ where
     // Re-probe after acquiring the single-flight lock so concurrent requests don't double-launch.
     if probe_comfyui_ready(&normalized_base).await {
         return Ok(EnsureComfyOutcome::AlreadyRunning);
+    }
+    if let Some(ref sec) = normalized_secondary {
+        if probe_comfyui_desktop_ready(sec).await {
+            return Ok(EnsureComfyOutcome::AlreadyRunningAt(sec.clone()));
+        }
     }
 
     // Clean up any stale exited managed child before spawning a new one.
@@ -1043,5 +1185,90 @@ mod tests {
         assert!(managed_slot().lock().unwrap().is_none());
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn detects_and_reuses_running_comfyui_desktop_on_secondary_loopback_port() {
+        let _test_guard = launcher_test_lock().lock().await;
+        stop_managed_comfyui();
+
+        // Bind a closed primary port (bind then drop so nothing listens on it).
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let primary_base = format!("http://{closed_addr}");
+
+        // 1. Secondary port serving valid ComfyUI Desktop system_stats (with "system" & "devices").
+        let desktop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let desktop_addr = desktop_listener.local_addr().unwrap();
+        let desktop_app = Router::new().route(
+            "/system_stats",
+            get(|| async {
+                Json(json!({
+                    "system": { "os": "nt", "comfyui_version": "0.3.20" },
+                    "devices": [{ "name": "cuda:0 NVIDIA GeForce RTX", "type": "cuda" }]
+                }))
+            }),
+        );
+        let desktop_handle = tokio::spawn(async move {
+            let _ = axum::serve(desktop_listener, desktop_app).await;
+        });
+        let desktop_base = format!("http://{desktop_addr}");
+
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let spawn_count_c = Arc::clone(&spawn_count);
+        let outcome = ensure_comfyui_running_with_secondary(
+            &primary_base,
+            Some(&desktop_base),
+            Duration::from_secs(3),
+            || panic!("should not start ComfyUI when Desktop is already running"),
+            || None,
+            move |_, _| {
+                spawn_count_c.fetch_add(1, Ordering::SeqCst);
+                Err("should not spawn".to_string())
+            },
+            Duration::from_millis(20),
+        )
+        .await
+        .expect("should detect running ComfyUI Desktop on secondary loopback port");
+
+        assert_eq!(
+            outcome,
+            EnsureComfyOutcome::AlreadyRunningAt(desktop_base.clone())
+        );
+        assert_eq!(outcome.effective_url(&primary_base), desktop_base.as_str());
+        assert_eq!(spawn_count.load(Ordering::SeqCst), 0);
+        assert!(!is_managed_comfyui_running());
+
+        // Stopping our managed ComfyUI must NEVER stop a user's Desktop instance.
+        stop_managed_comfyui();
+        assert!(probe_comfyui_desktop_ready(&desktop_base).await);
+        desktop_handle.abort();
+
+        // 2. Unrelated server on secondary port (missing "system"/"devices") must NOT be treated as ComfyUI Desktop.
+        let other_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_addr = other_listener.local_addr().unwrap();
+        let other_app = Router::new().route(
+            "/system_stats",
+            get(|| async { Json(json!({ "status": "not comfyui" })) }),
+        );
+        let other_handle = tokio::spawn(async move {
+            let _ = axum::serve(other_listener, other_app).await;
+        });
+        let other_base = format!("http://{other_addr}");
+        assert!(!probe_comfyui_desktop_ready(&other_base).await);
+        let err = ensure_comfyui_running_with_secondary(
+            &primary_base,
+            Some(&other_base),
+            Duration::from_secs(2),
+            || {},
+            || None,
+            |_, _| Err("should not spawn".to_string()),
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("not installed"), "unexpected error: {err}");
+        other_handle.abort();
     }
 }

@@ -17,19 +17,22 @@
 //!   IPv4-mapped IPv6 ranges, IP-pinned `reqwest::Client::resolve`, no automatic redirects,
 //!   streaming byte caps (50 MB image / 200 MB video), and magic-byte validation.
 
-use crate::approvals::{ApprovalGate, BoundApprovalCheck};
+use crate::approvals::{ApprovalGate, ApprovalState, BoundApprovalCheck};
+use crate::dashboard::DashboardState;
 use crate::local_models::{
     load_prefs, save_prefs, LocalModelsPrefs, MediaGenerateRequest, MediaJobRegistry,
     ModelCategory, PrivacyLevel,
 };
 use axum::http::StatusCode;
 use base64::Engine as _;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 pub const FREE_VIDEO_NOTE: &str = "No major cloud provider currently offers a reliable no-card free video generation API (late 2026); cloud video requires paid-cloud approval or a local ComfyUI video model.";
@@ -49,15 +52,16 @@ const XAI_VIDEO_COST_PER_SEC_USD: f64 = 0.02; // $0.02/sec at 480p -> $0.10 for 
 
 const FAL_DEFAULT_BASE: &str = "https://queue.fal.run";
 const FAL_DEFAULT_VIDEO_MODEL: &str = "fal-ai/wan/v2.2-5b/text-to-video";
-const FAL_VIDEO_COST_PER_SEC_USD: f64 = 0.05; // $0.05/sec -> $0.25 for 5s
+const FAL_VIDEO_FLAT_COST_USD: f64 = 0.15; // $0.15 flat per video
 
 const OPENROUTER_DEFAULT_BASE: &str = "https://openrouter.ai";
-const OPENROUTER_DEFAULT_MODEL: &str = "openai/gpt-image-2";
-const OPENROUTER_IMAGE_COST_USD: f64 = 0.04;
+const OPENROUTER_DEFAULT_MODEL: &str = "black-forest-labs/flux-3-1-image";
+const OPENROUTER_IMAGE_COST_USD: f64 = 0.0225; // $0.0225 exact for high_1k
 
 const GEMINI_DEFAULT_BASE: &str = "https://generativelanguage.googleapis.com";
 const GEMINI_DEFAULT_MODEL: &str = "gemini-nano-banana-2.1";
-const GEMINI_IMAGE_COST_USD: f64 = 0.04;
+const GEMINI_IMAGE_COST_USD: f64 = 0.08; // conservative upper estimate for 1K
+const GEMINI_API_REVISION: &str = "2026-05-20";
 
 pub const CLOUD_IMAGE_MIN_DIM: u32 = 256;
 pub const CLOUD_IMAGE_MAX_DIM: u32 = 1024;
@@ -196,6 +200,64 @@ pub fn clamp_cloud_video_duration_secs(secs: Option<u32>) -> u32 {
         .clamp(CLOUD_VIDEO_MIN_DURATION_SECS, CLOUD_VIDEO_MAX_DURATION_SECS)
 }
 
+fn image_aspect_ratio(width: u32, height: u32) -> &'static str {
+    if width == 0 || height == 0 || width == height {
+        return "1:1";
+    }
+    let ratio = width as f64 / height as f64;
+    let candidates: [(&str, f64); 5] = [
+        ("1:1", 1.0),
+        ("16:9", 16.0 / 9.0),
+        ("9:16", 9.0 / 16.0),
+        ("4:3", 4.0 / 3.0),
+        ("3:4", 3.0 / 4.0),
+    ];
+    candidates
+        .into_iter()
+        .min_by(|a, b| {
+            let da = (ratio / a.1).ln().abs();
+            let db = (ratio / b.1).ln().abs();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(label, _)| label)
+        .unwrap_or("1:1")
+}
+
+fn video_aspect_ratio(width: Option<u32>, height: Option<u32>) -> &'static str {
+    let (Some(w), Some(h)) = (width, height) else {
+        return "16:9";
+    };
+    if w == 0 || h == 0 {
+        return "16:9";
+    }
+    if w == h {
+        return "1:1";
+    }
+    let ratio = w as f64 / h as f64;
+    let candidates: [(&str, f64); 3] = [
+        ("16:9", 16.0 / 9.0),
+        ("9:16", 9.0 / 16.0),
+        ("1:1", 1.0),
+    ];
+    candidates
+        .into_iter()
+        .min_by(|a, b| {
+            let da = (ratio / a.1).ln().abs();
+            let db = (ratio / b.1).ln().abs();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(label, _)| label)
+        .unwrap_or("16:9")
+}
+
+fn format_usd(amount: f64) -> String {
+    if ((amount * 100.0) - (amount * 100.0).round()).abs() > 1e-6 {
+        format!("${amount:.4}")
+    } else {
+        format!("${amount:.2}")
+    }
+}
+
 pub(crate) fn paid_cloud_media_binding_key(
     provider: &str,
     model: &str,
@@ -206,8 +268,8 @@ pub(crate) fn paid_cloud_media_binding_key(
     clamped_duration_secs: u32,
     estimated_cost_usd: Option<f64>,
 ) -> String {
-    let cost_cents_or_unknown = match estimated_cost_usd {
-        Some(usd) => format!("{}", (usd * 100.0).round() as u64),
+    let cost_units_or_unknown = match estimated_cost_usd {
+        Some(usd) => format!("{}", (usd * 10_000.0).round() as u64),
         None => "unknown".to_string(),
     };
     let mut hasher = Sha256::new();
@@ -225,8 +287,84 @@ pub(crate) fn paid_cloud_media_binding_key(
     hasher.update(b"\0");
     hasher.update(clamped_duration_secs.to_string().as_bytes());
     hasher.update(b"\0");
-    hasher.update(cost_cents_or_unknown.as_bytes());
+    hasher.update(cost_units_or_unknown.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+/// Pending paid cloud media job stored in memory keyed by `approval_id` so that when
+/// a human approves it via `POST /api/approvals/{id}/decide`, OSminiAI automatically
+/// runs the job once and attaches the result to `agent_id`'s chat history.
+#[derive(Clone)]
+pub struct PendingPaidMediaJob {
+    pub req: MediaGenerateRequest,
+    pub workspace: PathBuf,
+    pub agent_id: Option<String>,
+    pub session: Option<String>,
+    pub binding_key: String,
+    pub(crate) test_opts: Option<CloudMediaTestOptions>,
+}
+
+static PENDING_PAID_MEDIA_JOBS: LazyLock<Mutex<HashMap<String, PendingPaidMediaJob>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn store_pending_paid_media_job(approval_id: String, job: PendingPaidMediaJob) {
+    let mut map = PENDING_PAID_MEDIA_JOBS.lock();
+    if map.len() >= 100 {
+        if let Some(first_key) = map.keys().next().cloned() {
+            map.remove(&first_key);
+        }
+    }
+    map.insert(approval_id, job);
+}
+
+pub fn discard_pending_paid_media_job(approval_id: &str) {
+    PENDING_PAID_MEDIA_JOBS.lock().remove(approval_id);
+}
+
+/// Automatically execute a pending paid cloud media job after human approval in
+/// `POST /api/approvals/{id}/decide`. Consumes the single-use approval and the
+/// in-memory pending entry so the job runs at most once, and attaches the finished
+/// output file (or error) to `agent_id`'s chat history when present.
+pub async fn resume_approved_paid_media_job(
+    state: &DashboardState,
+    approval_id: &str,
+) -> Result<Value, String> {
+    let Some(pending) = PENDING_PAID_MEDIA_JOBS.lock().remove(approval_id) else {
+        return Err(format!(
+            "No pending paid cloud media job found for approval {approval_id}."
+        ));
+    };
+    if state.kernel.approvals().decision_for(approval_id) != Some(ApprovalState::Allowed) {
+        return Err(format!(
+            "Paid cloud media approval {approval_id} is not allowed."
+        ));
+    }
+    let home = state.kernel.config().home.clone();
+    let prefs = load_prefs(&home);
+    let opts = pending.test_opts.unwrap_or(CloudMediaTestOptions {
+        allow_ambient_sources: !cfg!(test),
+        ..Default::default()
+    });
+    let mut req = pending.req;
+    if req.agent_id.is_none() {
+        req.agent_id = pending.agent_id;
+    }
+    if req.session.is_none() {
+        req.session = pending.session;
+    }
+    let (_status, body) = execute_cloud_media_with(
+        &home,
+        &state.kernel.approvals(),
+        &prefs,
+        &req,
+        PrivacyLevel::Public,
+        pending.workspace,
+        crate::local_models::shared_media_registry(),
+        true,
+        opts,
+    )
+    .await;
+    Ok(body)
 }
 
 // ---------------------------------------------------------------------------
@@ -606,13 +744,11 @@ pub(crate) fn cloud_media_providers_with(
             default_image_model: None,
             default_video_model: Some(FAL_DEFAULT_VIDEO_MODEL.to_string()),
             estimated_image_cost_usd: None,
-            estimated_video_cost_usd: Some(
-                FAL_VIDEO_COST_PER_SEC_USD * CLOUD_VIDEO_DEFAULT_DURATION_SECS as f64,
-            ),
-            pricing_note: "Paid behind human approval: ~$0.05/sec (~$0.25 for 5s, fal-ai/wan/v2.2-5b/text-to-video). Requires FAL_KEY saved in OSminiAI settings.".to_string(),
+            estimated_video_cost_usd: Some(FAL_VIDEO_FLAT_COST_USD),
+            pricing_note: "Paid behind human approval: $0.15 flat per video (fal-ai/wan/v2.2-5b/text-to-video). Requires FAL_KEY saved in OSminiAI settings.".to_string(),
             docs_urls: vec![
+                "https://fal.ai/models/fal-ai/wan/v2.2-5b/text-to-video/llms.txt".to_string(),
                 "https://docs.fal.ai/model-apis/model-endpoints/queue".to_string(),
-                "https://docs.fal.ai/documentation/model-apis/pricing".to_string(),
             ],
         },
         CloudMediaProviderInfo {
@@ -626,7 +762,7 @@ pub(crate) fn cloud_media_providers_with(
             default_video_model: None,
             estimated_image_cost_usd: Some(OPENROUTER_IMAGE_COST_USD),
             estimated_video_cost_usd: None,
-            pricing_note: "Paid behind human approval (~$0.04/image via /api/v1/images/generations). Reuses OPENROUTER_API_KEY from Free AI Stack .env if present.".to_string(),
+            pricing_note: "Paid behind human approval: $0.0225/image (high_1k, black-forest-labs/flux-3-1-image) via /api/v1/images/generations. Reuses OPENROUTER_API_KEY from Free AI Stack .env if present.".to_string(),
             docs_urls: vec![
                 "https://openrouter.ai/docs/features/multimodal/image-generation".to_string(),
             ],
@@ -642,9 +778,10 @@ pub(crate) fn cloud_media_providers_with(
             default_video_model: None,
             estimated_image_cost_usd: Some(GEMINI_IMAGE_COST_USD),
             estimated_video_cost_usd: None,
-            pricing_note: "Paid behind human approval (~$0.04/image; treated as paid because free-tier image quotas vary). Reuses GEMINI_API_KEY from Free AI Stack .env if present.".to_string(),
+            pricing_note: "Paid behind human approval (conservative upper estimate $0.08/image for 1K, gemini-nano-banana-2.1). Reuses GEMINI_API_KEY from Free AI Stack .env if present.".to_string(),
             docs_urls: vec![
                 "https://ai.google.dev/gemini-api/docs/image-generation".to_string(),
+                "https://ai.google.dev/gemini-api/docs/pricing".to_string(),
             ],
         },
         CloudMediaProviderInfo {
@@ -1219,10 +1356,7 @@ impl SelectedProvider {
                 }
                 _ => Some(XAI_IMAGE_COST_USD),
             },
-            SelectedProvider::Fal { .. } => {
-                let raw = FAL_VIDEO_COST_PER_SEC_USD * (clamped_duration_secs as f64);
-                Some((raw * 100.0).round() / 100.0)
-            }
+            SelectedProvider::Fal { .. } => Some(FAL_VIDEO_FLAT_COST_USD),
             SelectedProvider::OpenRouter { .. } => Some(OPENROUTER_IMAGE_COST_USD),
             SelectedProvider::Gemini { .. } => Some(GEMINI_IMAGE_COST_USD),
             SelectedProvider::OpenAiCompatible { .. } => None,
@@ -1248,19 +1382,16 @@ impl SelectedProvider {
                         "Paid cloud video (~$0.02/sec at 480p, estimated ${est:.2} for {clamped_duration_secs}s)."
                     )
                 }
-                _ => "Paid cloud image (estimated $0.04/image).".to_string(),
+                _ => "Paid cloud image ($0.04/image).".to_string(),
             },
             SelectedProvider::Fal { .. } => {
-                let est = FAL_VIDEO_COST_PER_SEC_USD * (clamped_duration_secs as f64);
-                format!(
-                    "Paid cloud video via fal.ai (~$0.05/sec, estimated ${est:.2} for {clamped_duration_secs}s)."
-                )
+                "Paid cloud video via fal.ai ($0.15 flat per video).".to_string()
             }
             SelectedProvider::OpenRouter { .. } => {
-                "Paid cloud image via OpenRouter (estimated $0.04/image).".to_string()
+                "Paid cloud image via OpenRouter ($0.0225/image, high_1k).".to_string()
             }
             SelectedProvider::Gemini { .. } => {
-                "Paid cloud image via Google Gemini (estimated $0.04/image; treated as paid behind approval).".to_string()
+                "Paid cloud image via Google Gemini (conservative upper estimate $0.08/image for 1K; treated as paid behind approval).".to_string()
             }
             SelectedProvider::OpenAiCompatible { .. } => {
                 "Paid / unknown cost on your custom OpenAI-compatible image endpoint.".to_string()
@@ -1590,7 +1721,12 @@ async fn get_json_ssrf_checked(
 async fn invoke_provider(
     provider: &SelectedProvider,
     prompt: &str,
+    negative_prompt: &str,
     steps: Option<u32>,
+    seed: Option<u64>,
+    req_width: Option<u32>,
+    req_height: Option<u32>,
+    req_length: Option<u32>,
     clamped_width: u32,
     clamped_height: u32,
     clamped_duration_secs: u32,
@@ -1601,6 +1737,8 @@ async fn invoke_provider(
 ) -> Result<(Vec<u8>, &'static str), String> {
     let allow_loopback = opts.allow_loopback_for_test;
     let size_str = format!("{clamped_width}x{clamped_height}");
+    let img_ar = image_aspect_ratio(clamped_width, clamped_height);
+    let vid_ar = video_aspect_ratio(req_width, req_height);
     match provider {
         SelectedProvider::CloudflareWorkersAi {
             base_url,
@@ -1616,13 +1754,14 @@ async fn invoke_provider(
                 account_id,
                 model
             );
-            let num_steps = steps.unwrap_or(4).clamp(1, 8);
-            let body = json!({
-                "prompt": prompt,
-                "num_steps": num_steps,
-                "width": clamped_width,
-                "height": clamped_height,
-            });
+            let clamped_steps = steps.unwrap_or(4).clamp(1, 8);
+            let mut body_map = serde_json::Map::new();
+            body_map.insert("prompt".to_string(), json!(prompt));
+            body_map.insert("steps".to_string(), json!(clamped_steps));
+            if let Some(s) = seed {
+                body_map.insert("seed".to_string(), json!(s));
+            }
+            let body = Value::Object(body_map);
             let headers = vec![("Authorization", format!("Bearer {api_token}"))];
             let (status, val, text) = post_json_ssrf_checked(
                 &url,
@@ -1656,7 +1795,8 @@ async fn invoke_provider(
             let body = json!({
                 "model": model,
                 "prompt": prompt,
-                "size": size_str,
+                "aspect_ratio": img_ar,
+                "resolution": "1k",
                 "response_format": "b64_json",
             });
             let headers = vec![("Authorization", format!("Bearer {api_key}"))];
@@ -1704,6 +1844,7 @@ async fn invoke_provider(
                 "model": model,
                 "prompt": prompt,
                 "duration": clamped_duration_secs,
+                "aspect_ratio": vid_ar,
                 "resolution": "480p",
             });
             let headers = vec![("Authorization", format!("Bearer {api_key}"))];
@@ -1765,6 +1906,22 @@ async fn invoke_provider(
                         p_text.trim()
                     ));
                 }
+                let st = p_val["status"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if matches!(st.as_str(), "failed" | "error" | "expired" | "cancelled") {
+                    let detail = p_val["error"]
+                        .as_str()
+                        .or_else(|| p_val["error"]["message"].as_str())
+                        .unwrap_or(if st == "expired" {
+                            "xAI video generation request expired."
+                        } else {
+                            "xAI video generation failed."
+                        });
+                    return Err(detail.to_string());
+                }
                 if let Some(url) = p_val["video"]["url"]
                     .as_str()
                     .map(str::trim)
@@ -1772,16 +1929,10 @@ async fn invoke_provider(
                 {
                     break url.to_string();
                 }
-                let st = p_val["status"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if matches!(st.as_str(), "failed" | "error" | "expired" | "cancelled") {
-                    let detail = p_val["error"]
-                        .as_str()
-                        .or_else(|| p_val["error"]["message"].as_str())
-                        .unwrap_or("xAI video generation failed.");
-                    return Err(detail.to_string());
+                if st == "done" {
+                    return Err(
+                        "xAI video status reported 'done' without video.url.".to_string(),
+                    );
                 }
 
                 tokio::select! {
@@ -1817,12 +1968,21 @@ async fn invoke_provider(
         } => {
             registry.set_state(job_id, "running", "Submitting video job to fal.ai");
             let submit_url = format!("{}/{}", base_url.trim_end_matches('/'), model);
-            // Wan 2.2 runs at ~16 fps; 5s -> 81 frames, clamped proportionally to 1..=10s.
-            let num_frames = (clamped_duration_secs * 16 + 1).clamp(17, 161);
-            let body = json!({
-                "prompt": prompt,
-                "num_frames": num_frames,
-            });
+            // Default 81 frames (clamped 17..=161).
+            let num_frames = req_length
+                .map(|l| l.clamp(17, 161))
+                .unwrap_or_else(|| (clamped_duration_secs * 16 + 1).clamp(17, 161));
+            let mut body_map = serde_json::Map::new();
+            body_map.insert("prompt".to_string(), json!(prompt));
+            body_map.insert("negative_prompt".to_string(), json!(negative_prompt));
+            body_map.insert("num_frames".to_string(), json!(num_frames));
+            body_map.insert("frames_per_second".to_string(), json!(24));
+            body_map.insert("resolution".to_string(), json!("720p"));
+            body_map.insert("aspect_ratio".to_string(), json!(vid_ar));
+            if let Some(s) = seed {
+                body_map.insert("seed".to_string(), json!(s));
+            }
+            let body = Value::Object(body_map);
             let headers = vec![("Authorization", format!("Key {api_key}"))];
             let (status, val, text) = post_json_ssrf_checked(
                 &submit_url,
@@ -1902,6 +2062,12 @@ async fn invoke_provider(
                         .unwrap_or("fal.ai video generation failed.");
                     return Err(detail.to_string());
                 }
+                // Explicitly handle IN_QUEUE and IN_PROGRESS by continuing to poll.
+                if st == "IN_QUEUE" {
+                    registry.set_state(job_id, "queued", "Queued on fal.ai");
+                } else if st == "IN_PROGRESS" {
+                    registry.set_state(job_id, "running", "Generating video on fal.ai");
+                }
 
                 tokio::select! {
                     _ = cancel_rx.changed() => {
@@ -1959,8 +2125,11 @@ async fn invoke_provider(
             let body = json!({
                 "model": model,
                 "prompt": prompt,
-                "size": size_str,
-                "response_format": "b64_json",
+                "resolution": "1K",
+                "aspect_ratio": img_ar,
+                "output_format": "png",
+                "quality": "high",
+                "n": 1,
             });
             let headers = vec![("Authorization", format!("Bearer {api_key}"))];
             let (status, val, text) = post_json_ssrf_checked(
@@ -2002,15 +2171,17 @@ async fn invoke_provider(
         } => {
             registry.set_state(job_id, "running", "Generating image on Google Gemini");
             let url = format!(
-                "{}/v1beta/models/{}:generateContent",
-                base_url.trim_end_matches('/'),
-                model
+                "{}/v1beta/interactions",
+                base_url.trim_end_matches('/')
             );
             let body = json!({
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"responseModalities": ["IMAGE"]},
+                "model": model,
+                "input": [{"type": "text", "text": prompt}],
             });
-            let headers = vec![("x-goog-api-key", api_key.clone())];
+            let headers = vec![
+                ("x-goog-api-key", api_key.clone()),
+                ("Api-Revision", GEMINI_API_REVISION.to_string()),
+            ];
             let (status, val, text) = post_json_ssrf_checked(
                 &url,
                 &headers,
@@ -2027,20 +2198,31 @@ async fn invoke_provider(
                     text.trim()
                 ));
             }
-            let parts = val["candidates"][0]["content"]["parts"]
-                .as_array()
-                .ok_or_else(|| {
-                    "Gemini response did not include candidates[0].content.parts.".to_string()
-                })?;
-            let b64 = parts
-                .iter()
-                .find_map(|p| {
-                    p["inlineData"]["data"]
-                        .as_str()
-                        .or_else(|| p["inline_data"]["data"].as_str())
+            let b64 = val["output_image"]["data"]
+                .as_str()
+                .or_else(|| {
+                    val["outputs"].as_array().and_then(|outputs| {
+                        outputs.iter().find_map(|item| {
+                            let is_img_type = item["type"].as_str() == Some("image")
+                                || item["mime_type"]
+                                    .as_str()
+                                    .is_some_and(|m| m.starts_with("image/"));
+                            if is_img_type {
+                                if let Some(d) = item["data"].as_str() {
+                                    return Some(d);
+                                }
+                            }
+                            item["output_image"]["data"]
+                                .as_str()
+                                .or_else(|| item["image"]["data"].as_str())
+                                .or_else(|| item["inlineData"]["data"].as_str())
+                                .or_else(|| item["inline_data"]["data"].as_str())
+                        })
+                    })
                 })
                 .ok_or_else(|| {
-                    "Gemini response did not contain inlineData.data image bytes.".to_string()
+                    "Gemini interactions response did not contain output_image.data or an image block in outputs."
+                        .to_string()
                 })?;
             decode_base64_or_data_url(b64, ModelCategory::Image)
         }
@@ -2054,6 +2236,7 @@ async fn invoke_provider(
             let body = json!({
                 "model": model,
                 "prompt": prompt,
+                "n": 1,
                 "size": size_str,
                 "response_format": "b64_json",
             });
@@ -2100,7 +2283,12 @@ async fn invoke_provider(
 async fn run_cloud_job_inner(
     provider: SelectedProvider,
     prompt: String,
+    negative_prompt: String,
     steps: Option<u32>,
+    seed: Option<u64>,
+    req_width: Option<u32>,
+    req_height: Option<u32>,
+    req_length: Option<u32>,
     clamped_width: u32,
     clamped_height: u32,
     clamped_duration_secs: u32,
@@ -2120,7 +2308,12 @@ async fn run_cloud_job_inner(
     let result = invoke_provider(
         &provider,
         &prompt,
+        &negative_prompt,
         steps,
+        seed,
+        req_width,
+        req_height,
+        req_length,
         clamped_width,
         clamped_height,
         clamped_duration_secs,
@@ -2323,7 +2516,7 @@ pub(crate) async fn execute_cloud_media_with(
                 estimated_cost,
             );
             let cost_label = match estimated_cost {
-                Some(c) => format!("estimated ${c:.2}"),
+                Some(c) => format!("estimated {}", format_usd(c)),
                 None => "paid / unknown cost".to_string(),
             };
             let fallback_prefix = match &prior_free_error {
@@ -2353,6 +2546,7 @@ pub(crate) async fn execute_cloud_media_with(
                     );
                 }
                 BoundApprovalCheck::DeniedConsumed(denied_id) => {
+                    discard_pending_paid_media_job(&denied_id);
                     return (
                         StatusCode::FORBIDDEN,
                         json!({
@@ -2361,7 +2555,8 @@ pub(crate) async fn execute_cloud_media_with(
                         }),
                     );
                 }
-                BoundApprovalCheck::ApprovedConsumed(_) => {
+                BoundApprovalCheck::ApprovedConsumed(consumed_id) => {
+                    discard_pending_paid_media_job(&consumed_id);
                     // Single-use human approval already consumed; proceed to execute!
                 }
                 BoundApprovalCheck::None => {
@@ -2382,6 +2577,7 @@ pub(crate) async fn execute_cloud_media_with(
                         "duration_secs": clamped_duration_secs,
                         "estimated_cost_usd": estimated_cost,
                         "pricing_note": pricing_note,
+                        "agent_id": req.agent_id,
                     });
                     let approval_req = match approvals.enqueue_pending(
                         "paid_cloud_media",
@@ -2400,6 +2596,19 @@ pub(crate) async fn execute_cloud_media_with(
                             );
                         }
                     };
+                    let mut req_for_resume = req.clone();
+                    req_for_resume.cloud_provider = Some(provider_id.clone());
+                    store_pending_paid_media_job(
+                        approval_req.id.clone(),
+                        PendingPaidMediaJob {
+                            req: req_for_resume,
+                            workspace: workspace.clone(),
+                            agent_id: req.agent_id.clone(),
+                            session: req.session.clone(),
+                            binding_key,
+                            test_opts: Some(opts.clone()),
+                        },
+                    );
                     return (
                         StatusCode::ACCEPTED,
                         json!({
@@ -2412,7 +2621,7 @@ pub(crate) async fn execute_cloud_media_with(
                             "estimated_cost_usd": estimated_cost,
                             "pricing_note": pricing_note,
                             "message": format!(
-                                "{fallback_prefix}Paid cloud media requires your approval before running {provider_id} ({model}, {cost_label}). Open Approvals or POST /api/approvals/{}/decide to allow or deny request {}.",
+                                "{fallback_prefix}Paid cloud media requires your approval before running {provider_id} ({model}, {cost_label}). Open Approvals or POST /api/approvals/{}/decide to allow or deny request {}. Once approved it will run automatically.",
                                 approval_req.id, approval_req.id
                             ),
                         }),
@@ -2449,14 +2658,28 @@ pub(crate) async fn execute_cloud_media_with(
                     );
                 }
             };
+        registry.set_job_context(
+            &job_id,
+            home.to_path_buf(),
+            req.agent_id.clone(),
+            req.session.clone(),
+        );
 
         let is_free_with_fallback = provider.is_free() && has_more_candidates;
 
-        if wait_for_completion || is_free_with_fallback {
+        if wait_for_completion {
+            if is_free_with_fallback {
+                registry.set_suppress_agent_notify(&job_id, true);
+            }
             let run_res = run_cloud_job_inner(
                 provider,
                 req.prompt.clone(),
+                req.negative_prompt.clone(),
                 req.steps,
+                req.seed,
+                req.width,
+                req.height,
+                req.length,
                 clamped_width,
                 clamped_height,
                 clamped_duration_secs,
@@ -2507,12 +2730,22 @@ pub(crate) async fn execute_cloud_media_with(
         let reg_bg = Arc::clone(&registry);
         let job_id_bg = job_id.clone();
         let prompt_bg = req.prompt.clone();
+        let negative_prompt_bg = req.negative_prompt.clone();
         let steps_bg = req.steps;
+        let seed_bg = req.seed;
+        let req_width_bg = req.width;
+        let req_height_bg = req.height;
+        let req_length_bg = req.length;
         let handle = tokio::spawn(async move {
             let _ = run_cloud_job_inner(
                 provider,
                 prompt_bg,
+                negative_prompt_bg,
                 steps_bg,
+                seed_bg,
+                req_width_bg,
+                req_height_bg,
+                req_length_bg,
                 clamped_width,
                 clamped_height,
                 clamped_duration_secs,
@@ -2527,12 +2760,20 @@ pub(crate) async fn execute_cloud_media_with(
         registry.set_abort_handle(&job_id, handle.abort_handle());
 
         let current_job = registry.status();
+        let started_msg = format!(
+            "Started generating {} via {} ({}, job {}). The finished file will be attached automatically when ready.",
+            req.category.as_str(),
+            provider_id,
+            model,
+            current_job.job_id
+        );
         return (
             StatusCode::OK,
             json!({
                 "ok": true,
                 "status": current_job.status,
                 "job_id": current_job.job_id,
+                "message": started_msg,
                 "provider": provider_id,
                 "model": model,
                 "model_id": model_label,
@@ -2567,6 +2808,24 @@ mod tests {
     const VALID_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png-body";
     const VALID_MP4: &[u8] = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomfake-mp4";
 
+    fn reject_extra_keys(body: &Value, allowed: &[&str]) -> Result<(), (StatusCode, Json<Value>)> {
+        let Some(map) = body.as_object() else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "request body must be a JSON object" })),
+            ));
+        };
+        for key in map.keys() {
+            if !allowed.iter().any(|a| a == key) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("undocumented key '{key}' rejected") })),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn sample_req(category: ModelCategory, prompt: &str) -> MediaGenerateRequest {
         MediaGenerateRequest {
             category,
@@ -2586,6 +2845,7 @@ mod tests {
             paid_cloud_available: false,
             hardware: None,
             session: Some("test-session".to_string()),
+            agent_id: None,
             custom_workflow: None,
             custom_workflow_path: None,
             prompt_node_id: None,
@@ -2611,18 +2871,37 @@ mod tests {
                 move |AxPath(acct): AxPath<String>, headers: HeaderMap, Json(body): Json<Value>| {
                     let b64 = png_b64_c.clone();
                     async move {
-                        assert_eq!(acct, "acct-123");
-                        assert_eq!(
-                            headers.get("authorization").and_then(|v| v.to_str().ok()),
-                            Some("Bearer cf-secret-token")
-                        );
-                        // Verify clamped dimensions (2048 -> 1024, 100 -> 256) are sent.
-                        assert_eq!(body["width"], 1024);
-                        assert_eq!(body["height"], 256);
-                        Json(json!({
-                            "success": true,
-                            "result": { "image": b64 }
-                        }))
+                        if let Err(err) = reject_extra_keys(&body, &["prompt", "steps", "seed"]) {
+                            return err;
+                        }
+                        if acct != "acct-123"
+                            || headers.get("authorization").and_then(|v| v.to_str().ok())
+                                != Some("Bearer cf-secret-token")
+                        {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({ "error": "bad auth" })),
+                            );
+                        }
+                        let Some(steps) = body["steps"].as_u64() else {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "error": "steps required" })),
+                            );
+                        };
+                        if !(1..=8).contains(&steps) {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "error": "steps must be 1..=8" })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "success": true,
+                                "result": { "image": b64 }
+                            })),
+                        )
                     }
                 },
             ),
@@ -2664,6 +2943,8 @@ mod tests {
         let mut req = sample_req(ModelCategory::Image, "a blue ceramic mug");
         req.width = Some(2048);
         req.height = Some(100);
+        req.steps = Some(12); // must be clamped to 8 and sent as "steps", NOT "num_steps"
+        req.seed = Some(42);
         let opts = CloudMediaTestOptions {
             cloudflare_base: Some(format!("http://{addr}")),
             allow_loopback_for_test: true,
@@ -2758,20 +3039,54 @@ mod tests {
                     let b64 = png_b64_xai.clone();
                     let hits = Arc::clone(&xai_hits_img);
                     async move {
-                        assert_eq!(body["model"], XAI_DEFAULT_IMAGE_MODEL);
-                        assert_eq!(body["size"], "1024x1024");
+                        if let Err(err) = reject_extra_keys(
+                            &body,
+                            &["model", "prompt", "aspect_ratio", "resolution", "response_format"],
+                        ) {
+                            return err;
+                        }
+                        if body["model"] != XAI_DEFAULT_IMAGE_MODEL
+                            || !matches!(
+                                body["aspect_ratio"].as_str(),
+                                Some("1:1" | "16:9" | "9:16" | "4:3" | "3:4")
+                            )
+                            || body["resolution"] != "1k"
+                            || body["response_format"] != "b64_json"
+                        {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "error": format!("invalid xAI image payload: {body}") })),
+                            );
+                        }
                         hits.fetch_add(1, Ordering::SeqCst);
-                        Json(json!({ "data": [{ "b64_json": b64 }] }))
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "data": [{ "b64_json": b64 }] })),
+                        )
                     }
                 }),
             )
             .route(
                 "/v1/videos/generations",
                 post(|Json(body): Json<Value>| async move {
+                    if let Err(err) = reject_extra_keys(
+                        &body,
+                        &["model", "prompt", "duration", "aspect_ratio", "resolution"],
+                    ) {
+                        return err;
+                    }
                     // Clamped duration (20 -> 10) must be sent to xAI!
-                    assert_eq!(body["model"], XAI_DEFAULT_VIDEO_MODEL);
-                    assert_eq!(body["duration"], 10);
-                    Json(json!({ "request_id": "vid-req-99" }))
+                    if body["model"] != XAI_DEFAULT_VIDEO_MODEL
+                        || body["duration"] != 10
+                        || !matches!(body["aspect_ratio"].as_str(), Some("16:9" | "9:16" | "1:1"))
+                        || body["resolution"] != "480p"
+                    {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": format!("invalid xAI video payload: {body}") })),
+                        );
+                    }
+                    (StatusCode::OK, Json(json!({ "request_id": "vid-req-99" })))
                 }),
             )
             .route(
@@ -2783,7 +3098,7 @@ mod tests {
                         assert_eq!(id, "vid-req-99");
                         let n = polls.fetch_add(1, Ordering::SeqCst);
                         if n == 0 {
-                            Json(json!({ "status": "processing" }))
+                            Json(json!({ "status": "pending" }))
                         } else {
                             Json(json!({ "status": "done", "video": { "url": dl } }))
                         }
@@ -2796,17 +3111,47 @@ mod tests {
                     let s_url = fal_status_url.clone();
                     let r_url = fal_response_url.clone();
                     async move {
-                        assert_eq!(
-                            headers.get("authorization").and_then(|v| v.to_str().ok()),
-                            Some("Key fal-test-secret-key")
-                        );
-                        assert_eq!(body["prompt"], "waves at sunset");
-                        assert_eq!(body["num_frames"], 81); // 5s * 16 + 1
-                        Json(json!({
-                            "request_id": "fal-req-7",
-                            "status_url": s_url,
-                            "response_url": r_url
-                        }))
+                        if let Err(err) = reject_extra_keys(
+                            &body,
+                            &[
+                                "prompt",
+                                "negative_prompt",
+                                "num_frames",
+                                "frames_per_second",
+                                "resolution",
+                                "aspect_ratio",
+                                "seed",
+                            ],
+                        ) {
+                            return err;
+                        }
+                        if headers.get("authorization").and_then(|v| v.to_str().ok())
+                            != Some("Key fal-test-secret-key")
+                        {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({ "error": "bad fal key" })),
+                            );
+                        }
+                        if body["prompt"] != "waves at sunset"
+                            || body["num_frames"] != 81
+                            || body["frames_per_second"] != 24
+                            || body["resolution"] != "720p"
+                            || !matches!(body["aspect_ratio"].as_str(), Some("16:9" | "9:16" | "1:1"))
+                        {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "error": format!("invalid fal payload: {body}") })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "request_id": "fal-req-7",
+                                "status_url": s_url,
+                                "response_url": r_url
+                            })),
+                        )
                     }
                 }),
             )
@@ -2821,6 +3166,8 @@ mod tests {
                         );
                         let n = polls.fetch_add(1, Ordering::SeqCst);
                         if n == 0 {
+                            Json(json!({ "status": "IN_QUEUE" }))
+                        } else if n == 1 {
                             Json(json!({ "status": "IN_PROGRESS" }))
                         } else {
                             Json(json!({ "status": "COMPLETED" }))
@@ -2847,9 +3194,39 @@ mod tests {
                 post(move |Json(body): Json<Value>| {
                     let b64 = png_b64_or.clone();
                     async move {
-                        assert_eq!(body["model"], OPENROUTER_DEFAULT_MODEL);
-                        assert_eq!(body["size"], "1024x1024");
-                        Json(json!({ "data": [{ "b64_json": b64 }] }))
+                        if let Err(err) = reject_extra_keys(
+                            &body,
+                            &[
+                                "model",
+                                "prompt",
+                                "resolution",
+                                "aspect_ratio",
+                                "output_format",
+                                "quality",
+                                "n",
+                            ],
+                        ) {
+                            return err;
+                        }
+                        if body["model"] != OPENROUTER_DEFAULT_MODEL
+                            || body["resolution"] != "1K"
+                            || !matches!(
+                                body["aspect_ratio"].as_str(),
+                                Some("1:1" | "16:9" | "9:16" | "4:3" | "3:4")
+                            )
+                            || body["output_format"] != "png"
+                            || body["quality"] != "high"
+                            || body["n"] != 1
+                        {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({ "error": format!("invalid openrouter payload: {body}") })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({ "data": [{ "b64_json": b64 }] })),
+                        )
                     }
                 }),
             )
@@ -3035,7 +3412,7 @@ mod tests {
         assert!(vrel.ends_with(".mp4"));
         assert_eq!(std::fs::read(workspace.join(vrel)).unwrap(), VALID_MP4);
 
-        // 3. fal.ai paid video: default 5s -> $0.25 -> human Allow -> queue submit -> poll -> fetch response -> MP4.
+        // 3. fal.ai paid video: flat $0.15 -> human Allow -> queue submit -> poll IN_QUEUE/IN_PROGRESS/COMPLETED -> fetch response -> MP4.
         let mut req_fal = sample_req(ModelCategory::Video, "waves at sunset");
         req_fal.cloud_provider = Some("fal".to_string());
         let (fst1, fbody1) = execute_cloud_media_with(
@@ -3053,7 +3430,7 @@ mod tests {
         assert_eq!(fst1, StatusCode::ACCEPTED);
         assert_eq!(fbody1["provider"], "fal");
         assert_eq!(fbody1["model"], FAL_DEFAULT_VIDEO_MODEL);
-        assert_eq!(fbody1["estimated_cost_usd"], 0.25);
+        assert_eq!(fbody1["estimated_cost_usd"], 0.15);
         let fal_appr = fbody1["approval_id"].as_str().unwrap().to_string();
         approvals.decide(&fal_appr, ApprovalDecision::Allow).unwrap();
         let (fst2, fbody2) = execute_cloud_media_with(
@@ -3075,7 +3452,7 @@ mod tests {
         assert!(frel.ends_with(".mp4"));
         assert_eq!(std::fs::read(workspace.join(frel)).unwrap(), VALID_MP4);
 
-        // 4. OpenRouter dedicated Image API (/api/v1/images/generations, openai/gpt-image-2).
+        // 4. OpenRouter dedicated Image API (/api/v1/images/generations, black-forest-labs/flux-3-1-image, $0.0225).
         let mut req_or = sample_req(ModelCategory::Image, "neon robot");
         req_or.cloud_provider = Some("openrouter".to_string());
         let (ost1, obody1) = execute_cloud_media_with(
@@ -3092,6 +3469,7 @@ mod tests {
         .await;
         assert_eq!(ost1, StatusCode::ACCEPTED);
         assert_eq!(obody1["model"], OPENROUTER_DEFAULT_MODEL);
+        assert_eq!(obody1["estimated_cost_usd"], 0.0225);
         let or_appr = obody1["approval_id"].as_str().unwrap().to_string();
         approvals.decide(&or_appr, ApprovalDecision::Allow).unwrap();
         let (ost2, obody2) = execute_cloud_media_with(
@@ -3461,5 +3839,279 @@ mod tests {
         let serialized = serde_json::to_string(&providers).unwrap();
         assert!(!serialized.contains("sk-or-stack-key"));
         assert!(!serialized.contains("AIzaStackGeminiKey"));
+    }
+
+    #[tokio::test]
+    async fn gemini_interactions_strict_headers_schema_pricing_and_response_variants() {
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(VALID_PNG);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let png_b64_c = png_b64.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1beta/interactions",
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let c = Arc::clone(&calls_c);
+                let b64 = png_b64_c.clone();
+                async move {
+                    if let Err(err) = reject_extra_keys(&body, &["model", "input"]) {
+                        return err;
+                    }
+                    if headers.get("x-goog-api-key").and_then(|v| v.to_str().ok())
+                        != Some("AIzaStrictGeminiKey12345")
+                    {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({ "error": "missing or invalid x-goog-api-key" })),
+                        );
+                    }
+                    if headers.get("api-revision").and_then(|v| v.to_str().ok())
+                        != Some(GEMINI_API_REVISION)
+                    {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": "missing or invalid Api-Revision" })),
+                        );
+                    }
+                    if body["model"] != GEMINI_DEFAULT_MODEL
+                        || body["input"][0]["type"] != "text"
+                        || body["input"][0]["text"].as_str().is_none()
+                    {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({ "error": format!("invalid gemini payload: {body}") })),
+                        );
+                    }
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "output_image": { "data": b64, "mime_type": "image/png" }
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "outputs": [
+                                    { "type": "text", "text": "here is your image" },
+                                    { "type": "image", "data": b64, "mime_type": "image/png" }
+                                ]
+                            })),
+                        )
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let approvals = ApprovalGate::new(tmp.path().to_path_buf());
+        save_cloud_media_secret(tmp.path(), "GEMINI_API_KEY", Some("AIzaStrictGeminiKey12345"))
+            .unwrap();
+        let prefs = load_prefs(tmp.path());
+        let opts = CloudMediaTestOptions {
+            gemini_base: Some(format!("http://{addr}")),
+            allow_loopback_for_test: true,
+            allow_ambient_sources: false,
+            ..Default::default()
+        };
+
+        // Variant 1: output_image.data
+        let mut req1 = sample_req(ModelCategory::Image, "a glass teacup");
+        req1.cloud_provider = Some("gemini".to_string());
+        let (st1, body1) = execute_cloud_media_with(
+            tmp.path(),
+            &approvals,
+            &prefs,
+            &req1,
+            PrivacyLevel::Public,
+            ws.clone(),
+            MediaJobRegistry::new(),
+            true,
+            opts.clone(),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::ACCEPTED);
+        assert_eq!(body1["model"], GEMINI_DEFAULT_MODEL);
+        assert_eq!(body1["estimated_cost_usd"], 0.08);
+        let appr1 = body1["approval_id"].as_str().unwrap().to_string();
+        approvals.decide(&appr1, ApprovalDecision::Allow).unwrap();
+        let (st1_ok, body1_ok) = execute_cloud_media_with(
+            tmp.path(),
+            &approvals,
+            &prefs,
+            &req1,
+            PrivacyLevel::Public,
+            ws.clone(),
+            MediaJobRegistry::new(),
+            true,
+            opts.clone(),
+        )
+        .await;
+        assert_eq!(st1_ok, StatusCode::OK, "body1_ok={body1_ok}");
+        assert_eq!(body1_ok["ok"], true);
+        let rel1 = body1_ok["workspace_path"].as_str().unwrap();
+        assert_eq!(std::fs::read(ws.join(rel1)).unwrap(), VALID_PNG);
+
+        // Variant 2: outputs[*] image block
+        let mut req2 = sample_req(ModelCategory::Image, "a lantern at dusk");
+        req2.cloud_provider = Some("gemini".to_string());
+        let (st2, body2) = execute_cloud_media_with(
+            tmp.path(),
+            &approvals,
+            &prefs,
+            &req2,
+            PrivacyLevel::Public,
+            ws.clone(),
+            MediaJobRegistry::new(),
+            true,
+            opts.clone(),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::ACCEPTED);
+        let appr2 = body2["approval_id"].as_str().unwrap().to_string();
+        approvals.decide(&appr2, ApprovalDecision::Allow).unwrap();
+        let (st2_ok, body2_ok) = execute_cloud_media_with(
+            tmp.path(),
+            &approvals,
+            &prefs,
+            &req2,
+            PrivacyLevel::Public,
+            ws.clone(),
+            MediaJobRegistry::new(),
+            true,
+            opts,
+        )
+        .await;
+        assert_eq!(st2_ok, StatusCode::OK, "body2_ok={body2_ok}");
+        assert_eq!(body2_ok["ok"], true);
+        let rel2 = body2_ok["workspace_path"].as_str().unwrap();
+        assert_eq!(std::fs::read(ws.join(rel2)).unwrap(), VALID_PNG);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn approving_paid_cloud_media_via_decide_auto_runs_once_and_attaches_to_agent_history() {
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(VALID_PNG);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/images/generations",
+            post(move |Json(body): Json<Value>| {
+                let b64 = png_b64.clone();
+                let h = Arc::clone(&hits_c);
+                async move {
+                    if let Err(err) = reject_extra_keys(
+                        &body,
+                        &["model", "prompt", "aspect_ratio", "resolution", "response_format"],
+                    ) {
+                        return err;
+                    }
+                    h.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "data": [{ "b64_json": b64 }] })),
+                    )
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::companion::team::tests::state(tmp.path()).await;
+        let home = state.kernel.config().home.clone();
+        let session_id = state.kernel.default_session().to_string();
+        let ws = state
+            .kernel
+            .session(&session_id)
+            .unwrap()
+            .vfs
+            .workspace()
+            .to_path_buf();
+
+        // Create a real agent record in agents.json so we can verify history attachment.
+        let agent_id = crate::bots::create_test_agent_for_media(&home);
+
+        save_cloud_media_secret(&home, "XAI_API_KEY", Some("xai-auto-resume-secret")).unwrap();
+        let prefs = load_prefs(&home);
+
+        let mut req = sample_req(ModelCategory::Image, "a golden retriever in a sunny park");
+        req.cloud_provider = Some("xai".to_string());
+        req.agent_id = Some(agent_id.clone());
+        req.session = Some(session_id.clone());
+
+        let opts = CloudMediaTestOptions {
+            xai_base: Some(format!("http://{addr}")),
+            allow_loopback_for_test: true,
+            allow_ambient_sources: false,
+            ..Default::default()
+        };
+
+        // 1. First call queues ApprovalGate and stores PendingPaidMediaJob.
+        let (st1, body1) = execute_cloud_media_with(
+            &home,
+            &state.kernel.approvals(),
+            &prefs,
+            &req,
+            PrivacyLevel::Public,
+            ws.clone(),
+            MediaJobRegistry::new(),
+            false,
+            opts,
+        )
+        .await;
+        assert_eq!(st1, StatusCode::ACCEPTED, "body1={body1}");
+        assert_eq!(body1["needs_paid_approval"], true);
+        let approval_id = body1["approval_id"].as_str().unwrap().to_string();
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 2. Approve via dashboard::approvals_decide (POST /api/approvals/{id}/decide handler).
+        let decide_res = crate::dashboard::approvals_decide(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(approval_id.clone()),
+            axum::Json(crate::dashboard::ApprovalDecideBody {
+                decision: "allow".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(decide_res.status(), StatusCode::OK);
+
+        // Wait for background auto-run task to finish and attach to agent history.
+        let mut attached_path: Option<String> = None;
+        for _ in 0..80 {
+            let msgs = crate::bots::agent_messages_for_test(&home, &agent_id);
+            if let Some(m) = msgs.iter().find(|m| m.get("media_job_id").is_some()) {
+                attached_path = m["files"][0].as_str().map(ToString::to_string);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let rel = attached_path.expect("approved paid media job must auto-run and attach output file to agent history");
+        assert!(rel.starts_with("media/cloud_xai_"));
+        assert!(rel.ends_with(".png"));
+        assert_eq!(std::fs::read(ws.join(&rel)).unwrap(), VALID_PNG);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "must execute exactly once");
+
+        // 3. Attempting to resume again MUST fail and NEVER execute a second time!
+        let second_resume = resume_approved_paid_media_job(&state, &approval_id).await;
+        assert!(second_resume.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "must NEVER execute twice");
+
+        server.abort();
     }
 }

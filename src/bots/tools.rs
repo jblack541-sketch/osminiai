@@ -98,6 +98,8 @@ pub(super) fn allowed(a: &Agent, name: &str) -> Option<bool> {
     }
     if READ.iter().any(|t| t.0 == name) {
         Some(false)
+    } else if matches!(a.tool_mode.as_str(), "ask" | "auto") && name == "media_generate" {
+        Some(false)
     } else if matches!(a.tool_mode.as_str(), "ask" | "auto") && WRITE.iter().any(|t| t.0 == name) {
         Some(true)
     } else {
@@ -582,6 +584,7 @@ pub(super) async fn execute(
                 paid_cloud_available: false,
                 hardware: None,
                 session: Some(id.to_string()),
+                agent_id: Some(agent.id.clone()),
                 custom_workflow,
                 custom_workflow_path: None,
                 prompt_node_id: None,
@@ -592,7 +595,7 @@ pub(super) async fn execute(
                 seed_input_key: None,
                 cloud_provider,
             };
-            crate::local_models::run_media_generate_sync(s, req, workspace).await?
+            crate::local_models::run_media_generate_async(s, req, workspace).await?
         }
         "http_fetch" => {
             let r = run!(

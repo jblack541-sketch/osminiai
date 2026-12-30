@@ -53,7 +53,9 @@ pub async fn exclude_agents(req: Request, next: Next) -> Result<Response, Status
             || path == "/api/local-models/media/cancel"
             || path == "/api/local-models/media/custom-workflow"
             || path == "/api/local-models/cloud-media/config");
-    if is_protected_post {
+    let is_protected_delete = req.method() == "DELETE"
+        && path.starts_with("/api/local-models/media/custom-workflow/");
+    if is_protected_post || is_protected_delete {
         if h.contains_key("x-osminiai-team")
             || !localhost_request(h)
             || req
@@ -82,7 +84,7 @@ mod exclude_agents_tests {
         extract::ConnectInfo,
         http::{Request, StatusCode},
         middleware,
-        routing::post,
+        routing::{delete, post},
         Router,
     };
     use std::net::SocketAddr;
@@ -113,6 +115,10 @@ mod exclude_agents_tests {
                 post(|| async { StatusCode::OK }),
             )
             .route(
+                "/api/local-models/media/custom-workflow/{name}",
+                delete(|| async { StatusCode::OK }),
+            )
+            .route(
                 "/api/local-models/cloud-media/config",
                 post(|| async { StatusCode::OK }),
             )
@@ -121,18 +127,21 @@ mod exclude_agents_tests {
 
     #[tokio::test]
     async fn local_models_mutating_posts_reject_remote_bad_origin_team_and_agent_headers() {
-        for path in [
-            "/api/local-models/install",
-            "/api/local-models/install/cancel",
-            "/api/local-models/prefs",
-            "/api/local-models/comfyui-dir",
-            "/api/local-models/media/generate",
-            "/api/local-models/media/cancel",
-            "/api/local-models/media/custom-workflow",
-            "/api/local-models/cloud-media/config",
+        for (method, path) in [
+            ("POST", "/api/local-models/install"),
+            ("POST", "/api/local-models/install/cancel"),
+            ("POST", "/api/local-models/prefs"),
+            ("POST", "/api/local-models/comfyui-dir"),
+            ("POST", "/api/local-models/media/generate"),
+            ("POST", "/api/local-models/media/cancel"),
+            ("POST", "/api/local-models/media/custom-workflow"),
+            ("DELETE", "/api/local-models/media/custom-workflow/my-wf"),
+            ("POST", "/api/local-models/cloud-media/config"),
         ] {
             // 1. Valid localhost + matching Origin + loopback peer -> 200 OK.
-            let mut ok_req = Request::post(path)
+            let mut ok_req = Request::builder()
+                .method(method)
+                .uri(path)
                 .header("host", "127.0.0.1:7000")
                 .header("origin", "http://127.0.0.1:7000")
                 .body(Body::empty())
@@ -141,10 +150,12 @@ mod exclude_agents_tests {
                 .extensions_mut()
                 .insert(ConnectInfo("127.0.0.1:54321".parse::<SocketAddr>().unwrap()));
             let ok_res = test_app().oneshot(ok_req).await.unwrap();
-            assert_eq!(ok_res.status(), StatusCode::OK, "valid request failed for {path}");
+            assert_eq!(ok_res.status(), StatusCode::OK, "valid {method} request failed for {path}");
 
             // 2. Remote peer ConnectInfo -> 403 Forbidden.
-            let mut remote_req = Request::post(path)
+            let mut remote_req = Request::builder()
+                .method(method)
+                .uri(path)
                 .header("host", "127.0.0.1:7000")
                 .header("origin", "http://127.0.0.1:7000")
                 .body(Body::empty())
@@ -156,11 +167,13 @@ mod exclude_agents_tests {
             assert_eq!(
                 remote_res.status(),
                 StatusCode::FORBIDDEN,
-                "remote peer must be blocked for {path}"
+                "remote peer must be blocked for {method} {path}"
             );
 
             // 3. Non-loopback Host -> 403 Forbidden.
-            let bad_host = Request::post(path)
+            let bad_host = Request::builder()
+                .method(method)
+                .uri(path)
                 .header("host", "192.168.1.50:7000")
                 .header("origin", "http://192.168.1.50:7000")
                 .body(Body::empty())
@@ -168,11 +181,13 @@ mod exclude_agents_tests {
             assert_eq!(
                 test_app().oneshot(bad_host).await.unwrap().status(),
                 StatusCode::FORBIDDEN,
-                "non-loopback host must be blocked for {path}"
+                "non-loopback host must be blocked for {method} {path}"
             );
 
             // 4. Bad Origin -> 403 Forbidden.
-            let bad_origin = Request::post(path)
+            let bad_origin = Request::builder()
+                .method(method)
+                .uri(path)
                 .header("host", "127.0.0.1:7000")
                 .header("origin", "http://evil.example")
                 .body(Body::empty())
@@ -180,11 +195,13 @@ mod exclude_agents_tests {
             assert_eq!(
                 test_app().oneshot(bad_origin).await.unwrap().status(),
                 StatusCode::FORBIDDEN,
-                "bad Origin must be blocked for {path}"
+                "bad Origin must be blocked for {method} {path}"
             );
 
             // 5. Agent header -> 403 Forbidden.
-            let agent_hdr = Request::post(path)
+            let agent_hdr = Request::builder()
+                .method(method)
+                .uri(path)
                 .header("host", "127.0.0.1:7000")
                 .header("origin", "http://127.0.0.1:7000")
                 .header("x-osminiai-agent", "1")
@@ -193,11 +210,13 @@ mod exclude_agents_tests {
             assert_eq!(
                 test_app().oneshot(agent_hdr).await.unwrap().status(),
                 StatusCode::FORBIDDEN,
-                "agent header must be blocked for {path}"
+                "agent header must be blocked for {method} {path}"
             );
 
             // 6. Team header -> 403 Forbidden.
-            let team_hdr = Request::post(path)
+            let team_hdr = Request::builder()
+                .method(method)
+                .uri(path)
                 .header("host", "127.0.0.1:7000")
                 .header("origin", "http://127.0.0.1:7000")
                 .header("x-osminiai-team", "1")
@@ -206,7 +225,7 @@ mod exclude_agents_tests {
             assert_eq!(
                 test_app().oneshot(team_hdr).await.unwrap().status(),
                 StatusCode::FORBIDDEN,
-                "team header must be blocked for {path}"
+                "team header must be blocked for {method} {path}"
             );
         }
     }

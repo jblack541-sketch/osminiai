@@ -373,6 +373,100 @@ async fn clear(State(s): State<DashboardState>, Path(id): Path<String>) -> Resul
     })
 }
 
+/// Append a server-side assistant message to an agent's persisted chat history when a
+/// background local or cloud media generation job finishes (completed or failed).
+pub fn append_agent_media_result(
+    home: &Dir,
+    agent_id: &str,
+    status: &crate::local_models::MediaJobStatus,
+) {
+    let trimmed_agent = agent_id.trim();
+    if trimmed_agent.is_empty() || status.job_id.trim().is_empty() {
+        return;
+    }
+    let msg = match status.status.as_str() {
+        "completed" => {
+            let path = status
+                .workspace_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let content = match path {
+                Some(p) => format!(
+                    "Finished generating {} ({}) and saved it to {}.",
+                    status.category, status.model_id, p
+                ),
+                None => format!(
+                    "Finished generating {} ({}).",
+                    status.category, status.model_id
+                ),
+            };
+            let mut m = json!({
+                "role": "assistant",
+                "content": content,
+                "media_job_id": status.job_id,
+            });
+            if let Some(p) = path {
+                m["files"] = json!([p]);
+            }
+            m
+        }
+        "failed" => {
+            let err = status
+                .error
+                .as_deref()
+                .unwrap_or("Media generation failed.");
+            json!({
+                "role": "assistant",
+                "content": format!("Media generation failed ({}): {}", status.model_id, err),
+                "media_job_id": status.job_id,
+            })
+        }
+        _ => return,
+    };
+
+    let _ = db(home, true, |rows| {
+        let Some(rec) = rows.iter_mut().find(|r| r.agent.id == trimmed_agent) else {
+            return Ok(());
+        };
+        if rec
+            .messages
+            .iter()
+            .any(|m| m["media_job_id"].as_str() == Some(status.job_id.as_str()))
+        {
+            return Ok(());
+        }
+        rec.messages.push(msg);
+        Ok(())
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn create_test_agent_for_media(home: &Dir) -> String {
+    db(home, true, |rows| {
+        let r = record(Agent {
+            name: "Media Test Agent".into(),
+            model: "ornith-1.5:9b".into(),
+            base_url: OLLAMA.into(),
+            tool_mode: "ask".into(),
+            private: false,
+            ..Agent::default()
+        });
+        let id = r.agent.id.clone();
+        rows.push(r);
+        Ok(id)
+    })
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn agent_messages_for_test(home: &Dir, agent_id: &str) -> Vec<Value> {
+    db(home, false, |rows| {
+        Ok(find(rows, agent_id)?.messages.clone())
+    })
+    .unwrap_or_default()
+}
+
 fn safe(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     ![
@@ -1773,10 +1867,22 @@ async fn drive<F: std::future::Future<Output = Response>>(
     let extracted_files = extract_files_from_tool_steps(&t.steps);
     db(home, true, |rows| {
         let current = find(rows, &a.id)?;
-        if current.agent != *a || current.messages != r.messages {
+        let prefix_len = r.messages.len();
+        let trailing_media: Vec<Value> = if current.messages.len() >= prefix_len
+            && current.messages[..prefix_len] == r.messages[..]
+            && current.messages[prefix_len..]
+                .iter()
+                .all(|m| m.get("media_job_id").is_some())
+        {
+            current.messages[prefix_len..].to_vec()
+        } else {
+            return Err(conflict());
+        };
+        if current.agent != *a {
             return Err(conflict());
         }
         if pending.is_none() {
+            current.messages.truncate(prefix_len);
             let mut assistant_msg = json!({
                 "role": "assistant",
                 "content": reply,
@@ -1787,6 +1893,7 @@ async fn drive<F: std::future::Future<Output = Response>>(
                 assistant_msg["files"] = json!(extracted_files);
             }
             current.messages.extend([t.user, assistant_msg]);
+            current.messages.extend(trailing_media);
         }
         current.pending_approval = pending;
         Ok(Json(
@@ -3712,7 +3819,7 @@ mod local_models_run_tests {
             ..local_auto.clone()
         };
 
-        assert_eq!(tools::allowed(&local_auto, "media_generate"), Some(true));
+        assert_eq!(tools::allowed(&local_auto, "media_generate"), Some(false));
         assert!(tools::allowed(&local_ro, "media_generate").is_none());
         let local_schemas = tools::schemas_for(&local_auto, true);
         let media_schema = local_schemas
@@ -3769,9 +3876,20 @@ mod local_models_run_tests {
     }
 
     #[tokio::test]
-    async fn ask_tool_mode_exposes_media_generate_and_pauses_for_approval() {
+    async fn ask_tool_mode_exposes_media_generate_without_double_ask_and_keeps_other_writes_gated() {
         let tmp = tempfile::tempdir().unwrap();
         let s = crate::companion::team::tests::state(tmp.path()).await;
+        let home = s.kernel.config().home.clone();
+
+        // Configure paid xAI so media_generate in ask mode hits ApprovalGate ONCE (no double-ask).
+        crate::cloud_media::update_cloud_media_config(
+            &home,
+            crate::cloud_media::CloudMediaConfigUpdate {
+                xai_api_key: Some("xai-ask-mode-test-key".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
         let ask_agent = create(
             State(s.clone()),
@@ -3791,8 +3909,11 @@ mod local_models_run_tests {
         // Default Agent::default() must remain read-only (never silently widen permissions).
         assert_eq!(Agent::default().tool_mode, "read-only");
 
-        // tool_mode == "ask" exposes media_generate in LOCAL_CORE_TOOLS as a write tool (Some(true)).
-        assert_eq!(tools::allowed(&ask_agent, "media_generate"), Some(true));
+        // tool_mode == "ask" exposes media_generate as Some(false) (no separate tool-write prompt),
+        // while keeping vfs_write and native_run gated as Some(true).
+        assert_eq!(tools::allowed(&ask_agent, "media_generate"), Some(false));
+        assert_eq!(tools::allowed(&ask_agent, "vfs_write"), Some(true));
+        assert_eq!(tools::allowed(&ask_agent, "native_run"), Some(true));
         let local_schemas = tools::schemas_for(&ask_agent, true);
         let media_schema = local_schemas
             .iter()
@@ -3804,7 +3925,10 @@ mod local_models_run_tests {
                 .is_none()
         );
 
-        // Plain-language image request pauses for normal user tool approval instead of running immediately.
+        // 1. Plain-language media_generate in "ask" mode does NOT pause for a separate tool-write
+        // prompt; instead it calls media_generate directly and queues ONLY the single ApprovalGate
+        // entry for paid cloud media (no double-ask!).
+        let mut turn = 0usize;
         let res = converse_with_env(
             s.clone(),
             ask_agent.id.clone(),
@@ -3814,17 +3938,68 @@ mod local_models_run_tests {
             },
             Some(rtx_3050_env(false, false, vec!["ornith-1.5:9b"])),
             |_| {
+                turn += 1;
+                if turn == 1 {
+                    std::future::ready(Ok(json!({
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call-img-1",
+                                "function": {
+                                    "name": "media_generate",
+                                    "arguments": {
+                                        "category": "image",
+                                        "prompt": "a red apple on a wooden table",
+                                        "cloud_provider": "xai"
+                                    }
+                                }
+                            }]
+                        }
+                    })))
+                } else {
+                    std::future::ready(Ok(json!({
+                        "message": {
+                            "role": "assistant",
+                            "content": "Waiting for your approval in Approvals."
+                        }
+                    })))
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+
+        assert!(
+            res["pending_approval"].is_null(),
+            "tool_mode == 'ask' must NOT double-ask with a separate tool pending_approval on media_generate: {res}"
+        );
+        let pending = s.kernel.approvals().pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, "paid_cloud_media");
+
+        // 2. Other write tools (e.g. vfs_write) STILL pause for user tool approval in "ask" mode!
+        let res_write = converse_with_env(
+            s.clone(),
+            ask_agent.id.clone(),
+            Ask {
+                message: "write hello.txt".into(),
+                session: None,
+            },
+            Some(rtx_3050_env(false, false, vec!["ornith-1.5:9b"])),
+            |_| {
                 std::future::ready(Ok(json!({
                     "message": {
                         "role": "assistant",
                         "content": "",
                         "tool_calls": [{
-                            "id": "call-img-1",
+                            "id": "call-write-1",
                             "function": {
-                                "name": "media_generate",
+                                "name": "vfs_write",
                                 "arguments": {
-                                    "category": "image",
-                                    "prompt": "a red apple on a wooden table"
+                                    "path": "hello.txt",
+                                    "content": "hi"
                                 }
                             }
                         }]
@@ -3835,12 +4010,11 @@ mod local_models_run_tests {
         .await
         .unwrap()
         .0;
-
         assert!(
-            res["pending_approval"].is_object(),
-            "tool_mode == 'ask' must pause for user tool approval on media_generate: {res}"
+            res_write["pending_approval"].is_object(),
+            "vfs_write must remain gated in ask mode: {res_write}"
         );
-        assert_eq!(res["pending_approval"]["tool"], "media_generate");
+        assert_eq!(res_write["pending_approval"]["tool"], "vfs_write");
     }
 
     #[tokio::test]
@@ -3994,6 +4168,7 @@ mod local_models_run_tests {
             paid_cloud_available: false,
             hardware: None,
             session: Some(session_id.clone()),
+            agent_id: None,
             custom_workflow: None,
             custom_workflow_path: None,
             prompt_node_id: None,

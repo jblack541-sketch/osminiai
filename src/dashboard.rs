@@ -958,6 +958,20 @@ pub async fn approvals_decide(
                     let _ = state.kernel.snapshot_rollback(&session, &snap);
                 }
             }
+            if item.kind == "paid_cloud_media" {
+                if decision == crate::approvals::ApprovalDecision::Allow {
+                    let state_bg = state.clone();
+                    let id_bg = id.clone();
+                    tokio::spawn(async move {
+                        let _ = crate::cloud_media::resume_approved_paid_media_job(
+                            &state_bg, &id_bg,
+                        )
+                        .await;
+                    });
+                } else {
+                    crate::cloud_media::discard_pending_paid_media_job(&id);
+                }
+            }
             Json(json!({ "ok": true, "item": item })).into_response()
         }
         Err(err) => api_error(err),

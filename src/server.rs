@@ -242,6 +242,10 @@ pub fn router_with_signin(
             post(crate::local_models::api_set_comfyui_dir),
         )
         .route(
+            "/api/local-models/comfyui/status",
+            get(crate::local_models::api_comfyui_status),
+        )
+        .route(
             "/api/local-models/media/generate",
             post(crate::local_models::api_media_generate),
         )
@@ -250,12 +254,24 @@ pub fn router_with_signin(
             get(crate::local_models::api_media_status),
         )
         .route(
+            "/api/local-models/media/jobs",
+            get(crate::local_models::api_media_jobs),
+        )
+        .route(
             "/api/local-models/media/cancel",
             post(crate::local_models::api_media_cancel),
         )
         .route(
             "/api/local-models/media/custom-workflow",
             post(crate::local_models::api_save_custom_workflow),
+        )
+        .route(
+            "/api/local-models/media/custom-workflows",
+            get(crate::local_models::api_list_custom_workflows),
+        )
+        .route(
+            "/api/local-models/media/custom-workflow/{name}",
+            axum::routing::delete(crate::local_models::api_delete_custom_workflow),
         )
         .route(
             "/api/local-models/workflows/sample",
