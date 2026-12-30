@@ -70,6 +70,9 @@ docker exec "$NAME" sh -c 'ls -la /data /data/user; cat /data/AGENTS.md' > "$OUT
 grep -q "Use OSminiAI first" "$OUT/guides.txt" && pass "fresh container has the AI guide (AGENTS.md)" || bad "AI guide missing"
 docker exec "$NAME" sh -c 'osminiai guide' > "$OUT/guide-output.txt" 2>&1
 grep -q "OSminiAI agent guide" "$OUT/guide-output.txt" && grep -q "servers send" "$OUT/guide-output.txt" && pass "osminiai guide prints the agent instructions" || bad "osminiai guide output"
+docker exec "$NAME" sh -c 'cat /data/home/README-OSMINIAI.txt; echo; ls -l /etc/profile.d/ 2>&1; cat /etc/profile.d/osminiai-server.sh 2>&1; cat /data/user/.config/osminiai-login-note.sh 2>&1' > "$OUT/login-note.txt" 2>&1
+grep -q "Use OSminiAI first" "$OUT/login-note.txt" && pass "fresh container has README-OSMINIAI.txt" || bad "README-OSMINIAI.txt missing"
+grep -q "OSminiAI login note" "$OUT/login-note.txt" && pass "fresh container has a login note" || bad "login note missing"
 docker exec "$NAME" sh -c 'osminiai --home /data/home servers preflight' > "$OUT/preflight.json" 2>&1 || true
 
 # browser and VROOOM inside the container

@@ -172,13 +172,17 @@ pub fn install(home: &Path, workspace: Option<&Path>, apply: bool) -> Result<Val
         let status = if apply { upsert_block(t, &block)? } else { "would write" };
         results.push(json!({"file": t, "status": status}));
     }
+    let mut login_note: Option<PathBuf> = None;
     if cfg!(unix) {
         let motd = Path::new("/etc/profile.d/osminiai-server.sh");
-        let line = format!("# OSminiAI login note\n[ -t 1 ] && echo 'OSminiAI is installed here. AI agents: read ~/AGENTS.md or run: osminiai guide. Data: {}'\n", home.display());
+        let line = login_note_text(home);
         if motd.parent().map(|p| p.is_dir()).unwrap_or(false) {
             if apply {
                 match fs::write(motd, &line) {
-                    Ok(()) => notes.push(format!("login note written to {}", motd.display())),
+                    Ok(()) => {
+                        login_note = Some(motd.to_path_buf());
+                        notes.push(format!("login note written to {}", motd.display()))
+                    }
                     Err(_) => notes.push("no permission for /etc/profile.d; the login note is in README-OSMINIAI.txt".into()),
                 }
             }
@@ -187,6 +191,7 @@ pub fn install(home: &Path, workspace: Option<&Path>, apply: bool) -> Result<Val
             if apply {
                 let _ = fs::create_dir_all(p.parent().unwrap());
                 let _ = fs::write(&p, &line);
+                login_note = Some(p.clone());
             }
             notes.push(format!("login note written to {}", p.display()));
         }
@@ -206,6 +211,9 @@ pub fn install(home: &Path, workspace: Option<&Path>, apply: bool) -> Result<Val
             }
         }
     }
+    if let Some(n) = &login_note {
+        targets.push(n.clone());
+    }
     if apply {
         record(home, &targets)?;
     }
@@ -214,6 +222,13 @@ pub fn install(home: &Path, workspace: Option<&Path>, apply: bool) -> Result<Val
 }
 
 /// Called by the updater: refresh guide files OSminiAI wrote that nobody edited since.
+fn login_note_text(home: &Path) -> String {
+    format!(
+        "# OSminiAI login note\n[ -t 1 ] && echo 'OSminiAI is installed here. AI agents: read ~/AGENTS.md or run: osminiai guide. Data: {}'\n",
+        home.display()
+    )
+}
+
 pub fn refresh_after_update(home: &Path) {
     let rec: Value = fs::read(record_path(home)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
     let Some(files) = rec["files"].as_object() else { return };
@@ -222,7 +237,13 @@ pub fn refresh_after_update(home: &Path) {
         let p = PathBuf::from(path);
         let Ok(b) = fs::read(&p) else { continue };
         if Some(sha(&b).as_str()) == h.as_str() {
-            let _ = upsert_block(&p, &block);
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "osminiai-server.sh" || name == "osminiai-login-note.sh" {
+                let data = login_note_text(home);
+                let _ = fs::write(&p, data);
+            } else {
+                let _ = upsert_block(&p, &block);
+            }
         }
     }
     let all: Vec<PathBuf> = files.keys().map(PathBuf::from).collect();
