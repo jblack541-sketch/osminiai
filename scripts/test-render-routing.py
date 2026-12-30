@@ -165,6 +165,17 @@ if tree is not None:
         node.base_path = {str(outside)!r}
     if hasattr(node, 'directory'):
         node.directory = {str(outside)!r}
+    try:
+        nested = tree.nodes.new('CompositorNodeGroup')
+        group = bpy.data.node_groups.new('NestedComp', 'CompositorNodeTree')
+        nested.node_tree = group
+        inner = group.nodes.new('CompositorNodeOutputFile')
+        if hasattr(inner, 'base_path'):
+            inner.base_path = {str(outside / 'nested')!r}
+        if hasattr(inner, 'directory'):
+            inner.directory = {str(outside / 'nested')!r}
+    except Exception as exc:
+        print('NESTED_GROUP_SKIPPED', type(exc).__name__)
 bpy.ops.wm.save_as_mainfile(filepath={str(evil)!r})
 """
             subprocess.run([blender, '-b', '--factory-startup', '--python-exit-code', '1', '--python-expr', maker], check=True, timeout=120)
