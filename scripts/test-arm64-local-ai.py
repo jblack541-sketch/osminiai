@@ -413,6 +413,8 @@ def main():
                 "The pottery studio finished firing 14 Art Deco vases at cone 6 overnight. "
                 "Three pieces have cobalt glaze drips and need light sanding before photographing for the catalog."
             )
+            pre_log_now = Path(ollama_log).read_text(encoding="utf-8", errors="replace") if Path(ollama_log).is_file() else ""
+            pre_200 = sum(1 for ln in pre_log_now.splitlines() if "/api/generate" in ln and " 200 " in ln)
             t_sum = time.monotonic()
             sum_http, sum_body = req_json(
                 uibase + "/api/local-ai/summarize",
@@ -421,12 +423,17 @@ def main():
             )
             dt_sum = round(time.monotonic() - t_sum, 3)
             summary_text = (sum_body.get("summary") or "").strip()
-            # Static fallback in local_ai.rs just truncates/returns the first line verbatim;
-            # verify the reply came from Ollama through OSminiAI (non-empty and not verbatim prefix).
-            used_fallback = sample_text.startswith(summary_text[:40]) if len(summary_text) >= 40 else (summary_text == sample_text)
             oll_log_now = Path(ollama_log).read_text(encoding="utf-8", errors="replace") if Path(ollama_log).is_file() else ""
-            gen_500_lines = [ln for ln in oll_log_now.splitlines() if "/api/generate" in ln and " 500 " in ln]
-            gen_200_lines = [ln for ln in oll_log_now.splitlines() if "/api/generate" in ln and " 200 " in ln]
+            oll_lines = oll_log_now.splitlines()
+            gen_500_lines = [ln for ln in oll_lines if "/api/generate" in ln and " 500 " in ln]
+            gen_500_ctx = [
+                "\n".join(oll_lines[max(0, i - 6):i + 1])
+                for i, ln in enumerate(oll_lines)
+                if "/api/generate" in ln and " 500 " in ln
+            ]
+            gen_200_lines = [ln for ln in oll_lines if "/api/generate" in ln and " 200 " in ln]
+            gen_200_delta = len(gen_200_lines) - pre_200
+            used_fallback = (not summary_text) or (gen_200_delta < 1)
             ai_report["through_osminiai_summarize"] = {
                 "config_http_status": cfg_http,
                 "http_status": sum_http,
@@ -434,13 +441,16 @@ def main():
                 "summary": summary_text,
                 "used_static_fallback": used_fallback,
                 "elapsed_s": dt_sum,
+                "ollama_generate_200_before": pre_200,
                 "ollama_generate_200_count": len(gen_200_lines),
+                "ollama_generate_200_delta": gen_200_delta,
                 "ollama_generate_500_count": len(gen_500_lines),
                 "ollama_generate_500_lines": gen_500_lines[-5:],
+                "ollama_generate_500_context": gen_500_ctx[:3],
             }
             print(
                 f"[INFO] through-OSminiAI /api/local-ai/summarize ({dt_sum}s): "
-                f"summary={summary_text!r} fallback={used_fallback} gen200={len(gen_200_lines)} gen500={len(gen_500_lines)}"
+                f"summary={summary_text!r} fallback={used_fallback} gen200_delta={gen_200_delta} gen200={len(gen_200_lines)} gen500={len(gen_500_lines)}"
             )
 
             launch_http, launch_body = req_json(uibase + "/api/companion/launch", timeout=30)

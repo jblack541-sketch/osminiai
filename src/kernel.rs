@@ -53,6 +53,7 @@ struct KernelInner {
     approvals: Arc<crate::approvals::ApprovalGate>,
     local_ai: crate::local_ai::LocalAiClient,
     ai_summary: parking_lot::Mutex<Option<String>>,
+    ai_summary_in_flight: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +102,7 @@ impl Kernel {
                 approvals: Arc::new(crate::approvals::ApprovalGate::new(config.home.clone())),
                 local_ai: crate::local_ai::LocalAiClient::new(config.home.clone()),
                 ai_summary: parking_lot::Mutex::new(None),
+                ai_summary_in_flight: std::sync::atomic::AtomicBool::new(false),
                 config,
             }),
         };
@@ -165,14 +167,40 @@ impl Kernel {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        if self
+            .inner
+            .ai_summary_in_flight
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
         let kernel = self.clone();
         handle.spawn(async move {
+            struct Guard(Kernel);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0
+                        .inner
+                        .ai_summary_in_flight
+                        .store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _guard = Guard(kernel.clone());
             let text = kernel
                 .native_recent(8)
                 .into_iter()
                 .map(|event| event.message)
                 .collect::<Vec<_>>()
                 .join("; ");
+            if text.trim().is_empty() {
+                return;
+            }
             let summary = kernel.local_ai().summarize(&text).await;
             *kernel.inner.ai_summary.lock() = crate::secrets::Store::load(&kernel.config().home)
                 .ok()
