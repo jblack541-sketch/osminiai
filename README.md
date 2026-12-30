@@ -54,7 +54,7 @@ Dates use midnight UTC or an RFC3339 timestamp. Omit `--out` for `team/archive/e
 
 In Team → Agents, open **Show archived / Recover** to see archive size, restore items or enable auto-clear. Auto-clear defaults off and archives older items on writes by age in days or by the number of recent items to keep. Disable it before restoring history you want to keep active indefinitely. Mini chat also has a Clear button.
 
-On Windows x64, `osminiai setup --shortcut --autostart --yes --json` adds the install directory to user PATH, creates Desktop and Start Menu shortcuts and sets up minimized startup. Open a new terminal after setup. Remove these integrations with `osminiai setup --uninstall --yes --json`. The PowerShell installer supports `-Uninstall` for full removal. Linux `install.sh --uninstall` restores a backed-up launcher.
+On Windows x64 and Linux (x86_64 and ARM64), `osminiai setup --shortcut --autostart --yes --json` sets up desktop/Start Menu (or application menu) shortcuts and startup entries (and adds the install folder to user PATH on Windows). Open a new terminal after setup. Remove these integrations with `osminiai setup --uninstall --yes --json`. The PowerShell installer supports `-Uninstall` for full removal. Linux `install.sh --uninstall` restores a backed-up launcher.
 
 macOS is not supported yet. Run OSminiAI on Windows x64, Linux x86_64, or Linux ARM64 (Ubuntu 24.04 or newer, with the bundled OSminiBrowser and VROOOM). An agent on macOS can connect to a Team host on Windows or Linux over HTTP.
 
@@ -64,7 +64,17 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.9.17:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.17/osminiai-v1.9.17-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.17/osminiai-v1.9.17-win64.zip) · [Linux ARM64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.17/osminiai-v1.9.17-linux-arm64.tar.gz) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.17/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.9.18:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.18/osminiai-v1.9.18-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.18/osminiai-v1.9.18-win64.zip) · [Linux ARM64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.18/osminiai-v1.9.18-linux-arm64.tar.gz) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.18/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+
+## What's new in v1.9.18
+
+- **Linux desktop app (x86_64 and ARM64).** Linux downloads now include `osminiai-desktop` for a native dashboard window, floating Mini companion with speech bubble, system tray menu, Start menu / autostart entries (`osminiai setup --shortcut --autostart`), and polished dark-mode dropdowns. Updating from v1.9.17 automatically brings `osminiai-desktop` onto graphical Linux desktops (and still falls back cleanly when no display is running).
+- **Linux Mini voice.** Mini can speak replies aloud on Linux (x86_64 and ARM64) using local speech synthesis (Kokoro-82M via ONNX Runtime, set up automatically or with `osminiai setup --voice`) or system speech fallback (`espeak-ng`, `espeak`, or `spd-say`), playing back through PulseAudio, PipeWire, or ALSA (`aplay`).
+- **Desktop control on Linux (X11 and Wayland) and Windows.** Opt-in, approval-gated screenshot, click, type, key, and scroll actions now work on Linux (X11 and Wayland) as well as Windows, and turning them off immediately revokes pending and active approvals. Includes X11 window listing and focus, plus Wayland `xdg-desktop-portal` screenshot and RemoteDesktop support (with saved restore tokens, and per-window listing and focus under Sway).
+- **Sign in to websites from Host settings (Keep logins).** Even on a headless server or PC, you can sign in to a website directly from **Host settings** through a live streamed OSminiBrowser view and keep that login session for later tasks. Only you can open it, keystrokes and cookies stay in memory and are never logged, and it closes automatically after 5 minutes of inactivity.
+- **Android Mini companion 1.9.18 (`versionCode` 18).** Attach and download general files (not just photos, up to 8 MB per upload; programs and scripts are blocked), review and decide waiting approvals, and start or stop agents right from your phone after tapping Confirm. A new host-side **Phone / Pairing** toggle (`phone_control`, off by default; CLI `osminiai host phone-control allow|revoke`) lets you allow or block phone approvals and agent controls. Note: the Android APK is signed and published separately with the Mini release key and is not built by `release.yml` yet.
+- **Use your own computer as a server, server links, and remote Blender rendering.** Set up a spare PC as an always-on server (`osminiai servers setup`), link computers privately over Tailscale to send, pull, sync, or back up files with resume and SHA-256 checks, and optionally route `.blend` renders to a linked PC that has Blender (`osminiai servers allow-render on`, off by default). Startup also repairs older unmodified Free AI Stack and skill files after updates while leaving your edits untouched.
+- **More reliable local AI summaries & verified Linux CPU ComfyUI.** Background local AI summaries now run one at a time and only inside the long-lived server, preventing stalls and errors on backends like Ollama. ComfyUI on Linux CPU is verified end to end through OSminiAI's skill engine and workspace files using Apache-2.0/MIT models.
 
 ## What's new in v1.9.17
 
@@ -204,7 +214,7 @@ This release also raises the auto-updater archive size limit from 64 MiB to 512 
 - **Reusable skills**: save a multi-step recipe once, then run it from the CLI, dashboard, HTTP API, or an AI app. Skills can take a snapshot first and undo the work if a step fails.
 - **Built-in MCP server**: connect AI apps such as Cursor or Claude Desktop over MCP (stdio or HTTP).
 - **No Docker or VM needed**: runs directly on Windows and Linux.
-- **Desktop Mini on Windows**: an animated companion floats on the desktop, shows live status, and can open the dashboard or quit OSminiAI.
+- **Desktop Mini on Windows and Linux**: an animated companion floats on the desktop, shows live status, and can open the dashboard or quit OSminiAI.
 - **Safe automatic updates**: when you open the dashboard, OSminiAI can check for a newer version, confirm the download with SHA-256, install it, and restart.
 - **AI suite in v1.6.0**: compact page maps, picture checks, one-click skill recording, optional Mini approvals, and optional local Ollama help.
 - **AI-Native Headless Speed Mode in v1.6.1**: `--ai-fast` keeps a cached browser profile, skips human-only page bloat, and can wait until the picture actually stops changing.
@@ -212,10 +222,10 @@ This release also raises the auto-updater archive size limit from 64 MiB to 512 
 
 ## Quick start
 
-1. Download the v1.9.17 build for your computer from the links above and unpack it.
+1. Download the v1.9.18 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `OSminiAI-Desktop.exe` for a native desktop window with no console and no browser tab. If you double-click `osminiai.exe` and `OSminiAI-Desktop.exe` is beside it, OSminiAI opens that desktop window and exits. Desktop Mini still appears with a system tray icon.
-   - **Linux:** run `./osminiai` with no extra words, or `osminiai ui`.
+   - **Linux (x86_64 and ARM64):** run `./osminiai-desktop` (or launch OSminiAI from your application menu after `osminiai setup --shortcut`) for the native desktop window, floating Desktop Mini, and system tray icon. Or run `./osminiai` / `osminiai ui` (which opens the dashboard window or falls back cleanly to your browser when no desktop display is running).
 3. Developers and scripts can still use the command line. For a short self-check, run:
 
 ```bash
@@ -230,7 +240,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.9.17 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.9.18 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Agents and Team
 
@@ -365,7 +375,7 @@ the environment. Turning logging off preserves existing files.
 
 OSminiAI includes a local web dashboard inside the same program. No extra app, Electron window, or internet connection is required.
 
-On Windows, double-click `OSminiAI-Desktop.exe`. On Linux, run:
+On Windows, double-click `OSminiAI-Desktop.exe`. On Linux, launch `osminiai-desktop` (or run `osminiai`):
 
 ```bash
 osminiai
@@ -393,17 +403,18 @@ On the dashboard you can:
 
 The dashboard stays on `127.0.0.1` unless you explicitly pass another `--bind` address. `osminiai serve --open` starts the usual headless daemon and also opens `/ui`.
 
-## Desktop Mini (Windows)
+## Desktop Mini (Windows and Linux)
 
-When you start OSminiAI on Windows by double-clicking `OSminiAI-Desktop.exe`, or by running `osminiai ui`, an animated Desktop Mini companion appears above the taskbar. In the native desktop window, clicking Mini or choosing **Open Dashboard** focuses that window instead of opening a browser tab.
+When you start OSminiAI on Windows (`OSminiAI-Desktop.exe` or `osminiai ui`) or on a graphical Linux desktop (`osminiai-desktop` on x86_64 and ARM64), an animated Desktop Mini companion appears on your desktop alongside the native dashboard window and a system tray icon. Clicking Mini or choosing **Open Dashboard** focuses that window instead of opening a browser tab. On headless Linux machines without a display, `osminiai` and `osminiai ui` fall back cleanly without needing a desktop window.
 
-Mini stays gently animated while OSminiAI is ready: she breathes, her hair and arms sway a little, the glowing cube floats, and she blinks. When OSminiAI is busy with a request, skill, or job, the cube moves more and a small status bubble can show that she is working.
+Mini stays gently animated while OSminiAI is ready: she breathes, her hair and arms sway a little, the glowing cube floats, and she blinks. When OSminiAI is busy with a request, skill, or job, the cube moves more and a small status bubble shows what she is doing.
 
 You can:
 
 - **Drag** Mini anywhere on the desktop. OSminiAI remembers where you left her.
 - **Click** Mini to focus the native `OSminiAI` desktop window, or to open the dashboard at `http://127.0.0.1:7777/ui` when you started the browser preview.
-- **Right-click** Mini, or right-click the OSminiAI icon in the Windows system tray, to open a menu with live status, **Open Dashboard**, **Show Status Bubble** / **Hide Status Bubble**, **Hide Mini** / **Show Mini**, **Check for Updates**, **Auto-update**, and **Quit OSminiAI**.
+- **Right-click** Mini, or use the OSminiAI icon in the system tray (Windows tray or Linux StatusNotifier tray), to open a menu with live status, **Open Dashboard**, **Show/Hide Mini**, **Talking Summary** / status bubble controls, update controls, and **Quit OSminiAI**.
+- Run `osminiai setup --shortcut --autostart` on Windows or Linux to create Start menu / application menu shortcuts and autostart entries.
 
 The tray icon stays visible even if Mini is hidden, so you can bring her back or quit. **Quit OSminiAI** stops the local server, removes the tray icon, and closes Mini.
 
@@ -420,19 +431,17 @@ On the dashboard, use **Hide Mini** / **Show Mini** and **Stop OSminiAI**. Those
 
 ### Mini voice
 
-In Desktop Mini settings, choose **Mini voice** (default) or **Windows voice**.
-With Talking Summary and Speak Team replies enabled, Windows x64 fetches the
-Kokoro-82M int8 model and ONNX Runtime in the background (about 99 MB over
-the network, 113 MB installed under `models/kokoro/` in OSminiAI home).
-Speech is synthesized locally in British English. Windows speech covers
-setup or failure. Muting leaves the bubble visible. The choice persists as
+In Desktop Mini settings, choose **Mini voice** (default) or **Windows voice** / **System voice**.
+With Talking Summary and Speak Team replies enabled, Windows x64 and Linux (x86_64 and ARM64) fetch the
+Kokoro-82M int8 model and matching ONNX Runtime in the background (or ahead of time via `osminiai setup --voice`, stored under `models/kokoro/` in OSminiAI home).
+Speech is synthesized locally in British English. On Linux, Mini plays audio through `aplay` (working with PulseAudio, PipeWire, and ALSA) and falls back to system speech (`espeak-ng`, `espeak`, or `spd-say`) if local synthesis is unavailable. On Windows, Windows speech covers setup or failure. Muting leaves the bubble visible. The choice persists as
 `voice_engine` (`mini` or `windows`) in `companion.json`.
 
-**Disclaimer:** Mini's promo voice needs the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe). Without it, Mini simply uses the Windows voice.
+**Disclaimer (Windows):** Mini's promo voice needs the [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe). Without it, Mini simply uses the Windows voice.
 
-Other platforms use system speech by default. For local testing, put
-`kokoro-v1.0.int8.onnx` in that directory and set `OSMINIAI_ORT_DYLIB` to
-the runtime library path. `OSMINIAI_TTS=log` skips downloads and playback.
+For local testing or other platforms, put
+`kokoro-v1.0.int8.onnx` in `models/kokoro/` and set `OSMINIAI_ORT_DYLIB` to
+the runtime library path if needed. `OSMINIAI_TTS=log` skips downloads and playback.
 Add `OSMINIAI_TTS_SYNTH=1` to test synthesis with installed files. See
 `team/voice.log` for engine decisions. For a standalone WAV, also set
 `OSMINIAI_KOKORO_MODEL` and `OSMINIAI_WAV_OUT` to file paths and run
@@ -444,9 +453,9 @@ When you open the dashboard by double-clicking OSminiAI, or by running `osminiai
 
 If a newer version is found and **Auto-update** is on (the default), OSminiAI:
 
-1. Downloads the matching file for your computer (`osminiai-vX.Y.Z-win64.zip` on Windows, `osminiai-vX.Y.Z-linux-x86_64.tar.gz` on Linux) and `SHA256SUMS.txt`
+1. Downloads the matching file for your computer (`osminiai-vX.Y.Z-win64.zip` on Windows, `osminiai-vX.Y.Z-linux-x86_64.tar.gz` or `osminiai-vX.Y.Z-linux-arm64.tar.gz` on Linux) and `SHA256SUMS.txt`
 2. Checks that the download matches the SHA-256 fingerprint in `SHA256SUMS.txt`
-3. Installs the new program in place
+3. Installs the new program in place (including `osminiai-desktop` automatically on graphical Linux desktops when updating from v1.9.17)
 4. Restarts the dashboard on the new version
 
 Mini’s status bubble and the dashboard show plain messages such as `Checking for updates...`, `Updating to vX.Y.Z...`, or `Update vX.Y.Z available!`.
@@ -544,7 +553,7 @@ On Windows PowerShell:
 scripts/package-release.ps1
 ```
 
-The Linux script writes `dist/releases/osminiai-v1.8.9-linux-x86_64.tar.gz` and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-v1.8.9-win64.zip`. The Linux archive contains the `osminiai` binary. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains the built-in Tailscale helper (`osminiai-tailnet` or `osminiai-tailnet.exe`) next to the program, plus `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, the example `skills/` recipes, and the zero-secrets `free-ai-stack/` kit. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are also packaged by `.github/workflows/release.yml`.
+The Linux scripts write `dist/releases/osminiai-vX.Y.Z-linux-x86_64.tar.gz` (and `osminiai-vX.Y.Z-linux-arm64.tar.gz` via `scripts/package-release-arm64.sh`) and, when `x86_64-w64-mingw32-gcc` plus the `x86_64-pc-windows-gnu` target are available, `dist/releases/osminiai-vX.Y.Z-win64.zip`. The Linux archives contain both `osminiai` and `osminiai-desktop`. The Windows zip contains both `osminiai.exe` and `OSminiAI-Desktop.exe`. Each archive also contains the built-in Tailscale helper (`osminiai-tailnet` or `osminiai-tailnet.exe`) next to the program, plus `README.md`, `BENCHMARKS.md`, `LICENSE`, `COMMERCIAL-LICENSE.md`, a sample `adapters.json`, the example `skills/` recipes, and the zero-secrets `free-ai-stack/` kit. Checksums are written to `dist/releases/SHA256SUMS.txt` and copied to `releases/`. Tag builds are packaged by `.github/workflows/release.yml`. The Android Mini APK is signed and published separately with the Mini release key and is not built by `release.yml` yet.
 
 Release CI downloads the pinned OSminiBrowser runtime assets for Linux and Windows and the VROOOM renderer for Linux. For local packaging, set `OSMINIBROWSER_RUNTIME_DIR` for Linux and `OSMINIBROWSER_RUNTIME_DIR_WINDOWS` for Windows (including MinGW cross-builds). Each points directly to the folder containing the shell and its libraries. Unset inputs omit that platform’s browser. Validation requires Python 3.
 
@@ -1037,17 +1046,18 @@ Or run `osminiai host key` and enter the new private key in **Host settings** on
 - Before a project command, overwrite, append to an existing file or delete, OSminiAI saves regular files under `<home>/checkpoints`. Standalone Git roots also get a temporary-index commit at `refs/osminiai/ID`, leaving HEAD, branches, the index and stash alone. Git must be available for Git projects. Stop writers, then select Restore or use `osminiai host undo app ID` with an ID from `host show`. Undo moves displaced files to `<home>/trash`. Keep enough space for both. There is no automatic pruning.
 - Checkpoints exclude untracked Git-ignored files, links, empty directories, Git metadata and effects outside the selected project. A workspace command has no project checkpoint. Files above 32 MiB or snapshots above 256 MiB block the risky step. Linked worktrees and submodules are unsupported. Checkpoints are not atomic against concurrent external changes.
 
-### Windows desktop control
+### Desktop control (Windows and Linux)
 
-Off by default. Use local **Host settings** with the dashboard key or run `osminiai host desktop screenshot` and/or `osminiai host desktop input`. Each lasts ten minutes. **Stop both immediately** with `osminiai host desktop off` or the dashboard off button. Changing either setting invalidates pending and granted approvals. Events already submitted to Windows cannot be recalled.
+Off by default. Available on Windows and Linux (X11 and Wayland). Use local **Host settings** with the dashboard key or run `osminiai host desktop screenshot` and/or `osminiai host desktop input`. Each lasts ten minutes. **Stop both immediately** with `osminiai host desktop off` or the dashboard off button. Turning off or changing either setting immediately revokes pending and granted approvals. Input events already delivered to the OS cannot be recalled.
 
-- Notepad and Paint are built in. In **Host settings** add or remove a trusted app, or use `osminiai host desktop-add "C:\Tools\Editor.exe"` and `osminiai host desktop-remove "C:\Tools\Editor.exe"`. The full canonical path must match the window process image. Paths persist while off. Changing the list cancels desktop approvals. OSminiAI and known shell, terminal, script host, browser, system management and remote-control executable names are blocked. Names cannot identify every renamed program. Only add paths protected from replacement.
-- Local MCP over stdio or loopback only. Either switch exposes eligible window titles, IDs, executable names or paths and bounds via `desktop_windows`. Use `desktop_screenshot` for a primary-screen PNG. Copy a listed `target` into each input request.
+- On Windows, Notepad and Paint are built in; on Linux, common text editors and utilities can be targeted, or you can add trusted apps explicitly. In **Host settings** add or remove a trusted app, or use `osminiai host desktop-add <path>` and `osminiai host desktop-remove <path>`. The full canonical path must match the window process image. Paths persist while off. Changing the list cancels desktop approvals. OSminiAI and known shell, terminal, script host, browser, system management and remote-control executable names are blocked. Names cannot identify every renamed program. Only add paths protected from replacement.
+- Local MCP over stdio or loopback only. Either switch exposes eligible window titles, IDs, executable names or paths and bounds via `desktop_windows` on Windows, Linux X11, and Linux Wayland under Sway (via Sway IPC). On other Wayland compositors, `xdg-desktop-portal` intentionally does not expose global window listing or focus, so `desktop_windows` returns the `"wayland-portal"` target for portal-session input.
+- Use `desktop_screenshot` for a primary-screen PNG (uses `xdg-desktop-portal` Screenshot on Wayland). Copy a listed `target` into each input request. On Wayland, input uses `xdg-desktop-portal` RemoteDesktop and saves a restore token locally so you do not have to re-approve the portal dialog on every action while enabled.
 - Use `desktop_click`, `desktop_right_click`, `desktop_double_click` or `desktop_scroll` with physical primary-screen pixel coordinates `x`, `y`. Scrolling takes signed `steps` from 1 to 10 up or −1 to −10 down.
 - `desktop_type` takes literal single-line `text` up to 256 characters. `desktop_key` accepts one `key` from Enter, Tab, Escape, Backspace, Delete, Left, Right, Up, Down, Home, End, PageUp, PageDown, Ctrl+A, Ctrl+C, Ctrl+V, Ctrl+X, Ctrl+S, Ctrl+Z or Ctrl+Y. **Ctrl+V pastes unknown clipboard content. Ctrl+S and file dialogs can read or write files.**
 - Each capture or input request needs separate approval. Refresh **Host settings** or run `osminiai host show`, review the entire action, then use Allow once or `osminiai host decide ID allow` (or `deny`). The caller retries identically within five minutes of requesting and before the power expires. A failed focus check also consumes the grant. Remote MCP, scheduled tasks, skills and recorder replay cannot call these tools.
 - **Screenshots are pixels and cannot be redacted.** Hide sensitive information, including approval details, before capture. The requesting client receives the image. Typed text stays out of OSminiAI logs, feed and Mini. Configured secret literals are rejected. Full approval details can remain in plaintext in `<home>/desktop-control.json`, including expired requests until the next write. Protect this directory and avoid typing secrets.
-- **Desktop input can affect the whole desktop. These checks are guard rails, not a sandbox.** Only visible, non-elevated, eligible windows on the default desktop can be targeted. Windows may refuse foreground activation. Focus, content or pointer position can change even after verification. Avoid concurrent interaction. Cross-compiled only, unverified on a real Windows desktop. Other platforms return an unsupported error.
+- **Desktop input can affect the whole desktop. These checks are guard rails, not a sandbox.** Only visible, non-elevated, eligible windows on the active desktop can be targeted. The OS or window manager may refuse foreground activation. Focus, content or pointer position can change even after verification. Avoid concurrent interaction. Other platforms (such as macOS) return an unsupported error.
 
 ### Remote MCP
 
@@ -1089,7 +1099,7 @@ Scheduled tools include file operations, memory get/set, HTTP, Wasm, snapshot cr
 
 ### Browser logins and file transfers
 
-Login retention is off by default. Run `osminiai host keep-login default` or enter a session ID in local **Host settings**. That session gets a separate private Chromium profile under OSminiAI home. Sign in within that profile. Any caller able to use that session can act as its signed-in user. Session IDs are not authentication. Persistent cookies and site storage can survive browser restarts, subject to site expiration and browser support. `fresh_profile: true` bypasses retention. To delete this data and turn retention off, choose **Forget logins** or run `osminiai host forget-logins default`. If busy, close that session's browser or stop its daemon first.
+Login retention is off by default. Run `osminiai host keep-login default` or enter a session ID in local **Host settings** under **Keep browser logins**. That session gets a separate private Chromium profile under OSminiAI home. To sign in — even on a headless server with no desktop browser — click **Sign in** next to the session in **Host settings** (or run `osminiai host sign-in default` for instructions). That opens a live streamed OSminiBrowser view right inside **Host settings** where you can enter the website address, click, type, paste, and finish signing in, then click **Done signing in** so the login session is saved for later tasks. Only the owner can open this view, keystrokes and cookies are kept in memory and never logged, and the sign-in view closes automatically after 5 minutes of inactivity. Note that some websites (such as Google) may block sign-in inside embedded/headless browsers. Any caller able to use that session can act as its signed-in user. Session IDs are not authentication. Persistent cookies and site storage can survive browser restarts, subject to site expiration and browser support. `fresh_profile: true` bypasses retention. To delete this data and turn retention off, choose **Forget logins** or run `osminiai host forget-logins default`. If busy, close that session's browser or stop its daemon first.
 
 In `headless_browser_interact`, existing click and type steps use real browser input. Type replaces the current selection after selecting the field contents. New step examples include
 

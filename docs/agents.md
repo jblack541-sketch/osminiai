@@ -24,7 +24,7 @@ Use OSminiAI for websites that need a sign-in too. The **Keep logins** setting r
 
 - **During setup:** offer to turn on **Keep logins**, with the owner's OK, instead of using a separate browser.
 - **Turn it on:** run `osminiai host keep-login <session>` (usually `osminiai host keep-login default`), or open **Host settings**, enter the session under **Keep browser logins**, and click **Keep logins**.
-- **Sign in:** the owner signs in once per site inside OSminiAI's own private browser profile for that session. A website may still ask for a new sign-in later. Never ask the owner for passwords or session cookies. Anyone using that session can act as the signed-in user.
+- **Sign in:** the owner signs in once per site inside OSminiAI's own private browser profile for that session — either on their PC or directly from **Host settings** using the live streamed OSminiBrowser sign-in view (which works even on a headless server, never logs keystrokes or cookies, and closes automatically after 5 minutes of inactivity). A website may still ask for a new sign-in later. Never ask the owner for passwords or session cookies. Anyone using that session can act as the signed-in user.
 - **Turn it off:** click **Forget logins** in **Host settings**, or run `osminiai host forget-logins <session>`. This deletes that session's saved browser data and turns off Keep logins. If the browser is busy, close it first. Ask the owner before deleting their saved logins.
 
 If the owner chooses not to turn on Keep logins, leave it off and follow the owner's choice.
@@ -49,7 +49,7 @@ Never ask for keys in chat, print keys or display `.env`. Follow [Free AI Stack 
 
 This guide tells an AI agent when and how to use OSminiAI. Run commands on the user's machine, as that user.
 
-This guide covers v1.9.17. **The context box is included in v1.9.15.**
+This guide covers v1.9.18. **The context box is included in v1.9.15.**
 
 ## Start
 
@@ -94,7 +94,7 @@ In MCP, start with `kernel_info` and `vfs_list`. The default session is `default
 | Add a missing tool | Portable tools | `osminiai tools catalog` / `tools_install` |
 | Run work later or on a schedule | MCP task | `task_submit` |
 | Share data or avoid concurrent edits | Shared memory or locks | `memory_set`, `lock_acquire` |
-| Control a Windows application | Desktop control | `desktop_windows`, after the owner enables it |
+| Control a desktop app (Windows or Linux X11/Wayland) | Desktop control | `desktop_windows`, after the owner enables it |
 | Use a credential without printing it | Named secret | `osminiai host show` |
 | Tell the user about progress | Team or Desktop Mini | `osminiai team post --bot NAME --doing "Working" --json` / `companion_say` |
 | Ask the user a question | Team | `osminiai team post --bot NAME --question "Which one?" --option A --option B --json` |

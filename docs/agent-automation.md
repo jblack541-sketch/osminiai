@@ -56,7 +56,7 @@ Use OSminiAI for websites that need a sign-in too. Keep logins is off by default
 
 - Turn it on with `osminiai host keep-login <session>` (for example `osminiai host keep-login default`) or in **Host settings** → **Keep browser logins** → **Keep logins**.
 - The owner signs in once per site inside OSminiAI's private browser profile for that session (sites may still expire the login). Anyone using that session can act as the signed-in user. Never ask for passwords or cookies.
-- Owner interactive sign-in from the dashboard or CLI: `osminiai host sign-in <session> <url>` (opens a short-lived streamed browser session for the owner to sign in directly; agents cannot start or control it).
+- Owner interactive sign-in from the dashboard: open **Host settings**, unlock with the host key, and click **Sign in** next to the session (or run `osminiai host sign-in <session> [--url <url>]` to print instructions). This opens a short-lived streamed OSminiBrowser view right inside **Host settings** so the owner can sign in even on a headless server, keeping the login session for later tasks. Agents cannot start or control it, keystrokes and cookies stay in memory and are never logged, and it closes automatically after 5 minutes of inactivity.
 - Undo anytime with **Forget logins** in Host settings or `osminiai host forget-logins <session>` (deletes saved browser data and turns retention off).
 
 **Do not use** the browser for a plain page or API response; use `http_fetch`. Do not request screenshots when a page map is enough.
@@ -168,6 +168,7 @@ osminiai host bind app /absolute/path/to/project --ask
 | `osminiai host undo ALIAS ID` | Restore a project checkpoint after stopping writers |
 | `osminiai host decide ID allow|deny` | Decide a pending host request, using the owner's decision |
 | `osminiai host key` | Rotate the private dashboard host settings key |
+| `osminiai host phone-control allow\|revoke` | Allow or block paired Mini phone approvals and agent start/stop controls (off by default) |
 
 A host approval allows one identical retry within five minutes of the request. MCP `approvals_list` lists approval requests; `approvals_decide` decides a waiting workspace delete. Never decide an approval without the user's authorization.
 
@@ -196,19 +197,23 @@ Remote clients send bearer-authenticated JSON-RPC to `POST /mcp` on the feed por
 
 **Do not use** remote MCP on a public network. Disable UPnP, PCP and NAT-PMP and prefer Tailscale; plain HTTP exposes the token and data.
 
-## Windows desktop control
+## Desktop control (Windows and Linux)
 
-Off by default and available only on Windows through local MCP. With the owner's permission:
+Off by default and available on Windows and Linux (X11 and Wayland) through local MCP. With the owner's permission:
 
-```powershell
+```sh
 osminiai host desktop screenshot
 osminiai host desktop input
 osminiai host desktop off
 ```
 
-Screenshot and input permissions last ten minutes. Call `desktop_windows` to list eligible windows, then copy a returned `target` into input requests. `desktop_screenshot` captures the primary screen. Input tools are `desktop_click`, `desktop_right_click`, `desktop_double_click`, `desktop_scroll`, `desktop_key` and `desktop_type` (single line, up to 256 characters).
+Screenshot and input permissions last ten minutes. Turning desktop control off (`osminiai host desktop off` or the dashboard off button) immediately revokes pending and granted approvals.
 
-Notepad and Paint are built in. Add or remove a trusted executable with `osminiai host desktop-add PATH` and `osminiai host desktop-remove PATH`. Every capture or input needs separate approval and an identical retry within five minutes. Screenshots cannot be redacted. These controls are not a sandbox, and submitted Windows events cannot be recalled.
+- Call `desktop_windows` to list eligible windows and copy a returned `target` into input requests. This lists windows with focus support on Windows, Linux X11, and Linux Wayland under Sway (`SWAYSOCK` / `swaymsg`). On other Wayland compositors, `xdg-desktop-portal` intentionally does not expose global window listing or focus, so `desktop_windows` returns `"wayland-portal"` for portal-session input.
+- `desktop_screenshot` captures the primary screen (using `xdg-desktop-portal` Screenshot on Wayland).
+- Input tools are `desktop_click`, `desktop_right_click`, `desktop_double_click`, `desktop_scroll`, `desktop_key`, and `desktop_type` (single line, up to 256 characters). On Wayland, input uses `xdg-desktop-portal` RemoteDesktop and stores a restore token locally so you do not have to re-approve the portal dialog on every action while enabled.
+
+On Windows, Notepad and Paint are built in. Add or remove a trusted executable on Windows or Linux with `osminiai host desktop-add PATH` and `osminiai host desktop-remove PATH`. Every capture or input needs separate approval and an identical retry within five minutes. Screenshots cannot be redacted. These controls are not a sandbox, and input events already delivered to the OS cannot be recalled.
 
 **Do not use** desktop control for web pages or tasks that a command-line tool can do.
 
@@ -233,11 +238,11 @@ osminiai ai status
 osminiai ai summarize "Checked the page"
 ```
 
-Local AI is off by default. `osminiai ai summarize` returns one line, using plain wording when local AI is unavailable. The owner can enable Ollama with `osminiai ai config --enable --model llama3.2` and disable it with `osminiai ai config --disable`. MCP: `local_ai_status`, `local_ai_summarize`, `local_ai_act`. If local AI makes no selection, `local_ai_act` returns the page map without clicking.
+Local AI is off by default. `osminiai ai summarize` returns one line, using plain wording when local AI is unavailable. Background activity summaries run one at a time and only in the long-lived server, so local AI backends like Ollama do not stall or fail from overlapping requests. The owner can enable Ollama with `osminiai ai config --enable --model llama3.2` and disable it with `osminiai ai config --disable`. MCP: `local_ai_status`, `local_ai_summarize`, `local_ai_act`. If local AI makes no selection, `local_ai_act` returns the page map without clicking.
 
 OSminiAI brings all of this together as one AI workstation: your PC for agents, private chat and pictures; free cloud AI; a cloud graphics card for heavy jobs; and an optional free cloud server for when your PC is off. The assistant asks what you want to do and checks your computer, then sets up and tests only the parts you need, one at a time. Paste the same message later to continue. Only you make accounts, enter keys or a payment card, and approve costs. Guided cloud server setup is available via [free-ai-stack/cpu-box/CLOUD-SERVER-GUIDE.md](../free-ai-stack/cpu-box/CLOUD-SERVER-GUIDE.md). Picture-to-3D runs only as a single job the owner approves in **OSminiAI > Free AI Stack > Cloud GPU jobs** (picture-to-3D for agents is not connected yet).
 
-With [Free AI Stack](../free-ai-stack/README.md), your agent sends requests to a switchboard on this PC (the router). Start with one free cloud key or a downloaded Ollama chat model. Free cloud services may keep messages and take over for each other within their usage limits. Keep private, personal and adult work on this PC: private chat (`local-private`) never switches to the cloud. Open ComfyUI separately for local images. Use the `setup-free-stack` skill for the setup message. Enter keys only in the private `.env` file.
+With [Free AI Stack](../free-ai-stack/README.md), your agent sends requests to a switchboard on this PC (the router). Start with one free cloud key or a downloaded Ollama chat model. Free cloud services may keep messages and take over for each other within their usage limits. Keep private, personal and adult work on this PC: private chat (`local-private`) never switches to the cloud. ComfyUI handles local images (verified end to end on Linux CPU via OSminiAI's skill engine and workspace files with Apache-2.0/MIT models). Use the `setup-free-stack` skill for the setup message. Enter keys only in the private `.env` file.
 
 Model recommendation for Agents: `POST /api/agents/recommend` on the local dashboard (default `http://127.0.0.1:7777`, or the port in `desktop.json`) with JSON `{"name","instructions","privacy","read_workspace_chat","read_workspace_files","tool_mode"}`. `privacy` is `"private"`, `"not-private"`, or empty when unknown. It returns `recommendation` (plain `label`, `model`, a short `reason`, `privacy_note`, `runner_up`, a `question` when privacy is unclear, `ready` and `setup_note`), the measured `setup`, and `test_plan`. It uses fixed rules on the PC, makes no AI call, and never changes a saved agent. Private, adult or unclear jobs get `local-private`; unclear jobs default to local and include one plain question. `POST /api/agents/recommend/test` with the same fields plus `sample`, `confirm: true` and optionally `allow_modal: true` sends one short sample to each suitable choice and returns answers side by side with times. It needs `confirm: true` after the person agrees to the request count in `test_plan.summary`. It never sends private or unclear jobs to cloud choices, and includes Modal only when `allow_modal` is true, because Modal uses paid credit. The Agents form shows the same feature as **Recommend a model** and **Test these models on my job**. Only the owner saves a model choice.
 

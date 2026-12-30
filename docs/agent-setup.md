@@ -51,20 +51,22 @@ From a trusted checkout use `powershell.exe -NoProfile -NonInteractive -WindowSt
 
 ## Home setup (`osminiai setup`)
 
-**When to use:** Create the `OSMINIAI_HOME` directory and optionally configure Windows `PATH`, shortcuts, minimized startup, or voice models.
+**When to use:** Create the `OSMINIAI_HOME` directory and optionally configure shortcuts, Start menu / application menu entries, autostart, Windows `PATH`, or Mini voice models.
 
 **Example:**
 
 ```sh
 osminiai setup --yes --json
+osminiai setup --shortcut --autostart --yes --json
+osminiai setup --voice --yes --json
 osminiai setup --uninstall --yes --json
 ```
 
 **Returns:** JSON `{"ok":true,"home":"..."}` plus `"path"`, `"shortcut"`, `"start_menu"`, `"autostart"`, and `"voice"` (`"installed"`, `"removed"`, or `"skipped"`).
 
 **Limits:**
-- Desktop, Start Menu (`--shortcut`), and minimized Startup (`--autostart`) shortcuts apply only to Windows; on Linux they report `"skipped"`.
-- `--voice` downloads and verifies Kokoro-82M (`models/kokoro/`) and the Windows ONNX runtime (`onnxruntime.dll`). On Linux, set `OSMINIAI_ORT_DYLIB` to an installed ONNX Runtime library first; otherwise `"voice":"skipped"`.
+- `--shortcut` and `--autostart` work on both Windows (Desktop, Start Menu, and minimized Startup shortcuts) and Linux (`~/.local/share/applications`, Desktop entry, and `~/.config/autostart`, launching `osminiai-desktop` when installed).
+- `--voice` downloads and verifies Kokoro-82M (`models/kokoro/`) and the matching ONNX Runtime library on Windows x64 and Linux (x86_64 and ARM64). On Linux, Mini plays synthesized audio via `aplay` (working over PulseAudio, PipeWire, and ALSA) and falls back to system speech (`espeak-ng`, `espeak`, or `spd-say`) if local synthesis is unavailable. On other Unix platforms, set `OSMINIAI_ORT_DYLIB` first; otherwise `"voice":"skipped"`.
 - `--uninstall` requires `--yes` and conflicts with `--voice`, `--autostart`, and `--shortcut`.
 
 **When NOT to use:** Do not use `osminiai setup --uninstall` expecting full binary removal; it removes shortcuts and Windows user `PATH` entries, whereas `install.sh --uninstall` / `install.ps1 -Uninstall` removes the installed program.
@@ -131,7 +133,7 @@ osminiai update --rollback --yes --json
 - `--rollback --json`: `{"ok":true}`.
 
 **Limits:**
-- CLI background auto-updates (`--auto on|off|status`) default **off**, store state in `update-state.json` under `<install-root>` (or `$XDG_CONFIG_HOME/osminiai/updates/<exe-hash>`), check at most once every 24h in a background worker, verify SHA-256 against `SHA256SUMS.txt` (512 MiB archive limit), health-check `--version`, and roll back if launch fails.
+- CLI background auto-updates (`--auto on|off|status`) default **off**, store state in `update-state.json` under `<install-root>` (or `$XDG_CONFIG_HOME/osminiai/updates/<exe-hash>`), check at most once every 24h in a background worker, verify SHA-256 against `SHA256SUMS.txt` (512 MiB archive limit), health-check `--version`, and roll back if launch fails. On graphical Linux desktops, updating from v1.9.17 automatically delivers `osminiai-desktop` alongside `osminiai`, and startup refreshes unmodified older shipped Free AI Stack and skill files while keeping user-edited files intact.
 - Set `OSMINIAI_NO_UPDATE=1` (or pass `--no-update-check` for `ui`) to suppress startup update checks. Dashboard startup checks use `<home>/update.json` separately.
 - Close other running OSminiAI processes before `--rollback` or installing over locked Windows files. If no previous release is retained, re-run the installer with `OSMINIAI_VERSION`.
 
@@ -179,7 +181,7 @@ osminiai guide --format json
 
 **Returns:** `ui` prints `OSminiAI dashboard: http://127.0.0.1:<port>/ui` and writes `<OSMINIAI_USER_DIR>/desktop.json` and `<home>/desktop.json` until exit. `serve` serves `/health`, `POST /mcp`, `POST /rpc`, `/v1/*`, and `/ui`. `mcp` communicates line-delimited JSON-RPC over stdin/stdout.
 
-**Limits:** Keep `--bind` on `127.0.0.1` unless you intend network access. On Windows, running `osminiai` with no arguments hands off to `OSminiAI-Desktop.exe` if present beside it. Global flags (`--home`, `--memory-only`, `--session`, `--mount-ro`, `--no-mini`, `--no-update-check`) apply across commands.
+**Limits:** Keep `--bind` on `127.0.0.1` unless you intend network access. On Windows, running `osminiai` with no arguments hands off to `OSminiAI-Desktop.exe` if present beside it. On Linux x86_64 and ARM64, the release includes `osminiai-desktop` for the native dashboard window, floating Mini companion with speech bubble, and system tray menu (falling back cleanly to headless/browser mode when no graphical display is running). Global flags (`--home`, `--memory-only`, `--session`, `--mount-ro`, `--no-mini`, `--no-update-check`) apply across commands.
 
 **When NOT to use:** Do not bind `osminiai ui` or `osminiai serve` to `0.0.0.0` on an untrusted network. Do not expect `osminiai mcp` in another working directory to see the desktop app's home unless `--home` or `OSMINIAI_HOME` matches.
 
