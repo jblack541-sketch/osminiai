@@ -144,6 +144,135 @@
     return (sel && sel.value) || "default";
   }
 
+  var SENSITIVE_PRIVATE_RE = /(?:\b(?:private|personal|adult|nsfw|confidential|secret|medical|tax|banking|diary|journal)\b|\b18\+)/i;
+
+  function isAgentPrivate(agent) {
+    return !!(agent && (agent.private || agent.model === "local-private"));
+  }
+
+  function formatSkillName(slug) {
+    var raw = String(slug || "").trim();
+    if (!raw) return "";
+    return raw
+      .replace(/[-_]+/g, " ")
+      .replace(/\s+/g, " ")
+      .replace(/\b\w/g, function (ch) {
+        return ch.toUpperCase();
+      });
+  }
+
+  function money(x) {
+    return x == null || isNaN(Number(x)) ? "unknown" : "$" + Number(x).toFixed(2);
+  }
+
+  function cleanWorkspacePath(raw) {
+    if (typeof raw !== "string") return "";
+    var s = raw
+      .trim()
+      .replace(/^["'`]+|["'`,;)\]}]+$/g, "")
+      .replace(/\\/g, "/")
+      .replace(/^\.\//, "")
+      .replace(/^\/+/, "");
+    if (!s || s === "." || s.length > 240 || s.indexOf("..") !== -1 || s.indexOf("://") !== -1 || s[0] === "-") {
+      return "";
+    }
+    return s;
+  }
+
+  function extractFilesFromToolSteps(steps) {
+    var out = [];
+    if (!Array.isArray(steps)) return out;
+    function pushPath(raw) {
+      var clean = cleanWorkspacePath(raw);
+      if (clean && out.indexOf(clean) === -1) out.push(clean);
+    }
+    function extractFromObj(obj) {
+      if (!obj || typeof obj !== "object") return;
+      ["workspace_path", "path", "file_path", "output_path"].forEach(function (k) {
+        if (typeof obj[k] === "string") pushPath(obj[k]);
+      });
+      if (obj.job && typeof obj.job === "object") extractFromObj(obj.job);
+    }
+    function extractFromText(text) {
+      if (typeof text !== "string" || !text.trim()) return;
+      try {
+        var parsed = JSON.parse(text);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          extractFromObj(parsed);
+          return;
+        }
+      } catch (_) {}
+      var jsonKeyRe = /"(?:workspace_path|file_path|output_path|path)"\s*:\s*"([^"]+)"/g;
+      var m;
+      while ((m = jsonKeyRe.exec(text)) !== null) pushPath(m[1]);
+      var kvRe = /\b(?:workspace_path|file_path|output_path|path)=(?:"([^"]+)"|'([^']+)'|([^\s,;)\]}'"]+))/g;
+      while ((m = kvRe.exec(text)) !== null) pushPath(m[1] || m[2] || m[3]);
+      var mediaRe = /(?:^|[\s"'`=(\[{])(media\/[^\s"'`,;)\]}]+)/g;
+      while ((m = mediaRe.exec(text)) !== null) pushPath(m[1]);
+    }
+    var fileTools = {
+      vfs_write: true,
+      vfs_append: true,
+      write_file: true,
+      edit_file: true,
+      media_generate: true
+    };
+    steps.forEach(function (step) {
+      if (!step || step.ok !== true) return;
+      if (!fileTools[step.tool]) return;
+      extractFromObj(step);
+      extractFromText(step.args_summary);
+      extractFromText(step.output_preview);
+    });
+    return out;
+  }
+
+  function hexToBytes(hex) {
+    var clean = String(hex || "").trim();
+    var len = Math.floor(clean.length / 2);
+    var out = new Uint8Array(len);
+    for (var i = 0; i < len; i++) {
+      out[i] = parseInt(clean.substr(i * 2, 2), 16) || 0;
+    }
+    return out;
+  }
+
+  function isImagePath(fpath) {
+    return /\.(png|jpe?g|gif|webp)$/i.test(String(fpath || ""));
+  }
+
+  function mimeForPath(fpath) {
+    var lower = String(fpath || "").toLowerCase();
+    if (/\.png$/.test(lower)) return "image/png";
+    if (/\.jpe?g$/.test(lower)) return "image/jpeg";
+    if (/\.gif$/.test(lower)) return "image/gif";
+    if (/\.webp$/.test(lower)) return "image/webp";
+    if (/\.mp4$/.test(lower)) return "video/mp4";
+    if (/\.webm$/.test(lower)) return "video/webm";
+    if (/\.json$/.test(lower)) return "application/json";
+    if (/\.svg$/.test(lower)) return "image/svg+xml";
+    if (/\.(md|txt|js|ts|css|html|rs|py|yaml|yml|toml)$/.test(lower)) return "text/plain;charset=utf-8";
+    return "application/octet-stream";
+  }
+
+  function detectMediaIntent(text) {
+    var trimmed = String(text || "").trim();
+    if (!trimmed) return null;
+    var imgMatch = trimmed.match(
+      /^(?:please\s+)?(?:make|generate|create|draw|render)\s+(?:me\s+)?(?:an?\s+)?(?:image|picture|photo|illustration|artwork)(?:\s+of|\s+about|\s*[:,-])?\s*(.*)$/i
+    );
+    if (imgMatch) {
+      return { category: "image", prompt: (imgMatch[1] || "").trim() };
+    }
+    var vidMatch = trimmed.match(
+      /^(?:please\s+)?(?:make|generate|create|render)\s+(?:me\s+)?(?:a\s+)?(?:video|clip|animation)(?:\s+of|\s+about|\s*[:,-])?\s*(.*)$/i
+    );
+    if (vidMatch) {
+      return { category: "video", prompt: (vidMatch[1] || "").trim() };
+    }
+    return null;
+  }
+
   function clickLegacyPanel(panelId) {
     var btn = document.querySelector('nav button[data-panel="' + panelId + '"]');
     if (btn) btn.click();
@@ -200,7 +329,13 @@
         serversInfo: null,
         searchQuery: "",
         lastFilesPanel: "files",
-        lastSettingsPanel: "overview"
+        lastSettingsPanel: "overview",
+        agentFiles: {},
+        pendingChatMessage: {},
+        inlinePaidApproval: null,
+        pendingApprovals: [],
+        activeMediaPoll: null,
+        dockMode: null
       };
 
       // ==================== 1. Build Sidebar ====================
@@ -326,7 +461,13 @@
       function syncUpdatePillVisibility() {
         if (!updatePillEl) return;
         var txt = (updatePillEl.textContent || "").trim().toLowerCase();
-        var hideIt = !txt || txt === "updates" || txt === "up to date";
+        var hideIt =
+          !txt ||
+          txt === "updates" ||
+          txt === "up to date" ||
+          txt === "checking…" ||
+          txt === "checking..." ||
+          txt.indexOf("checking") === 0;
         updatePillEl.classList.toggle("shell-update-hidden", hideIt);
       }
       if (updatePillEl) {
@@ -414,6 +555,7 @@
 
       var ovPrivSw = makeSwitchRow("Private agent (never sent online)", "shell-ov-private");
       var ovFeedSw = makeSwitchRow("Share Team chat", "shell-ov-feed");
+      var ovFeedNote = el("div", { class: "shell-switch-note", id: "shell-ov-feed-note", hidden: true, text: "Off for private agents" });
       var ovFilesSw = makeSwitchRow("Share workspace files", "shell-ov-files");
       var ovAccStatus = el("div", { class: "shell-ov-status", id: "shell-ov-acc-status" });
 
@@ -467,6 +609,7 @@
           el("div", { class: "shell-ov-switches" }, [
             ovPrivSw.row,
             ovFeedSw.row,
+            ovFeedNote,
             ovFilesSw.row
           ]),
           ovAccStatus
@@ -500,6 +643,14 @@
       ]);
       var accPrivate = el("input", { type: "checkbox", id: "shell-acc-private" });
       var accFeed = el("input", { type: "checkbox", id: "shell-acc-feed" });
+      var accFeedDesc = el("small", { id: "shell-acc-feed-note", text: "Include recent Team feed context in replies." });
+      var accFeedRow = el("label", { class: "shell-access-toggle", id: "shell-acc-feed-row" }, [
+        accFeed,
+        el("div", null, [
+          el("span", { text: "Share Team chat" }),
+          accFeedDesc
+        ])
+      ]);
       var accFiles = el("input", { type: "checkbox", id: "shell-acc-files" });
       var accStatus = el("div", { class: "muted", id: "shell-acc-status", style: "font-size:12.5px" });
       var accEditBtn = el("button", { type: "button", class: "ghost", text: "Edit full settings" });
@@ -517,13 +668,7 @@
               el("small", { text: "Messages stay on this PC and are never sent online." })
             ])
           ]),
-          el("label", { class: "shell-access-toggle" }, [
-            accFeed,
-            el("div", null, [
-              el("span", { text: "Share Team chat" }),
-              el("small", { text: "Include recent Team feed context in replies." })
-            ])
-          ]),
+          accFeedRow,
           el("label", { class: "shell-access-toggle" }, [
             accFiles,
             el("div", null, [
@@ -655,8 +800,1196 @@
       if (botThreadEl) {
         tagThreadMessages();
         if (window.MutationObserver) {
-          new MutationObserver(tagThreadMessages).observe(botThreadEl, { childList: true });
+          new MutationObserver(function (mutations) {
+            var relevant = mutations.some(function (m) {
+              return Array.prototype.slice.call(m.addedNodes).some(function (n) {
+                return n && n.nodeType === 1 && n.tagName === "ARTICLE" && !n.classList.contains("shell-inline-card");
+              });
+            });
+            tagThreadMessages();
+            if (relevant) scheduleSyncThreadFileCards();
+          }).observe(botThreadEl, { childList: true });
         }
+      }
+
+      // ==================== 5b. Stage 2 Chat-Integrated Elements ====================
+      // Safe File Viewer Modal (#shell-file-viewer-dialog)
+      var fileViewerObjectUrl = null;
+      var fileViewerTitle = el("h2", { id: "shell-fv-title", text: "File" });
+      var fileViewerPath = el("div", { id: "shell-fv-path", class: "muted shell-fv-path" });
+      var fileViewerBody = el("div", { id: "shell-fv-body", class: "shell-fv-body" });
+      var fileViewerSaveBtn = el("button", { type: "button", class: "primary", text: "Save" });
+      var fileViewerEditBtn = el("button", { type: "button", class: "ghost", text: "Open in Files & undo" });
+      var fileViewerCloseBtn = el("button", { type: "button", class: "ghost", text: "Close" });
+      var fileViewerCurrentPath = "";
+
+      function cleanupFileViewerUrl() {
+        if (fileViewerObjectUrl) {
+          try { URL.revokeObjectURL(fileViewerObjectUrl); } catch (_) {}
+          fileViewerObjectUrl = null;
+        }
+      }
+
+      var fileViewerDialog = el("dialog", {
+        id: "shell-file-viewer-dialog",
+        "aria-label": "Workspace file viewer"
+      }, [
+        el("div", { class: "shell-modal-head" }, [
+          el("div", { class: "shell-fv-head-meta" }, [fileViewerTitle, fileViewerPath]),
+          el("button", {
+            type: "button",
+            class: "ghost shell-panel-close",
+            "aria-label": "Close",
+            text: "×",
+            onclick: function () {
+              cleanupFileViewerUrl();
+              if (fileViewerDialog.open) fileViewerDialog.close();
+            }
+          })
+        ]),
+        fileViewerBody,
+        el("div", { class: "shell-modal-foot" }, [fileViewerEditBtn, fileViewerSaveBtn, fileViewerCloseBtn])
+      ]);
+      fileViewerDialog.addEventListener("close", cleanupFileViewerUrl);
+      fileViewerCloseBtn.addEventListener("click", function () {
+        cleanupFileViewerUrl();
+        if (fileViewerDialog.open) fileViewerDialog.close();
+      });
+      fileViewerEditBtn.addEventListener("click", function () {
+        var target = fileViewerCurrentPath;
+        cleanupFileViewerUrl();
+        if (fileViewerDialog.open) fileViewerDialog.close();
+        if (target) openFileByPath(target);
+      });
+      fileViewerSaveBtn.addEventListener("click", function () {
+        if (fileViewerCurrentPath) downloadWorkspaceFile(fileViewerCurrentPath);
+      });
+      document.body.appendChild(fileViewerDialog);
+
+      async function fetchVfsFileData(fpath) {
+        var url = "/v1/vfs/file?session=" + encodeURIComponent(currentSessionId()) + "&path=" + encodeURIComponent(fpath);
+        return await fetchJson(url);
+      }
+
+      function blobFromVfsData(fpath, data) {
+        var mime = mimeForPath(fpath);
+        if (data && data.encoding === "hex") {
+          return new Blob([hexToBytes(data.content || "")], { type: mime });
+        }
+        return new Blob([String((data && data.content) || "")], { type: mime });
+      }
+
+      async function downloadWorkspaceFile(fpath) {
+        try {
+          var data = await fetchVfsFileData(fpath);
+          var blob = blobFromVfsData(fpath, data);
+          var url = URL.createObjectURL(blob);
+          var a = document.createElement("a");
+          a.href = url;
+          a.download = String(fpath).split("/").pop() || "file";
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(function () {
+            try { URL.revokeObjectURL(url); } catch (_) {}
+          }, 1500);
+          showToast("Saved " + a.download);
+        } catch (err) {
+          showToast((err && err.message) ? err.message : "Could not save file");
+        }
+      }
+
+      async function openFileViewer(fpath) {
+        fileViewerCurrentPath = fpath;
+        var base = String(fpath).split("/").pop() || fpath;
+        fileViewerTitle.textContent = base;
+        fileViewerPath.textContent = fpath;
+        cleanupFileViewerUrl();
+        fileViewerBody.replaceChildren(el("div", { class: "muted", text: "Loading file…" }));
+        try {
+          if (!fileViewerDialog.open) fileViewerDialog.showModal();
+        } catch (_) {}
+        try {
+          var data = await fetchVfsFileData(fpath);
+          fileViewerBody.replaceChildren();
+          if (isImagePath(fpath)) {
+            var blob = blobFromVfsData(fpath, data);
+            fileViewerObjectUrl = URL.createObjectURL(blob);
+            fileViewerBody.appendChild(
+              el("img", { class: "shell-fv-image", src: fileViewerObjectUrl, alt: base })
+            );
+          } else if (data && data.encoding === "utf8") {
+            fileViewerBody.appendChild(
+              el("pre", { class: "shell-fv-pre", text: data.content || "" })
+            );
+          } else {
+            fileViewerBody.appendChild(
+              el("p", {
+                class: "muted",
+                text: "Binary file (" + (data && data.bytes ? data.bytes + " bytes" : "unknown size") + "). Click Save to download it to your computer."
+              })
+            );
+          }
+        } catch (err) {
+          fileViewerBody.replaceChildren(
+            el("p", { class: "shell-fv-err", text: (err && err.message) ? err.message : "Could not load file." })
+          );
+        }
+      }
+
+      function createFileCard(fpath, opts) {
+        var o = opts || {};
+        var base = String(fpath).split("/").pop() || fpath;
+        var openBtn = el("button", {
+          type: "button",
+          class: "ghost shell-file-btn",
+          text: "Open",
+          onclick: function () { openFileViewer(fpath); }
+        });
+        var saveBtn = el("button", {
+          type: "button",
+          class: "ghost shell-file-btn",
+          text: "Save",
+          onclick: function () { downloadWorkspaceFile(fpath); }
+        });
+        var card = el("div", { class: "shell-file-card", "data-file-path": fpath }, [
+          el("div", { class: "shell-file-card-info" }, [
+            el("span", { class: "shell-file-card-icon", "aria-hidden": "true", text: isImagePath(fpath) ? "▣" : "📄" }),
+            el("div", { class: "shell-file-card-meta" }, [
+              el("div", { class: "shell-file-card-name", text: base }),
+              el("div", { class: "shell-file-card-path", text: fpath })
+            ])
+          ]),
+          el("div", { class: "shell-file-card-actions" }, [openBtn, saveBtn])
+        ]);
+        if (o.previewImage && isImagePath(fpath)) {
+          var previewWrap = el("div", { class: "shell-file-card-preview" });
+          card.prepend(previewWrap);
+          fetchVfsFileData(fpath).then(function (data) {
+            var blob = blobFromVfsData(fpath, data);
+            var url = URL.createObjectURL(blob);
+            var img = el("img", { src: url, alt: base, class: "shell-media-preview-img" });
+            img.addEventListener("click", function () { openFileViewer(fpath); });
+            previewWrap.replaceChildren(img);
+          }).catch(function () {});
+        }
+        return card;
+      }
+
+      function rememberAgentFiles(agentId, paths) {
+        if (!agentId || !Array.isArray(paths) || !paths.length) return false;
+        var list = shellState.agentFiles[agentId] || [];
+        var changed = false;
+        paths.forEach(function (p) {
+          var clean = cleanWorkspacePath(p);
+          if (clean && list.indexOf(clean) === -1) {
+            list.push(clean);
+            changed = true;
+          }
+        });
+        shellState.agentFiles[agentId] = list;
+        return changed;
+      }
+
+      var threadFileSyncTimer = null;
+      function scheduleSyncThreadFileCards() {
+        clearTimeout(threadFileSyncTimer);
+        threadFileSyncTimer = setTimeout(syncThreadFileCards, 120);
+      }
+
+      async function syncThreadFileCards() {
+        if (!botThreadEl) return;
+        var a = activeAgentObj();
+        if (!a) return;
+        var agentId = a.id;
+        try {
+          var history = await fetchJson("/api/agents/" + encodeURIComponent(agentId) + "/messages");
+          if (!Array.isArray(history)) return;
+          if (!activeAgentObj() || activeAgentObj().id !== agentId) return;
+
+          var allAgentPaths = [];
+          var articles = Array.prototype.slice.call(botThreadEl.children).filter(function (node) {
+            return (
+              node.tagName === "ARTICLE" &&
+              !node.classList.contains("card") &&
+              !node.classList.contains("shell-inline-card")
+            );
+          });
+
+          history.forEach(function (msg, idx) {
+            if (!msg || msg.role !== "assistant") return;
+            var msgFiles = [];
+            if (Array.isArray(msg.files)) {
+              msg.files.forEach(function (p) {
+                var c = cleanWorkspacePath(p);
+                if (c && msgFiles.indexOf(c) === -1) msgFiles.push(c);
+              });
+            }
+            extractFilesFromToolSteps(msg.tool_steps).forEach(function (p) {
+              if (msgFiles.indexOf(p) === -1) msgFiles.push(p);
+            });
+            msgFiles.forEach(function (p) {
+              if (allAgentPaths.indexOf(p) === -1) allAgentPaths.push(p);
+            });
+            if (!msgFiles.length) return;
+            var art = articles[idx];
+            if (!art) return;
+            var key = msgFiles.join("|");
+            if (art.dataset.shellFilesKey === key) return;
+            art.dataset.shellFilesKey = key;
+            var existing = art.querySelector(".shell-file-cards");
+            if (existing) existing.remove();
+            var wrap = el("div", { class: "shell-file-cards" });
+            msgFiles.forEach(function (fp) {
+              wrap.appendChild(createFileCard(fp, { previewImage: isImagePath(fp) }));
+            });
+            art.appendChild(wrap);
+          });
+
+          var changed = rememberAgentFiles(agentId, allAgentPaths);
+          if (changed) {
+            loadOverviewCompactLists();
+            if (shellState.activeSideTab === "files") loadSideFiles();
+          }
+        } catch (_) {}
+      }
+
+      // Inline approvals container & chat dock inside #bot-chat above composer
+      var inlineApprovalsEl = el("div", { id: "shell-inline-approvals", hidden: true });
+      var chatDockEl = el("div", { id: "shell-chat-dock", hidden: true });
+      var botSendForm = $("bot-send");
+      var botStatusEl = $("bot-status");
+      var botInputEl = $("bot-input");
+      var botSubmitBtn = $("bot-submit");
+
+      if (botSendForm && botSendForm.parentNode) {
+        var insertAnchor = (botStatusEl && botStatusEl.parentNode === botSendForm.parentNode)
+          ? botStatusEl
+          : botSendForm;
+        botSendForm.parentNode.insertBefore(inlineApprovalsEl, insertAnchor);
+        botSendForm.parentNode.insertBefore(chatDockEl, insertAnchor);
+      }
+
+      // Single compact '+' composer menu beside #bot-input
+      var attachFileInput = el("input", {
+        type: "file",
+        id: "shell-attach-file-input",
+        hidden: true
+      });
+      var composerMenuBtn = el("button", {
+        type: "button",
+        id: "shell-composer-menu-btn",
+        class: "ghost shell-composer-plus",
+        "aria-label": "More chat actions",
+        "aria-haspopup": "menu",
+        "aria-expanded": "false",
+        title: "Attach file, run a skill, make media, or rented GPU job",
+        text: "+"
+      });
+      var menuItemAttach = el("button", {
+        type: "button",
+        class: "shell-menu-item",
+        role: "menuitem",
+        "data-composer-action": "attach",
+        text: "Attach file"
+      });
+      var menuItemSkill = el("button", {
+        type: "button",
+        class: "shell-menu-item",
+        role: "menuitem",
+        "data-composer-action": "skill",
+        text: "Run a skill"
+      });
+      var menuItemImage = el("button", {
+        type: "button",
+        class: "shell-menu-item",
+        role: "menuitem",
+        "data-composer-action": "image",
+        text: "Make image"
+      });
+      var menuItemVideo = el("button", {
+        type: "button",
+        class: "shell-menu-item",
+        role: "menuitem",
+        "data-composer-action": "video",
+        text: "Make video"
+      });
+      var menuItemGpu = el("button", {
+        type: "button",
+        class: "shell-menu-item",
+        role: "menuitem",
+        "data-composer-action": "gpu",
+        text: "Rented GPU job"
+      });
+      var composerMenu = el("div", {
+        id: "shell-composer-menu",
+        role: "menu",
+        hidden: true
+      }, [menuItemAttach, menuItemSkill, menuItemImage, menuItemVideo, menuItemGpu]);
+
+      var composerMenuWrap = el("div", { class: "shell-composer-menu-wrap" }, [
+        composerMenuBtn,
+        composerMenu,
+        attachFileInput
+      ]);
+      if (botSendForm && botInputEl) {
+        botSendForm.insertBefore(composerMenuWrap, botInputEl);
+      }
+
+      function syncComposerMenuState() {
+        var priv = isAgentPrivate(activeAgentObj());
+        menuItemGpu.classList.toggle("is-disabled", priv);
+        menuItemGpu.setAttribute("aria-disabled", String(priv));
+        menuItemGpu.title = priv
+          ? "Rented GPU jobs leave this PC and are blocked for private agents."
+          : "Rent a GPU on Modal for one approved job";
+        if (priv && shellState.dockMode === "gpu") {
+          closeChatDock();
+        }
+      }
+
+      function closeComposerMenu() {
+        composerMenu.hidden = true;
+        composerMenuBtn.setAttribute("aria-expanded", "false");
+      }
+
+      function closeChatDock() {
+        shellState.dockMode = null;
+        chatDockEl.hidden = true;
+        chatDockEl.replaceChildren();
+      }
+
+      composerMenuBtn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        syncComposerMenuState();
+        var nextOpen = composerMenu.hidden;
+        composerMenu.hidden = !nextOpen;
+        composerMenuBtn.setAttribute("aria-expanded", String(nextOpen));
+      });
+
+      document.addEventListener("click", function (ev) {
+        if (!composerMenu.hidden && !composerMenuWrap.contains(ev.target)) {
+          closeComposerMenu();
+        }
+      });
+      document.addEventListener("keydown", function (ev) {
+        if (ev.key === "Escape" && !composerMenu.hidden) {
+          closeComposerMenu();
+          try { composerMenuBtn.focus(); } catch (_) {}
+        }
+      });
+
+      function appendSyntheticThreadCard(cls, children) {
+        if (!botThreadEl) return null;
+        var card = el("article", { class: "shell-inline-card " + cls }, children);
+        botThreadEl.appendChild(card);
+        botThreadEl.scrollTop = botThreadEl.scrollHeight;
+        return card;
+      }
+
+      // ---- Stage 2 Feature 4a: Attach file to workspace ----
+      menuItemAttach.addEventListener("click", function () {
+        closeComposerMenu();
+        attachFileInput.value = "";
+        attachFileInput.click();
+      });
+
+      attachFileInput.addEventListener("change", async function () {
+        var file = attachFileInput.files && attachFileInput.files[0];
+        if (!file) return;
+        var safeName = String(file.name || "attached-file.txt")
+          .replace(/[/\\]+/g, "_")
+          .replace(/^\.+/, "")
+          .trim() || "attached-file.txt";
+        if (botStatusEl) botStatusEl.textContent = "Uploading " + safeName + "…";
+        try {
+          var content = await file.text();
+          await fetchJson("/v1/vfs/file", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              session: currentSessionId(),
+              path: safeName,
+              content: content
+            })
+          });
+          var a = activeAgentObj();
+          if (a) rememberAgentFiles(a.id, [safeName]);
+          appendSyntheticThreadCard("shell-msg-user shell-attach-card", [
+            el("span", { class: "pill", text: "Attached file" }),
+            createFileCard(safeName, { previewImage: false })
+          ]);
+          showToast("Attached " + safeName);
+          if (botStatusEl) botStatusEl.textContent = "";
+          loadOverviewCompactLists();
+          if (shellState.activeSideTab === "files") loadSideFiles();
+        } catch (err) {
+          var msg = (err && err.message) ? err.message : "Could not attach file.";
+          if (botStatusEl) botStatusEl.textContent = msg;
+          showToast(msg);
+        } finally {
+          attachFileInput.value = "";
+        }
+      });
+
+      // ---- Stage 2 Feature 4b: Run a skill from chat ----
+      async function runSkillFromChat(slug, vars) {
+        var friendly = formatSkillName(slug);
+        var statusPill = el("span", { class: "pill warn", text: "Running…" });
+        var outputEl = el("pre", { class: "shell-skill-output", text: "Running " + friendly + "…" });
+        appendSyntheticThreadCard("shell-msg-agent shell-skill-result-card", [
+          el("div", { class: "shell-inline-card-head" }, [
+            el("strong", { text: "Skill · " + friendly }),
+            statusPill
+          ]),
+          outputEl
+        ]);
+        try {
+          var body = JSON.stringify({ session: currentSessionId(), vars: vars || {} });
+          var opts = {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: body
+          };
+          var res = await fetch("/v1/skills/" + encodeURIComponent(slug) + "/run", opts);
+          if (res.status === 404) {
+            res = await fetch("/api/skills/" + encodeURIComponent(slug) + "/run", opts);
+          }
+          var txt = await res.text();
+          var data = {};
+          try { data = txt ? JSON.parse(txt) : {}; } catch (_) { data = { error: txt }; }
+          if (!res.ok) {
+            throw new Error(data.error || ("HTTP " + res.status));
+          }
+          var ok = data.ok !== false && !(data.result && data.result.ok === false);
+          statusPill.className = ok ? "pill" : "pill bad";
+          statusPill.textContent = ok ? "Done" : "Failed";
+          var resultObj = data.result !== undefined ? data.result : data;
+          outputEl.textContent = typeof resultObj === "string"
+            ? resultObj
+            : JSON.stringify(resultObj, null, 2);
+          loadOverviewCompactLists();
+          if (shellState.activeSideTab === "files") loadSideFiles();
+        } catch (err) {
+          statusPill.className = "pill bad";
+          statusPill.textContent = "Error";
+          outputEl.textContent = (err && err.message) ? err.message : "Could not run skill.";
+        }
+      }
+
+      async function openSkillPickerDock() {
+        shellState.dockMode = "skill";
+        chatDockEl.hidden = false;
+        var listWrap = el("div", { class: "shell-dock-skill-list" }, [
+          el("div", { class: "muted", text: "Loading skills…" })
+        ]);
+        var head = el("div", { class: "shell-dock-head" }, [
+          el("strong", { text: "Run a skill" }),
+          el("button", { type: "button", class: "ghost shell-dock-close", text: "×", "aria-label": "Close", onclick: closeChatDock })
+        ]);
+        chatDockEl.replaceChildren(el("div", { class: "shell-dock-card" }, [head, listWrap]));
+        try {
+          var data = await fetchFirstOk(["/v1/skills", "/api/skills"]);
+          var list = (data && Array.isArray(data.skills)) ? data.skills : (Array.isArray(data) ? data : []);
+          listWrap.replaceChildren();
+          if (!list.length) {
+            listWrap.appendChild(el("div", { class: "muted", text: "No skills installed yet." }));
+            return;
+          }
+          list.forEach(function (sk) {
+            var slug = sk.name || String(sk);
+            var friendly = formatSkillName(slug);
+            var desc = sk.description || "";
+            var inputsSpec = (sk && sk.inputs && typeof sk.inputs === "object") ? sk.inputs : {};
+            var inputKeys = Object.keys(inputsSpec);
+            var rowBtn = el("button", {
+              type: "button",
+              class: "primary shell-dock-run-btn",
+              text: "Run",
+              onclick: function () {
+                if (!inputKeys.length) {
+                  closeChatDock();
+                  runSkillFromChat(slug, {});
+                  return;
+                }
+                // Show compact input fields for this skill before running
+                var fields = {};
+                var formChildren = [
+                  el("div", { class: "shell-dock-subhead", text: friendly })
+                ];
+                inputKeys.forEach(function (k) {
+                  var inp = el("input", {
+                    type: "text",
+                    placeholder: (inputsSpec[k] && inputsSpec[k].description) || k,
+                    value: (inputsSpec[k] && inputsSpec[k].default != null) ? String(inputsSpec[k].default) : ""
+                  });
+                  fields[k] = inp;
+                  formChildren.push(
+                    el("label", { class: "shell-dock-field" }, [
+                      el("span", { text: formatSkillName(k) }),
+                      inp
+                    ])
+                  );
+                });
+                var runNowBtn = el("button", {
+                  type: "button",
+                  class: "primary",
+                  text: "Run " + friendly,
+                  onclick: function () {
+                    var vars = {};
+                    Object.keys(fields).forEach(function (k) {
+                      vars[k] = fields[k].value;
+                    });
+                    closeChatDock();
+                    runSkillFromChat(slug, vars);
+                  }
+                });
+                var backBtn = el("button", {
+                  type: "button",
+                  class: "ghost",
+                  text: "Back",
+                  onclick: openSkillPickerDock
+                });
+                formChildren.push(el("div", { class: "shell-dock-actions" }, [runNowBtn, backBtn]));
+                listWrap.replaceChildren(el("div", { class: "shell-dock-form" }, formChildren));
+              }
+            });
+            listWrap.appendChild(
+              el("div", { class: "shell-dock-skill-row" }, [
+                el("div", { class: "shell-dock-skill-meta" }, [
+                  el("div", { class: "shell-dock-skill-name", text: friendly }),
+                  desc ? el("div", { class: "shell-dock-skill-desc", text: desc }) : null
+                ]),
+                rowBtn
+              ])
+            );
+          });
+        } catch (err) {
+          listWrap.replaceChildren(
+            el("div", { class: "muted", text: (err && err.message) ? err.message : "Could not load skills." })
+          );
+        }
+      }
+
+      menuItemSkill.addEventListener("click", function () {
+        closeComposerMenu();
+        openSkillPickerDock();
+      });
+
+      // ---- Stage 2 Feature 3: Make image / Make video from chat ----
+      function openMediaDock(category, prefillPrompt) {
+        var isVideo = category === "video";
+        shellState.dockMode = category;
+        chatDockEl.hidden = false;
+        var promptInput = el("input", {
+          type: "text",
+          id: "shell-media-prompt",
+          placeholder: isVideo ? "Describe the video to generate…" : "Describe the image to generate…",
+          value: prefillPrompt || ""
+        });
+        var submitBtn = el("button", {
+          type: "submit",
+          class: "primary",
+          text: isVideo ? "Make video" : "Make image"
+        });
+        var cancelBtn = el("button", {
+          type: "button",
+          class: "ghost",
+          text: "Cancel",
+          onclick: closeChatDock
+        });
+        var form = el("form", { class: "shell-dock-media-form" }, [
+          promptInput,
+          submitBtn,
+          cancelBtn
+        ]);
+        form.addEventListener("submit", function (ev) {
+          ev.preventDefault();
+          var p = promptInput.value.trim();
+          if (!p) {
+            promptInput.focus();
+            return;
+          }
+          closeChatDock();
+          startMediaGeneration(category, p);
+        });
+        chatDockEl.replaceChildren(
+          el("div", { class: "shell-dock-card" }, [
+            el("div", { class: "shell-dock-head" }, [
+              el("strong", { text: isVideo ? "Make a video on this PC" : "Make an image on this PC" }),
+              el("button", { type: "button", class: "ghost shell-dock-close", text: "×", "aria-label": "Close", onclick: closeChatDock })
+            ]),
+            form
+          ])
+        );
+        try { promptInput.focus(); } catch (_) {}
+      }
+
+      function stopMediaPoll() {
+        if (shellState.activeMediaPoll) {
+          clearInterval(shellState.activeMediaPoll);
+          shellState.activeMediaPoll = null;
+        }
+      }
+
+      async function startMediaGeneration(category, promptText) {
+        var isVideo = category === "video";
+        var label = isVideo ? "Make video" : "Make image";
+        var a = activeAgentObj();
+
+        appendSyntheticThreadCard("shell-msg-user shell-media-ask-card", [
+          el("span", { class: "pill", text: "You" }),
+          el("p", { text: label + ": " + promptText })
+        ]);
+
+        var statusPill = el("span", { class: "pill warn", text: "Starting…" });
+        var statusLine = el("p", { class: "shell-media-status-text", text: "Starting local " + category + " generation…" });
+        var actionsRow = el("div", { class: "shell-media-actions" });
+        var resultSlot = el("div", { class: "shell-media-result" });
+        var cancelBtn = el("button", {
+          type: "button",
+          class: "ghost",
+          text: "Cancel",
+          onclick: async function () {
+            cancelBtn.disabled = true;
+            statusLine.textContent = "Cancelling…";
+            try {
+              await fetchJson("/api/local-models/media/cancel", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({})
+              });
+            } catch (_) {}
+            stopMediaPoll();
+            statusPill.className = "pill off";
+            statusPill.textContent = "Cancelled";
+            statusLine.textContent = "Cancelled.";
+            actionsRow.replaceChildren();
+          }
+        });
+        actionsRow.appendChild(cancelBtn);
+
+        appendSyntheticThreadCard("shell-msg-agent shell-media-card", [
+          el("div", { class: "shell-inline-card-head" }, [
+            el("strong", { text: isVideo ? "Video on this PC" : "Image on this PC" }),
+            statusPill
+          ]),
+          statusLine,
+          resultSlot,
+          actionsRow
+        ]);
+
+        function showSetupFallback(errText) {
+          stopMediaPoll();
+          statusPill.className = "pill bad";
+          statusPill.textContent = "Setup needed";
+          statusLine.textContent = errText || "Local media generation is not ready on this PC yet.";
+          var setupBtn = el("button", {
+            type: "button",
+            class: "primary",
+            text: "Set up in This PC",
+            onclick: function () { openAiSetup("pc"); }
+          });
+          actionsRow.replaceChildren(setupBtn);
+        }
+
+        function showCompleted(job) {
+          stopMediaPoll();
+          var wsPath = job && job.workspace_path;
+          statusPill.className = "pill";
+          statusPill.textContent = "Done";
+          statusLine.textContent = wsPath ? ("Saved to " + wsPath) : "Generation finished.";
+          actionsRow.replaceChildren();
+          resultSlot.replaceChildren();
+          if (wsPath) {
+            if (a) rememberAgentFiles(a.id, [wsPath]);
+            resultSlot.appendChild(createFileCard(wsPath, { previewImage: !isVideo && isImagePath(wsPath) }));
+            loadOverviewCompactLists();
+            if (shellState.activeSideTab === "files") loadSideFiles();
+          }
+        }
+
+        try {
+          var res = await fetch("/api/local-models/media/generate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              category: category,
+              prompt: promptText,
+              session: currentSessionId(),
+              private: isAgentPrivate(a)
+            })
+          });
+          var rawText = await res.text();
+          var data = {};
+          try { data = rawText ? JSON.parse(rawText) : {}; } catch (_) { data = { error: rawText }; }
+          if (!res.ok || data.ok === false) {
+            showSetupFallback(data.error || data.message || ("HTTP " + res.status));
+            return;
+          }
+          var initialJob = data.job || data;
+          if (initialJob && initialJob.status === "completed") {
+            showCompleted(initialJob);
+            return;
+          }
+          var targetJobId = (initialJob && initialJob.job_id) || data.job_id || "";
+          statusPill.textContent = (initialJob && initialJob.status) || "Running";
+          statusLine.textContent = (initialJob && initialJob.phase) || "Generating on this PC…";
+
+          stopMediaPoll();
+          shellState.activeMediaPoll = setInterval(async function () {
+            try {
+              var st = await fetchJson("/api/local-models/media/status");
+              if (!st) return;
+              if (targetJobId && st.job_id && st.job_id !== targetJobId) {
+                stopMediaPoll();
+                return;
+              }
+              if (st.status === "completed") {
+                showCompleted(st);
+              } else if (st.status === "cancelled") {
+                stopMediaPoll();
+                statusPill.className = "pill off";
+                statusPill.textContent = "Cancelled";
+                statusLine.textContent = "Cancelled.";
+                actionsRow.replaceChildren();
+              } else if (st.status === "failed" || st.status === "error") {
+                showSetupFallback(st.error || "Local media generation failed.");
+              } else if (st.status === "idle") {
+                stopMediaPoll();
+                if (st.workspace_path) {
+                  showCompleted(st);
+                } else {
+                  statusPill.className = "pill off";
+                  statusPill.textContent = "Stopped";
+                  actionsRow.replaceChildren();
+                }
+              } else {
+                statusPill.textContent = st.status || "Running";
+                statusLine.textContent = st.phase || "Generating on this PC…";
+              }
+            } catch (_) {}
+          }, 1500);
+        } catch (err) {
+          showSetupFallback((err && err.message) ? err.message : "Could not start local media generation.");
+        }
+      }
+
+      menuItemImage.addEventListener("click", function () {
+        closeComposerMenu();
+        openMediaDock("image", "");
+      });
+      menuItemVideo.addEventListener("click", function () {
+        closeComposerMenu();
+        openMediaDock("video", "");
+      });
+
+      // ---- Stage 2 Feature 5: Rented GPU job from chat ----
+      function readFileAsDataUrl(file) {
+        return new Promise(function (resolve, reject) {
+          if (!file) return resolve("");
+          var r = new FileReader();
+          r.onload = function () { resolve(String(r.result || "")); };
+          r.onerror = function () { reject(new Error("Could not read image file.")); };
+          r.readAsDataURL(file);
+        });
+      }
+
+      function openRentedGpuDock() {
+        var a = activeAgentObj();
+        if (isAgentPrivate(a)) {
+          var notice = "Rented GPU jobs leave this PC and are blocked for private agents.";
+          if (botStatusEl) botStatusEl.textContent = notice;
+          showToast(notice);
+          return;
+        }
+        shellState.dockMode = "gpu";
+        chatDockEl.hidden = false;
+
+        var selectedKind = "chat";
+        var activeApprovalId = null;
+
+        var btnKindChat = el("button", { type: "button", class: "shell-gpu-tab on", text: "Big-model chat" });
+        var btnKind3d = el("button", { type: "button", class: "shell-gpu-tab", text: "Picture to 3D" });
+        var promptArea = el("textarea", {
+          id: "shell-chat-gpu-prompt",
+          rows: "2",
+          placeholder: "Enter your message for the rented GPU…"
+        });
+        var imageInput = el("input", {
+          type: "file",
+          id: "shell-chat-gpu-image",
+          accept: "image/png,image/jpeg,image/webp"
+        });
+        var chatWrap = el("div", { class: "shell-dock-field" }, [
+          el("span", { text: "Message" }),
+          promptArea
+        ]);
+        var imgWrap = el("div", { class: "shell-dock-field", hidden: true }, [
+          el("span", { text: "Picture (PNG, JPG or WebP)" }),
+          imageInput
+        ]);
+        var previewBtn = el("button", {
+          type: "button",
+          id: "shell-chat-gpu-preview",
+          class: "primary",
+          text: "Show cost and time"
+        });
+        var quoteBox = el("div", { id: "shell-chat-gpu-quote", class: "shell-gpu-chat-quote", hidden: true });
+        var approveBtn = el("button", {
+          type: "button",
+          id: "shell-chat-gpu-approve",
+          class: "primary",
+          hidden: true,
+          text: "Approve and start"
+        });
+        var denyBtn = el("button", {
+          type: "button",
+          id: "shell-chat-gpu-cancel",
+          class: "ghost",
+          hidden: true,
+          text: "Do not start"
+        });
+        var msgLine = el("div", { class: "shell-gpu-chat-msg", role: "status" });
+
+        function setKind(k) {
+          selectedKind = k;
+          btnKindChat.classList.toggle("on", k === "chat");
+          btnKind3d.classList.toggle("on", k === "3d");
+          chatWrap.hidden = k !== "chat";
+          imgWrap.hidden = k !== "3d";
+          activeApprovalId = null;
+          quoteBox.hidden = true;
+          approveBtn.hidden = true;
+          denyBtn.hidden = true;
+          msgLine.textContent = "";
+        }
+        btnKindChat.addEventListener("click", function () { setKind("chat"); });
+        btnKind3d.addEventListener("click", function () { setKind("3d"); });
+
+        previewBtn.addEventListener("click", async function () {
+          if (isAgentPrivate(activeAgentObj())) {
+            msgLine.textContent = "Rented GPU jobs leave this PC and are blocked for private agents.";
+            return;
+          }
+          msgLine.textContent = "";
+          activeApprovalId = null;
+          quoteBox.hidden = true;
+          approveBtn.hidden = true;
+          denyBtn.hidden = true;
+          previewBtn.disabled = true;
+          try {
+            var imgData = "";
+            if (selectedKind === "3d") {
+              var f = imageInput.files && imageInput.files[0];
+              imgData = f ? await readFileAsDataUrl(f) : "";
+            }
+            var q = await fetchJson("/api/modal-jobs/preview", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                kind: selectedKind,
+                prompt: selectedKind === "chat" ? promptArea.value : "",
+                image_base64: imgData,
+                private: false,
+                adult: false
+              })
+            });
+            activeApprovalId = q.approval_id || null;
+            quoteBox.replaceChildren(
+              el("dl", { class: "shell-kv-dl" }, [
+                el("dt", { text: "Job" }), el("dd", { text: q.what_will_run || selectedKind }),
+                el("dt", { text: "Where" }), el("dd", { text: q.where || "Modal rented GPU" }),
+                el("dt", { text: "Estimated time" }), el("dd", { text: "about " + (q.estimated_minutes != null ? q.estimated_minutes : "?") + " min (auto-stops after " + (q.time_limit_minutes != null ? q.time_limit_minutes : "?") + " min)" }),
+                el("dt", { text: "Estimated cost" }), el("dd", { text: money(q.estimated_cost_usd) }),
+                el("dt", { text: "Credit left" }), el("dd", { text: money(q.credit_left_estimate_usd) + " (limit " + money(q.monthly_limit_usd) + ")" })
+              ]),
+              q.privacy ? el("p", { class: "shell-gpu-quote-note", text: q.privacy }) : null
+            );
+            quoteBox.hidden = false;
+            approveBtn.hidden = !activeApprovalId;
+            denyBtn.hidden = false;
+          } catch (err) {
+            msgLine.textContent = (err && err.message) ? err.message : "Could not calculate cost and time.";
+          } finally {
+            previewBtn.disabled = false;
+          }
+        });
+
+        denyBtn.addEventListener("click", function () {
+          activeApprovalId = null;
+          quoteBox.hidden = true;
+          approveBtn.hidden = true;
+          denyBtn.hidden = true;
+          msgLine.textContent = "Not started. No cloud GPU was turned on.";
+        });
+
+        approveBtn.addEventListener("click", async function () {
+          if (!activeApprovalId) return;
+          if (isAgentPrivate(activeAgentObj())) {
+            msgLine.textContent = "Rented GPU jobs leave this PC and are blocked for private agents.";
+            return;
+          }
+          var idToStart = activeApprovalId;
+          activeApprovalId = null;
+          approveBtn.disabled = true;
+          try {
+            var started = await fetchJson("/api/modal-jobs/start", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ approval_id: idToStart, approved: true })
+            });
+            closeChatDock();
+            appendSyntheticThreadCard("shell-msg-agent shell-gpu-result-card", [
+              el("div", { class: "shell-inline-card-head" }, [
+                el("strong", { text: "Rented GPU job started" }),
+                el("span", { class: "pill warn", text: (started && started.status) || "Running" })
+              ]),
+              el("p", { text: (started && started.message) || "Your approved Modal GPU job has started. You can monitor or cancel it in AI setup → Rented GPU jobs." }),
+              el("button", {
+                type: "button",
+                class: "ghost",
+                text: "Open Rented GPU jobs",
+                onclick: function () { openAiSetup("gpu"); }
+              })
+            ]);
+            showToast("Rented GPU job started");
+          } catch (err) {
+            msgLine.textContent = (err && err.message) ? err.message : "Could not start rented GPU job.";
+            approveBtn.disabled = false;
+          }
+        });
+
+        chatDockEl.replaceChildren(
+          el("div", { class: "shell-dock-card shell-gpu-chat-card" }, [
+            el("div", { class: "shell-dock-head" }, [
+              el("strong", { text: "Rented GPU job (Modal · paid)" }),
+              el("button", { type: "button", class: "ghost shell-dock-close", text: "×", "aria-label": "Close", onclick: closeChatDock })
+            ]),
+            el("div", { class: "shell-gpu-tabs" }, [btnKindChat, btnKind3d]),
+            chatWrap,
+            imgWrap,
+            el("div", { class: "shell-dock-actions" }, [previewBtn]),
+            quoteBox,
+            el("div", { class: "shell-dock-actions" }, [approveBtn, denyBtn]),
+            msgLine
+          ])
+        );
+      }
+
+      menuItemGpu.addEventListener("click", function () {
+        closeComposerMenu();
+        openRentedGpuDock();
+      });
+
+      // ---- Stage 2 Feature 2: Inline Approvals in chat (including paid-cloud approval) ----
+      function renderInlineApprovals() {
+        var list = [];
+        var seenIds = {};
+        if (Array.isArray(shellState.pendingApprovals)) {
+          shellState.pendingApprovals.forEach(function (item) {
+            if (!item || !item.id || seenIds[item.id]) return;
+            seenIds[item.id] = true;
+            list.push(item);
+          });
+        }
+        if (shellState.inlinePaidApproval && shellState.inlinePaidApproval.id && !seenIds[shellState.inlinePaidApproval.id]) {
+          seenIds[shellState.inlinePaidApproval.id] = true;
+          list.push(shellState.inlinePaidApproval);
+        }
+
+        inlineApprovalsEl.replaceChildren();
+        inlineApprovalsEl.hidden = !list.length;
+        list.forEach(function (item) {
+          var isPaid = item.kind === "paid_cloud";
+          var reasonText = (item.detail && item.detail.reason) || item.reason || "";
+          var allowBtn = el("button", {
+            type: "button",
+            class: "primary",
+            text: "Allow"
+          });
+          var denyBtn = el("button", {
+            type: "button",
+            class: "danger",
+            text: "Deny"
+          });
+          var noteEl = el("div", { class: "shell-inline-approval-status" });
+
+          async function decide(decision) {
+            allowBtn.disabled = true;
+            denyBtn.disabled = true;
+            noteEl.textContent = decision === "allow" ? "Allowing…" : "Denying…";
+            try {
+              await fetchJson("/api/approvals/" + encodeURIComponent(item.id) + "/decide", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ decision: decision })
+              });
+              var savedPaid = shellState.inlinePaidApproval;
+              if (savedPaid && savedPaid.id === item.id) {
+                shellState.inlinePaidApproval = null;
+              }
+              shellState.pendingApprovals = (shellState.pendingApprovals || []).filter(function (p) {
+                return p && p.id !== item.id;
+              });
+              renderInlineApprovals();
+
+              if (decision === "allow" && isPaid) {
+                var activeA = activeAgentObj();
+                var targetAgentId = (item.detail && item.detail.agent_id) || (savedPaid && savedPaid.agentId) || (activeA && activeA.id) || "";
+                var msgToResend =
+                  (savedPaid && savedPaid.message) ||
+                  (targetAgentId && shellState.pendingChatMessage[targetAgentId]) ||
+                  (botInputEl && botInputEl.value.trim()) ||
+                  "";
+                if (msgToResend && botInputEl && botSendForm) {
+                  botInputEl.value = msgToResend;
+                  showToast("Approved — sending message…");
+                  setTimeout(function () {
+                    try {
+                      if (typeof botSendForm.requestSubmit === "function") {
+                        botSendForm.requestSubmit();
+                      } else if (botSubmitBtn) {
+                        botSubmitBtn.click();
+                      }
+                    } catch (_) {}
+                  }, 60);
+                } else {
+                  showToast("Approved");
+                }
+              } else if (decision === "deny") {
+                if (botStatusEl) botStatusEl.textContent = isPaid ? "Paid cloud was denied. Nothing was sent online." : "Action denied.";
+                showToast("Denied");
+              } else {
+                showToast("Allowed");
+              }
+              setTimeout(syncInlineApprovals, 250);
+            } catch (err) {
+              allowBtn.disabled = false;
+              denyBtn.disabled = false;
+              noteEl.textContent = (err && err.message) ? err.message : "Could not record decision.";
+            }
+          }
+
+          allowBtn.addEventListener("click", function () { decide("allow"); });
+          denyBtn.addEventListener("click", function () { decide("deny"); });
+
+          inlineApprovalsEl.appendChild(
+            el("div", { class: "shell-inline-approval", "data-approval-id": item.id }, [
+              el("div", { class: "shell-inline-approval-copy" }, [
+                el("span", { class: "pill warn", text: isPaid ? "Paid cloud approval" : "Approval needed" }),
+                el("strong", { text: item.summary || "Action requires your approval" }),
+                reasonText ? el("div", { class: "shell-inline-approval-reason", text: reasonText }) : null,
+                noteEl
+              ]),
+              el("div", { class: "shell-inline-approval-actions" }, [allowBtn, denyBtn])
+            ])
+          );
+        });
+      }
+
+      async function syncInlineApprovals() {
+        try {
+          var data = await fetchJson("/api/approvals");
+          shellState.pendingApprovals = (data && Array.isArray(data.pending)) ? data.pending : [];
+          if (shellState.inlinePaidApproval && shellState.inlinePaidApproval.id) {
+            var stillPending = shellState.pendingApprovals.some(function (p) {
+              return p && p.id === shellState.inlinePaidApproval.id;
+            });
+            // Keep inlinePaidApproval only if it hasn't been decided yet
+            if (!stillPending && Array.isArray(data.items)) {
+              var resolved = data.items.some(function (it) {
+                return it && it.id === shellState.inlinePaidApproval.id && it.state && it.state !== "pending";
+              });
+              if (resolved) shellState.inlinePaidApproval = null;
+            }
+          }
+          renderInlineApprovals();
+        } catch (_) {}
+
+        // Also check /api/agents/:id/pending so agent tool approvals stay synced
+        try {
+          var a = activeAgentObj();
+          if (a && shellState.panel === "bot-chat") {
+            await fetchJson("/api/agents/" + encodeURIComponent(a.id) + "/pending");
+          }
+        } catch (_) {}
+      }
+
+      // Hook #bot-send submit (capture phase) for plain-word media detection & pending message tracking
+      if (botSendForm && botInputEl) {
+        botSendForm.addEventListener("submit", function (ev) {
+          var text = (botInputEl.value || "").trim();
+          var intent = detectMediaIntent(text);
+          if (intent) {
+            ev.preventDefault();
+            ev.stopImmediatePropagation();
+            closeComposerMenu();
+            if (!intent.prompt) {
+              openMediaDock(intent.category, "");
+            } else {
+              botInputEl.value = "";
+              startMediaGeneration(intent.category, intent.prompt);
+            }
+            return;
+          }
+          var a = activeAgentObj();
+          if (a && text) {
+            shellState.pendingChatMessage[a.id] = text;
+          }
+        }, true);
+      }
+
+      // Non-invasively observe /api/agents/:id/chat responses for paid-cloud approvals & file cards
+      if (window.fetch && !window.__shellFetchHooked) {
+        window.__shellFetchHooked = true;
+        var origFetch = window.fetch.bind(window);
+        window.fetch = function (input, init) {
+          var urlStr = typeof input === "string" ? input : (input && input.url ? input.url : "");
+          var chatMatch = urlStr.match(/\/api\/agents\/([^/?#]+)\/chat(?:\?|$)/);
+          var sentMessage = "";
+          if (chatMatch && init && typeof init.body === "string") {
+            try {
+              var parsedBody = JSON.parse(init.body);
+              if (parsedBody && typeof parsedBody.message === "string") {
+                sentMessage = parsedBody.message.trim();
+              }
+            } catch (_) {}
+          }
+          var promise = origFetch(input, init);
+          if (chatMatch) {
+            var agentId = decodeURIComponent(chatMatch[1]);
+            if (sentMessage) shellState.pendingChatMessage[agentId] = sentMessage;
+            promise.then(function (res) {
+              if (!res || !res.ok || typeof res.clone !== "function") return;
+              res.clone().json().then(function (data) {
+                if (!data || typeof data !== "object") return;
+                if ((data.needs_paid_approval || data.pending_paid_approval) && data.approval_id) {
+                  shellState.inlinePaidApproval = {
+                    id: data.approval_id,
+                    kind: "paid_cloud",
+                    summary: data.reply || "Paid cloud AI requires your approval before sending online.",
+                    reason: (data.route && data.route.reason) || "",
+                    agentId: agentId,
+                    message: sentMessage || shellState.pendingChatMessage[agentId] || ""
+                  };
+                  renderInlineApprovals();
+                  setTimeout(syncInlineApprovals, 150);
+                } else {
+                  if (Array.isArray(data.files) && data.files.length) {
+                    rememberAgentFiles(agentId, data.files);
+                  }
+                  scheduleSyncThreadFileCards();
+                  setTimeout(function () {
+                    loadOverviewCompactLists();
+                    if (shellState.activeSideTab === "files") loadSideFiles();
+                  }, 250);
+                }
+              }).catch(function () {});
+            }).catch(function () {});
+          }
+          return promise;
+        };
       }
 
       // ==================== 6. Build Simple New Agent Modal ====================
@@ -671,6 +2004,15 @@
         id: "shell-new-purpose",
         placeholder: "Describe what this agent should help you with…"
       });
+      var newPrivateInput = el("input", {
+        id: "shell-new-private",
+        type: "checkbox"
+      });
+      var newPrivateTouched = false;
+      var newPrivateRow = el("label", { class: "shell-new-private-toggle", for: "shell-new-private" }, [
+        newPrivateInput,
+        el("span", { text: "Keep private on this PC (never sent online)" })
+      ]);
       var newStatusEl = el("p", { id: "shell-new-status", role: "status" });
       var newCancelBtn = el("button", { type: "button", class: "ghost", text: "Cancel" });
       var newSubmitBtn = el("button", {
@@ -706,6 +2048,7 @@
             el("label", { for: "shell-new-purpose", text: "What is it for?" }),
             newPurposeInput
           ]),
+          newPrivateRow,
           el("div", { class: "shell-auto-callout", text: "AI: Auto. Picks the best fit for this PC and keeps private work on this PC." }),
           el("details", { class: "shell-modal-advanced" }, [
             el("summary", { text: "Advanced (optional)" }),
@@ -765,13 +2108,13 @@
       ]);
 
       // Box 2: Free cloud AI
-      var cloudPill = el("span", { class: "pill off shell-box-st", text: "0 of 4 connected" });
+      var cloudPill = el("span", { class: "pill off shell-box-st", text: "0 of 4 keys saved" });
       var cloudServiceRows = {};
       var cloudSubServiceRows = {};
       var cloudServiceList = el("div", { class: "shell-service-list" });
       var cloudSubServiceList = el("div", { class: "shell-service-list shell-sub-service-list" });
       ["Gemini", "Groq", "NVIDIA NIM", "OpenRouter"].forEach(function (svc) {
-        var stateSpan = el("span", { class: "shell-service-state no", text: "○ Not connected" });
+        var stateSpan = el("span", { class: "shell-service-state no", text: "○ No key saved" });
         cloudServiceRows[svc] = stateSpan;
         cloudServiceList.appendChild(
           el("div", { class: "shell-service-row" }, [
@@ -779,7 +2122,7 @@
             stateSpan
           ])
         );
-        var subStateSpan = el("span", { class: "shell-service-state no", text: "○ Not connected" });
+        var subStateSpan = el("span", { class: "shell-service-state no", text: "○ No key saved" });
         cloudSubServiceRows[svc] = subStateSpan;
         cloudSubServiceList.appendChild(
           el("div", { class: "shell-service-row" }, [
@@ -826,17 +2169,20 @@
 
       // Box 4: Servers & other computers
       var serversCountDd = el("dd", { text: "0 computers" });
+      var serversCloudDd = el("dd", { text: "Not set up" });
+      var serversPill = el("span", { class: "pill off shell-box-st", text: "Not set up" });
       var serversManageBtn = el("button", { type: "button", id: "shell-open-servers", class: "primary", text: "Manage servers" });
       var serversCopyBtn = el("button", { type: "button", class: "ghost", text: "Copy cloud server setup message" });
 
       var serversBox = el("div", { class: "shell-ai-box", "data-open-subview": "servers" }, [
         el("h3", { text: "Servers & other computers" }),
-        el("span", { class: "pill off shell-box-st", text: "Optional" }),
+        serversPill,
         el("p", { text: "Keep agents running while this PC is off, and move files between your computers over your private link." }),
         el("dl", { class: "shell-box-dl" }, [
-          el("dt", { text: "Cloud server" }), el("dd", { text: "Oracle Always Free, $0" }),
-          el("dt", { text: "Connected" }), serversCountDd
+          el("dt", { text: "Connected" }), serversCountDd,
+          el("dt", { text: "Cloud server" }), serversCloudDd
         ]),
+        el("p", { class: "shell-box-hint", text: "Optional setup: connect another PC or a free cloud server (such as Oracle Always Free, $0)." }),
         el("div", { class: "shell-ai-box-actions" }, [serversManageBtn, serversCopyBtn])
       ]);
 
@@ -932,6 +2278,138 @@
         pcComfyNote
       ]);
 
+      // Stage 2 Feature 6: Simple UI in This PC (#shell-pc-view) for ComfyUI folder & custom workflow
+      var comfyDirInput = el("input", {
+        type: "text",
+        id: "shell-comfy-dir-input",
+        placeholder: "Path to your ComfyUI folder (e.g. C:\\ComfyUI or /home/user/ComfyUI)"
+      });
+      var comfyDirSaveBtn = el("button", {
+        type: "button",
+        id: "shell-comfy-dir-save",
+        class: "primary",
+        text: "Save folder"
+      });
+      var comfyDirStatus = el("div", { id: "shell-comfy-dir-status", class: "shell-comfy-status", role: "status" });
+
+      var wfNameInput = el("input", {
+        type: "text",
+        id: "shell-wf-name",
+        placeholder: "Workflow name (e.g. My Flux image)"
+      });
+      var wfCatSelect = el("select", { id: "shell-wf-cat" }, [
+        el("option", { value: "image", text: "Image" }),
+        el("option", { value: "video", text: "Video" })
+      ]);
+      var wfPathInput = el("input", {
+        type: "text",
+        id: "shell-wf-path",
+        placeholder: "Path to ComfyUI API workflow JSON file"
+      });
+      var wfNodeInput = el("input", {
+        type: "text",
+        id: "shell-wf-node",
+        placeholder: "Prompt node ID (optional, e.g. 6)"
+      });
+      var wfSaveBtn = el("button", {
+        type: "button",
+        id: "shell-wf-save",
+        class: "primary",
+        text: "Save workflow"
+      });
+      var wfStatus = el("div", { id: "shell-wf-status", class: "shell-comfy-status", role: "status" });
+
+      comfyDirSaveBtn.addEventListener("click", async function () {
+        var dir = comfyDirInput.value.trim();
+        if (!dir) {
+          comfyDirStatus.textContent = "Enter the full path to your ComfyUI folder.";
+          comfyDirInput.focus();
+          return;
+        }
+        comfyDirSaveBtn.disabled = true;
+        comfyDirStatus.textContent = "Saving…";
+        try {
+          var res = await fetchJson("/api/local-models/comfyui-dir", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ comfyui_dir: dir })
+          });
+          comfyDirStatus.textContent = (res && res.message) || "Saved ComfyUI folder.";
+          showToast("Saved ComfyUI folder");
+          syncLocalModelsSummary();
+        } catch (err) {
+          comfyDirStatus.textContent = (err && err.message) ? err.message : "Could not save ComfyUI folder.";
+        } finally {
+          comfyDirSaveBtn.disabled = false;
+        }
+      });
+
+      wfSaveBtn.addEventListener("click", async function () {
+        var name = wfNameInput.value.trim();
+        var category = wfCatSelect.value || "image";
+        var wfPath = wfPathInput.value.trim();
+        var promptNode = wfNodeInput.value.trim();
+        if (!name || !wfPath) {
+          wfStatus.textContent = "Enter both a workflow name and the workflow JSON path.";
+          return;
+        }
+        wfSaveBtn.disabled = true;
+        wfStatus.textContent = "Saving…";
+        try {
+          var payload = {
+            name: name,
+            category: category,
+            workflow_path: wfPath
+          };
+          if (promptNode) payload.prompt_node_id = promptNode;
+          var res = await fetchJson("/api/local-models/media/custom-workflow", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          wfStatus.textContent = (res && res.message) || ("Saved custom workflow " + name + ".");
+          showToast("Saved workflow " + name);
+        } catch (err) {
+          wfStatus.textContent = (err && err.message) ? err.message : "Could not save custom workflow.";
+        } finally {
+          wfSaveBtn.disabled = false;
+        }
+      });
+
+      var pcComfySetupCard = el("div", { class: "card shell-sub-card", id: "shell-comfy-setup" }, [
+        el("div", { class: "shell-sub-card-head" }, [
+          el("h3", { text: "ComfyUI folder & custom workflows" })
+        ]),
+        el("div", { class: "shell-comfy-section" }, [
+          el("label", { for: "shell-comfy-dir-input", text: "ComfyUI folder path" }),
+          el("div", { class: "shell-comfy-row" }, [comfyDirInput, comfyDirSaveBtn]),
+          comfyDirStatus
+        ]),
+        el("div", { class: "shell-comfy-section shell-comfy-wf-section" }, [
+          el("h4", { text: "Add custom ComfyUI workflow" }),
+          el("div", { class: "shell-comfy-wf-grid" }, [
+            el("label", { class: "shell-comfy-field" }, [
+              el("span", { text: "Name" }),
+              wfNameInput
+            ]),
+            el("label", { class: "shell-comfy-field" }, [
+              el("span", { text: "Category" }),
+              wfCatSelect
+            ]),
+            el("label", { class: "shell-comfy-field shell-comfy-span2" }, [
+              el("span", { text: "Workflow JSON path" }),
+              wfPathInput
+            ]),
+            el("label", { class: "shell-comfy-field shell-comfy-span2" }, [
+              el("span", { text: "Prompt node ID (optional)" }),
+              wfNodeInput
+            ])
+          ]),
+          el("div", { class: "shell-comfy-row" }, [wfSaveBtn]),
+          wfStatus
+        ])
+      ]);
+
       var pcLocalAiState = el("p", { class: "muted", text: "Optional local AI can suggest snapshot names and one-line summaries when Ollama is running." });
       var pcLocalAiLinkBtn = el("button", {
         type: "button",
@@ -966,12 +2444,13 @@
         pcModelsSlot,
         pcOllamaSlot,
         pcComfyCard,
+        pcComfySetupCard,
         pcLocalAiCard
       ]);
 
       // --- Sub-view 2: Free cloud AI (#shell-cloud-view) ---
       var cloudBackBtn = el("button", { type: "button", id: "shell-cloud-back", class: "shell-back-btn", text: "← AI setup" });
-      var cloudSubPill = el("span", { class: "pill off", text: "0 of 4 connected" });
+      var cloudSubPill = el("span", { class: "pill off", text: "0 of 4 keys saved" });
       var cloudSetupSlot = el("div", { id: "shell-cloud-setup-slot" });
       var cloudView = el("div", { id: "shell-cloud-view", class: "shell-ai-subview", hidden: true }, [
         cloudBackBtn,
@@ -1413,12 +2892,35 @@
         noAiGuide.hidden = !(noAiRunning && usesLocalStackOrOllama(a));
       }
 
+      function applyPrivateFeedConstraint(isPriv, hasAgent) {
+        if (isPriv) {
+          ovFeedSw.input.checked = false;
+          ovFeedSw.input.disabled = true;
+          ovFeedSw.row.classList.add("is-disabled");
+          ovFeedNote.hidden = false;
+
+          accFeed.checked = false;
+          accFeed.disabled = true;
+          accFeedRow.classList.add("is-disabled");
+          accFeedDesc.textContent = "Off for private agents";
+        } else {
+          ovFeedSw.input.disabled = !hasAgent;
+          ovFeedSw.row.classList.remove("is-disabled");
+          ovFeedNote.hidden = true;
+
+          accFeed.disabled = !hasAgent;
+          accFeedRow.classList.remove("is-disabled");
+          accFeedDesc.textContent = "Include recent Team feed context in replies.";
+        }
+      }
+
       function syncAgentPanel() {
         var a = activeAgentObj();
+        var isPriv = isAgentPrivate(a);
         panelAgentAvatar.textContent = a ? initials(a.name) : "A";
         panelAgentName.textContent = a ? a.name : "No agent selected";
         panelAgentSub.textContent = a
-          ? (a.private ? "Private · your agent" : "Ready · your agent")
+          ? (isPriv ? "Private · your agent" : "Ready · your agent")
           : "Select an agent";
 
         overviewDesc.textContent = (a && a.description) ? a.description : "No description set yet.";
@@ -1433,24 +2935,24 @@
         // Sync both Overview quick switches and Access tab controls
         accToolMode.disabled = !a;
         accPrivate.disabled = !a;
-        accFeed.disabled = !a;
         accFiles.disabled = !a;
         ovPrivSw.input.disabled = !a;
-        ovFeedSw.input.disabled = !a;
         ovFilesSw.input.disabled = !a;
 
         if (a) {
           accToolMode.value = a.tool_mode || "read-only";
-          accPrivate.checked = !!a.private;
-          accFeed.checked = !!a.read_workspace_chat;
+          accPrivate.checked = isPriv;
+          accFeed.checked = isPriv ? false : !!a.read_workspace_chat;
           accFiles.checked = !!a.read_workspace_files;
 
-          ovPrivSw.input.checked = !!a.private;
-          ovFeedSw.input.checked = !!a.read_workspace_chat;
+          ovPrivSw.input.checked = isPriv;
+          ovFeedSw.input.checked = isPriv ? false : !!a.read_workspace_chat;
           ovFilesSw.input.checked = !!a.read_workspace_files;
         }
+        applyPrivateFeedConstraint(isPriv, !!a);
         accStatus.textContent = "";
         ovAccStatus.textContent = "";
+        syncComposerMenuState();
 
         syncChrome();
       }
@@ -1777,7 +3279,7 @@
             pcDlChat.textContent = "Ollama · unknown";
           }
 
-          // Update Box 2: Free cloud AI (landing box + cloud sub-view, NO 'not tested')
+          // Update Box 2: Free cloud AI (landing box + cloud sub-view, NO 'connected' wording)
           var services = ["Gemini", "Groq", "NVIDIA NIM", "OpenRouter"];
           var savedCount = 0;
           services.forEach(function (svc) {
@@ -1785,11 +3287,11 @@
             if (isSaved) savedCount++;
             [cloudServiceRows[svc], cloudSubServiceRows[svc]].forEach(function (span) {
               if (!span) return;
-              span.textContent = isSaved ? "● Key saved" : "○ Not connected";
+              span.textContent = isSaved ? "● Key saved" : "○ No key saved";
               span.className = "shell-service-state " + (isSaved ? "ok" : "no");
             });
           });
-          var cloudBadgeText = savedCount + " of 4 connected";
+          var cloudBadgeText = savedCount + " of 4 keys saved";
           cloudPill.textContent = cloudBadgeText;
           cloudPill.className = "pill shell-box-st" + (savedCount > 0 ? "" : " off");
           cloudSubPill.textContent = cloudBadgeText;
@@ -1801,17 +3303,64 @@
         } catch (_) {}
       }
 
+      function renderServersBoxFromList(list) {
+        var arr = Array.isArray(list) ? list : [];
+        var online = arr.filter(function (x) { return x && x.online; });
+        var cloudServers = arr.filter(function (x) {
+          if (!x) return false;
+          var kind = String(x.kind || x.role || "").toLowerCase();
+          return kind.indexOf("cloud") !== -1 || kind.indexOf("oracle") !== -1 || kind === "server";
+        });
+        if (!arr.length) {
+          serversCountDd.textContent = "0 computers";
+          serversCloudDd.textContent = "Not set up";
+          serversPill.textContent = "Not set up";
+          serversPill.className = "pill off shell-box-st";
+          return;
+        }
+        var names = arr.map(function (x) { return x && x.name ? x.name : "Server"; }).slice(0, 3);
+        serversCountDd.textContent =
+          arr.length + (arr.length === 1 ? " computer" : " computers") +
+          (online.length ? " (" + online.length + " online)" : "") +
+          (names.length ? " · " + names.join(", ") : "");
+        if (cloudServers.length) {
+          var cNames = cloudServers.map(function (x) { return x.name || "Cloud server"; }).slice(0, 2);
+          serversCloudDd.textContent = cNames.join(", ") + (cloudServers.some(function (x) { return x.online; }) ? " (online)" : " (offline)");
+        } else {
+          serversCloudDd.textContent = "Not set up";
+        }
+        serversPill.textContent = online.length ? (online.length + " online") : (arr.length + " saved");
+        serversPill.className = "pill shell-box-st" + (online.length ? "" : " off");
+      }
+
       async function syncServersInfo() {
         try {
           var data = await fetchJson("/api/servers");
           shellState.serversInfo = data;
           var list = (data && Array.isArray(data.servers)) ? data.servers : [];
-          var online = list.filter(function (x) { return x && x.online; }).length;
-          if (!list.length) {
-            serversCountDd.textContent = "0 computers";
-          } else {
-            serversCountDd.textContent = list.length + (list.length === 1 ? " computer" : " computers") +
-              (online ? " (" + online + " online)" : "");
+          renderServersBoxFromList(list);
+          return;
+        } catch (_) {}
+        // Fallback: inspect #servers-list if /api/servers was unavailable
+        try {
+          var ul = $("servers-list");
+          if (ul) {
+            var items = Array.prototype.slice.call(ul.querySelectorAll("li"))
+              .map(function (li) { return (li.textContent || "").trim(); })
+              .filter(function (txt) { return txt && !/no servers connected/i.test(txt); });
+            if (!items.length) {
+              renderServersBoxFromList([]);
+            } else {
+              var parsed = items.map(function (txt) {
+                var parts = txt.split(":");
+                return {
+                  name: (parts[0] || "Server").trim(),
+                  online: /\bonline\b/i.test(txt),
+                  kind: /\bcloud\b/i.test(txt) ? "cloud" : "computer"
+                };
+              });
+              renderServersBoxFromList(parsed);
+            }
           }
         } catch (_) {}
       }
@@ -1822,7 +3371,7 @@
 
         var toolModeVal = accToolMode.value;
         var privVal = source === "overview" ? ovPrivSw.input.checked : accPrivate.checked;
-        var feedVal = source === "overview" ? ovFeedSw.input.checked : accFeed.checked;
+        var feedVal = privVal ? false : (source === "overview" ? ovFeedSw.input.checked : accFeed.checked);
         var filesVal = source === "overview" ? ovFilesSw.input.checked : accFiles.checked;
 
         // Keep both Overview and Access tab in immediate sync
@@ -1832,6 +3381,7 @@
         ovPrivSw.input.checked = privVal;
         ovFeedSw.input.checked = feedVal;
         ovFilesSw.input.checked = filesVal;
+        applyPrivateFeedConstraint(privVal, true);
 
         accStatus.textContent = "Saving…";
         ovAccStatus.textContent = "Saving…";
@@ -1847,7 +3397,7 @@
             tool_mode: toolModeVal,
             private: privVal,
             use_local_router: !!a.use_local_router,
-            read_workspace_chat: feedVal,
+            read_workspace_chat: privVal ? false : feedVal,
             read_workspace_files: filesVal
           };
           await fetchJson("/api/agents/" + encodeURIComponent(a.id), {
@@ -1908,36 +3458,67 @@
         setTimeout(selectFile, 120);
       }
 
+      async function fetchWorkspaceFiles() {
+        var sParam = "session=" + encodeURIComponent(currentSessionId());
+        var seen = {};
+        var combined = [];
+        var activeA = activeAgentObj();
+        var agentList = (activeA && Array.isArray(shellState.agentFiles[activeA.id])) ? shellState.agentFiles[activeA.id] : [];
+        agentList.forEach(function (fp) {
+          var clean = cleanWorkspacePath(fp);
+          if (!clean || seen[clean]) return;
+          seen[clean] = true;
+          combined.push({ path: clean, fromAgent: true });
+        });
+
+        function addEntries(data) {
+          var entries = (data && Array.isArray(data.entries)) ? data.entries : (Array.isArray(data) ? data : []);
+          entries.forEach(function (e) {
+            if (!e || e.is_dir) return;
+            var raw = typeof e === "string" ? e : (e.path || e.name || "");
+            var clean = cleanWorkspacePath(raw);
+            if (!clean || seen[clean]) return;
+            seen[clean] = true;
+            combined.push({ path: clean, fromAgent: false });
+          });
+        }
+
+        // Call real OSminiAI workspace listing route GET /v1/vfs?session=<session> first
+        var rootData = await fetchFirstOk(["/v1/vfs?" + sParam]);
+        addEntries(rootData);
+        // Also merge nested workspace files (e.g. media/...) via /v1/vfs/tree if available
+        var treeData = await fetchFirstOk(["/v1/vfs/tree?" + sParam]);
+        addEntries(treeData);
+        return combined;
+      }
+
       async function loadOverviewCompactLists() {
-        // Load up to 3 recent workspace files
+        // Load agent files + workspace files
         try {
-          var sParam = "session=" + encodeURIComponent(currentSessionId());
-          var fData = await fetchFirstOk(["/v1/vfs/tree?" + sParam, "/api/vfs/list?" + sParam]);
-          var entries = (fData && Array.isArray(fData.entries)) ? fData.entries : (Array.isArray(fData) ? fData : []);
-          var filesOnly = entries.filter(function (e) { return e && !e.is_dir; });
+          var filesOnly = await fetchWorkspaceFiles();
           ovFilesList.replaceChildren();
           if (!filesOnly.length) {
             ovFilesList.appendChild(el("div", { class: "shell-compact-empty", text: "No files in this workspace yet." }));
           } else {
-            filesOnly.slice(0, 3).forEach(function (entry) {
-              var fpath = entry.path || entry.name || String(entry);
+            filesOnly.slice(0, 4).forEach(function (entry) {
+              var fpath = entry.path;
               var label = fpath.split("/").pop() || fpath;
               ovFilesList.appendChild(
                 el("button", {
                   type: "button",
                   class: "shell-compact-row",
                   title: fpath,
-                  onclick: function () { openFileByPath(fpath); }
+                  onclick: function () { openFileViewer(fpath); }
                 }, [
                   el("span", { class: "shell-compact-name", text: label }),
-                  el("span", { class: "shell-compact-meta", text: "Open" })
+                  el("span", { class: "shell-compact-meta", text: entry.fromAgent ? "Agent · Open" : "Open" })
                 ])
               );
             });
           }
         } catch (_) {}
 
-        // Load up to 3 skills
+        // Load up to 3 skills (friendly display names)
         try {
           var sData = await fetchFirstOk(["/v1/skills", "/api/skills"]);
           var list = (sData && Array.isArray(sData.skills)) ? sData.skills : (Array.isArray(sData) ? sData : []);
@@ -1946,14 +3527,15 @@
             ovSkillsList.appendChild(el("div", { class: "shell-compact-empty", text: "No skills installed yet." }));
           } else {
             list.slice(0, 3).forEach(function (sk) {
-              var name = sk.name || String(sk);
+              var slug = sk.name || String(sk);
               ovSkillsList.appendChild(
                 el("button", {
                   type: "button",
                   class: "shell-compact-row",
-                  onclick: function () { openSkillByName(name); }
+                  "data-skill-slug": slug,
+                  onclick: function () { openSkillByName(slug); }
                 }, [
-                  el("span", { class: "shell-compact-name", text: name }),
+                  el("span", { class: "shell-compact-name", text: formatSkillName(slug) }),
                   el("span", { class: "shell-compact-meta", text: "Run" })
                 ])
               );
@@ -1973,19 +3555,19 @@
             return;
           }
           list.forEach(function (sk) {
-            var name = sk.name || String(sk);
+            var slug = sk.name || String(sk);
             var desc = sk.description || "";
             skillsListBox.appendChild(
               el("div", { class: "shell-mini-item" }, [
                 el("div", { class: "shell-mini-item-top" }, [
-                  el("span", { class: "shell-mini-item-title", text: name })
+                  el("span", { class: "shell-mini-item-title", text: formatSkillName(slug) })
                 ]),
                 desc ? el("div", { class: "shell-mini-item-desc", text: desc }) : null,
                 el("button", {
                   type: "button",
                   class: "primary",
                   text: "Open & run",
-                  onclick: function () { openSkillByName(name); }
+                  onclick: function () { openSkillByName(slug); }
                 })
               ])
             );
@@ -1998,28 +3580,34 @@
       async function loadSideFiles() {
         filesListBox.replaceChildren(el("div", { class: "shell-empty-hint", text: "Loading files…" }));
         try {
-          var sParam = "session=" + encodeURIComponent(currentSessionId());
-          var data = await fetchFirstOk(["/v1/vfs/tree?" + sParam, "/api/vfs/list?" + sParam]);
-          var entries = (data && Array.isArray(data.entries)) ? data.entries : (Array.isArray(data) ? data : []);
-          var filesOnly = entries.filter(function (e) { return e && !e.is_dir; });
+          var filesOnly = await fetchWorkspaceFiles();
           filesListBox.replaceChildren();
           if (!filesOnly.length) {
             filesListBox.appendChild(el("div", { class: "shell-empty-hint", text: "No files in this workspace yet." }));
             return;
           }
           filesOnly.slice(0, 30).forEach(function (entry) {
-            var fpath = entry.path || entry.name || String(entry);
+            var fpath = entry.path;
             filesListBox.appendChild(
               el("div", { class: "shell-mini-item" }, [
                 el("div", { class: "shell-mini-item-top" }, [
-                  el("span", { class: "shell-mini-item-title", text: fpath })
+                  el("span", { class: "shell-mini-item-title", text: fpath }),
+                  entry.fromAgent ? el("span", { class: "pill", text: "Agent" }) : null
                 ]),
-                el("button", {
-                  type: "button",
-                  class: "ghost",
-                  text: "Open file",
-                  onclick: function () { openFileByPath(fpath); }
-                })
+                el("div", { class: "shell-mini-item-actions" }, [
+                  el("button", {
+                    type: "button",
+                    class: "ghost",
+                    text: "Open",
+                    onclick: function () { openFileViewer(fpath); }
+                  }),
+                  el("button", {
+                    type: "button",
+                    class: "ghost",
+                    text: "Save",
+                    onclick: function () { downloadWorkspaceFile(fpath); }
+                  })
+                ])
               ])
             );
           });
@@ -2307,10 +3895,23 @@
       }
 
       // ==================== 10. New Agent Modal Logic ====================
+      function maybeAutoDetectPrivate() {
+        if (newPrivateTouched) return;
+        var combined = (newNameInput.value || "") + " " + (newPurposeInput.value || "");
+        newPrivateInput.checked = SENSITIVE_PRIVATE_RE.test(combined);
+      }
+      newNameInput.addEventListener("input", maybeAutoDetectPrivate);
+      newPurposeInput.addEventListener("input", maybeAutoDetectPrivate);
+      newPrivateInput.addEventListener("change", function () {
+        newPrivateTouched = true;
+      });
+
       newAgentBtn.addEventListener("click", function () {
         document.body.classList.remove("sidebar-open");
         newNameInput.value = "";
         newPurposeInput.value = "";
+        newPrivateInput.checked = false;
+        newPrivateTouched = false;
         newStatusEl.textContent = "";
         newSubmitBtn.disabled = false;
         newSubmitBtn.textContent = "Create and start chatting";
@@ -2367,6 +3968,7 @@
           newNameInput.focus();
           return;
         }
+        var isPrivate = !!newPrivateInput.checked;
         newSubmitBtn.disabled = true;
         newSubmitBtn.textContent = "Creating…";
         newStatusEl.textContent = "";
@@ -2376,13 +3978,20 @@
             rec = await fetchJson("/api/agents/recommend", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ name: name, instructions: purpose })
+              body: JSON.stringify({
+                name: name,
+                instructions: purpose,
+                privacy: isPrivate ? "private" : "not-private"
+              })
             });
           } catch (_) {
             rec = null;
           }
 
-          var model = (rec && rec.recommendation && rec.recommendation.model) || "reason-smart";
+          var recModel = (rec && rec.recommendation && rec.recommendation.model) || "";
+          var model = isPrivate
+            ? (recModel || "local-private")
+            : ((recModel && recModel !== "local-private") ? recModel : "reason-smart");
           var created = await fetchJson("/api/agents", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -2394,9 +4003,9 @@
               model: model,
               tool_mode: "ask",
               use_local_router: true,
-              private: Boolean(rec && rec.recommendation && rec.recommendation.model === "local-private"),
-              read_workspace_chat: true,
-              read_workspace_files: true
+              private: isPrivate,
+              read_workspace_chat: false,
+              read_workspace_files: false
             })
           });
 
@@ -2455,6 +4064,8 @@
             syncAgents();
             syncStackStatus();
             loadOverviewCompactLists();
+            scheduleSyncThreadFileCards();
+            syncInlineApprovals();
             if (shellState.activeSideTab === "skills") loadSideSkills();
             else if (shellState.activeSideTab === "files") loadSideFiles();
             else if (shellState.activeSideTab === "activity") loadSideActivity();
@@ -2471,8 +4082,12 @@
       var botSelectEl = $("bot-select");
       if (botSelectEl) {
         botSelectEl.addEventListener("change", function () {
+          closeChatDock();
           syncAgentPanel();
           loadOverviewCompactLists();
+          scheduleSyncThreadFileCards();
+          syncInlineApprovals();
+          if (shellState.activeSideTab === "files") loadSideFiles();
         });
         if (window.MutationObserver) {
           var obs = new MutationObserver(function () {
@@ -2551,18 +4166,23 @@
       syncServersInfo();
       syncLocalModelsSummary();
       loadOverviewCompactLists();
+      scheduleSyncThreadFileCards();
+      syncInlineApprovals();
 
-      // Background refresh to keep sidebar & status boxes fresh
+      // Background refresh to keep sidebar, approvals & status boxes fresh
       setInterval(function () {
         if (document.hidden) return;
         syncTeam();
+        if (shellState.panel === "bot-chat") {
+          syncInlineApprovals();
+        }
         if (shellState.panel === "bot-chat" || shellState.panel === "free-stack") {
           syncStackStatus();
         }
         if (shellState.panel === "free-stack") {
           syncServersInfo();
         }
-      }, 6000);
+      }, 3000);
     } catch (_) {
       // Never throw unhandled errors on startup
     }

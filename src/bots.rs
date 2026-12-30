@@ -1564,7 +1564,26 @@ async fn drive<F: std::future::Future<Output = Response>>(
                 &secrets.text(&result.unwrap_or_else(|e| format!("Error: {e}"))),
                 4000,
             );
-            t.steps.push(json!({"tool":name,"args_summary":clip(&args.to_string(),160),"ok":ok,"output_preview":clip(&output,600)}));
+            let mut step = json!({
+                "tool": name,
+                "args_summary": clip(&args.to_string(), 160),
+                "ok": ok,
+                "output_preview": clip(&output, 600),
+            });
+            if ok {
+                if let Some(p) = args["path"].as_str().or_else(|| args["file_path"].as_str()) {
+                    let clean = p.trim();
+                    if !clean.is_empty()
+                        && !step["args_summary"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains(clean)
+                    {
+                        step["path"] = json!(clean);
+                    }
+                }
+            }
+            t.steps.push(step);
             if approved == Some(false) {
                 break "Action denied. No further tools ran.".into();
             }
@@ -1751,19 +1770,217 @@ async fn drive<F: std::future::Future<Output = Response>>(
             &secrets,
         );
     }
+    let extracted_files = extract_files_from_tool_steps(&t.steps);
     db(home, true, |rows| {
         let current = find(rows, &a.id)?;
         if current.agent != *a || current.messages != r.messages {
             return Err(conflict());
         }
         if pending.is_none() {
-            current.messages.extend([t.user,json!({"role":"assistant","content":reply,"context":t.attached,"tool_steps":t.steps})]);
+            let mut assistant_msg = json!({
+                "role": "assistant",
+                "content": reply,
+                "context": t.attached,
+                "tool_steps": t.steps,
+            });
+            if !extracted_files.is_empty() {
+                assistant_msg["files"] = json!(extracted_files);
+            }
+            current.messages.extend([t.user, assistant_msg]);
         }
         current.pending_approval = pending;
         Ok(Json(
-            json!({"reply":reply,"context":t.attached,"tool_steps":t.steps,"pending_approval":current.pending_approval.as_ref().map(PendingApproval::public),"escalated_to_cloud":escalated_to_cloud}),
+            json!({"reply":reply,"context":t.attached,"tool_steps":t.steps,"files":extracted_files,"pending_approval":current.pending_approval.as_ref().map(PendingApproval::public),"escalated_to_cloud":escalated_to_cloud}),
         ))
     })
+}
+
+fn clean_workspace_file_path(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | ']' | '}'))
+        .replace('\\', "/");
+    let stripped = trimmed
+        .trim_start_matches("./")
+        .trim_start_matches('/');
+    if stripped.is_empty()
+        || stripped == "."
+        || stripped.len() > 240
+        || stripped.starts_with('-')
+        || stripped.contains("..")
+        || stripped.contains("://")
+        || stripped.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+fn push_unique_path(out: &mut Vec<String>, raw: &str) {
+    if let Some(clean) = clean_workspace_file_path(raw) {
+        if !out.iter().any(|existing| existing == &clean) {
+            out.push(clean);
+        }
+    }
+}
+
+fn extract_json_path_fields(val: &Value, out: &mut Vec<String>) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    for key in ["workspace_path", "path", "file_path", "output_path"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            push_unique_path(out, s);
+        }
+    }
+    if let Some(job) = obj.get("job") {
+        extract_json_path_fields(job, out);
+    }
+}
+
+fn looks_like_relative_file_path(s: &str) -> bool {
+    if s.is_empty() || s.contains(' ') || s.contains("://") || s.contains('\n') || s.contains('\r') {
+        return false;
+    }
+    if s.contains('/') {
+        let parts: Vec<&str> = s.split('/').collect();
+        return parts.iter().all(|p| !p.is_empty());
+    }
+    if let Some((stem, ext)) = s.rsplit_once('.') {
+        return !stem.is_empty()
+            && (1..=8).contains(&ext.len())
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+    }
+    false
+}
+
+fn extract_paths_from_text(text: &str, out: &mut Vec<String>) {
+    let parsed_json_obj = match serde_json::from_str::<Value>(text) {
+        Ok(parsed) if parsed.is_object() => {
+            extract_json_path_fields(&parsed, out);
+            true
+        }
+        _ => false,
+    };
+
+    if parsed_json_obj {
+        return;
+    }
+
+    // Extract JSON key-value pairs even if args_summary/output_preview was truncated.
+    for key in [
+        "\"workspace_path\"",
+        "\"file_path\"",
+        "\"output_path\"",
+        "\"path\"",
+    ] {
+        let mut rest = text;
+        while let Some(idx) = rest.find(key) {
+            let after_key = &rest[idx + key.len()..];
+            let trimmed = after_key.trim_start();
+            if let Some(after_colon) = trimmed.strip_prefix(':') {
+                let val_part = after_colon.trim_start();
+                if let Some(quoted) = val_part.strip_prefix('"') {
+                    if let Some(end) = quoted.find('"') {
+                        push_unique_path(out, &quoted[..end]);
+                    }
+                }
+            }
+            rest = after_key;
+        }
+    }
+
+    // Extract key=value patterns such as path=docs/readme.md
+    for key in ["workspace_path=", "file_path=", "output_path=", "path="] {
+        let mut rest = text;
+        while let Some(idx) = rest.find(key) {
+            let after = &rest[idx + key.len()..];
+            let token = if let Some(quoted) = after.strip_prefix('"') {
+                quoted.split('"').next().unwrap_or("")
+            } else if let Some(quoted) = after.strip_prefix('\'') {
+                quoted.split('\'').next().unwrap_or("")
+            } else {
+                after
+                    .split(|c: char| {
+                        c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '}' | '"' | '\'')
+                    })
+                    .next()
+                    .unwrap_or("")
+            };
+            push_unique_path(out, token);
+            rest = after;
+        }
+    }
+
+    // Extract workspace media/... paths (avoid matching inside URLs like https://.../media/foo)
+    {
+        let mut rest = text;
+        while let Some(idx) = rest.find("media/") {
+            let prev_ok = idx == 0
+                || matches!(
+                    rest[..idx].chars().next_back(),
+                    Some(c) if c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '=' | '(' | '[' | '{')
+                );
+            if prev_ok {
+                let after = &rest[idx..];
+                let token = after
+                    .split(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | ']' | '}')
+                    })
+                    .next()
+                    .unwrap_or("");
+                if token.len() > "media/".len() {
+                    push_unique_path(out, token);
+                }
+            }
+            rest = &rest[idx + "media/".len()..];
+        }
+    }
+
+    // Extract quoted relative file paths from plain text output (skip JSON keys immediately followed by ':')
+    if !text.trim_start().starts_with('{') {
+        for quote in ['"', '\''] {
+            let mut rest = text;
+            while let Some(start) = rest.find(quote) {
+                let after_start = &rest[start + 1..];
+                let Some(end) = after_start.find(quote) else {
+                    break;
+                };
+                let candidate = &after_start[..end];
+                let after_end = &after_start[end + 1..];
+                let is_json_key = after_end.trim_start().starts_with(':');
+                if !is_json_key && looks_like_relative_file_path(candidate) {
+                    push_unique_path(out, candidate);
+                }
+                rest = after_end;
+            }
+        }
+    }
+}
+
+fn extract_files_from_tool_steps(steps: &[Value]) -> Vec<String> {
+    let mut out = Vec::new();
+    for step in steps {
+        if step["ok"].as_bool() != Some(true) {
+            continue;
+        }
+        let tool = step["tool"].as_str().unwrap_or("");
+        if !matches!(
+            tool,
+            "vfs_write" | "vfs_append" | "write_file" | "edit_file" | "media_generate"
+        ) {
+            continue;
+        }
+        extract_json_path_fields(step, &mut out);
+        if let Some(args_summary) = step["args_summary"].as_str() {
+            extract_paths_from_text(args_summary, &mut out);
+        }
+        if let Some(output_preview) = step["output_preview"].as_str() {
+            extract_paths_from_text(output_preview, &mut out);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3531,5 +3748,89 @@ mod local_models_run_tests {
             saw_active_during_send,
             "OllamaRunGuard must increment ACTIVE_OLLAMA_RUNS during Ollama inference"
         );
+    }
+
+    #[tokio::test]
+    async fn assistant_messages_persist_extracted_files_from_tool_steps() {
+        let steps = vec![
+            json!({
+                "tool": "vfs_write",
+                "args_summary": "{\"content\":\"hello\",\"path\":\"notes/plan.md\"}",
+                "ok": true,
+                "output_preview": "{\"ok\":true}"
+            }),
+            json!({
+                "tool": "write_file",
+                "args_summary": "path=reports/q1.txt",
+                "ok": true,
+                "output_preview": "wrote reports/q1.txt"
+            }),
+            json!({
+                "tool": "edit_file",
+                "args_summary": "{\"file_path\":\"src/helper.js\"}",
+                "ok": true,
+                "output_preview": "updated"
+            }),
+            json!({
+                "tool": "media_generate",
+                "args_summary": "{\"category\":\"image\",\"prompt\":\"sunset\"}",
+                "ok": true,
+                "output_preview": "{\"ok\":true,\"workspace_path\":\"media/image-001.png\"}"
+            }),
+            json!({
+                "tool": "media_generate",
+                "args_summary": "{\"category\":\"video\",\"prompt\":\"waves\"}",
+                "ok": true,
+                "output_preview": "Saved video to media/video-002.mp4"
+            }),
+            json!({
+                "tool": "vfs_write",
+                "args_summary": "{\"path\":\"ignored-failed.txt\"}",
+                "ok": false,
+                "output_preview": "Error: denied"
+            }),
+            json!({
+                "tool": "vfs_read",
+                "args_summary": "{\"path\":\"ignored-read.txt\"}",
+                "ok": true,
+                "output_preview": "contents"
+            }),
+        ];
+        assert_eq!(
+            extract_files_from_tool_steps(&steps),
+            vec![
+                "notes/plan.md",
+                "reports/q1.txt",
+                "src/helper.js",
+                "media/image-001.png",
+                "media/video-002.mp4",
+            ]
+        );
+
+        // Verify persisted assistant messages in agent history carry the `files` array.
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::companion::team::tests::state(tmp.path()).await;
+        let id = setup(&s, "auto").await;
+        let mut first = true;
+        let res = converse(s.clone(), id.clone(), ask(), |_| {
+            let response = if first {
+                first = false;
+                calls(vec![(
+                    "vfs_write",
+                    json!({"path": "out/report.md", "content": "summary body"}),
+                )])
+            } else {
+                done()
+            };
+            std::future::ready(response)
+        })
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(res["files"], json!(["out/report.md"]));
+        let history = messages(State(s.clone()), Path(id)).await.unwrap().0;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1]["role"], "assistant");
+        assert_eq!(history[1]["files"], json!(["out/report.md"]));
     }
 }

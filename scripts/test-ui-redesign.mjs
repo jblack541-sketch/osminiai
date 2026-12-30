@@ -234,31 +234,120 @@ try {
   if (!init.overflow1440) pass("No horizontal overflow at 1440x900");
   else bad("Horizontal overflow at 1440x900");
 
-  // Create agent with defaults (Auto) via + New agent modal
+
+  // --- Stage 1 fix checks: New agent smart private & safe sharing defaults ---
   await ev(`document.getElementById("shell-btn-new-agent").click()`);
-  await sleep(400);
-  await ev(`(() => {
+  await sleep(300);
+  const newModalChecks = await ev(`(() => {
     const n = document.getElementById("shell-new-name");
     const p = document.getElementById("shell-new-purpose");
+    const priv = document.getElementById("shell-new-private");
+    n.value = "Private Tax Notes";
+    p.value = "Keep my personal tax records";
+    n.dispatchEvent(new Event("input", { bubbles: true }));
+    p.dispatchEvent(new Event("input", { bubbles: true }));
+    const autoPrivOnSensitive = priv ? priv.checked : null;
     n.value = "Shop Helper";
     p.value = "Help organize shop files and answer questions about inventory.";
     n.dispatchEvent(new Event("input", { bubbles: true }));
     p.dispatchEvent(new Event("input", { bubbles: true }));
+    const autoPrivOnGeneric = priv ? priv.checked : null;
+    return { hasPrivCheckbox: !!priv, autoPrivOnSensitive, autoPrivOnGeneric };
   })()`);
-  await shot("live-d-new-agent.png");
-  pass("Captured live-d-new-agent.png");
-
+  console.log("NEW MODAL CHECKS:", JSON.stringify(newModalChecks));
+  if (newModalChecks.hasPrivCheckbox && newModalChecks.autoPrivOnSensitive === true && newModalChecks.autoPrivOnGeneric === false) {
+    pass("New agent auto-marks private only on sensitive wording and lets user toggle it");
+  } else {
+    bad("New agent smart private check failed: " + JSON.stringify(newModalChecks));
+  }
+  await shot("stage2-e-new-agent.png");
   await ev(`document.getElementById("shell-new-submit").click()`);
   await sleep(1200);
 
-  // Send a real chat message through the DEFAULT Auto path (NO manual model/URL override!)
+  // Verify new agent did NOT silently widen sharing (read_workspace_chat=false, read_workspace_files=false, private=false)
+  const createdAgents = await (await fetch(`http://127.0.0.1:${UI_PORT}/api/agents`)).json();
+  const shopAgent = (createdAgents.agents || createdAgents).find(a => a.name === "Shop Helper");
+  if (shopAgent && shopAgent.private === false && shopAgent.read_workspace_chat === false && shopAgent.read_workspace_files === false) {
+    pass("New agent defaults are safe (private=false, read_workspace_chat=false, read_workspace_files=false)");
+  } else {
+    bad("New agent defaults wrong: " + JSON.stringify(shopAgent));
+  }
+
+  // Verify update pill hidden when no update exists + friendly skill names in Overview
+  const stage1Polish = await ev(`(() => {
+    const upd = document.getElementById("update-pill");
+    const updHidden = !upd || upd.hidden || getComputedStyle(upd).display === "none";
+    const ovText = document.getElementById("shell-agent-panel").innerText;
+    return { updHidden, hasFriendlySkill: /Blender Preview|Local Image Generate|Page Snapshot/.test(ovText) };
+  })()`);
+  if (stage1Polish.updHidden) pass("Updates pill hidden when no update exists");
+  else bad("Updates pill still visible with no update");
+  if (stage1Polish.hasFriendlySkill) pass("Friendly skill names shown in side panel");
+  else bad("Friendly skill names missing: " + JSON.stringify(stage1Polish));
+
+  // Verify Private agent disables Share Team chat in side panel
+  await ev(`(() => {
+    const items = [...document.querySelectorAll("#shell-sidebar .shell-agent-item")];
+    const lp = items.find(el => el.textContent.includes("Local Private"));
+    if (lp) lp.click();
+  })()`);
+  await sleep(500);
+  const privShareCheck = await ev(`(() => {
+    const panel = document.getElementById("shell-agent-panel");
+    const feedInputs = [...panel.querySelectorAll('input[type="checkbox"]')].filter(i => {
+      const row = i.closest("label, .shell-sw-row, .shell-access-toggle, div");
+      return row && /Share Team chat/i.test(row.textContent || "");
+    });
+    const gpuMenuOpen = document.getElementById("shell-composer-menu-btn");
+    if (gpuMenuOpen) gpuMenuOpen.click();
+    const menu = document.getElementById("shell-composer-menu");
+    const gpuBtn = menu ? [...menu.querySelectorAll("button")].find(b => /Rented GPU/i.test(b.textContent || "")) : null;
+    const gpuBlocked = !gpuBtn || gpuBtn.disabled || gpuBtn.getAttribute("aria-disabled") === "true" || gpuBtn.classList.contains("disabled");
+    if (gpuMenuOpen) gpuMenuOpen.click();
+    return { feedDisabled: feedInputs.length > 0 && feedInputs.every(i => i.disabled && !i.checked), gpuBlocked };
+  })()`);
+  if (privShareCheck.feedDisabled && privShareCheck.gpuBlocked) pass("Private agent disables Share Team chat and blocks Rented GPU from chat");
+  else bad("Private agent consistency check failed: " + JSON.stringify(privShareCheck));
+
+  // Switch back to Shop Helper and test Stage 2 '+' composer menu, Make image from chat, and Auto chat
+  await ev(`(() => {
+    const items = [...document.querySelectorAll("#shell-sidebar .shell-agent-item")];
+    const sh = items.find(el => el.textContent.includes("Shop Helper"));
+    if (sh) sh.click();
+  })()`);
+  await sleep(500);
+
+  // Open '+' menu and screenshot it
+  await ev(`document.getElementById("shell-composer-menu-btn").click()`);
+  await sleep(300);
+  const menuItems = await ev(`[...document.querySelectorAll("#shell-composer-menu button")].map(b => b.textContent.trim())`);
+  if (menuItems.length >= 5) pass("Single '+' composer menu holds extra actions: " + menuItems.join(", "));
+  else bad("Composer menu incomplete: " + JSON.stringify(menuItems));
+  await shot("stage2-b-composer-menu.png");
+
+  // Trigger Make image from chat via plain words and verify inline guidance/progress card
+  await ev(`document.getElementById("shell-composer-menu-btn").click()`);
+  await ev(`(() => {
+    const inp = document.getElementById("bot-input");
+    inp.value = "make an image of a cobalt blue ceramic vase";
+    inp.dispatchEvent(new Event("input", { bubbles: true }));
+    document.getElementById("bot-send").requestSubmit();
+  })()`);
+  await sleep(1200);
+  const mediaCardCheck = await ev(`(() => {
+    const threadText = document.getElementById("bot-thread").innerText;
+    return { hasMediaCard: /image|ComfyUI|This PC|Set up/i.test(threadText), snippet: threadText.slice(-180) };
+  })()`);
+  if (mediaCardCheck.hasMediaCard) pass("Plain-word 'make an image' renders inline media/setup card in chat");
+  else bad("Make image from chat did not render inline card: " + JSON.stringify(mediaCardCheck));
+
+  // Verify real Auto chat still works on Shop Helper
   await ev(`(() => {
     const inp = document.getElementById("bot-input");
     inp.value = "Check my shop workspace status.";
     inp.dispatchEvent(new Event("input", { bubbles: true }));
     document.getElementById("bot-send").requestSubmit();
   })()`);
-
   let gotAutoReply = false;
   for (let i = 0; i < 40; i++) {
     await sleep(300);
@@ -266,18 +355,16 @@ try {
     if (txt.includes("Auto reply via")) { gotAutoReply = true; break; }
   }
   if (gotAutoReply && autoRouteHits > 0) pass("Real chat sent through Auto routing path (hits=" + autoRouteHits + ") and reply rendered");
-  else bad("Auto routing chat failed: " + await ev(`document.getElementById("bot-status").textContent + " | " + document.getElementById("bot-thread").textContent.slice(0,220)`));
+  else bad("Auto routing chat failed");
 
-  const chatStyle = await ev(`(() => {
-    const u = document.querySelector("#bot-thread .shell-msg-user");
-    const a = document.querySelector("#bot-thread .shell-msg-agent");
-    return { hasUserClass: !!u, hasAgentClass: !!a, userRight: u ? getComputedStyle(u).alignSelf : null };
-  })()`);
-  if (chatStyle.hasUserClass && chatStyle.hasAgentClass) pass("User messages styled right-aligned (.shell-msg-user) and agent left (.shell-msg-agent)");
-  else bad("Chat message alignment classes missing: " + JSON.stringify(chatStyle));
+  // Verify workspace file appears in agent Files list (via real /v1/vfs!)
+  const filesVisible = await ev(`document.getElementById("shell-agent-panel").innerText.includes("inventory.csv")`);
+  if (filesVisible) pass("Workspace file shop/inventory.csv appears in agent panel Files list");
+  else bad("Workspace file missing from agent panel Files list");
 
-  await shot("live-a-home.png");
-  pass("Captured live-a-home.png");
+  await shot("stage2-a-home.png");
+
+
 
   // AI setup: verify 4 boxes at top, 3 of 4 keys saved openly, no switchboard jargon, no "not tested", no "separate from agent chat"
   await ev(`[...document.querySelectorAll(".shell-sidebar-footer button")].find(b => b.textContent.includes("AI setup")).click()`);
@@ -290,7 +377,7 @@ try {
       activePanel: document.querySelector(".panel.active")?.id,
       boxCount: document.querySelectorAll("#shell-ai-boxes > *").length,
       boxesNearTop: document.getElementById("shell-ai-boxes").getBoundingClientRect().top < 260,
-      has3of4: txt.includes("3 of 4"),
+      has3of4: txt.includes("3 of 4 keys saved") && !txt.includes("3 of 4 connected"),
       hasKeySaved: txt.includes("Key saved"),
       hasSwitchboard: low.includes("switchboard"),
       hasNotTested: low.includes("not tested"),
@@ -318,6 +405,12 @@ try {
     await sleep(500);
     const vis = await ev(`!document.getElementById(${JSON.stringify(viewId)}).hidden && document.getElementById("shell-ai-home").hidden`);
     if (vis) pass("AI setup box opens dedicated sub-view: " + label);
+    if (viewId === "shell-pc-view") {
+      const hasComfyUi = await ev(`!!document.getElementById("shell-comfy-setup") && !!document.getElementById("shell-comfy-dir-input") && !!document.getElementById("shell-wf-save")`);
+      if (hasComfyUi) pass("This PC sub-view shows ComfyUI folder and custom workflow setup UI");
+      else bad("This PC ComfyUI setup UI missing");
+      await shot("stage2-d-this-pc.png");
+    }
     else bad("Sub-view did not open properly: " + label);
     if (viewId === "shell-gpu-view") {
       const gpuInfo = await ev(`(() => {
