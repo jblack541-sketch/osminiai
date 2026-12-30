@@ -22,8 +22,8 @@ jobs:
         run: |
           mkdir -p out
           cargo test --locked --lib -- \
-            companion::team companion::remote modal_jobs approvals 2>&1 | tee out/cargo-test.log
-      - name: Build the real server binary used by the Android job
+            companion::team companion::remote modal_jobs approvals host 2>&1 | tee out/cargo-test.log
+      - name: Build the real server binary used by the Android jobs
         run: |
           cargo build --locked --bin osminiai
           cp target/debug/osminiai out/osminiai
@@ -49,20 +49,21 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - name: Set up Android SDK packages
+      - name: Set up Android SDK packages (platform, build-tools, and NDK for Tailscale AAR)
         run: |
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           SDKMGR="$(find "$SDK/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)"
+          if [ -z "$SDKMGR" ]; then
+            echo "sdkmanager not found under $SDK/cmdline-tools" >&2
+            exit 1
+          fi
+          echo "$(dirname "$SDKMGR")" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
           yes | "$SDKMGR" --sdk_root="$SDK" --licenses >/dev/null || true
           "$SDKMGR" --sdk_root="$SDK" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
-      - name: Android platform and NDK (the NDK builds the phone's Tailscale AAR)
-        run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - uses: actions/setup-go@v5
         with:
           go-version-file: tailnet/go.mod
@@ -80,11 +81,11 @@ jobs:
           bash tailnet/build.sh
           ls -l android/app/libs
       - uses: gradle/actions/setup-gradle@v4
-      - name: Start a real local osminiai server and pair a phone token
+      - name: Start a real local osminiai server, pair phone, and grant host phone-control
         run: |
           chmod +x rust-out/osminiai
           python3 scripts/android-e2e-server.py rust-out/osminiai "$RUNNER_TEMP/e2e" "$GITHUB_ENV"
-      - name: Build the debug APK and run Android unit and real-server tests
+      - name: Build the debug APK and run Android unit and real-server JVM tests
         working-directory: android
         run: ./gradlew --no-daemon --stacktrace assembleDebug testDebugUnitTest
       - name: Build test report JSON
@@ -102,6 +103,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
+          name: minitailnet-aar
+          path: android/app/libs/minitailnet.aar
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
           name: android-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: warn
@@ -113,4 +120,69 @@ jobs:
             android-gaps-report.json
             android/app/build/test-results/testDebugUnitTest/*.xml
             e2e-logs
+          if-no-files-found: warn
+
+  android-emulator:
+    name: android-emulator-e2e (emulator evidence, not physical phone)
+    needs: [rust, android]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rust-server
+          path: rust-out
+      - uses: actions/download-artifact@v4
+        with:
+          name: minitailnet-aar
+          path: android/app/libs
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Android SDK packages for emulator tests
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$(find "$SDK/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)"
+          if [ -z "$SDKMGR" ]; then
+            echo "sdkmanager not found under $SDK/cmdline-tools" >&2
+            exit 1
+          fi
+          echo "$(dirname "$SDKMGR")" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          yes | "$SDKMGR" --sdk_root="$SDK" --licenses >/dev/null || true
+          "$SDKMGR" --sdk_root="$SDK" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Enable KVM permissions for Android emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+      - name: Run real Android emulator E2E test with screenshots
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            chmod +x rust-out/osminiai
+            python3 scripts/android-emulator-e2e.py \
+              --bin rust-out/osminiai \
+              --work-dir "$RUNNER_TEMP/emulator-e2e" \
+              --android-dir android \
+              --out-dir emulator-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-emulator-evidence-not-physical-phone
+          path: |
+            emulator-evidence/**
+            android/app/build/outputs/androidTest-results/connected/**
           if-no-files-found: warn

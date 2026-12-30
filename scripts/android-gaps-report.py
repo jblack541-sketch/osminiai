@@ -73,18 +73,21 @@ else:
 
 report["exercised"] = [
     "Rust: phone owner endpoints (files, approvals, agents) unit + router-level tests",
-    "Rust: paid-approval spend guard and 403/428 refusals",
+    "Rust: explicit host phone-control grant (default-off 403 until owner grants on host, revoked on token rotation)",
+    "Rust: file path-traversal, escaping symlink, and executable/shebang upload refusals",
+    "Rust: paid-approval spend guard (fail-closed NaN/zero-limit, cumulative spend, missing billing) and 403/428 refusals",
     "Android: debug APK compiles; JVM unit tests for parsing, confirmations and upload rules",
     "Android: the app's real TeamApi owner calls against a real local osminiai server binary "
     "(general file upload/list/download, approvals with explicit confirmation, agent start/stop "
-    "confirmation, 403 for bot token, agent marker and unpaired callers)",
+    "confirmation, 403 for ungranted phone before host grant, bot token, agent header/UA and unpaired callers)",
 ]
 report["not_exercised"] = [
-    "No Android emulator or device: Compose screens, the system file picker (OpenDocument), "
-    "share sheet/FileProvider and confirmation dialogs are compiled but not driven",
+    "Real physical phone hardware: UI screens, confirmation dialogs, and screenshots are exercised "
+    "in the companion android-emulator CI job on a headless x86_64 emulator (emulator evidence only, not a physical phone)",
+    "Android system DocumentsUI picker UI: the emulator test stubs ACTION_OPEN_DOCUMENT with a real FileProvider content URI",
     "Paid (Modal cloud GPU) approvals against a live server: no Modal CLI or billing in CI; "
     "covered by Rust unit tests only",
-    "Starting a real coding agent: CI has no agent CLIs installed; only the refusal paths run",
+    "Real external coding agent CLIs (Codex/Claude/etc.): emulator test registers and runs a real custom agent process on the host",
 ]
 
 Path(args.out).write_text(json.dumps(report, indent=2) + "\n")

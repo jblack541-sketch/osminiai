@@ -19,7 +19,7 @@ pub async fn exclude_agents(req: Request, next: Next) -> Result<Response, Status
     if h.contains_key("x-osminiai-agent")
         || h.get_all("user-agent")
             .iter()
-            .any(|v| v.to_str().unwrap_or_default().contains("OSminiAI-Agent"))
+            .any(|v| v.to_str().unwrap_or_default().to_ascii_lowercase().contains("osminiai-agent"))
     {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -67,6 +67,9 @@ pub async fn handle(
             "Local access and current dashboard key required".into(),
         )
     };
+    if std::env::var_os(crate::native::AGENT_MARKER).is_some() {
+        return Err(forbidden());
+    }
     local(peer, &h).map_err(|_| forbidden())?;
     let home = state.kernel.config().home.clone();
     let key = h.get("x-host-key").ok_or_else(forbidden)?;

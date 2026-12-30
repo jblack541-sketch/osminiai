@@ -15,6 +15,9 @@ use subtle::ConstantTimeEq;
 type Denied = (StatusCode, Json<Value>);
 type Out = std::result::Result<Json<Value>, Denied>;
 
+pub(crate) const PHONE_CONTROL_DISABLED_MSG: &str =
+    "Phone approvals and agent controls are not enabled on your computer. Enable them on your computer with `osminiai host phone-control allow` or in Host settings.";
+
 fn refuse(code: StatusCode, message: &str) -> Denied {
     (code, Json(json!({"ok": false, "error": message})))
 }
@@ -22,10 +25,12 @@ fn refuse(code: StatusCode, message: &str) -> Denied {
 /// Same markers `host_ui::exclude_agents` refuses on the local dashboard.
 pub(crate) fn agent_request(headers: &HeaderMap) -> bool {
     headers.contains_key("x-osminiai-agent")
-        || headers
-            .get_all(header::USER_AGENT)
-            .iter()
-            .any(|v| v.to_str().unwrap_or_default().contains("OSminiAI-Agent"))
+        || headers.get_all(header::USER_AGENT).iter().any(|v| {
+            v.to_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains("osminiai-agent")
+        })
 }
 
 /// Pure form of the owner check so every branch can be tested without touching the
@@ -59,11 +64,35 @@ pub(crate) fn owner_check(
     }
 }
 
+/// Owner check plus the explicit host-side grant required for approvals and agent control.
+pub(crate) fn owner_control_check(
+    phone_token: Option<String>,
+    headers: &HeaderMap,
+    agent_process: bool,
+    phone_control_granted: bool,
+) -> std::result::Result<(), Denied> {
+    owner_check(phone_token, headers, agent_process)?;
+    if phone_control_granted {
+        Ok(())
+    } else {
+        Err(refuse(StatusCode::FORBIDDEN, PHONE_CONTROL_DISABLED_MSG))
+    }
+}
+
 fn owner(s: &DashboardState, headers: &HeaderMap) -> std::result::Result<(), Denied> {
     owner_check(
         s.companion.team().phone_token(),
         headers,
         std::env::var_os(crate::native::AGENT_MARKER).is_some(),
+    )
+}
+
+fn owner_control(s: &DashboardState, headers: &HeaderMap) -> std::result::Result<(), Denied> {
+    owner_control_check(
+        s.companion.team().phone_token(),
+        headers,
+        std::env::var_os(crate::native::AGENT_MARKER).is_some(),
+        crate::host::phone_control_allowed(&s.kernel.config().home),
     )
 }
 
@@ -81,8 +110,11 @@ fn confirmed(given: &str, action: &str, id: &str) -> std::result::Result<(), Den
 // ---- general files ----
 
 const BLOCKED: &[&str] = &[
-    "exe", "dll", "bat", "cmd", "com", "msi", "scr", "ps1", "vbs", "vbe", "wsf", "hta", "pif",
-    "cpl", "lnk", "reg", "jar", "apk", "app", "sh", "bash", "so", "dylib",
+    "exe", "dll", "bat", "cmd", "com", "msi", "msp", "msu", "scr", "ps1", "psm1", "psd1", "vbs",
+    "vbe", "wsf", "wsh", "hta", "pif", "cpl", "lnk", "reg", "jar", "apk", "app", "sh", "bash",
+    "zsh", "fish", "ksh", "csh", "command", "so", "dylib", "pkg", "dmg", "deb", "rpm", "appimage",
+    "msc", "jse", "js", "mjs", "cjs", "py", "pyw", "desktop", "iso", "cab", "ocx", "sys", "drv",
+    "wasm",
 ];
 
 fn executable_magic(b: &[u8]) -> bool {
@@ -94,6 +126,8 @@ fn executable_magic(b: &[u8]) -> bool {
             .map(|raw: [u8; 4]| u32::from_le_bytes(raw) as usize)
             .is_some_and(|off| b.get(off..off.saturating_add(4)) == Some(&b"PE\0\0"[..]));
     pe || b.starts_with(b"\x7fELF")
+        || b.starts_with(b"#!")
+        || b.starts_with(b"\x00asm")
         || b.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE])
         || b.starts_with(&[0xFE, 0xED, 0xFA, 0xCE])
         || b.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
@@ -101,11 +135,17 @@ fn executable_magic(b: &[u8]) -> bool {
         || b.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
 }
 
-/// Checks a general file from the phone: it must have content, must not be a program,
-/// and its bytes must fit what its extension claims. The name itself is reduced to a
-/// plain file name by `safe_name` before storing, so it can never be a path.
+/// Checks a general file from the phone: it must have content, must not contain path
+/// traversal or path separators, must not be a program or script, and its bytes must fit
+/// what its extension claims.
 pub(super) fn vet_upload(name: &str, bytes: &[u8]) -> std::result::Result<(), StatusCode> {
-    if bytes.is_empty() {
+    if bytes.is_empty()
+        || name.trim().is_empty()
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
         return Err(BAD);
     }
     let clean = safe_name(name);
@@ -222,7 +262,7 @@ pub(crate) async fn upload(
 
 /// GET /api/phone/approvals: waiting approvals, including paid ones with their cost.
 pub(crate) async fn approvals(State(s): State<DashboardState>, headers: HeaderMap) -> Out {
-    owner(&s, &headers)?;
+    owner_control(&s, &headers)?;
     let gate = s.kernel.approvals();
     let mut items: Vec<Value> = gate
         .pending()
@@ -255,7 +295,7 @@ pub(crate) async fn decide(
     Path(id): Path<String>,
     Json(body): Json<Decision>,
 ) -> Out {
-    owner(&s, &headers)?;
+    owner_control(&s, &headers)?;
     let approve = match body.decision.as_str() {
         "approve" => true,
         "deny" => false,
@@ -296,7 +336,7 @@ pub(crate) async fn decide(
 
 /// GET /api/phone/agents: launchable agents, runs and recently active agents.
 pub(crate) async fn agents(State(s): State<DashboardState>, headers: HeaderMap) -> Out {
-    owner(&s, &headers)?;
+    owner_control(&s, &headers)?;
     let launchers = match launch::coders(State(s.clone())).await {
         Ok(Json(v)) => v["agents"].clone(),
         Err(_) => json!([]),
@@ -332,13 +372,14 @@ pub(crate) async fn start_agent(
     headers: HeaderMap,
     Json(body): Json<StartAgent>,
 ) -> Out {
-    owner(&s, &headers)?;
+    owner_control(&s, &headers)?;
     let agent = body.agent.trim();
     let task = body.task.trim();
     if agent.is_empty()
         || agent.len() > 80
         || agent.chars().any(char::is_control)
         || task.is_empty()
+        || task.contains('\0')
         || task.chars().count() > 4000
     {
         return Err(refuse(StatusCode::BAD_REQUEST, "Invalid agent or task"));
@@ -362,7 +403,7 @@ pub(crate) async fn stop_agent(
     Path(id): Path<String>,
     Json(body): Json<Confirm>,
 ) -> Out {
-    owner(&s, &headers)?;
+    owner_control(&s, &headers)?;
     confirmed(&body.confirm, "stop", &id)?;
     launch::stop(State(s), Path(id))
         .await
@@ -389,6 +430,27 @@ mod tests {
         phone: String,
         bot: String,
         _dir: tempfile::TempDir,
+    }
+
+    impl Paired {
+        fn allow_control(&self) {
+            crate::host::admin(
+                &self.s.kernel.config().home,
+                crate::host::Action::PhoneControl {
+                    state: crate::host::PhoneControl::Allow,
+                },
+            )
+            .unwrap();
+        }
+        fn revoke_control(&self) {
+            crate::host::admin(
+                &self.s.kernel.config().home,
+                crate::host::Action::PhoneControl {
+                    state: crate::host::PhoneControl::Revoke,
+                },
+            )
+            .unwrap();
+        }
     }
 
     async fn paired() -> Paired {
@@ -432,6 +494,9 @@ mod tests {
         let mut ua = bearer("phone-secret");
         ua.insert(header::USER_AGENT, HeaderValue::from_static("OSminiAI-Agent/1"));
         assert_eq!(owner_check(token.clone(), &ua, false).unwrap_err().0, StatusCode::FORBIDDEN);
+        let mut ua_lower = bearer("phone-secret");
+        ua_lower.insert(header::USER_AGENT, HeaderValue::from_static("custom osminiai-agent/2"));
+        assert_eq!(owner_check(token.clone(), &ua_lower, false).unwrap_err().0, StatusCode::FORBIDDEN);
         // A server running inside an agent process (OSMINIAI_AGENT_COMMAND) refuses too.
         assert_eq!(
             owner_check(token.clone(), &bearer("phone-secret"), true).unwrap_err().0,
@@ -440,7 +505,13 @@ mod tests {
         // Two Authorization headers are ambiguous.
         let mut two = bearer("phone-secret");
         two.append(header::AUTHORIZATION, HeaderValue::from_static("Bearer phone-secret"));
-        assert!(owner_check(token, &two, false).is_err());
+        assert!(owner_check(token.clone(), &two, false).is_err());
+        // Approvals/agents require the explicit host-side phone_control grant.
+        let (c, Json(body)) =
+            owner_control_check(token.clone(), &bearer("phone-secret"), false, false).unwrap_err();
+        assert_eq!(c, StatusCode::FORBIDDEN);
+        assert_eq!(body["error"], PHONE_CONTROL_DISABLED_MSG);
+        assert!(owner_control_check(token, &bearer("phone-secret"), false, true).is_ok());
     }
 
     #[test]
@@ -462,14 +533,23 @@ mod tests {
         assert!(vet_upload("pic.png", b"\x89PNG\r\n\x1a\nrest").is_ok());
         assert!(vet_upload("data.bin", &[1, 2, 3, 0]).is_ok());
         assert_eq!(vet_upload("empty.txt", b"").unwrap_err(), BAD);
+        assert_eq!(vet_upload("../../etc/passwd.txt", b"hello").unwrap_err(), BAD);
+        assert_eq!(vet_upload("sub/notes.txt", b"hello").unwrap_err(), BAD);
+        assert_eq!(vet_upload("sub\\notes.txt", b"hello").unwrap_err(), BAD);
+        assert_eq!(vet_upload("bad\0.txt", b"hello").unwrap_err(), BAD);
         let unsupported = StatusCode::UNSUPPORTED_MEDIA_TYPE;
         assert_eq!(vet_upload("setup.exe", b"anything").unwrap_err(), unsupported);
         assert_eq!(vet_upload("run.SH", b"echo").unwrap_err(), unsupported);
+        assert_eq!(vet_upload("script.py", b"print(1)").unwrap_err(), unsupported);
+        assert_eq!(vet_upload("payload.js", b"alert(1)").unwrap_err(), unsupported);
+        assert_eq!(vet_upload("run.zsh", b"echo hi").unwrap_err(), unsupported);
         assert_eq!(vet_upload("fake.pdf", b"not a pdf").unwrap_err(), unsupported);
         assert_eq!(vet_upload("fake.zip", b"nope").unwrap_err(), unsupported);
         assert_eq!(vet_upload("fake.png", b"nope").unwrap_err(), unsupported);
         assert_eq!(vet_upload("bin.txt", b"text\0binary").unwrap_err(), unsupported);
         assert_eq!(vet_upload("tool", b"\x7fELF....").unwrap_err(), unsupported);
+        assert_eq!(vet_upload("notes.txt", b"#!/bin/sh\necho hi").unwrap_err(), unsupported);
+        assert_eq!(vet_upload("mod.dat", b"\x00asm\x01\0\0\0").unwrap_err(), unsupported);
         let mut pe = vec![0u8; 0x80];
         pe[..2].copy_from_slice(b"MZ");
         pe[0x3c] = 0x40;
@@ -484,8 +564,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn existing_paired_phone_cannot_use_approvals_or_agents_until_host_grants() {
+        let p = paired().await;
+        let s = &p.s;
+        // General files work for a paired phone, but approvals & agents are refused (403)
+        // until the owner explicitly grants phone-control on the computer.
+        assert_eq!(code(files(State(s.clone()), bearer(&p.phone)).await), 200);
+        for res in [
+            approvals(State(s.clone()), bearer(&p.phone)).await,
+            decide(
+                State(s.clone()),
+                bearer(&p.phone),
+                Path("x".into()),
+                Json(Decision { decision: "approve".into(), confirm: "approve:x".into() }),
+            )
+            .await,
+            agents(State(s.clone()), bearer(&p.phone)).await,
+            start_agent(
+                State(s.clone()),
+                bearer(&p.phone),
+                Json(StartAgent { agent: "codex".into(), task: "do it".into(), confirm: "start:codex".into() }),
+            )
+            .await,
+            stop_agent(
+                State(s.clone()),
+                bearer(&p.phone),
+                Path("x".into()),
+                Json(Confirm { confirm: "stop:x".into() }),
+            )
+            .await,
+        ] {
+            let (status, Json(body)) = res.unwrap_err();
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body["error"], PHONE_CONTROL_DISABLED_MSG);
+        }
+        // Grant on the host computer: approvals and agents now succeed.
+        p.allow_control();
+        assert_eq!(code(approvals(State(s.clone()), bearer(&p.phone)).await), 200);
+        assert_eq!(code(agents(State(s.clone()), bearer(&p.phone)).await), 200);
+        // Revoke on the host computer: immediately refused again.
+        p.revoke_control();
+        assert_eq!(code(approvals(State(s.clone()), bearer(&p.phone)).await), 403);
+        assert_eq!(code(agents(State(s.clone()), bearer(&p.phone)).await), 403);
+    }
+
+    #[tokio::test]
     async fn every_endpoint_refuses_agents_and_unpaired_callers() {
         let p = paired().await;
+        p.allow_control();
         let s = &p.s;
         let agent_headers = {
             let mut h = bearer(&p.phone);
@@ -526,6 +652,7 @@ mod tests {
     #[tokio::test]
     async fn gate_approval_needs_explicit_confirmation_then_allows_or_denies() {
         let p = paired().await;
+        p.allow_control();
         let gate = p.s.kernel.approvals();
         gate.set_enabled(true).unwrap();
         gate.set_timeout_ms(20_000).unwrap();
@@ -572,6 +699,7 @@ mod tests {
     #[tokio::test]
     async fn paid_approval_keeps_the_spend_guard() {
         let p = paired().await;
+        p.allow_control();
         let home = p.s.kernel.config().home.clone();
         crate::modal_jobs::test_set_limit(&home, 0.5);
         crate::modal_jobs::test_add_pending("paid-phone-over", 3.0);
@@ -609,6 +737,7 @@ mod tests {
     #[tokio::test]
     async fn agents_list_start_and_stop_need_confirmation() {
         let p = paired().await;
+        p.allow_control();
         launch::record_test_run(&p.s.companion, "run-phone-1", "log");
         let listed = agents(State(p.s.clone()), bearer(&p.phone)).await.unwrap().0;
         assert!(listed["runs"].as_array().unwrap().iter().any(|r| r["id"] == "run-phone-1"));
@@ -658,11 +787,15 @@ mod tests {
             upload(State(p.s.clone()), bearer(&p.phone), Json(body))
         };
         let pdf = b"%PDF-1.4\n1 0 obj\n%%EOF".to_vec();
-        assert_eq!(code(send("../../quarterly report.pdf", &pdf).await), 200);
+        // Path traversal and path separators in uploaded names are rejected.
+        assert_eq!(code(send("../../quarterly report.pdf", &pdf).await), 400);
+        assert_eq!(code(send("sub/notes.txt", b"plain notes").await), 400);
+        assert_eq!(code(send("quarterly report.pdf", &pdf).await), 200);
         assert_eq!(code(send("bundle.zip", b"PK\x03\x04zipdata").await), 200);
         assert_eq!(code(send("notes.txt", b"plain notes").await), 200);
-        // Programs, mismatched content, empty files and oversize files are refused.
+        // Programs, scripts, mismatched content, empty files and oversize files are refused.
         assert_eq!(code(send("setup.exe", b"MZ").await), 415);
+        assert_eq!(code(send("evil.txt", b"#!/bin/sh\nrm -rf /").await), 415);
         assert_eq!(code(send("fake.pdf", b"just text").await), 415);
         assert_eq!(code(send("empty.txt", b"").await), 400);
         assert_eq!(code(send("big.bin", &vec![7u8; 8 * 1024 * 1024 + 1]).await), 413);
@@ -684,5 +817,34 @@ mod tests {
             .starts_with("attachment;"));
         let body = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
         assert_eq!(&body[..], &pdf[..]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_download_rejects_path_traversal_and_escaping_symlinks() {
+        let p = paired().await;
+        let body: SendMessage = serde_json::from_value(json!({
+            "bot": "filebot", "text": "", "files": [{"name": "ok.txt", "data": STANDARD.encode(b"safe")}]
+        }))
+        .unwrap();
+        assert_eq!(code(upload(State(p.s.clone()), bearer(&p.phone), Json(body)).await), 200);
+        let listed = files(State(p.s.clone()), bearer(&p.phone)).await.unwrap().0;
+        let id = listed["files"][0]["id"].as_str().unwrap().to_string();
+        // Path traversal IDs are refused.
+        assert_eq!(
+            file(State(p.s.clone()), Path("../history.json".into())).await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        // A symlink planted in the team folder pointing outside is refused (never read).
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, b"TOP_SECRET").unwrap();
+        let stored = p.s.companion.team().home().join("team").join(&id);
+        std::fs::remove_file(&stored).unwrap();
+        std::os::unix::fs::symlink(&secret, &stored).unwrap();
+        assert_eq!(
+            file(State(p.s.clone()), Path(id)).await.unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
     }
 }

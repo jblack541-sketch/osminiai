@@ -78,6 +78,8 @@ class OwnerModelsTest {
             "Refused: only the paired phone can do this",
             OwnerParser.message(ApiException(403, "HTTP 403")),
         )
+        val grantMsg = "Phone approvals and agent controls are not enabled on your computer."
+        assertEquals(grantMsg, OwnerParser.message(ApiException(403, "HTTP 403", grantMsg)))
         assertTrue(OwnerParser.message(ApiException(428, "HTTP 428")).contains("confirmation"))
         assertEquals("over the limit", OwnerParser.message(ApiException(409, "HTTP 409", "over the limit")))
         val wrapped = HostFailures(listOf("http://pc" to ApiException(409, "HTTP 409", "over the limit")))
@@ -91,6 +93,9 @@ class OwnerModelsTest {
         assertNotNull(UploadRules.problem("big.bin", UploadRules.MAX_BYTES + 1L))
         assertNotNull(UploadRules.problem("setup.EXE", 10))
         assertNotNull(UploadRules.problem("run.sh", 10))
+        assertNotNull(UploadRules.problem("run.zsh", 10))
+        assertNotNull(UploadRules.problem("script.py", 10))
+        assertNotNull(UploadRules.problem("payload.js", 10))
         assertNotNull(UploadRules.problem("app.apk", 10))
     }
 

@@ -41,10 +41,18 @@ class LiveServerIntegrationTest {
 
     private fun api() = TeamApi(PairingConfig(phoneUrl, phoneToken), phoneUrl)
 
-    private fun call(method: String, url: String, token: String?, body: String? = null, agent: Boolean = false): Pair<Int, String> {
+    private fun call(
+        method: String,
+        url: String,
+        token: String?,
+        body: String? = null,
+        agent: Boolean = false,
+        agentUa: Boolean = false,
+    ): Pair<Int, String> {
         val builder = Request.Builder().url(url)
         if (token != null) builder.header("Authorization", "Bearer $token")
         if (agent) builder.header("x-osminiai-agent", "1")
+        if (agentUa) builder.header("User-Agent", "OSminiAI-Agent/2.0")
         builder.method(method, if (method == "GET") null else (body ?: "{}").toRequestBody(json))
         http.newCall(builder.build()).execute().use { return it.code to it.body?.string().orEmpty() }
     }
@@ -70,8 +78,10 @@ class LiveServerIntegrationTest {
         assertFalse(report.image)
         assertArrayEquals(pdf, api().downloadFile(report.id))
         assertArrayEquals(zip, api().downloadFile(files.first { it.name == "bundle.zip" }.id))
-        // Programs and files whose content does not match their name are refused by the PC.
+        // Programs, scripts, path traversal, and files whose content does not match their name are refused by the PC.
+        expectApi(400) { api().uploadFiles("e2e-bot", "", listOf(Picture("../escape.pdf", pdf))) }
         expectApi(415) { api().uploadFiles("e2e-bot", "", listOf(Picture("setup.exe", byteArrayOf(77, 90)))) }
+        expectApi(415) { api().uploadFiles("e2e-bot", "", listOf(Picture("notes.txt", "#!/bin/sh\necho hi".toByteArray()))) }
         expectApi(415) { api().uploadFiles("e2e-bot", "", listOf(Picture("fake.pdf", "not a pdf".toByteArray()))) }
         // Too large: refused by the PC even if the phone-side check were bypassed.
         val big = Picture("big.bin", ByteArray(8 * 1024 * 1024 + 1))
@@ -100,6 +110,7 @@ class LiveServerIntegrationTest {
             assertEquals("$path wrong token", 403, call(method, url, "not-a-token").first)
             assertEquals("$path bot (agent) token", 403, call(method, url, botToken).first)
             assertEquals("$path agent marker", 403, call(method, url, phoneToken, agent = true).first)
+            assertEquals("$path agent UA", 403, call(method, url, phoneToken, agentUa = true).first)
         }
         // The same phone token still works for the owner.
         assertEquals(200, call("GET", "$phoneUrl/api/phone/approvals", phoneToken).first)

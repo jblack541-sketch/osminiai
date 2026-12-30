@@ -1,0 +1,274 @@
+package org.osminiai.mini
+
+import android.app.Activity
+import android.app.Instrumentation
+import android.content.Intent
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import androidx.core.content.FileProvider
+import androidx.test.core.app.ActivityScenario
+import androidx.test.espresso.Espresso
+import androidx.test.espresso.intent.Intents
+import androidx.test.espresso.intent.matcher.IntentMatchers
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Before
+import org.junit.FixMethodOrder
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.junit.runners.MethodSorters
+import java.io.File
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+/**
+ * Real Android emulator end-to-end test exercising MainActivity pairing and OwnerActivity
+ * (Files, Approvals, Agents) against a real osminiai server running on the CI runner at 10.0.2.2.
+ *
+ * Instrumentation arguments (passed by scripts/android-emulator-e2e.py):
+ *  - phone_url:   http://10.0.2.2:<phone_port>
+ *  - phone_token: scoped phone token from /api/team/phone-invite
+ *  - invite_code: osmphone1.<base64url> invite carrying phone_url and phone_token
+ *  - helper_url:  http://10.0.2.2:<helper_port> host orchestrator for screencap & server verification
+ */
+@RunWith(AndroidJUnit4::class)
+@FixMethodOrder(MethodSorters.NAME_ASCENDING)
+class OwnerEmulatorE2eTest {
+    @get:Rule
+    val composeRule = createEmptyComposeRule()
+
+    private val args get() = InstrumentationRegistry.getArguments()
+    private val phoneUrl get() = args.getString("phone_url").orEmpty()
+    private val phoneToken get() = args.getString("phone_token").orEmpty()
+    private val inviteCode get() = args.getString("invite_code").orEmpty()
+    private val helperUrl get() = args.getString("helper_url").orEmpty()
+    private val targetContext get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .build()
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    @Before
+    fun requireRunnerConfig() {
+        assumeTrue(
+            "Emulator E2E instrumentation args not provided",
+            phoneUrl.isNotBlank() && phoneToken.isNotBlank() && inviteCode.isNotBlank() && helperUrl.isNotBlank(),
+        )
+    }
+
+    private fun encode(s: String): String = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
+
+    private fun helperGet(path: String): JSONObject {
+        val req = Request.Builder().url(helperUrl.trimEnd('/') + path).get().build()
+        http.newCall(req).execute().use { res ->
+            val body = res.body?.string().orEmpty()
+            assertEquals("helper GET $path failed: $body", 200, res.code)
+            return JSONObject(body)
+        }
+    }
+
+    private fun helperPost(path: String, body: String = "{}"): JSONObject {
+        val req = Request.Builder()
+            .url(helperUrl.trimEnd('/') + path)
+            .post(body.toRequestBody(jsonMedia))
+            .build()
+        http.newCall(req).execute().use { res ->
+            val text = res.body?.string().orEmpty()
+            assertEquals("helper POST $path failed: $text", 200, res.code)
+            return JSONObject(text)
+        }
+    }
+
+    private fun ensurePaired() {
+        val store = PairingStore(targetContext)
+        val current = store.load()
+        if (current == null || current.host != phoneUrl || current.token != phoneToken) {
+            store.save(PairingConfig(phoneUrl, phoneToken, worked = true))
+        }
+    }
+
+    @Test
+    fun test01_pairAndConnectToRealServer() {
+        val store = PairingStore(targetContext)
+        store.clear()
+        ActivityScenario.launch(MainActivity::class.java).use {
+            composeRule.waitUntil(20_000) {
+                composeRule.onAllNodesWithText("Paste Invite Code").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Paste Invite Code")
+                .performScrollTo()
+                .performClick()
+                .performTextInput(inviteCode)
+            Espresso.closeSoftKeyboard()
+            composeRule.onNodeWithText("Pair")
+                .performScrollTo()
+                .performClick()
+            composeRule.waitUntil(30_000) {
+                composeRule.onAllNodesWithText("Connected to ", substring = true)
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Connected to ", substring = true).performScrollTo()
+            composeRule.waitForIdle()
+            val saved = store.load()
+            assertNotNull("PairingStore should hold saved config after pairing", saved)
+            assertEquals(phoneUrl, saved!!.host)
+            assertEquals(phoneToken, saved.token)
+            val snap = helperGet("/screencap?name=emulator-pairing.png")
+            assertTrue("pairing screenshot must succeed", snap.optBoolean("ok", false))
+        }
+    }
+
+    @Test
+    fun test02_ownerFilesTabUploadsAndListsGeneralFile() {
+        ensurePaired()
+        val pdfBytes = "%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n".toByteArray()
+        val sharedDir = File(targetContext.cacheDir, "shared").apply { mkdirs() }
+        val pdfFile = File(sharedDir, "emulator-report.pdf")
+        pdfFile.writeBytes(pdfBytes)
+        val uri = FileProvider.getUriForFile(targetContext, "${targetContext.packageName}.files", pdfFile)
+
+        val intent = Intent(targetContext, OwnerActivity::class.java)
+            .putExtra(OwnerActivity.EXTRA_TAB, OwnerActivity.TAB_FILES)
+
+        Intents.init()
+        try {
+            val resultIntent = Intent()
+                .setData(uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            Intents.intending(IntentMatchers.hasAction(Intent.ACTION_OPEN_DOCUMENT))
+                .respondWith(Instrumentation.ActivityResult(Activity.RESULT_OK, resultIntent))
+
+            ActivityScenario.launch<OwnerActivity>(intent).use {
+                composeRule.waitUntil(25_000) {
+                    composeRule.onAllNodesWithText("e2e-bot").fetchSemanticsNodes().isNotEmpty() &&
+                        composeRule.onAllNodesWithTag("choose_file_button").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.onNodeWithTag("choose_file_button")
+                    .assertIsEnabled()
+                    .performClick()
+
+                composeRule.waitUntil(15_000) {
+                    composeRule.onAllNodesWithText("Send this file?").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.onNodeWithText("emulator-report.pdf", substring = true).assertIsDisplayed()
+                composeRule.onNodeWithText("Send").performClick()
+
+                composeRule.waitUntil(25_000) {
+                    composeRule.onAllNodesWithText("Send this file?").fetchSemanticsNodes().isEmpty() &&
+                        composeRule.onAllNodesWithText("emulator-report.pdf").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.waitForIdle()
+                val snap = helperGet("/screencap?name=emulator-files.png")
+                assertTrue("files screenshot must succeed", snap.optBoolean("ok", false))
+
+                val verified = helperGet("/verify-file?name=${encode("emulator-report.pdf")}")
+                assertTrue("server must have stored emulator-report.pdf", verified.optBoolean("ok", false))
+            }
+        } finally {
+            Intents.release()
+        }
+    }
+
+    @Test
+    fun test03_ownerApprovalsTabApprovesPendingRequest() {
+        ensurePaired()
+        val trigger = helperPost("/trigger-approval")
+        assertTrue("trigger-approval must succeed", trigger.optBoolean("ok", false))
+        val approvalId = trigger.getString("id")
+        val marker = trigger.getString("marker")
+
+        val intent = Intent(targetContext, OwnerActivity::class.java)
+            .putExtra(OwnerActivity.EXTRA_TAB, OwnerActivity.TAB_APPROVALS)
+
+        ActivityScenario.launch<OwnerActivity>(intent).use {
+            composeRule.waitUntil(25_000) {
+                composeRule.onAllNodesWithText(marker, substring = true).fetchSemanticsNodes().isNotEmpty() &&
+                    composeRule.onAllNodesWithText("Approve").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Approve").performClick()
+
+            composeRule.waitUntil(15_000) {
+                composeRule.onAllNodesWithText("Approve this?").fetchSemanticsNodes().isNotEmpty() &&
+                    composeRule.onAllNodesWithText("Yes, approve").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.waitForIdle()
+            val snap = helperGet("/screencap?name=emulator-approvals.png")
+            assertTrue("approvals screenshot must succeed", snap.optBoolean("ok", false))
+
+            composeRule.onNodeWithText("Yes, approve").performClick()
+
+            composeRule.waitUntil(25_000) {
+                composeRule.onAllNodesWithText("Approve this?").fetchSemanticsNodes().isEmpty() &&
+                    composeRule.onAllNodesWithText("Nothing is waiting for your approval.")
+                        .fetchSemanticsNodes().isNotEmpty()
+            }
+            val verified = helperGet("/verify-approval?id=${encode(approvalId)}")
+            assertTrue("server must record approval as allowed", verified.optBoolean("ok", false))
+            assertEquals("allowed", verified.optString("state"))
+        }
+    }
+
+    @Test
+    fun test04_ownerAgentsTabStartsAndStopsAgentWithConfirmation() {
+        ensurePaired()
+        val intent = Intent(targetContext, OwnerActivity::class.java)
+            .putExtra(OwnerActivity.EXTRA_TAB, OwnerActivity.TAB_AGENTS)
+
+        ActivityScenario.launch<OwnerActivity>(intent).use {
+            composeRule.waitUntil(25_000) {
+                composeRule.onAllNodesWithText("DemoAgent").fetchSemanticsNodes().isNotEmpty() &&
+                    composeRule.onAllNodesWithTag("start_agent_DemoAgent").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag("start_agent_DemoAgent").assertIsEnabled().performClick()
+
+            composeRule.waitUntil(15_000) {
+                composeRule.onAllNodesWithText("Start DemoAgent?").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Task").performClick().performTextInput("emulator e2e task")
+            Espresso.closeSoftKeyboard()
+            composeRule.onNodeWithText("Start on PC").performClick()
+
+            composeRule.waitUntil(25_000) {
+                composeRule.onAllNodesWithText("DemoAgent · running").fetchSemanticsNodes().isNotEmpty() &&
+                    composeRule.onAllNodesWithTag("stop_run_DemoAgent").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.waitForIdle()
+            val snap = helperGet("/screencap?name=emulator-agents.png")
+            assertTrue("agents screenshot must succeed", snap.optBoolean("ok", false))
+
+            composeRule.onNodeWithTag("stop_run_DemoAgent").performClick()
+            composeRule.waitUntil(15_000) {
+                composeRule.onAllNodesWithText("Stop DemoAgent?").fetchSemanticsNodes().isNotEmpty() &&
+                    composeRule.onAllNodesWithText("Yes, stop").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Yes, stop").performClick()
+
+            composeRule.waitUntil(25_000) {
+                composeRule.onAllNodesWithText("Stop DemoAgent?").fetchSemanticsNodes().isEmpty() &&
+                    composeRule.onAllNodesWithText("DemoAgent · stopped").fetchSemanticsNodes().isNotEmpty()
+            }
+            val verified = helperGet("/verify-agent-stopped?agent=${encode("DemoAgent")}")
+            assertTrue("server must record DemoAgent run as stopped", verified.optBoolean("ok", false))
+        }
+    }
+}

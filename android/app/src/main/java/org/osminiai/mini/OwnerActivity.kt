@@ -48,6 +48,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -238,7 +239,11 @@ private fun FilesPanel(config: PairingConfig, store: PairingStore) {
                     FilterChip(selected = target == b, onClick = { bot = b }, label = { Text(b) })
                 }
             }
-            Button(onClick = { picker.launch(arrayOf("*/*")) }, enabled = !busy && target != null) {
+            Button(
+                onClick = { picker.launch(arrayOf("*/*")) },
+                enabled = !busy && target != null,
+                modifier = Modifier.testTag("choose_file_button"),
+            ) {
                 Text("Choose a file to upload")
             }
             Text("Any document, PDF, text, zip or picture up to 8 MB. Programs and scripts are refused.", fontSize = 12.sp, color = MiniColors.Muted)
@@ -460,7 +465,11 @@ private fun AgentsPanel(config: PairingConfig, store: PairingStore) {
                                 if (agent.note.isNotBlank()) Text(agent.note, fontSize = 12.sp, color = MiniColors.Muted)
                             }
                             Spacer(Modifier.width(8.dp))
-                            Button(enabled = agent.launchable && !busy, onClick = { task = ""; starting = agent }) { Text("Start") }
+                            Button(
+                                modifier = Modifier.testTag("start_agent_${agent.name}"),
+                                enabled = agent.launchable && !busy,
+                                onClick = { task = ""; starting = agent },
+                            ) { Text("Start") }
                         }
                     }
                 }
@@ -477,7 +486,11 @@ private fun AgentsPanel(config: PairingConfig, store: PairingStore) {
                             }
                             Spacer(Modifier.width(8.dp))
                             if (run.running) {
-                                OutlinedButton(enabled = !busy, onClick = { stopping = run }) { Text("Stop") }
+                                OutlinedButton(
+                                    modifier = Modifier.testTag("stop_run_${run.agent}"),
+                                    enabled = !busy,
+                                    onClick = { stopping = run },
+                                ) { Text("Stop") }
                             }
                         }
                     }

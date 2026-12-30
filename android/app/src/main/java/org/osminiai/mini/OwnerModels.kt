@@ -61,8 +61,11 @@ object UploadRules {
     const val MAX_FILES = 4
 
     private val blocked = setOf(
-        "exe", "dll", "bat", "cmd", "com", "msi", "scr", "ps1", "vbs", "vbe", "wsf", "hta", "pif",
-        "cpl", "lnk", "reg", "jar", "apk", "app", "sh", "bash", "so", "dylib",
+        "exe", "dll", "bat", "cmd", "com", "msi", "msp", "msu", "scr", "ps1", "psm1", "psd1",
+        "vbs", "vbe", "wsf", "wsh", "hta", "pif", "cpl", "lnk", "reg", "jar", "apk", "app", "sh",
+        "bash", "zsh", "fish", "ksh", "csh", "command", "so", "dylib", "pkg", "dmg", "deb", "rpm",
+        "appimage", "msc", "jse", "js", "mjs", "cjs", "py", "pyw", "desktop", "iso", "cab", "ocx",
+        "sys", "drv", "wasm",
     )
 
     fun extension(name: String): String = name.substringAfterLast('.', "").lowercase()

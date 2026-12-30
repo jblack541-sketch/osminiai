@@ -4,8 +4,10 @@
 Usage: android-e2e-server.py <osminiai-binary> <work-dir> [github-env-file]
 
 Starts the server detached, enables the paired-phone listener on loopback, creates a
-phone token (the same call the PC's "Phone" pairing button makes) and prints or appends
-the OSMINIAI_E2E_* variables that LiveServerIntegrationTest reads.
+phone token (the same call the PC's "Phone" pairing button makes), verifies that
+approvals/agents are refused (403) before the explicit host grant, grants
+`osminiai host phone-control allow` on the host, and prints or appends the
+OSMINIAI_E2E_* variables that LiveServerIntegrationTest reads.
 """
 import json
 import os
@@ -13,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -23,13 +26,23 @@ PORT = "17440"
 LOCAL = f"http://127.0.0.1:{PORT}"
 
 
-def call(method, path, body=None):
+def call(method, url, body=None, token=None):
     data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(LOCAL + path, data=data, method=method)
+    req = urllib.request.Request(url, data=data, method=method)
     if data is not None:
         req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req, timeout=30) as res:
-        return json.loads(res.read() or b"{}")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as res:
+            return res.status, json.loads(res.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        raw = e.read() or b"{}"
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = {"raw": raw.decode("utf-8", "replace")}
+        return e.code, parsed
 
 
 def main():
@@ -54,15 +67,39 @@ def main():
             time.sleep(0.5)
     else:
         raise SystemExit("server did not become healthy")
-    invite = call("POST", "/api/team/phone-invite", {})
+    status, invite = call("POST", LOCAL + "/api/team/phone-invite", {})
+    if status != 200:
+        raise SystemExit(f"phone-invite failed ({status}): {invite}")
     token = invite["token"]
-    remote = call("GET", "/api/companion/remote")
+    status, remote = call("GET", LOCAL + "/api/companion/remote")
     port = remote.get("port")
-    if not port:
-        raise SystemExit(f"phone listener did not start: {remote}")
+    if status != 200 or not port:
+        raise SystemExit(f"phone listener did not start ({status}): {remote}")
+    phone_url = f"http://127.0.0.1:{port}"
+
+    # Verify default-off security invariant: newly paired phone must get 403 on
+    # approvals and agents until the owner explicitly grants phone-control on the host.
+    for path in ("/api/phone/approvals", "/api/phone/agents"):
+        code, body = call("GET", phone_url + path, token=token)
+        if code != 403:
+            raise SystemExit(f"expected 403 before host grant on {path}, got {code}: {body}")
+
+    # Explicitly grant owner approval/agent rights on the computer.
+    grant = subprocess.run(
+        [BIN, "--home", str(home), "host", "phone-control", "allow"],
+        env=env, capture_output=True, text=True, check=False,
+    )
+    if grant.returncode != 0:
+        raise SystemExit(f"host phone-control allow failed: {grant.stdout}\n{grant.stderr}")
+
+    for path in ("/api/phone/approvals", "/api/phone/agents"):
+        code, body = call("GET", phone_url + path, token=token)
+        if code != 200:
+            raise SystemExit(f"expected 200 after host grant on {path}, got {code}: {body}")
+
     values = {
         "OSMINIAI_E2E_LOCAL_URL": LOCAL,
-        "OSMINIAI_E2E_PHONE_URL": f"http://127.0.0.1:{port}",
+        "OSMINIAI_E2E_PHONE_URL": phone_url,
         "OSMINIAI_E2E_PHONE_TOKEN": token,
     }
     for key, value in values.items():

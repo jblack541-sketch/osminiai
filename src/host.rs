@@ -19,9 +19,18 @@ pub enum Mode {
     Deny,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum PhoneControl {
+    Allow,
+    Revoke,
+}
+
 #[derive(Debug, Serialize, Deserialize, Subcommand)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Action {
+    /// Allow or revoke paired-phone approvals and agent management (off by default)
+    PhoneControl { state: PhoneControl },
     /// Enable screenshots or input for ten minutes, or turn both off and revoke approvals
     Desktop { power: String },
     /// Permit a full executable path as a desktop input target
@@ -107,6 +116,7 @@ pub(crate) struct Project {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Policy {
     pub remote_mcp: bool,
+    pub phone_control: bool,
     pub keep_login: std::collections::BTreeSet<String>,
     pub projects: BTreeMap<String, Project>,
     pub commands: BTreeMap<String, Mode>,
@@ -130,6 +140,21 @@ pub(crate) fn load(home: &Path) -> Result<Policy> {
         Ok(b) => Ok(serde_json::from_slice(&b)?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Policy::default()),
         Err(e) => Err(e.into()),
+    }
+}
+/// True only when the owner explicitly enabled phone approvals and agent management on this PC.
+/// Fails closed (false) if host.json is absent, unreadable, or predates this grant.
+pub(crate) fn phone_control_allowed(home: &Path) -> bool {
+    load(home).map(|p| p.phone_control).unwrap_or(false)
+}
+/// Turns off phone_control when it was previously allowed (e.g. on phone token rotation).
+pub(crate) fn revoke_phone_control(home: &Path) {
+    let _guard = MUTATION.lock();
+    if let Ok(mut p) = load(home) {
+        if p.phone_control {
+            p.phone_control = false;
+            let _ = save(&home.join("host.json"), &p);
+        }
     }
 }
 pub(crate) fn name(s: &str) -> Result<String> {
@@ -228,6 +253,7 @@ pub fn admin(home: &Path, action: Action) -> Result<Value> {
     let mut p = load(home)?;
     let dir = home.join("host-requests");
     match action {
+        Action::PhoneControl { state } => p.phone_control = state == PhoneControl::Allow,
         Action::DesktopAdd { path } => return crate::desktop_control::app(home, path, true),
         Action::DesktopRemove { path } => return crate::desktop_control::app(home, path, false),
         Action::Desktop { power } => return crate::desktop_control::configure(home, &power),
@@ -460,4 +486,25 @@ fn platform_presets() {
         assert_eq!(preset_commands("shells", os).unwrap(), shells);
         assert!(preset_commands("unknown", os).is_err());
     }
+}
+
+#[test]
+fn phone_control_defaults_off_and_toggles_explicitly() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    // Fresh home: off by default.
+    assert!(!phone_control_allowed(home));
+    // Older host.json without phone_control: still off by default.
+    fs::write(home.join("host.json"), r#"{"remote_mcp":false}"#).unwrap();
+    assert!(!phone_control_allowed(home));
+    // Explicit owner grant turns it on; explicit revoke turns it back off.
+    admin(home, Action::PhoneControl { state: PhoneControl::Allow }).unwrap();
+    assert!(phone_control_allowed(home));
+    admin(home, Action::PhoneControl { state: PhoneControl::Revoke }).unwrap();
+    assert!(!phone_control_allowed(home));
+    // Helper revocation clears an active grant and is a no-op when already off.
+    admin(home, Action::PhoneControl { state: PhoneControl::Allow }).unwrap();
+    assert!(phone_control_allowed(home));
+    revoke_phone_control(home);
+    assert!(!phone_control_allowed(home));
 }

@@ -469,6 +469,13 @@ impl Scope {
     }
 }
 
+fn needs_phone_control(path: &str) -> bool {
+    path == "/api/phone/approvals"
+        || path.starts_with("/api/phone/approvals/")
+        || path == "/api/phone/agents"
+        || path.starts_with("/api/phone/agents/")
+}
+
 async fn authorize(
     State((hub, mut stop)): State<(CompanionHub, watch::Receiver<bool>)>,
     request: Request,
@@ -491,13 +498,25 @@ async fn authorize(
     };
     let owner_only = scope == Scope::Owner;
     // Agents never reach owner endpoints, whatever credential they hold.
-    let agent = owner_only && super::team::phone::agent_request(request.headers());
+    let agent = owner_only
+        && (super::team::phone::agent_request(request.headers())
+            || std::env::var_os(crate::native::AGENT_MARKER).is_some());
     if !agent
         && headers.next().is_none()
         && given.zip(token).is_some_and(|(given, token)| {
             !token.is_empty() && bool::from(given.ct_eq(token.as_bytes()))
         })
     {
+        if owner_only
+            && needs_phone_control(path)
+            && !crate::host::phone_control_allowed(hub.team().home())
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"ok":false,"error":super::team::phone::PHONE_CONTROL_DISABLED_MSG})),
+            )
+                .into_response();
+        }
         return tokio::select! {
             biased;
             _ = stop.changed() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -1380,7 +1399,7 @@ async fn owner_endpoints_serve_only_the_paired_phone() {
     let feed = format!("Bearer {}", feed["token"].as_str().unwrap());
     let bot = format!("Bearer {}", hub.team().token().unwrap());
     let phone = format!("Bearer {}", hub.team().phone_token().unwrap());
-    let call = |method: Method, path: &str, auth: &str, agent: bool, body: Value| {
+    let call = |method: Method, path: &str, auth: &str, agent: Option<&str>, body: Value| {
         let mut req = Request::builder()
             .method(method)
             .uri(path)
@@ -1389,8 +1408,10 @@ async fn owner_endpoints_serve_only_the_paired_phone() {
         if !auth.is_empty() {
             req = req.header(header::AUTHORIZATION, auth);
         }
-        if agent {
-            req = req.header("x-osminiai-agent", "1");
+        match agent {
+            Some("header") => req = req.header("x-osminiai-agent", "1"),
+            Some("ua") => req = req.header(header::USER_AGENT, "OSminiAI-Agent/2.0"),
+            _ => {}
         }
         let req = req.body(Body::from(body.to_string())).unwrap();
         let remote = remote.clone();
@@ -1410,23 +1431,73 @@ async fn owner_endpoints_serve_only_the_paired_phone() {
         (Method::POST, "/api/phone/agents/start"),
         (Method::POST, "/api/phone/agents/x/stop"),
     ];
+    // Existing/newly paired phone WITHOUT explicit host phone_control grant gets 403 on
+    // approvals and agents (never silently granted on upgrade), while files still work.
+    let (status, _) = call(Method::GET, "/api/phone/files", &phone, None, Value::Null).await;
+    assert_eq!(status, 200);
+    for (method, path) in [
+        (Method::GET, "/api/phone/approvals"),
+        (Method::POST, "/api/phone/approvals/x/decide"),
+        (Method::GET, "/api/phone/agents"),
+        (Method::POST, "/api/phone/agents/start"),
+        (Method::POST, "/api/phone/agents/x/stop"),
+    ] {
+        let (status, body) = call(method, path, &phone, None, json!({})).await;
+        assert_eq!(status, 403, "ungranted {path}");
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"], super::team::phone::PHONE_CONTROL_DISABLED_MSG);
+    }
+    // The phone or remote callers can NEVER reach /api/host to self-grant phone_control.
+    assert_eq!(
+        call(
+            Method::POST,
+            "/api/host",
+            &phone,
+            None,
+            json!({"action": "phone_control", "state": "allow"})
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(
+        call(
+            Method::POST,
+            "/api/host",
+            &feed,
+            None,
+            json!({"action": "phone_control", "state": "allow"})
+        )
+        .await
+        .0,
+        404
+    );
+    // Owner explicitly grants phone-control on the computer.
+    crate::host::admin(
+        dir.path(),
+        crate::host::Action::PhoneControl {
+            state: crate::host::PhoneControl::Allow,
+        },
+    )
+    .unwrap();
     // Unpaired devices, the bot (agent) token, the feed token and agent-marked callers: 403.
     let refused = [
-        ("", false),
-        ("Bearer nope", false),
-        (bot.as_str(), false),
-        (feed.as_str(), false),
-        (phone.as_str(), true),
+        ("", None),
+        ("Bearer nope", None),
+        (bot.as_str(), None),
+        (feed.as_str(), None),
+        (phone.as_str(), Some("header")),
+        (phone.as_str(), Some("ua")),
     ];
     for (credential, agent) in refused {
         for (method, path) in routes.clone() {
             let (status, _) = call(method, path, credential, agent, json!({})).await;
-            assert_eq!(status, 403, "{path} {credential} agent={agent}");
+            assert_eq!(status, 403, "{path} {credential} agent={agent:?}");
         }
     }
-    // The paired phone reads approvals, agents and files.
+    // The paired phone with the host grant reads approvals, agents and files.
     for path in ["/api/phone/approvals", "/api/phone/agents", "/api/phone/files"] {
-        let (status, body) = call(Method::GET, path, &phone, false, Value::Null).await;
+        let (status, body) = call(Method::GET, path, &phone, None, Value::Null).await;
         assert_eq!(status, 200, "{path}");
         assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["ok"], true);
     }
@@ -1435,29 +1506,36 @@ async fn owner_endpoints_serve_only_the_paired_phone() {
         Method::POST,
         "/api/phone/approvals/x/decide",
         &phone,
-        false,
+        None,
         json!({"decision": "approve"}),
     )
     .await;
     assert_eq!(status, 428);
-    let (status, _) = call(Method::POST, "/api/phone/agents/x/stop", &phone, false, json!({})).await;
+    let (status, _) = call(Method::POST, "/api/phone/agents/x/stop", &phone, None, json!({})).await;
     assert_eq!(status, 428);
     // A general file goes through the phone upload route and comes back by download.
     let upload = json!({"bot": "docbot", "text": "", "files": [{"name": "plan.pdf", "data": "JVBERi0xLjQK"}]});
-    let (status, _) = call(Method::POST, "/api/phone/files", &phone, false, upload).await;
+    let (status, _) = call(Method::POST, "/api/phone/files", &phone, None, upload).await;
     assert_eq!(status, 200);
+    let traversal = json!({"bot": "docbot", "text": "", "files": [{"name": "../escape.pdf", "data": "JVBERi0xLjQK"}]});
+    let (status, _) = call(Method::POST, "/api/phone/files", &phone, None, traversal).await;
+    assert_eq!(status, 400);
     let bad = json!({"bot": "docbot", "text": "", "files": [{"name": "plan.exe", "data": "TVo="}]});
-    let (status, _) = call(Method::POST, "/api/phone/files", &phone, false, bad).await;
+    let (status, _) = call(Method::POST, "/api/phone/files", &phone, None, bad).await;
     assert_eq!(status, 415);
-    let (_, body) = call(Method::GET, "/api/phone/files", &phone, false, Value::Null).await;
+    let (_, body) = call(Method::GET, "/api/phone/files", &phone, None, Value::Null).await;
     let listed: Value = serde_json::from_slice(&body).unwrap();
     let id = listed["files"][0]["id"].as_str().unwrap().to_owned();
-    let (status, body) = call(Method::GET, &format!("/api/team/file/{id}"), &phone, false, Value::Null).await;
+    let (status, body) = call(Method::GET, &format!("/api/team/file/{id}"), &phone, None, Value::Null).await;
     assert_eq!((status, &body[..]), (200, &b"%PDF-1.4\n"[..]));
-    // Old phone tokens stop working after rotation.
+    // Old phone tokens stop working after rotation, and rotation revokes phone_control until re-granted.
     super::team::settings(State(state.clone()), Json(json!({ "action": "rotate_phone" })))
         .await
         .unwrap();
-    let (status, _) = call(Method::GET, "/api/phone/approvals", &phone, false, Value::Null).await;
+    let (status, _) = call(Method::GET, "/api/phone/approvals", &phone, None, Value::Null).await;
     assert_eq!(status, 403);
+    let new_phone = format!("Bearer {}", hub.team().phone_token().unwrap());
+    assert_eq!(call(Method::GET, "/api/phone/files", &new_phone, None, Value::Null).await.0, 200);
+    assert_eq!(call(Method::GET, "/api/phone/approvals", &new_phone, None, Value::Null).await.0, 403);
+    assert_eq!(call(Method::GET, "/api/phone/agents", &new_phone, None, Value::Null).await.0, 403);
 }
