@@ -148,12 +148,16 @@ def main():
     }
 
     # 1. osminiai doctor --json
-    rc, stdout, stderr, dt = run_cmd([str(osminiai_bin), "--home", str(home_dir), "doctor", "--json"])
+    default_env = os.environ.copy()
+    default_env.pop("OSMINIAI_CPU_RENDERER", None)
+    rc, stdout, stderr, dt = run_cmd([str(osminiai_bin), "--home", str(home_dir), "doctor", "--json"], default_env)
     if rc != 0:
         raise SystemExit(f"doctor failed (rc={rc}): {stderr}")
     doctor = json.loads(stdout)
     (out_dir / "doctor.json").write_text(json.dumps(doctor, indent=2) + "\n")
     gfx = doctor["graphics"]
+    assert gfx["default_cpu_renderer"] == "auto", gfx
+    assert gfx["configured_cpu_renderer"] == "auto", gfx
     assert gfx["arch"] == "aarch64", f"expected aarch64, got {gfx['arch']}"
     assert gfx["bundled_browser"] and gfx["bundled_browser"].endswith("/osminibrowser/headless_shell"), f"unexpected bundled_browser: {gfx['bundled_browser']}"
     vrooom_info = gfx["cpu_renderers"]["vrooom"]
@@ -191,7 +195,7 @@ def main():
             ]
             if cpu_renderer:
                 cmd_shot += ["--cpu-renderer", cpu_renderer]
-            rc1, out1, err1, dt1 = run_cmd(cmd_shot)
+            rc1, out1, err1, dt1 = run_cmd(cmd_shot, default_env)
             if rc1 != 0:
                 raise SystemExit(f"{name} screenshot failed (rc={rc1}):\nSTDOUT:{out1}\nSTDERR:{err1}")
 
@@ -214,7 +218,7 @@ def main():
             ]
             if cpu_renderer:
                 cmd_dom += ["--cpu-renderer", cpu_renderer]
-            rc2, out2, err2, dt2 = run_cmd(cmd_dom)
+            rc2, out2, err2, dt2 = run_cmd(cmd_dom, default_env)
             if rc2 != 0:
                 raise SystemExit(f"{name} dom failed (rc={rc2}):\nSTDOUT:{out2}\nSTDERR:{err2}")
 
@@ -239,6 +243,8 @@ def main():
             if m2:
                 center_px = m2.group(1).strip()
 
+            if name == "webgl-default":
+                assert m_info and "VROOOM" in unmasked, f"unexpected default renderer: {unmasked!r}"
             search_target = info_text if m_info else dom_text
             if expect_substr and expect_substr.lower() not in search_target.lower():
                 raise SystemExit(
@@ -258,6 +264,7 @@ def main():
             print(f"[PASS] {name}: shot={shot_host.stat().st_size}B ({dt1}s) renderer={unmasked!r} px={center_px!r}")
 
         capture("normal-page", "/normal.html", None, "OSminiAI Normal Page Render")
+        capture("webgl-default", "/webgl.html", None, "VROOOM")
         capture("webgl-vrooom", "/webgl.html", "vrooom", "VROOOM")
         capture("webgl-auto", "/webgl.html", "auto", "VROOOM")
         capture("webgl-swiftshader", "/webgl.html", "swiftshader", "SwiftShader")

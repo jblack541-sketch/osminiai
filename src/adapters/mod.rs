@@ -1572,15 +1572,30 @@ fn spawn_stderr_drain(stderr: Option<tokio::process::ChildStderr>) {
 }
 
 fn discover_browser(cfg: &AdapterFileConfig) -> Option<PathBuf> {
-    let override_path = cfg.overrides.get("browser").map(PathBuf::from);
-    if let Some(path) = override_path.as_deref() {
-        if discover::is_executable(path) {
-            return Some(path.to_path_buf());
-        }
-    }
-    if let Some(bundled) = discover::bundled_osminibrowser() {
-        return Some(bundled);
-    }
+    discover_browser_with(
+        discover::browser_env_override().as_deref(),
+        cfg,
+        discover::bundled_osminibrowser(),
+        || discover_system_browser(cfg),
+    )
+}
+
+fn discover_browser_with(
+    env_override: Option<&Path>,
+    cfg: &AdapterFileConfig,
+    bundled: Option<PathBuf>,
+    fallback: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    env_override
+        .into_iter()
+        .chain(cfg.overrides.get("browser").map(Path::new))
+        .find(|path| discover::is_executable(path))
+        .map(Path::to_path_buf)
+        .or(bundled)
+        .or_else(fallback)
+}
+
+fn discover_system_browser(cfg: &AdapterFileConfig) -> Option<PathBuf> {
     let extra: Vec<PathBuf> = cfg.extra_paths.iter().map(PathBuf::from).collect();
     find_binary(
         browser_binary_names(),
@@ -1604,18 +1619,31 @@ fn discover_browser_for_launch(
     cfg: &AdapterFileConfig,
     launch: &browser::BrowserLaunchOpts,
 ) -> Option<PathBuf> {
-    if cfg.overrides.contains_key("browser") {
-        return discover_browser(cfg);
-    }
-    if let Some(bundled) = discover::bundled_osminibrowser() {
-        return Some(bundled);
-    }
-    if launch.ai_fast && !launch.gpu {
-        if let Some(shell) = discover_headless_shell(cfg) {
-            return Some(shell);
+    discover_browser_for_launch_with(
+        discover::browser_env_override().as_deref(),
+        cfg,
+        discover::bundled_osminibrowser(),
+        launch,
+        || discover_headless_shell(cfg),
+        || discover_system_browser(cfg),
+    )
+}
+
+fn discover_browser_for_launch_with(
+    env_override: Option<&Path>,
+    cfg: &AdapterFileConfig,
+    bundled: Option<PathBuf>,
+    launch: &browser::BrowserLaunchOpts,
+    headless: impl FnOnce() -> Option<PathBuf>,
+    system: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    discover_browser_with(env_override, cfg, bundled, || {
+        if launch.ai_fast && !launch.gpu {
+            headless().or_else(system)
+        } else {
+            system()
         }
-    }
-    discover_browser(cfg)
+    })
 }
 
 fn browser_profile_mode(launch: &browser::BrowserLaunchOpts) -> &'static str {
@@ -2502,6 +2530,79 @@ mod tests {
     use crate::adapters::browser::{interactive_args, BrowserLaunchOpts};
     use std::fs;
     use tempfile::tempdir;
+
+    #[test]
+    fn browser_override_precedence() {
+        let dir = tempdir().unwrap();
+        let env = std::env::current_exe().unwrap();
+        let configured = dir.path().join("configured.exe");
+        fs::write(&configured, b"test").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&configured, fs::metadata(&env).unwrap().permissions()).unwrap();
+        let mut cfg = AdapterFileConfig::default();
+        cfg.overrides
+            .insert("browser".into(), configured.to_str().unwrap().into());
+        let empty = AdapterFileConfig::default();
+        let missing = dir.path().join("missing");
+        let invalid = dir.path().join("invalid");
+        #[cfg(unix)]
+        fs::write(&invalid, b"not executable").unwrap();
+        #[cfg(not(unix))]
+        fs::create_dir(&invalid).unwrap();
+        let bundled = PathBuf::from("bundled");
+        let system = || Some(PathBuf::from("chrome"));
+        let launch = BrowserLaunchOpts {
+            ai_fast: true,
+            ..Default::default()
+        };
+        for (path, config, expected) in [
+            (Some(env.as_path()), &cfg, &env),
+            (None, &cfg, &configured),
+            (Some(missing.as_path()), &cfg, &configured),
+            (Some(invalid.as_path()), &cfg, &configured),
+            (None, &empty, &bundled),
+        ] {
+            let bundle = Some(bundled.clone());
+            let found = discover_browser_with(path, config, bundle.clone(), system);
+            assert_eq!(found.as_ref(), Some(expected));
+            let selected = discover_browser_for_launch_with(
+                path,
+                config,
+                bundle,
+                &launch,
+                || Some("shell".into()),
+                system,
+            );
+            assert_eq!(selected.as_ref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn headless_fallback_only_for_fast_cpu_launch() {
+        let mut cfg = AdapterFileConfig::default();
+        cfg.overrides.insert("browser".into(), String::new());
+        for (ai_fast, gpu, shell, expected) in [
+            (true, false, Some("shell"), "shell"),
+            (true, false, None, "chrome"),
+            (true, true, Some("shell"), "chrome"),
+            (false, false, Some("shell"), "chrome"),
+        ] {
+            let launch = BrowserLaunchOpts {
+                ai_fast,
+                gpu,
+                ..Default::default()
+            };
+            let selected = discover_browser_for_launch_with(
+                None,
+                &cfg,
+                None,
+                &launch,
+                || shell.map(PathBuf::from),
+                || Some("chrome".into()),
+            );
+            assert_eq!(selected.as_deref(), Some(Path::new(expected)));
+        }
+    }
 
     fn checked_out_session(pool: &Arc<BrowserPool>, name: &str, target: &str) -> CdpSession {
         CdpSession {

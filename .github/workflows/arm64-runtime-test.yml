@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - "wip/arm64-runtime"
+      - "wip/release-*"
   workflow_dispatch:
 
 permissions:
@@ -74,6 +75,18 @@ jobs:
           bin=$(echo "$RUNNER_TEMP"/arm64-extract/osminiai-v*-linux-arm64/osminiai)
           python3 scripts/test-arm64-runtime.py "$bin" "$RUNNER_TEMP/arm64-qa" "$RUNNER_TEMP/arm64-home"
           cat "$RUNNER_TEMP/arm64-qa/test-report.json"
+      - name: Run real ARM64 portable tool installs
+        shell: bash
+        run: |
+          bin=$(echo "$RUNNER_TEMP"/arm64-extract/osminiai-v*-linux-arm64/osminiai)
+          python3 scripts/test-arm64-tools.py "$bin" "$RUNNER_TEMP/arm64-qa" "$RUNNER_TEMP/arm64-tools-home"
+          cat "$RUNNER_TEMP/arm64-qa/tools-report.json"
+      - name: Run ARM64 auto-update test (v1.9.16 -> 1.9.17 and 1.9.17 -> 1.9.18)
+        shell: bash
+        run: |
+          archive=$(ls dist/releases/osminiai-v*-linux-arm64.tar.gz)
+          python3 scripts/test-arm64-update.py "$archive" "$RUNNER_TEMP/arm64-qa" "$RUNNER_TEMP/arm64-update-work"
+          cat "$RUNNER_TEMP/arm64-qa/update-report.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -82,6 +95,8 @@ jobs:
             ${{ runner.temp }}/arm64-qa/*.png
             ${{ runner.temp }}/arm64-qa/doctor.json
             ${{ runner.temp }}/arm64-qa/test-report.json
+            ${{ runner.temp }}/arm64-qa/tools-report.json
+            ${{ runner.temp }}/arm64-qa/update-report.json
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:

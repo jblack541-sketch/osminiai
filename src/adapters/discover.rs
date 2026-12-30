@@ -212,6 +212,12 @@ pub fn is_executable(path: &Path) -> bool {
     }
 }
 
+pub(super) fn browser_env_override() -> Option<PathBuf> {
+    let value = std::env::var("OSMINIAI_BROWSER").ok()?;
+    let path = value.trim();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
 pub fn browser_standard_locations() -> Vec<PathBuf> {
     let mut out = Vec::new();
     #[cfg(unix)]

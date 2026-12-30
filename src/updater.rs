@@ -1014,6 +1014,8 @@ fn is_program_rel(rel: &str) -> bool {
         "osminiai" | "osminiai.exe" | "osminiai-desktop.exe" | "osminiai-tailnet" | "osminiai-tailnet.exe"
     ) || rel == "osminibrowser"
         || rel.starts_with("osminibrowser/")
+        || rel == "vrooom"
+        || rel.starts_with("vrooom/")
 }
 
 fn protected_user_path(rel: &str) -> bool {
@@ -1386,6 +1388,12 @@ pub fn write_tar_gz_with_binary(path: &Path, binary_name: &str, bytes: &[u8]) ->
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn bundled_vrooom_files_are_program_files() {
+        assert!(is_program_rel("vrooom/libvulkan_vrooom.so"));
+        assert!(is_program_rel("vrooom/vrooom_icd.json"));
+    }
 
     #[test]
     fn semver_compares_plain_and_prefixed_versions() {

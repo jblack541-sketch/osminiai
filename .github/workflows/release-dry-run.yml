@@ -1,0 +1,82 @@
+name: release-dry-run
+
+on:
+  push:
+    branches:
+      - "wip/release-*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUNTIME_BASE_URL: https://github.com/jblack541-sketch/osminiai/releases/download/osminibrowser-runtime-2026-12-28
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: RUSTFLAGS="-D warnings" cargo test --locked --all-targets
+      - name: Fetch pinned OSminiBrowser and VROOOM
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fSL --retry 3 "$RUNTIME_BASE_URL/osminibrowser-linux-x86_64.zip" -o osminibrowser-linux-x86_64.zip
+          echo "cfe8058338b74ab19228c5c9f55aaa1844c2644dc1ecf3e1aa79ff1dbff6349e  osminibrowser-linux-x86_64.zip" | sha256sum -c -
+          unzip -q osminibrowser-linux-x86_64.zip -d osminibrowser-linux
+          curl -fSL --retry 3 "$RUNTIME_BASE_URL/vrooom-linux-x86_64.zip" -o vrooom-linux-x86_64.zip
+          echo "0084d4208d8449df4e1ea243f556e736aa30b849ddd1a071eb901dcd7037f4d1  vrooom-linux-x86_64.zip" | sha256sum -c -
+          unzip -q vrooom-linux-x86_64.zip -d vrooom-linux
+          chmod +x osminibrowser-linux/headless_shell
+          echo "OSMINIBROWSER_RUNTIME_DIR=$RUNNER_TEMP/osminibrowser-linux" >> "$GITHUB_ENV"
+          echo "VROOOM_ICD_DIR=$RUNNER_TEMP/vrooom-linux" >> "$GITHUB_ENV"
+      - name: Package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zip
+          bash scripts/package-release.sh
+      - name: Verify VROOOM and browser payload
+        shell: bash
+        run: |
+          for archive in dist/releases/osminiai-v*-linux-x86_64.tar.gz; do
+            base="$(basename "$archive" .tar.gz)"
+            tar -tzf "$archive" "$base/vrooom/libvulkan_vrooom.so" "$base/vrooom/vrooom_icd.json" "$base/vrooom/LICENSE-VROOOM.txt"
+          done
+          python3 scripts/check-browser-payload.py linux dist/releases/osminiai-v*-linux-x86_64.tar.gz --required
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osminiai-linux-x86_64
+          path: dist/releases/osminiai-v*-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  windows-x86_64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --locked --all-targets
+      - name: Check desktop GUI
+        run: cargo check --locked --all-targets --features desktop-gui
+      - name: Fetch pinned OSminiBrowser
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fSL --retry 3 "$RUNTIME_BASE_URL/osminibrowser-win64.zip" -o osminibrowser-win64.zip
+          echo "cf3318f84d19f80eee5eaf38a7c617489cb2696bc4ce7d9b010db9f40560b242  osminibrowser-win64.zip" | sha256sum -c -
+          python -m zipfile -e osminibrowser-win64.zip osminibrowser-win64
+          echo "OSMINIBROWSER_RUNTIME_DIR_WINDOWS=$RUNNER_TEMP/osminibrowser-win64" >> "$GITHUB_ENV"
+      - name: Package
+        shell: pwsh
+        run: scripts/package-release.ps1
+      - name: Verify Windows browser payload
+        shell: bash
+        run: python scripts/check-browser-payload.py windows dist/releases/osminiai-v*-win64.zip --required
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osminiai-win64
+          path: dist/releases/osminiai-v*-win64.zip
+          if-no-files-found: error

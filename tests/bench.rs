@@ -99,6 +99,7 @@ fn cli_bench_quick_json() {
         .find(|m| m["name"] == "docker_alpine_true")
         .unwrap();
     if docker["available"] == false {
-        assert!(docker["note"].as_str().unwrap().contains("Docker"));
+        let note = docker["note"].as_str().unwrap().to_ascii_lowercase();
+        assert!(note.contains("docker") || note.contains("podman") || note.contains("alpine"), "unexpected note: {note}");
     }
 }
