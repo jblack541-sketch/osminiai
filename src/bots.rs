@@ -2510,7 +2510,7 @@ mod local_models_run_tests {
 
         // 2. Subsequent cloud run with matching keyword MUST NOT receive the private note!
         let mut cloud_system = String::new();
-        converse_with_env(
+        let _ = converse_with_env(
             s.clone(),
             cloud_agent.id.clone(),
             Ask {
@@ -2536,7 +2536,7 @@ mod local_models_run_tests {
 
         // 3. Subsequent local private run DOES receive the relevant note automatically!
         let mut local_system = String::new();
-        converse_with_env(
+        let _ = converse_with_env(
             s.clone(),
             priv_agent.id.clone(),
             Ask {
