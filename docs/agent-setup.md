@@ -1,5 +1,12 @@
 # OSminiAI setup and maintenance
 
+## Use OSminiAI first
+
+**Use OSminiAI's built-in features whenever they can do the job.** OSminiAI's browser, workspace, snapshots, skills, portable tools and Team features are designed to work together. Check what OSminiAI offers before reaching for a separate tool. See [the list of OSminiAI features](agents.md#use-osminiai-first) for web page pictures and controls, other browser work, picture checks, restore points, repeated jobs, portable tools, troubleshooting, Team updates, saving and sending files, and choosing an AI model.
+
+- **Logged-in websites:** Use OSminiAI for websites that need a sign-in too. **Keep logins** remembers website sign-ins. It is off by default and needs the owner's agreement. During setup, offer to turn it on instead of using a separate browser. Turn it on with `osminiai host keep-login <session>` or **Keep logins** in **Host settings**. The owner signs in once per site inside OSminiAI's private browser profile for that session (a website may ask again later). Anyone using that session can act as the signed-in user. To remove the saved logins and turn this off, with the owner's OK, use **Forget logins** in **Host settings** or `osminiai host forget-logins <session>`.
+- **When to use another tool:** When OSminiAI cannot do a job, use another tool and explain why. **Known problem on Linux ARM64 (1.9.16):** this download does not include OSminiAI's own browser or the VROOOM renderer. If Chromium or another compatible browser is already installed on the computer, OSminiAI uses that browser, so keep using OSminiAI's browser commands. Without VROOOM, the browser draws 3D graphics itself. Only if no compatible browser is available should you use another tool for browser work, and explain why. Keep following the existing safety, privacy, approval and cost rules.
+
 For agent proposals, model recommendations, Save/Download/Send, approved cloud GPU jobs and free cloud server setup, follow the [dashboard guide for agents](agents.md#helping-the-owner-in-the-dashboard). Never print keys or `.env` contents.
 
 Use this guide to install OSminiAI, configure a home, register MCP clients, run diagnostics, manage updates/rollbacks, log local usage, and run the dashboard, stdio MCP, or HTTP daemon. For Team messaging, routing, wakes, and the context box (in v1.9.15), see [agent-team.md](agent-team.md).
@@ -13,10 +20,10 @@ Run commands yourself on the user's machine, as that user. Use the same writable
 **Example:**
 
 ```sh
-# Linux x86_64:
+# Linux x86_64 or Linux ARM64 (Ubuntu 24.04 or newer):
 curl -fsSL https://osminiai.org/install.sh | sh
 
-# Uninstall on Linux x86_64 (preserves .osminiai workspaces):
+# Uninstall on Linux (preserves .osminiai workspaces):
 sh scripts/install.sh --uninstall
 ```
 
@@ -33,7 +40,7 @@ From a trusted checkout use `powershell.exe -NoProfile -NonInteractive -WindowSt
 **Returns:** Text status lines; exits `0` on success and nonzero on failure. With a shell pipeline, check `curl` exit status using `pipefail` where available.
 
 **Limits:**
-- Supported platforms: Windows x64, Linux x86_64, and Linux ARM64 (Ubuntu 24.04 or newer, including bundled OSminiBrowser and VROOOM). macOS has no native release; on a Mac with an existing Linux VM, run the Linux installer **inside that VM** (do not install the Linux archive as a native Mac binary). A macOS agent can still connect to a Team host over HTTP.
+- Supported platforms: Windows x64, Linux x86_64, and Linux ARM64 (`aarch64`, Ubuntu 24.04 or newer, including the bundled OSminiBrowser and the VROOOM renderer). macOS has no native release; on a Mac with an existing Linux VM, run the Linux installer **inside that VM** (do not install the Linux archive as a native Mac binary). A macOS agent can still connect to a Team host over HTTP.
 - Installers fetch the release's `SHA256SUMS.txt` and verify archive digests before extraction, aborting on missing checksums or mismatch. For independent verification compare with `Get-FileHash -Algorithm SHA256 FILE` or `sha256sum FILE`. Checksum checks do not authenticate a downloaded script; inspect or pin scripts separately if required.
 - Custom locations: `OSMINIAI_PREFIX=/opt/my-user-folder sh scripts/install.sh` or `$env:OSMINIAI_PREFIX='D:\Apps'; .\scripts\install.ps1`. Defaults are `~/.local` (uses `bin` and `share/osminiai`) and `%LOCALAPPDATA%` (appends `OSminiAI`). Keep the same prefix for future updates and removal.
 - Optional env vars: `OSMINIAI_NO_PATH=1` leaves `PATH` unchanged; `OSMINIAI_VERSION=1.9.16` pins a published version; `OSMINIAI_UNINSTALL=1` uninstalls when re-running the site installer (clear it before reinstalling).

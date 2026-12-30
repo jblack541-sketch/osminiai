@@ -26,6 +26,12 @@ async fn tool(m: &McpServer, name: &str, args: Value) -> Value {
 async fn catalog_and_prompts() {
     let (_dir, _k, m) = setup().await;
     let init = rpc(&m, "initialize", json!({})).await;
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Use OSminiAI's built-in tools whenever they can do the job"));
+    assert!(instructions.contains("ARM64"));
+    assert!(instructions.contains("kernel_info"));
+    assert!(instructions.contains("vfs_list"));
+    assert!(instructions.contains("https://osminiai.org/agents.md"));
     for cap in ["resources", "tools", "prompts"] {
         assert_eq!(init["result"]["capabilities"][cap]["listChanged"], false)
     }
