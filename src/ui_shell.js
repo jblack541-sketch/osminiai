@@ -333,6 +333,8 @@
         agentFiles: {},
         pendingChatMessage: {},
         inlinePaidApproval: null,
+        agentToolPending: null,
+        resentPaidApprovals: {},
         pendingApprovals: [],
         activeMediaPoll: null,
         dockMode: null
@@ -469,10 +471,14 @@
           txt === "checking..." ||
           txt.indexOf("checking") === 0;
         updatePillEl.classList.toggle("shell-update-hidden", hideIt);
+        if (hideIt) updatePillEl.setAttribute("hidden", "");
+        else updatePillEl.removeAttribute("hidden");
+        updatePillEl.style.setProperty("display", hideIt ? "none" : "", hideIt ? "important" : "");
       }
       if (updatePillEl) {
         syncUpdatePillVisibility();
         if (window.MutationObserver) {
+          setInterval(syncUpdatePillVisibility, 1000);
           new MutationObserver(syncUpdatePillVisibility).observe(updatePillEl, {
             childList: true,
             characterData: true,
@@ -879,11 +885,30 @@
         return new Blob([String((data && data.content) || "")], { type: mime });
       }
 
+      // The page CSP allows data: (not blob:) for images and media, so previews use data: URLs.
+      function dataUrlFromVfsData(fpath, data) {
+        var mime = mimeForPath(fpath).split(";")[0];
+        var bytes;
+        if (data && data.encoding === "hex") {
+          bytes = hexToBytes(data.content || "");
+        } else {
+          bytes = new TextEncoder().encode(String((data && data.content) || ""));
+        }
+        var bin = "";
+        for (var i = 0; i < bytes.length; i += 0x8000) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        }
+        return "data:" + mime + ";base64," + btoa(bin);
+      }
+
+      function isVideoPath(fpath) {
+        return /\.(mp4|webm|mov|m4v)$/i.test(String(fpath || ""));
+      }
+
       async function downloadWorkspaceFile(fpath) {
         try {
           var data = await fetchVfsFileData(fpath);
-          var blob = blobFromVfsData(fpath, data);
-          var url = URL.createObjectURL(blob);
+          var url = dataUrlFromVfsData(fpath, data);
           var a = document.createElement("a");
           a.href = url;
           a.download = String(fpath).split("/").pop() || "file";
@@ -913,10 +938,12 @@
           var data = await fetchVfsFileData(fpath);
           fileViewerBody.replaceChildren();
           if (isImagePath(fpath)) {
-            var blob = blobFromVfsData(fpath, data);
-            fileViewerObjectUrl = URL.createObjectURL(blob);
             fileViewerBody.appendChild(
-              el("img", { class: "shell-fv-image", src: fileViewerObjectUrl, alt: base })
+              el("img", { class: "shell-fv-image", src: dataUrlFromVfsData(fpath, data), alt: base })
+            );
+          } else if (isVideoPath(fpath)) {
+            fileViewerBody.appendChild(
+              el("video", { class: "shell-fv-video", src: dataUrlFromVfsData(fpath, data), controls: true, preload: "metadata", playsinline: true })
             );
           } else if (data && data.encoding === "utf8") {
             fileViewerBody.appendChild(
@@ -962,12 +989,15 @@
           ]),
           el("div", { class: "shell-file-card-actions" }, [openBtn, saveBtn])
         ]);
-        if (o.previewImage && isImagePath(fpath)) {
+        if (o.previewImage && (isImagePath(fpath) || isVideoPath(fpath))) {
           var previewWrap = el("div", { class: "shell-file-card-preview" });
           card.prepend(previewWrap);
           fetchVfsFileData(fpath).then(function (data) {
-            var blob = blobFromVfsData(fpath, data);
-            var url = URL.createObjectURL(blob);
+            var url = dataUrlFromVfsData(fpath, data);
+            if (isVideoPath(fpath)) {
+              previewWrap.replaceChildren(el("video", { src: url, controls: true, preload: "metadata", playsinline: true, class: "shell-media-preview-video" }));
+              return;
+            }
             var img = el("img", { src: url, alt: base, class: "shell-media-preview-img" });
             img.addEventListener("click", function () { openFileViewer(fpath); });
             previewWrap.replaceChildren(img);
@@ -1041,7 +1071,7 @@
             if (existing) existing.remove();
             var wrap = el("div", { class: "shell-file-cards" });
             msgFiles.forEach(function (fp) {
-              wrap.appendChild(createFileCard(fp, { previewImage: isImagePath(fp) }));
+              wrap.appendChild(createFileCard(fp, { previewImage: isImagePath(fp) || isVideoPath(fp) }));
             });
             art.appendChild(wrap);
           });
@@ -1051,6 +1081,7 @@
             loadOverviewCompactLists();
             if (shellState.activeSideTab === "files") loadSideFiles();
           }
+          restoreMediaCards();
         } catch (_) {}
       }
 
@@ -1203,7 +1234,17 @@
           .trim() || "attached-file.txt";
         if (botStatusEl) botStatusEl.textContent = "Uploading " + safeName + "…";
         try {
-          var content = await file.text();
+          var buf = new Uint8Array(await file.arrayBuffer());
+          var content;
+          var isBinary = false;
+          try {
+            content = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+          } catch (_) {
+            isBinary = true;
+          }
+          if (isBinary) {
+            throw new Error("Only text files can be attached right now (" + safeName + " is not a text file). Nothing was attached.");
+          }
           await fetchJson("/v1/vfs/file", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -1213,6 +1254,13 @@
               content: content
             })
           });
+          var attachAgent = activeAgentObj();
+          if (attachAgent) {
+            shellState.attachedForAgent = shellState.attachedForAgent || {};
+            var arr = shellState.attachedForAgent[attachAgent.id] || [];
+            arr.push({ path: safeName, text: content.length <= 6000 ? content : content.slice(0, 6000) + "\n[truncated]" });
+            shellState.attachedForAgent[attachAgent.id] = arr;
+          }
           var a = activeAgentObj();
           if (a) rememberAgentFiles(a.id, [safeName]);
           appendSyntheticThreadCard("shell-msg-user shell-attach-card", [
@@ -1432,6 +1480,47 @@
         }
       }
 
+      function readMediaCards() {
+        try { return JSON.parse(localStorage.getItem("shell-media-cards") || "[]") || []; } catch (_) { return []; }
+      }
+      function rememberMediaCard(agentId, rec) {
+        if (!agentId) return;
+        var list = readMediaCards();
+        rec.agentId = agentId;
+        rec.at = Date.now();
+        list.push(rec);
+        if (list.length > 60) list = list.slice(-60);
+        try { localStorage.setItem("shell-media-cards", JSON.stringify(list)); } catch (_) {}
+      }
+      function savedCustomWorkflows() {
+        try { return JSON.parse(localStorage.getItem("shell-custom-workflows") || "[]") || []; } catch (_) { return []; }
+      }
+
+      // Re-draw finished/cancelled media cards for this agent after reload or agent switch.
+      function restoreMediaCards() {
+        if (!botThreadEl || shellState.panel !== "bot-chat") return;
+        var a = activeAgentObj();
+        if (!a) return;
+        Array.prototype.slice.call(botThreadEl.querySelectorAll(".shell-media-restored")).forEach(function (n) { n.remove(); });
+        var live = botThreadEl.querySelectorAll(".shell-media-card:not(.shell-media-restored)").length;
+        if (live) return;
+        readMediaCards().filter(function (r) { return r.agentId === a.id; }).forEach(function (r) {
+          var isVideo = r.category === "video";
+          var pill = el("span", { class: r.status === "completed" ? "pill" : (r.status === "failed" ? "pill bad" : "pill off"),
+            text: r.status === "completed" ? "Done" : (r.status === "failed" ? "Failed" : "Cancelled") });
+          var line = el("p", { class: "shell-media-status-text", text: r.status === "completed" ? (r.workspace_path ? "Saved to " + r.workspace_path : "Generation finished.") : (r.status === "failed" ? (r.error || "Generation failed.") : "Cancelled.") });
+          var kids = [
+            el("div", { class: "shell-inline-card-head" }, [el("strong", { text: isVideo ? "Video on this PC" : "Image on this PC" }), pill]),
+            el("p", { class: "muted", text: (isVideo ? "Make video: " : "Make image: ") + (r.prompt || "") }),
+            line
+          ];
+          if (r.status === "completed" && r.workspace_path) {
+            kids.push(createFileCard(r.workspace_path, { previewImage: isImagePath(r.workspace_path) || isVideoPath(r.workspace_path) }));
+          }
+          botThreadEl.appendChild(el("article", { class: "shell-inline-card shell-msg-agent shell-media-card shell-media-restored" }, kids));
+        });
+      }
+
       async function startMediaGeneration(category, promptText) {
         var isVideo = category === "video";
         var label = isVideo ? "Make video" : "Make image";
@@ -1453,23 +1542,39 @@
           onclick: async function () {
             cancelBtn.disabled = true;
             statusLine.textContent = "Cancelling…";
+            var cancelRes = null;
             try {
-              await fetchJson("/api/local-models/media/cancel", {
+              cancelRes = await fetchJson("/api/local-models/media/cancel", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({})
               });
-            } catch (_) {}
-            stopMediaPoll();
-            statusPill.className = "pill off";
-            statusPill.textContent = "Cancelled";
-            statusLine.textContent = "Cancelled.";
-            actionsRow.replaceChildren();
+            } catch (err) {
+              cancelBtn.disabled = false;
+              statusLine.textContent = "Could not cancel: " + ((err && err.message) || "request failed") + ". The job may still be running.";
+              return;
+            }
+            var cj = (cancelRes && cancelRes.job) || {};
+            if (cancelRes && cancelRes.cancelled) {
+              stopMediaPoll();
+              statusPill.className = "pill off";
+              statusPill.textContent = "Cancelled";
+              statusLine.textContent = "Cancelled.";
+              actionsRow.replaceChildren();
+              rememberMediaCard(a && a.id, { category: category, prompt: promptText, status: "cancelled" });
+            } else if (cj.status === "completed") {
+              showCompleted(cj);
+            } else if (cj.status === "failed") {
+              showFailed(cj.error || "Generation failed before it could be cancelled.");
+            } else {
+              cancelBtn.disabled = false;
+              statusLine.textContent = "Nothing was cancelled. The job may have already finished.";
+            }
           }
         });
         actionsRow.appendChild(cancelBtn);
 
-        appendSyntheticThreadCard("shell-msg-agent shell-media-card", [
+        var mediaCardEl = appendSyntheticThreadCard("shell-msg-agent shell-media-card", [
           el("div", { class: "shell-inline-card-head" }, [
             el("strong", { text: isVideo ? "Video on this PC" : "Image on this PC" }),
             statusPill
@@ -1493,9 +1598,19 @@
           actionsRow.replaceChildren(setupBtn);
         }
 
+        function showFailed(errText) {
+          stopMediaPoll();
+          statusPill.className = "pill bad";
+          statusPill.textContent = "Failed";
+          statusLine.textContent = errText || "Generation failed.";
+          actionsRow.replaceChildren();
+          rememberMediaCard(a && a.id, { category: category, prompt: promptText, status: "failed", error: statusLine.textContent });
+        }
+
         function showCompleted(job) {
           stopMediaPoll();
           var wsPath = job && job.workspace_path;
+          rememberMediaCard(a && a.id, { category: category, prompt: promptText, status: "completed", workspace_path: wsPath || "" });
           statusPill.className = "pill";
           statusPill.textContent = "Done";
           statusLine.textContent = wsPath ? ("Saved to " + wsPath) : "Generation finished.";
@@ -1510,19 +1625,37 @@
         }
 
         try {
-          var res = await fetch("/api/local-models/media/generate", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
+          async function postGenerate(extra) {
+            var payload = {
               category: category,
               prompt: promptText,
               session: currentSessionId(),
               private: isAgentPrivate(a)
-            })
-          });
-          var rawText = await res.text();
-          var data = {};
-          try { data = rawText ? JSON.parse(rawText) : {}; } catch (_) { data = { error: rawText }; }
+            };
+            if (extra) Object.keys(extra).forEach(function (k) { payload[k] = extra[k]; });
+            var r0 = await fetch("/api/local-models/media/generate", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload)
+            });
+            var t0 = await r0.text();
+            var d0 = {};
+            try { d0 = t0 ? JSON.parse(t0) : {}; } catch (_) { d0 = { error: t0 }; }
+            return { res: r0, data: d0 };
+          }
+          var first = await postGenerate(null);
+          var res = first.res;
+          var data = first.data;
+          // No catalog model available: fall back to a custom workflow saved in This PC for this category.
+          if ((!res.ok || data.ok === false) && ["unsupported_hardware", "model_not_installed", "cloud_media_unavailable", "blocked_privacy"].indexOf(data.status) !== -1) {
+            var custom = savedCustomWorkflows().filter(function (w) { return w && w.category === category; }).pop();
+            if (custom) {
+              statusLine.textContent = "Using your custom workflow " + custom.name + "…";
+              var second = await postGenerate({ custom_workflow: custom.name });
+              res = second.res;
+              data = second.data;
+            }
+          }
           if (!res.ok || data.ok === false) {
             showSetupFallback(data.error || data.message || ("HTTP " + res.status));
             return;
@@ -1554,7 +1687,7 @@
                 statusLine.textContent = "Cancelled.";
                 actionsRow.replaceChildren();
               } else if (st.status === "failed" || st.status === "error") {
-                showSetupFallback(st.error || "Local media generation failed.");
+                showFailed(st.error || "Local media generation failed.");
               } else if (st.status === "idle") {
                 stopMediaPoll();
                 if (st.workspace_path) {
@@ -1740,12 +1873,16 @@
               body: JSON.stringify({ approval_id: idToStart, approved: true })
             });
             closeChatDock();
-            appendSyntheticThreadCard("shell-msg-agent shell-gpu-result-card", [
+            var gpuPill = el("span", { class: "pill warn", text: (started && started.status) || "Running" });
+            var gpuLine = el("p", { text: "Running on the rented GPU. It stops by itself when done." });
+            var gpuResult = el("pre", { class: "shell-skill-output", hidden: true });
+            var gpuCard = appendSyntheticThreadCard("shell-msg-agent shell-gpu-result-card", [
               el("div", { class: "shell-inline-card-head" }, [
-                el("strong", { text: "Rented GPU job started" }),
-                el("span", { class: "pill warn", text: (started && started.status) || "Running" })
+                el("strong", { text: "Rented GPU job" }),
+                gpuPill
               ]),
-              el("p", { text: (started && started.message) || "Your approved Modal GPU job has started. You can monitor or cancel it in AI setup → Rented GPU jobs." }),
+              gpuLine,
+              gpuResult,
               el("button", {
                 type: "button",
                 class: "ghost",
@@ -1754,6 +1891,35 @@
               })
             ]);
             showToast("Rented GPU job started");
+            var gpuJobId = started && (started.job_id || started.id || (started.job && started.job.id));
+            var gpuPolls = 0;
+            var gpuTimer = setInterval(async function () {
+              gpuPolls++;
+              try {
+                var stt = await fetchJson("/api/modal-jobs/status");
+                var jobs = (stt && Array.isArray(stt.jobs)) ? stt.jobs : [];
+                var job = gpuJobId ? jobs.find(function (j) { return j.id === gpuJobId; }) : jobs[jobs.length - 1];
+                if (!job) return;
+                if (job.status === "finished" || job.status === "done" || job.status === "completed") {
+                  clearInterval(gpuTimer);
+                  gpuPill.className = "pill";
+                  gpuPill.textContent = "Done";
+                  var txt = job.result_text || "";
+                  try { var parsed = JSON.parse(txt); if (parsed && typeof parsed.reply === "string") txt = parsed.reply; } catch (_) {}
+                  gpuLine.textContent = txt ? "Result:" : (job.message || "Finished.");
+                  if (txt) { gpuResult.hidden = false; gpuResult.textContent = txt; }
+                } else if (job.status === "failed" || job.status === "cancelled") {
+                  clearInterval(gpuTimer);
+                  gpuPill.className = job.status === "failed" ? "pill bad" : "pill off";
+                  gpuPill.textContent = job.status === "failed" ? "Failed" : "Cancelled";
+                  gpuLine.textContent = job.message || job.status;
+                } else {
+                  gpuPill.textContent = "Running";
+                  gpuLine.textContent = (job.message || "Running on the rented GPU.") + (job.elapsed_seconds != null ? " (" + Math.round(job.elapsed_seconds) + "s)" : "");
+                }
+              } catch (_) {}
+              if (gpuPolls > 600) clearInterval(gpuTimer);
+            }, 2000);
           } catch (err) {
             msgLine.textContent = (err && err.message) ? err.message : "Could not start rented GPU job.";
             approveBtn.disabled = false;
@@ -1786,14 +1952,25 @@
       function renderInlineApprovals() {
         var list = [];
         var seenIds = {};
+        var activeForApprovals = activeAgentObj();
+        var activeApprovalAgentId = activeForApprovals ? activeForApprovals.id : "";
         if (Array.isArray(shellState.pendingApprovals)) {
           shellState.pendingApprovals.forEach(function (item) {
             if (!item || !item.id || seenIds[item.id]) return;
+            // Approvals tied to an agent only show in that agent's chat.
+            var owner = item.detail && item.detail.agent_id;
+            if (owner && owner !== activeApprovalAgentId) return;
             seenIds[item.id] = true;
             list.push(item);
           });
         }
-        if (shellState.inlinePaidApproval && shellState.inlinePaidApproval.id && !seenIds[shellState.inlinePaidApproval.id]) {
+        var toolPending = shellState.agentToolPending;
+        if (toolPending && toolPending.agentId === activeApprovalAgentId && toolPending.id && !seenIds[toolPending.id]) {
+          seenIds[toolPending.id] = true;
+          list.push(toolPending);
+        }
+        if (shellState.inlinePaidApproval && shellState.inlinePaidApproval.id && !seenIds[shellState.inlinePaidApproval.id]
+            && (!shellState.inlinePaidApproval.agentId || shellState.inlinePaidApproval.agentId === activeApprovalAgentId)) {
           seenIds[shellState.inlinePaidApproval.id] = true;
           list.push(shellState.inlinePaidApproval);
         }
@@ -1820,6 +1997,22 @@
             denyBtn.disabled = true;
             noteEl.textContent = decision === "allow" ? "Allowing…" : "Denying…";
             try {
+              if (item.kind === "agent_tool") {
+                await fetchJson("/api/agents/" + encodeURIComponent(item.agentId) + "/approve", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ approval_id: item.id, approve: decision === "allow" })
+                });
+                if (shellState.agentToolPending && shellState.agentToolPending.id === item.id) shellState.agentToolPending = null;
+                shellState.pendingApprovals = (shellState.pendingApprovals || []).filter(function (p) { return p && p.id !== item.id; });
+                renderInlineApprovals();
+                showToast(decision === "allow" ? "Allowed" : "Denied");
+                if (botStatusEl) botStatusEl.textContent = "";
+                var sel = $("bot-select");
+                if (sel) sel.dispatchEvent(new Event("change"));
+                setTimeout(function () { syncInlineApprovals(); scheduleSyncThreadFileCards(); }, 400);
+                return;
+              }
               await fetchJson("/api/approvals/" + encodeURIComponent(item.id) + "/decide", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
@@ -1840,9 +2033,13 @@
                 var msgToResend =
                   (savedPaid && savedPaid.message) ||
                   (targetAgentId && shellState.pendingChatMessage[targetAgentId]) ||
-                  (botInputEl && botInputEl.value.trim()) ||
+                  loadPaidMessage(item.id) ||
                   "";
-                if (msgToResend && botInputEl && botSendForm) {
+                var alreadyResent = shellState.resentPaidApprovals[item.id];
+                shellState.resentPaidApprovals[item.id] = true;
+                if (targetAgentId) shellState.pendingChatMessage[targetAgentId] = "";
+                clearPaidMessage(item.id);
+                if (msgToResend && botInputEl && botSendForm && !alreadyResent) {
                   botInputEl.value = msgToResend;
                   showToast("Approved — sending message…");
                   setTimeout(function () {
@@ -1911,9 +2108,59 @@
         try {
           var a = activeAgentObj();
           if (a && shellState.panel === "bot-chat") {
-            await fetchJson("/api/agents/" + encodeURIComponent(a.id) + "/pending");
+            var pend = await fetchJson("/api/agents/" + encodeURIComponent(a.id) + "/pending");
+            var pa = pend && pend.pending_approval;
+            if (pa && pa.id) {
+              shellState.agentToolPending = {
+                id: pa.id,
+                kind: "agent_tool",
+                agentId: a.id,
+                tool: pa.tool,
+                summary: friendlyToolApproval(pa),
+                reason: pa.message ? ("For your message: " + pa.message) : ""
+              };
+            } else if (shellState.agentToolPending && shellState.agentToolPending.agentId === a.id) {
+              shellState.agentToolPending = null;
+            }
+          } else {
+            shellState.agentToolPending = null;
           }
+          renderInlineApprovals();
         } catch (_) {}
+        syncApprovalBannerVisibility();
+      }
+
+      function friendlyToolApproval(pa) {
+        var tool = String(pa.tool || "");
+        var args = pa.args && typeof pa.args === "object" ? pa.args : {};
+        var path = args.path || args.file_path || "";
+        if ((tool === "vfs_write" || tool === "write_file") && path) return "Save the file " + path;
+        if (tool === "vfs_append" && path) return "Add to the file " + path;
+        if (tool === "edit_file" && path) return "Edit the file " + path;
+        if (tool === "vfs_delete" && path) return "Delete the file " + path;
+        if (tool === "media_generate") return "Make " + (args.category === "video" ? "a video" : "an image") + (args.prompt ? ": " + args.prompt : "");
+        if (tool === "skill_run") return "Run the skill " + formatSkillName(args.name || "");
+        return "Run " + (tool ? tool.replace(/_/g, " ") : "an action") + " on this PC";
+      }
+
+      // The old top banner duplicates the inline approval in chat; hide it while chat shows the same request.
+      function syncApprovalBannerVisibility() {
+        var banner = $("approval-banner");
+        if (!banner) return;
+        var inChat = shellState.panel === "bot-chat";
+        var id = banner.dataset.id;
+        var shownInline = !inlineApprovalsEl.hidden && (!id || !!inlineApprovalsEl.querySelector('[data-approval-id="' + id + '"]'));
+        banner.classList.toggle("shell-banner-dup", !!(inChat && banner.classList.contains("show")));
+      }
+
+      function loadPaidMessage(id) {
+        try { return localStorage.getItem("shell-paid-msg-" + id) || ""; } catch (_) { return ""; }
+      }
+      function savePaidMessage(id, msg) {
+        try { if (id && msg) localStorage.setItem("shell-paid-msg-" + id, msg); } catch (_) {}
+      }
+      function clearPaidMessage(id) {
+        try { localStorage.removeItem("shell-paid-msg-" + id); } catch (_) {}
       }
 
       // Hook #bot-send submit (capture phase) for plain-word media detection & pending message tracking
@@ -1935,6 +2182,15 @@
           }
           var a = activeAgentObj();
           if (a && text) {
+            var att = shellState.attachedForAgent && shellState.attachedForAgent[a.id];
+            if (att && att.length) {
+              var extra = att.map(function (f) {
+                return "\n\nAttached file " + f.path + ":\n" + f.text;
+              }).join("");
+              botInputEl.value = text + extra;
+              shellState.attachedForAgent[a.id] = [];
+              text = botInputEl.value;
+            }
             shellState.pendingChatMessage[a.id] = text;
           }
         }, true);
@@ -1973,6 +2229,7 @@
                     agentId: agentId,
                     message: sentMessage || shellState.pendingChatMessage[agentId] || ""
                   };
+                  savePaidMessage(data.approval_id, sentMessage || shellState.pendingChatMessage[agentId] || "");
                   renderInlineApprovals();
                   setTimeout(syncInlineApprovals, 150);
                 } else {
@@ -2368,6 +2625,11 @@
             body: JSON.stringify(payload)
           });
           wfStatus.textContent = (res && res.message) || ("Saved custom workflow " + name + ".");
+          try {
+            var savedList = (res && Array.isArray(res.custom_workflows)) ? res.custom_workflows : savedCustomWorkflows().concat([{ name: name, category: category }]);
+            localStorage.setItem("shell-custom-workflows", JSON.stringify(savedList.map(function (w) { return { name: w.name, category: w.category }; })));
+          } catch (_) {}
+          renderSavedWorkflows();
           showToast("Saved workflow " + name);
         } catch (err) {
           wfStatus.textContent = (err && err.message) ? err.message : "Could not save custom workflow.";
@@ -2406,9 +2668,26 @@
             ])
           ]),
           el("div", { class: "shell-comfy-row" }, [wfSaveBtn]),
-          wfStatus
+          wfStatus,
+          el("div", { id: "shell-wf-saved", class: "shell-comfy-status" })
         ])
       ]);
+      function renderSavedWorkflows() {
+        var box = $("shell-wf-saved");
+        if (!box) return;
+        var list = savedCustomWorkflows();
+        box.textContent = list.length ? ("Saved workflows: " + list.map(function (w) { return w.name + " (" + w.category + ")"; }).join(", ")) : "";
+      }
+      renderSavedWorkflows();
+
+      // Move the technical Q8 KV cache note under a collapsed Advanced section.
+      (function hideKvNoteUnderAdvanced() {
+        var kv = $("lm-kv-note");
+        if (!kv || kv.closest(".shell-kv-advanced")) return;
+        var det = el("details", { class: "shell-kv-advanced" }, [el("summary", { text: "Advanced" })]);
+        kv.parentNode.insertBefore(det, kv);
+        det.appendChild(kv);
+      })();
 
       var pcLocalAiState = el("p", { class: "muted", text: "Optional local AI can suggest snapshot names and one-line summaries when Ollama is running." });
       var pcLocalAiLinkBtn = el("button", {

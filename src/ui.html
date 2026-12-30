@@ -1646,7 +1646,7 @@
         if (a !== active()) return;
         $("bot-send").hidden = !!pending;
         if (!history.length && !pending) {
-          for (const prompt of ["Inspect my workspace and summarize what’s active","Check my PC tools & Free AI Stack setup","List all files in workspace/files"]) {
+          for (const prompt of ["Help me plan my day", "Explain something to me in simple words", "Help me write a short message"]) {
             button(box,prompt,()=>{ $("bot-input").value = prompt; $("bot-input").focus(); });
           }
         }

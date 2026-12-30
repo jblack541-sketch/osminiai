@@ -2795,3 +2795,13 @@ body.shell-ready.view-chat #bot-submit {
 #update-pill[hidden] { display: none !important; }
 
 #shell-topbar #update-pill.shell-update-hidden { display: none !important; }
+
+/* Stage 3: avoid duplicate approval UI */
+#approval-banner.shell-banner-dup { display: none !important; }
+body.shell-ready.view-chat #bot-thread article.card { display: none !important; }
+.shell-fv-video, .shell-media-preview-video { max-width: 100%; max-height: 360px; border-radius: 8px; display: block; }
+.shell-kv-advanced { margin-top: 8px; }
+.shell-kv-advanced summary { cursor: pointer; color: var(--muted, #8b949e); font-size: 12px; }
+#shell-topbar #update-pill[hidden] { display: none !important; }
+body.shell-ready.view-chat #approval-banner { display: none !important; }
+#shell-topbar #update-pill.pill.off { display: none !important; }
