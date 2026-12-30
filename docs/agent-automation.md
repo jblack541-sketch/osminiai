@@ -199,7 +199,7 @@ Remote clients send bearer-authenticated JSON-RPC to `POST /mcp` on the feed por
 
 ## Desktop control (Windows and Linux)
 
-Off by default and available on Windows and Linux (X11 and Wayland) through local MCP. With the owner's permission:
+Off by default and available on Windows and Linux (X11, plus experimental Wayland support) through local MCP. With the owner's permission:
 
 ```sh
 osminiai host desktop screenshot
@@ -209,9 +209,9 @@ osminiai host desktop off
 
 Screenshot and input permissions last ten minutes. Turning desktop control off (`osminiai host desktop off` or the dashboard off button) immediately revokes pending and granted approvals.
 
-- Call `desktop_windows` to list eligible windows and copy a returned `target` into input requests. This lists windows with focus support on Windows, Linux X11, and Linux Wayland under Sway (`SWAYSOCK` / `swaymsg`). On other Wayland compositors, `xdg-desktop-portal` intentionally does not expose global window listing or focus, so `desktop_windows` returns `"wayland-portal"` for portal-session input.
+- Call `desktop_windows` to list eligible windows and copy a returned `target` into input requests. This lists windows with focus support on Windows, Linux X11, and Linux Wayland under Sway (`SWAYSOCK` / `swaymsg`). **Global window listing and focus are not available on Wayland (except under Sway)** because `xdg-desktop-portal` intentionally does not expose them; on other Wayland compositors, `desktop_windows` returns `"wayland-portal"` for portal-session input.
 - `desktop_screenshot` captures the primary screen (using `xdg-desktop-portal` Screenshot on Wayland).
-- Input tools are `desktop_click`, `desktop_right_click`, `desktop_double_click`, `desktop_scroll`, `desktop_key`, and `desktop_type` (single line, up to 256 characters). On Wayland, input uses `xdg-desktop-portal` RemoteDesktop and stores a restore token locally so you do not have to re-approve the portal dialog on every action while enabled.
+- Input tools are `desktop_click`, `desktop_right_click`, `desktop_double_click`, `desktop_scroll`, `desktop_key`, and `desktop_type` (single line, up to 256 characters). **Wayland input is experimental**: it requires an `xdg-desktop-portal` RemoteDesktop backend and one-time user consent (storing a restore token locally while enabled so you do not have to re-approve every action), and first-character warmup or compositor behavior can vary.
 
 On Windows, Notepad and Paint are built in. Add or remove a trusted executable on Windows or Linux with `osminiai host desktop-add PATH` and `osminiai host desktop-remove PATH`. Every capture or input needs separate approval and an identical retry within five minutes. Screenshots cannot be redacted. These controls are not a sandbox, and input events already delivered to the OS cannot be recalled.
 
