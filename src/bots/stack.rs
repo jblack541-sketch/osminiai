@@ -89,6 +89,296 @@ pub(super) fn saved(dirs: impl Iterator<Item = PathBuf>) -> Option<Value> {
     }))
 }
 
+const FORBIDDEN_FREE_CLOUD_TARGETS: &[&str] = &[
+    "local-private",
+    "ollama",
+    "openai/gpt-4",
+    "anthropic/",
+    "burst-llm",
+];
+
+fn has_forbidden_free_cloud_target(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    FORBIDDEN_FREE_CLOUD_TARGETS
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn unquote_yaml_scalar(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn split_yaml_kv(s: &str) -> Option<(&str, &str)> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            ':' => {
+                let rest = &s[idx + 1..];
+                if rest.is_empty() || rest.starts_with([' ', '\t']) {
+                    return Some((&s[..idx], rest.trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn litellm_reasoning_is_clean_free_cloud(yaml: &str) -> bool {
+    let mut top_section = String::new();
+
+    let mut in_item = false;
+    let mut item_indent: usize = 0;
+    let mut item_model_name = String::new();
+    let mut item_targets: Vec<String> = Vec::new();
+
+    let mut in_fallbacks = false;
+    let mut fallbacks_indent: usize = 0;
+    let mut in_reasoning_fallback = false;
+    let mut reasoning_fallback_indent: usize = 0;
+
+    let flush_item =
+        |in_item: &mut bool, model_name: &mut String, targets: &mut Vec<String>| -> bool {
+            let ok = if *in_item && model_name.eq_ignore_ascii_case("reasoning") {
+                !targets.iter().any(|t| has_forbidden_free_cloud_target(t))
+            } else {
+                true
+            };
+            *in_item = false;
+            model_name.clear();
+            targets.clear();
+            ok
+        };
+
+    for raw_line in yaml.trim_start_matches('\u{feff}').lines() {
+        let clean = strip_yaml_comment(raw_line).trim_end();
+        let trimmed = clean.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = clean.len() - trimmed.len();
+
+        if indent == 0 && !trimmed.starts_with('-') {
+            if !flush_item(&mut in_item, &mut item_model_name, &mut item_targets) {
+                return false;
+            }
+            in_fallbacks = false;
+            in_reasoning_fallback = false;
+            if let Some((key, rest)) = split_yaml_kv(trimmed) {
+                top_section = unquote_yaml_scalar(key).to_ascii_lowercase();
+                if top_section.ends_with("fallbacks") {
+                    if rest.to_ascii_lowercase().contains("reasoning")
+                        && has_forbidden_free_cloud_target(rest)
+                    {
+                        return false;
+                    }
+                    in_fallbacks = true;
+                    fallbacks_indent = 0;
+                }
+            }
+            continue;
+        }
+
+        if top_section == "model_list" {
+            let starts_item = trimmed == "-" || trimmed.starts_with("- ");
+            if starts_item && (!in_item || indent <= item_indent) {
+                if !flush_item(&mut in_item, &mut item_model_name, &mut item_targets) {
+                    return false;
+                }
+                in_item = true;
+                item_indent = indent;
+                let after_dash = trimmed.strip_prefix('-').unwrap_or("").trim();
+                if let Some((k, v)) = split_yaml_kv(after_dash) {
+                    let key = unquote_yaml_scalar(k);
+                    let val = unquote_yaml_scalar(v);
+                    if key.eq_ignore_ascii_case("model_name") {
+                        item_model_name = val.to_string();
+                    } else if key.eq_ignore_ascii_case("model") {
+                        item_targets.push(val.to_string());
+                    }
+                }
+                continue;
+            }
+            if in_item {
+                if let Some((k, v)) = split_yaml_kv(trimmed) {
+                    let key = unquote_yaml_scalar(k);
+                    let val = unquote_yaml_scalar(v);
+                    if key.eq_ignore_ascii_case("model_name") {
+                        item_model_name = val.to_string();
+                    } else if key.eq_ignore_ascii_case("model") {
+                        item_targets.push(val.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+
+        if in_fallbacks && indent <= fallbacks_indent {
+            in_fallbacks = false;
+            in_reasoning_fallback = false;
+        }
+
+        if !in_fallbacks {
+            if let Some((k, rest)) = split_yaml_kv(trimmed) {
+                let key = unquote_yaml_scalar(k).to_ascii_lowercase();
+                if key.ends_with("fallbacks") {
+                    if rest.to_ascii_lowercase().contains("reasoning")
+                        && has_forbidden_free_cloud_target(rest)
+                    {
+                        return false;
+                    }
+                    in_fallbacks = true;
+                    fallbacks_indent = indent;
+                    in_reasoning_fallback = false;
+                }
+            }
+            continue;
+        }
+
+        let after_dash = if trimmed == "-" || trimmed.starts_with("- ") {
+            trimmed.strip_prefix('-').unwrap_or("").trim()
+        } else {
+            trimmed
+        };
+
+        if after_dash.starts_with('{') {
+            if after_dash.to_ascii_lowercase().contains("reasoning")
+                && has_forbidden_free_cloud_target(after_dash)
+            {
+                return false;
+            }
+            continue;
+        }
+
+        if let Some((k, rest)) = split_yaml_kv(after_dash) {
+            let key = unquote_yaml_scalar(k);
+            if key.eq_ignore_ascii_case("reasoning") {
+                in_reasoning_fallback = true;
+                reasoning_fallback_indent = indent;
+                if has_forbidden_free_cloud_target(rest) {
+                    return false;
+                }
+            } else if indent <= reasoning_fallback_indent || trimmed.starts_with("- ") {
+                in_reasoning_fallback = false;
+            }
+        } else if in_reasoning_fallback {
+            if indent <= reasoning_fallback_indent {
+                in_reasoning_fallback = false;
+            } else if has_forbidden_free_cloud_target(after_dash) {
+                return false;
+            }
+        }
+    }
+
+    flush_item(&mut in_item, &mut item_model_name, &mut item_targets)
+}
+
+fn has_any_free_cloud_key(dirs: &[PathBuf]) -> bool {
+    let Some(saved_keys) = saved(dirs.iter().cloned()) else {
+        return false;
+    };
+    ["Gemini", "Groq", "NVIDIA NIM", "OpenRouter"]
+        .iter()
+        .any(|provider| saved_keys[*provider].as_bool() == Some(true))
+}
+
+fn find_litellm_config(dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter().find_map(|dir| {
+        [
+            dir.join("router").join("litellm_config.yaml"),
+            dir.join("litellm_config.yaml"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+    })
+}
+
+fn has_verified_free_cloud_in(router_reachable: bool, dirs: &[PathBuf]) -> bool {
+    if !router_reachable {
+        return false;
+    }
+    if !has_any_free_cloud_key(dirs) {
+        return false;
+    }
+    if let Some(cfg_path) = find_litellm_config(dirs) {
+        let Ok(yaml) = std::fs::read_to_string(cfg_path) else {
+            return false;
+        };
+        if !litellm_reasoning_is_clean_free_cloud(&yaml) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_verified_free_cloud_on(addr: SocketAddr, dirs: &[PathBuf]) -> bool {
+    has_verified_free_cloud_in(listening(addr), dirs)
+}
+
+pub(crate) fn has_verified_free_cloud(home: &Path) -> bool {
+    let dirs: Vec<PathBuf> = directories(home).collect();
+    has_verified_free_cloud_on(ROUTER, &dirs)
+}
+
 fn enabled(value: Option<&str>) -> bool {
     value != Some("0")
 }
@@ -273,5 +563,74 @@ mod tests {
     fn detects_listener() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         assert!(listening(listener.local_addr().unwrap()));
+    }
+
+    #[test]
+    fn has_verified_free_cloud_checks_port_keys_and_config() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open_addr = listener.local_addr().unwrap();
+
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let stack_dir = tmp.path().join("free-ai-stack");
+        std::fs::create_dir_all(stack_dir.join("router")).unwrap();
+        let dirs = vec![stack_dir.clone()];
+
+        // 1. Port open without any .env / keys -> false.
+        assert!(!has_verified_free_cloud_on(open_addr, &dirs));
+
+        // 2. Port open with empty keys -> false.
+        std::fs::write(
+            stack_dir.join(".env"),
+            "GEMINI_API_KEY=\nGROQ_API_KEY=\"\"\nNVIDIA_NIM_API_KEY=''\nOPENROUTER_API_KEY=\n",
+        )
+        .unwrap();
+        assert!(!has_verified_free_cloud_on(open_addr, &dirs));
+
+        // 3. With a real free cloud key + bundled clean litellm_config.yaml:
+        //    - closed router port -> false
+        //    - open router port -> true
+        std::fs::write(stack_dir.join(".env"), "GEMINI_API_KEY=test-free-key\n").unwrap();
+        std::fs::write(
+            stack_dir.join("router").join("litellm_config.yaml"),
+            include_str!("../../free-ai-stack/router/litellm_config.yaml"),
+        )
+        .unwrap();
+        assert!(!has_verified_free_cloud_on(closed_addr, &dirs));
+        assert!(has_verified_free_cloud_on(open_addr, &dirs));
+
+        // 4. Config routing `reasoning` to local-private, ollama, paid models, or burst-llm
+        //    (either as deployment or fallback) -> false!
+        for bad_cfg in [
+            "model_list:\n  - model_name: reasoning\n    litellm_params:\n      model: local-private\n",
+            "model_list:\n  - model_name: reasoning\n    litellm_params:\n      model: ollama_chat/qwen3:8b\n",
+            "model_list:\n  - model_name: reasoning\n    litellm_params:\n      model: openai/gpt-4o\n",
+            "model_list:\n  - model_name: reasoning\n    litellm_params:\n      model: anthropic/claude-3-5-sonnet\n",
+            "model_list:\n  - model_name: reasoning\n    litellm_params:\n      model: burst-llm\n",
+            "model_list:\n  - model_name: reasoning\n    litellm_params:\n      model: gemini/gemini-2.5-flash\nlitellm_settings:\n  fallbacks:\n    - reasoning: [\"fast\", \"local-private\"]\n",
+            "model_list:\n  - model_name: reasoning\n    litellm_params:\n      model: gemini/gemini-2.5-flash\nlitellm_settings:\n  fallbacks:\n    - reasoning:\n      - fast\n      - ollama/qwen3:8b\n",
+            "model_list:\n  - model_name: reasoning\n    litellm_params:\n      model: gemini/gemini-2.5-flash\nlitellm_settings:\n  fallbacks:\n    - reasoning: [\"burst-llm\"]\n",
+        ] {
+            std::fs::write(
+                stack_dir.join("router").join("litellm_config.yaml"),
+                bad_cfg,
+            )
+            .unwrap();
+            assert!(
+                !has_verified_free_cloud_on(open_addr, &dirs),
+                "expected false for bad config:\n{bad_cfg}"
+            );
+        }
+
+        // 5. Public helper with empty home and closed port 4000 returns false (or no keys).
+        let empty_home = tempfile::tempdir().unwrap();
+        assert!(!has_verified_free_cloud_in(
+            true,
+            &[empty_home.path().join("free-ai-stack")]
+        ));
+        let _ = has_verified_free_cloud(empty_home.path());
     }
 }

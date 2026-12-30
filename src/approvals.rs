@@ -1,7 +1,7 @@
 use crate::error::{OsMiniError, Result};
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -81,10 +81,19 @@ pub struct ApprovalRequest {
     pub state: ApprovalState,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundApprovalCheck {
+    Pending(String),
+    ApprovedConsumed(String),
+    DeniedConsumed(String),
+    None,
+}
+
 struct GateInner {
     config: ApprovalConfig,
     pending: VecDeque<ApprovalRequest>,
     history: VecDeque<ApprovalRequest>,
+    consumed_ids: HashSet<String>,
     last_snapshot: Option<(String, String)>,
 }
 
@@ -97,12 +106,14 @@ pub struct ApprovalGate {
 impl ApprovalGate {
     pub fn new(home: PathBuf) -> Self {
         let config = ApprovalConfig::load(&home);
+        let consumed_ids = load_consumed_ids(&home);
         Self {
             home,
             inner: Mutex::new(GateInner {
                 config,
                 pending: VecDeque::new(),
                 history: VecDeque::new(),
+                consumed_ids,
                 last_snapshot: None,
             }),
             cv: Condvar::new(),
@@ -155,6 +166,76 @@ impl ApprovalGate {
 
     pub fn pending(&self) -> Vec<ApprovalRequest> {
         self.inner.lock().pending.iter().cloned().collect()
+    }
+
+    pub fn decision_for(&self, id: &str) -> Option<ApprovalState> {
+        let inner = self.inner.lock();
+        if let Some(req) = inner.pending.iter().find(|item| item.id == id) {
+            return Some(req.state);
+        }
+        inner
+            .history
+            .iter()
+            .rev()
+            .find(|item| item.id == id)
+            .map(|item| item.state)
+    }
+
+    /// Atomically inspect pending and decided approvals matching `(kind, binding_key)`.
+    /// - Pending match -> `Pending(id)` (caller must not enqueue a duplicate).
+    /// - Unconsumed `Allowed` match -> marks consumed (single-use), persists to
+    ///   `<home>/paid-cloud-approvals.json`, and returns `ApprovedConsumed(id)`.
+    /// - Unconsumed `Denied` match -> marks consumed so a later fresh ask can re-request,
+    ///   and returns `DeniedConsumed(id)`.
+    /// - Otherwise -> `None`.
+    pub fn check_and_consume_bound_approval(
+        &self,
+        kind: &str,
+        binding_key: &str,
+    ) -> BoundApprovalCheck {
+        let mut inner = self.inner.lock();
+        if let Some(req) = inner.pending.iter().find(|item| {
+            item.kind == kind
+                && item
+                    .detail
+                    .get("binding_key")
+                    .and_then(|v| v.as_str())
+                    == Some(binding_key)
+        }) {
+            return BoundApprovalCheck::Pending(req.id.clone());
+        }
+        let decided = inner
+            .history
+            .iter()
+            .rev()
+            .find(|item| {
+                item.kind == kind
+                    && item
+                        .detail
+                        .get("binding_key")
+                        .and_then(|v| v.as_str())
+                        == Some(binding_key)
+            })
+            .map(|item| (item.id.clone(), item.state));
+        if let Some((id, state)) = decided {
+            if inner.consumed_ids.contains(&id) {
+                return BoundApprovalCheck::None;
+            }
+            match state {
+                ApprovalState::Allowed => {
+                    inner.consumed_ids.insert(id.clone());
+                    save_consumed_ids(&self.home, &inner.consumed_ids);
+                    return BoundApprovalCheck::ApprovedConsumed(id);
+                }
+                ApprovalState::Denied => {
+                    inner.consumed_ids.insert(id.clone());
+                    save_consumed_ids(&self.home, &inner.consumed_ids);
+                    return BoundApprovalCheck::DeniedConsumed(id);
+                }
+                ApprovalState::Pending | ApprovalState::TimedOut | ApprovalState::Undone => {}
+            }
+        }
+        BoundApprovalCheck::None
     }
 
     /// Enqueue a pending approval request without blocking the caller.
@@ -286,6 +367,34 @@ pub fn path_looks_outside_workspace(path: &str) -> bool {
         || trimmed.contains("..")
         || crate::mounts::MountTable::is_mount_path(trimmed)
         || trimmed.chars().nth(1) == Some(':')
+}
+
+fn paid_approvals_path(home: &Path) -> PathBuf {
+    home.join("paid-cloud-approvals.json")
+}
+
+fn load_consumed_ids(home: &Path) -> HashSet<String> {
+    std::fs::read_to_string(paid_approvals_path(home))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .map(|ids| ids.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn save_consumed_ids(home: &Path, ids: &HashSet<String>) {
+    let path = paid_approvals_path(home);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut sorted: Vec<&String> = ids.iter().collect();
+    sorted.sort();
+    if sorted.len() > 200 {
+        let keep_from = sorted.len() - 200;
+        sorted = sorted[keep_from..].to_vec();
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&sorted) {
+        let _ = std::fs::write(path, json + "\n");
+    }
 }
 
 fn now_ms() -> u64 {

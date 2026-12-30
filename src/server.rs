@@ -237,6 +237,14 @@ pub fn router_with_signin(
             "/api/local-models/install/cancel",
             post(crate::local_models::api_install_cancel),
         )
+        .route(
+            "/api/local-models/media/generate",
+            post(crate::local_models::api_media_generate),
+        )
+        .route(
+            "/api/local-models/workflows/sample",
+            get(crate::local_models::api_sample_workflows),
+        )
         .route("/v1/browser/page-map", post(dashboard::browser_page_map))
         .with_state(dashboard_state);
 

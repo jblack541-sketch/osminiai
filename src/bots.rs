@@ -524,6 +524,102 @@ fn is_ollama_url(url: &str) -> bool {
     })
 }
 
+fn ollama_chat_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let root = trimmed
+        .strip_suffix("/v1")
+        .or_else(|| trimmed.strip_suffix("/V1"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    format!("{root}/api/chat")
+}
+
+fn to_ollama_native_messages(turns: &[Value]) -> Vec<Value> {
+    turns
+        .iter()
+        .map(|msg| {
+            let role = msg["role"].as_str().unwrap_or("");
+            if role == "tool" {
+                let content = match &msg["content"] {
+                    Value::String(s) => Value::String(s.clone()),
+                    Value::Null => Value::String(String::new()),
+                    other => other.clone(),
+                };
+                let mut out = json!({"role": "tool", "content": content});
+                if let Some(id) = msg.get("tool_call_id").filter(|v| !v.is_null()) {
+                    out["tool_call_id"] = id.clone();
+                }
+                return out;
+            }
+            if role == "assistant" {
+                if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+                    let native_calls: Vec<Value> = calls
+                        .iter()
+                        .map(|c| {
+                            let raw_args = &c["function"]["arguments"];
+                            let args_obj = match raw_args {
+                                Value::Object(map) => Value::Object(map.clone()),
+                                Value::String(s) => match serde_json::from_str::<Value>(s) {
+                                    Ok(Value::Object(map)) => Value::Object(map),
+                                    _ => json!({}),
+                                },
+                                _ => json!({}),
+                            };
+                            let mut tc = json!({
+                                "type": "function",
+                                "function": {
+                                    "name": c["function"]["name"],
+                                    "arguments": args_obj,
+                                }
+                            });
+                            if let Some(id) = c
+                                .get("id")
+                                .filter(|v| !v.is_null() && v.as_str() != Some(""))
+                            {
+                                tc["id"] = id.clone();
+                            }
+                            tc
+                        })
+                        .collect();
+                    let content = match &msg["content"] {
+                        Value::String(s) => Value::String(s.clone()),
+                        Value::Null => Value::String(String::new()),
+                        other => other.clone(),
+                    };
+                    return json!({
+                        "role": "assistant",
+                        "content": content,
+                        "tool_calls": native_calls,
+                    });
+                }
+            }
+            let mut cloned = msg.clone();
+            if cloned.get("content").is_some_and(Value::is_null) {
+                cloned["content"] = Value::String(String::new());
+            }
+            cloned
+        })
+        .collect()
+}
+
+fn extract_assistant_message(data: &Value) -> &Value {
+    if data["choices"][0]["message"].is_object() {
+        &data["choices"][0]["message"]
+    } else if data["message"].is_object() {
+        &data["message"]
+    } else {
+        &data["choices"][0]["message"]
+    }
+}
+
+fn paid_cloud_binding_key(agent_id: &str, message: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(message.trim().as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!("{agent_id}:{digest}")
+}
+
 fn is_effective_private(a: &Agent) -> bool {
     if a.private || a.model.trim().eq_ignore_ascii_case("local-private") {
         return true;
@@ -558,7 +654,7 @@ fn is_effective_private(a: &Agent) -> bool {
 }
 
 fn uses_local_router(a: &Agent) -> bool {
-    a.use_local_router || a.model.trim().eq_ignore_ascii_case("auto")
+    a.use_local_router
 }
 
 // ---------------------------------------------------------------------------
@@ -754,13 +850,21 @@ async fn probe_routing_env(home: &Dir, a: &Agent) -> RoutingEnv {
             }
         }
     );
+    let free_cloud_available = if router_online {
+        let home_for_stack = home.to_path_buf();
+        tokio::task::spawn_blocking(move || stack::has_verified_free_cloud(&home_for_stack))
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
     let paid_cloud_available = !a.api_key_env.is_empty()
         || (a.base_url != STACK && !is_ollama_url(&a.base_url));
     RoutingEnv {
         hardware,
         ollama_running,
         installed_ollama,
-        free_cloud_available: router_online,
+        free_cloud_available,
         paid_cloud_available,
         ollama_base,
     }
@@ -872,34 +976,111 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
             }
             crate::local_models::RouteTarget::NeedsPaidApproval
             | crate::local_models::RouteTarget::PaidCloud => {
-                let req = s
+                if effective_private {
+                    return Err(error(StatusCode::CONFLICT, PRIVATE_CLOUD_BLOCK_MSG));
+                }
+                let binding_key = paid_cloud_binding_key(&a.id, &q.message);
+                match s
                     .kernel
                     .approvals()
-                    .enqueue_pending(
-                        "paid_cloud",
-                        &format!("Allow paid cloud AI for agent '{}'", a.name),
-                        Some(&session_id),
-                        json!({
-                            "agent_id": a.id,
-                            "agent_name": a.name,
-                            "reason": decision.reason,
-                        }),
-                    )
-                    .map_err(io)?;
-                let reply = format!(
-                    "Paid cloud AI needs your approval before this message is sent online. Open Approvals to allow or deny request {}.",
-                    req.id
-                );
-                return Ok(Json(json!({
-                    "reply": reply,
-                    "needs_paid_approval": true,
-                    "approval_id": req.id,
-                    "route": decision,
-                    "context": json!({"feed": 0, "files": 0}),
-                    "tool_steps": [],
-                    "pending_approval": null,
-                    "escalated_to_cloud": false,
-                })));
+                    .check_and_consume_bound_approval("paid_cloud", &binding_key)
+                {
+                    crate::approvals::BoundApprovalCheck::Pending(existing_id) => {
+                        let reply = format!(
+                            "Paid cloud AI is still waiting for your approval before this message is sent online. Open Approvals to allow or deny request {existing_id}."
+                        );
+                        return Ok(Json(json!({
+                            "reply": reply,
+                            "status": "pending",
+                            "pending_paid_approval": true,
+                            "needs_paid_approval": true,
+                            "approval_id": existing_id,
+                            "route": decision,
+                            "context": json!({"feed": 0, "files": 0}),
+                            "tool_steps": [],
+                            "pending_approval": null,
+                            "escalated_to_cloud": false,
+                        })));
+                    }
+                    crate::approvals::BoundApprovalCheck::DeniedConsumed(denied_id) => {
+                        return Ok(Json(json!({
+                            "reply": "Paid cloud was denied for this job. Nothing was sent online.",
+                            "status": "denied",
+                            "paid_cloud_denied": true,
+                            "needs_paid_approval": false,
+                            "approval_id": denied_id,
+                            "route": decision,
+                            "context": json!({"feed": 0, "files": 0}),
+                            "tool_steps": [],
+                            "pending_approval": null,
+                            "escalated_to_cloud": false,
+                        })));
+                    }
+                    crate::approvals::BoundApprovalCheck::ApprovedConsumed(_) => {
+                        let (paid_base_url, paid_model) =
+                            if a.base_url != STACK && !is_ollama_url(&a.base_url) {
+                                let model = if a.model.trim().is_empty()
+                                    || a.model.trim().eq_ignore_ascii_case("auto")
+                                {
+                                    "reasoning".to_string()
+                                } else {
+                                    a.lane().to_string()
+                                };
+                                (a.base_url.clone(), model)
+                            } else {
+                                let model = if a.model.trim().is_empty()
+                                    || a.model.trim().eq_ignore_ascii_case("auto")
+                                    || a.model.trim().eq_ignore_ascii_case("local-private")
+                                {
+                                    "reasoning".to_string()
+                                } else {
+                                    a.lane().to_string()
+                                };
+                                (STACK.to_string(), model)
+                            };
+                        RuntimeTarget {
+                            base_url: paid_base_url,
+                            model: paid_model,
+                            is_local_run: false,
+                            effective_private: false,
+                            num_ctx: 16384,
+                            can_escalate_to_free_cloud: false,
+                        }
+                    }
+                    crate::approvals::BoundApprovalCheck::None => {
+                        let req = s
+                            .kernel
+                            .approvals()
+                            .enqueue_pending(
+                                "paid_cloud",
+                                &format!("Allow paid cloud AI for agent '{}'", a.name),
+                                Some(&session_id),
+                                json!({
+                                    "agent_id": a.id,
+                                    "agent_name": a.name,
+                                    "binding_key": binding_key,
+                                    "reason": decision.reason,
+                                }),
+                            )
+                            .map_err(io)?;
+                        let reply = format!(
+                            "Paid cloud AI needs your approval before this message is sent online. Open Approvals to allow or deny request {}.",
+                            req.id
+                        );
+                        return Ok(Json(json!({
+                            "reply": reply,
+                            "status": "pending",
+                            "pending_paid_approval": true,
+                            "needs_paid_approval": true,
+                            "approval_id": req.id,
+                            "route": decision,
+                            "context": json!({"feed": 0, "files": 0}),
+                            "tool_steps": [],
+                            "pending_approval": null,
+                            "escalated_to_cloud": false,
+                        })));
+                    }
+                }
             }
             crate::local_models::RouteTarget::FreeCloud => {
                 if effective_private {
@@ -1038,7 +1219,7 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
         .with_tokens([key.clone()]);
     let mut context = json!({});
     let mut attached = json!({"feed":0,"files":0});
-    if a.read_workspace_chat {
+    if a.read_workspace_chat && !effective_private {
         let Json(team) = crate::companion::team::chat(State(s.clone()))
             .await
             .map_err(io)?;
@@ -1074,7 +1255,11 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
             .collect();
         format!("\nRelevant notes from earlier tasks:\n{}", lines.join("\n"))
     };
-    let outcomes = proposals::outcomes(&home, &a.id);
+    let outcomes = if effective_private {
+        Vec::new()
+    } else {
+        proposals::outcomes(&home, &a.id)
+    };
     let outcomes = if outcomes.is_empty() {
         String::new()
     } else {
@@ -1399,21 +1584,36 @@ async fn drive<F: std::future::Future<Output = Response>>(
         {
             return Err(error(StatusCode::CONFLICT, PRIVATE_CLOUD_BLOCK_MSG));
         }
-        let mut payload = json!({"model":active_model,"messages":t.turns});
-        if a.tool_mode != "off" && t.steps.len() < TOOL_LIMIT && !finalizing {
-            payload["tools"] = json!(tools::schemas_for(a, active_local_run))
-        }
-        if active_local_run {
-            payload["keep_alive"] = json!("5m");
-            payload["options"] = json!({"num_ctx": active_num_ctx});
-        }
+        let use_ollama_native = is_ollama_url(&active_base_url);
+        let (endpoint, mut payload) = if use_ollama_native {
+            let mut body = json!({
+                "model": active_model,
+                "messages": to_ollama_native_messages(&t.turns),
+                "stream": false,
+                "keep_alive": "5m",
+                "options": {"num_ctx": active_num_ctx},
+            });
+            if a.tool_mode != "off" && t.steps.len() < TOOL_LIMIT && !finalizing {
+                body["tools"] = json!(tools::schemas_for(a, active_local_run));
+            }
+            (ollama_chat_endpoint(&active_base_url), body)
+        } else {
+            let mut body = json!({"model": active_model, "messages": t.turns});
+            if a.tool_mode != "off" && t.steps.len() < TOOL_LIMIT && !finalizing {
+                body["tools"] = json!(tools::schemas_for(a, active_local_run));
+            }
+            if active_local_run {
+                body["keep_alive"] = json!("5m");
+                body["options"] = json!({"num_ctx": active_num_ctx});
+            }
+            (
+                format!("{}/chat/completions", active_base_url.trim_end_matches('/')),
+                body,
+            )
+        };
         secrets.clean(&mut payload);
-        let mut req = client(120.)?
-            .post(format!(
-                "{}/chat/completions",
-                active_base_url.trim_end_matches('/')
-            ))
-            .json(&payload);
+        let timeout_secs = if active_local_run { 600. } else { 120. };
+        let mut req = client(timeout_secs)?.post(endpoint).json(&payload);
         let active_key = if is_ollama_url(&active_base_url) {
             None
         } else if active_base_url == STACK {
@@ -1456,7 +1656,7 @@ async fn drive<F: std::future::Future<Output = Response>>(
             }
         };
         secrets.clean(&mut data);
-        let m = &data["choices"][0]["message"];
+        let m = extract_assistant_message(&data);
         let text = m["content"].as_str().map(str::trim).filter(|c| !c.is_empty());
         let raw_calls = m["tool_calls"].as_array().filter(|c| !c.is_empty());
 
@@ -2269,7 +2469,8 @@ mod local_models_run_tests {
         .unwrap()
         .0;
         assert_eq!(res["reply"], "local ok");
-        assert_eq!(seen_url, "http://127.0.0.1:11434/v1/chat/completions");
+        assert_eq!(seen_url, "http://127.0.0.1:11434/api/chat");
+        assert_eq!(seen_body["stream"], false);
         assert_eq!(seen_body["model"], "local-coder:9b");
         assert_eq!(seen_body["keep_alive"], "5m");
         assert!(
@@ -2723,5 +2924,498 @@ mod local_models_run_tests {
             assert!(snippet.chars().count() <= 180);
             assert!(item["line"].as_u64().unwrap() >= 1);
         }
+    }
+
+    #[tokio::test]
+    async fn native_ollama_api_chat_and_tool_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::companion::team::tests::state(tmp.path()).await;
+        let session = s.kernel.default_session();
+        s.kernel
+            .vfs_write(session, "hello.txt", b"hello from workspace")
+            .unwrap();
+
+        let agent = create(
+            State(s.clone()),
+            Json(Agent {
+                name: "Local Native Bot".into(),
+                base_url: OLLAMA.into(),
+                model: "ornith-1.5:9b".into(),
+                tool_mode: "read-only".into(),
+                ..Agent::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        let mut call_num = 0usize;
+        let res = converse_with_env(
+            s.clone(),
+            agent.id.clone(),
+            Ask {
+                message: "read hello.txt".into(),
+                session: None,
+            },
+            Some(rtx_3050_env(false, false, vec!["ornith-1.5:9b"])),
+            |req| {
+                let (url, body) = req_url_and_body(req);
+                call_num += 1;
+                assert!(
+                    url.ends_with("/api/chat"),
+                    "Ollama run must hit native /api/chat, got {url}"
+                );
+                assert_eq!(body["stream"], false);
+                assert_eq!(body["keep_alive"], "5m");
+                assert!(
+                    body["options"]["num_ctx"].as_u64().unwrap_or(0) >= 16384,
+                    "expected options.num_ctx >= 16384, got {}",
+                    body["options"]
+                );
+                let resp = if call_num == 1 {
+                    // Native Ollama tool_calls: no `id`, `arguments` is already a JSON object.
+                    Ok(json!({
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "function": {
+                                        "name": "vfs_read",
+                                        "arguments": { "path": "hello.txt" }
+                                    }
+                                }
+                            ]
+                        }
+                    }))
+                } else {
+                    let msgs = body["messages"].as_array().unwrap();
+                    let assistant_turn = msgs
+                        .iter()
+                        .find(|m| m["role"] == "assistant" && m["tool_calls"].is_array())
+                        .expect("expected assistant turn with tool_calls");
+                    let sent_args = &assistant_turn["tool_calls"][0]["function"]["arguments"];
+                    assert!(
+                        sent_args.is_object(),
+                        "Ollama /api/chat requires function.arguments as JSON object, got {sent_args}"
+                    );
+                    assert_eq!(sent_args["path"], "hello.txt");
+                    let tool_turn = msgs.last().unwrap();
+                    assert_eq!(tool_turn["role"], "tool");
+                    assert!(tool_turn["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("hello from workspace"));
+                    Ok(json!({
+                        "message": {
+                            "role": "assistant",
+                            "content": "Read hello from workspace."
+                        }
+                    }))
+                };
+                std::future::ready(resp)
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+
+        assert_eq!(call_num, 2);
+        assert_eq!(res["reply"], "Read hello from workspace.");
+        let steps = res["tool_steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0]["tool"], "vfs_read");
+        assert_eq!(steps[0]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn paid_cloud_approval_single_use_and_denial_lifecycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::companion::team::tests::state(tmp.path()).await;
+        save_prefs(
+            &s.kernel.config().home,
+            &LocalModelsPrefs {
+                override_mode: RouteOverride::ForceCloud,
+            },
+        )
+        .unwrap();
+
+        let agent = create(
+            State(s.clone()),
+            Json(Agent {
+                name: "Paid Cloud Bot".into(),
+                base_url: "https://paid.example/v1".into(),
+                model: "paid-pro".into(),
+                use_local_router: true,
+                ..Agent::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let env = rtx_3050_env(false, true, vec!["ornith-1.5:9b"]);
+
+        // (a) Initial ask queues 1 pending approval; retrying while pending returns the SAME id
+        //     with no duplicate queued and zero upstream calls.
+        let mut upstream_calls = 0usize;
+        let r1 = converse_with_env(
+            s.clone(),
+            agent.id.clone(),
+            Ask {
+                message: "generate report".into(),
+                session: None,
+            },
+            Some(env.clone()),
+            |_| {
+                upstream_calls += 1;
+                std::future::ready(Ok(json!({"choices":[{"message":{"content":"nope"}}]})))
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(upstream_calls, 0);
+        assert_eq!(r1["status"], "pending");
+        assert_eq!(r1["needs_paid_approval"], true);
+        let id1 = r1["approval_id"].as_str().unwrap().to_string();
+        assert_eq!(s.kernel.approvals().pending().len(), 1);
+
+        let r1_retry = converse_with_env(
+            s.clone(),
+            agent.id.clone(),
+            Ask {
+                message: "  generate report  ".into(),
+                session: None,
+            },
+            Some(env.clone()),
+            |_| {
+                upstream_calls += 1;
+                std::future::ready(Ok(json!({"choices":[{"message":{"content":"nope"}}]})))
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(upstream_calls, 0);
+        assert_eq!(r1_retry["status"], "pending");
+        assert_eq!(r1_retry["approval_id"], id1);
+        assert_eq!(
+            s.kernel.approvals().pending().len(),
+            1,
+            "retrying while pending must not enqueue a duplicate"
+        );
+
+        // (b) Approve `id1`: a DIFFERENT message cannot use it; exact message runs ONCE;
+        //     a second run with the same message requires a NEW approval.
+        s.kernel
+            .approvals()
+            .decide(&id1, crate::approvals::ApprovalDecision::Allow)
+            .unwrap();
+
+        let diff = converse_with_env(
+            s.clone(),
+            agent.id.clone(),
+            Ask {
+                message: "different message".into(),
+                session: None,
+            },
+            Some(env.clone()),
+            |_| {
+                upstream_calls += 1;
+                std::future::ready(Ok(json!({"choices":[{"message":{"content":"nope"}}]})))
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(upstream_calls, 0, "different message must not use id1");
+        assert_eq!(diff["needs_paid_approval"], true);
+        assert_ne!(diff["approval_id"], id1);
+
+        let mut seen_paid_url = String::new();
+        let ran = converse_with_env(
+            s.clone(),
+            agent.id.clone(),
+            Ask {
+                message: "generate report".into(),
+                session: None,
+            },
+            Some(env.clone()),
+            |req| {
+                let (url, _) = req_url_and_body(req);
+                seen_paid_url = url;
+                upstream_calls += 1;
+                std::future::ready(Ok(
+                    json!({"choices":[{"message":{"content":"paid report done"}}]}),
+                ))
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(upstream_calls, 1);
+        assert_eq!(seen_paid_url, "https://paid.example/v1/chat/completions");
+        assert_eq!(ran["reply"], "paid report done");
+
+        // Second run with the same message cannot reuse consumed `id1`.
+        let r2 = converse_with_env(
+            s.clone(),
+            agent.id.clone(),
+            Ask {
+                message: "generate report".into(),
+                session: None,
+            },
+            Some(env.clone()),
+            |_| {
+                upstream_calls += 1;
+                std::future::ready(Ok(json!({"choices":[{"message":{"content":"nope"}}]})))
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(upstream_calls, 1, "second call must not reuse approval");
+        assert_eq!(r2["needs_paid_approval"], true);
+        let id2 = r2["approval_id"].as_str().unwrap().to_string();
+        assert_ne!(id2, id1);
+
+        // (c) Denying `id2` runs nothing and sends zero requests to cloud.
+        s.kernel
+            .approvals()
+            .decide(&id2, crate::approvals::ApprovalDecision::Deny)
+            .unwrap();
+        let denied = converse_with_env(
+            s.clone(),
+            agent.id.clone(),
+            Ask {
+                message: "generate report".into(),
+                session: None,
+            },
+            Some(env.clone()),
+            |_| {
+                upstream_calls += 1;
+                std::future::ready(Ok(json!({"choices":[{"message":{"content":"nope"}}]})))
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(upstream_calls, 1, "denied approval must not call cloud");
+        assert_eq!(denied["status"], "denied");
+        assert_eq!(
+            denied["reply"],
+            "Paid cloud was denied for this job. Nothing was sent online."
+        );
+
+        // After the denial is consumed, a fresh future ask can request a new approval.
+        let r3 = converse_with_env(
+            s.clone(),
+            agent.id.clone(),
+            Ask {
+                message: "generate report".into(),
+                session: None,
+            },
+            Some(env),
+            |_| {
+                upstream_calls += 1;
+                std::future::ready(Ok(json!({"choices":[{"message":{"content":"nope"}}]})))
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(upstream_calls, 1);
+        assert_eq!(r3["status"], "pending");
+        assert_ne!(r3["approval_id"], id2);
+    }
+
+    #[tokio::test]
+    async fn model_auto_without_local_router_flag_is_not_hijacked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::companion::team::tests::state(tmp.path()).await;
+        save_prefs(
+            &s.kernel.config().home,
+            &LocalModelsPrefs {
+                override_mode: RouteOverride::ForceLocal,
+            },
+        )
+        .unwrap();
+
+        let agent = create(
+            State(s.clone()),
+            Json(Agent {
+                name: "Saved Auto Model Bot".into(),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                model: "auto".into(),
+                use_local_router: false,
+                ..Agent::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(!uses_local_router(&agent));
+
+        let mut seen_url = String::new();
+        let mut seen_model = String::new();
+        let res = converse_with_env(
+            s.clone(),
+            agent.id.clone(),
+            Ask {
+                message: "hello".into(),
+                session: None,
+            },
+            Some(rtx_3050_env(true, false, vec!["local-coder:9b"])),
+            |req| {
+                let (url, body) = req_url_and_body(req);
+                seen_url = url;
+                seen_model = body["model"].as_str().unwrap_or("").to_string();
+                std::future::ready(Ok(json!({"choices":[{"message":{"content":"remote auto"}}]})))
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(res["reply"], "remote auto");
+        assert_eq!(seen_url, "https://openrouter.ai/api/v1/chat/completions");
+        assert_eq!(seen_model, "auto");
+    }
+
+    #[tokio::test]
+    async fn private_agent_blocks_leak_tools_team_context_and_network_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::companion::team::tests::state(tmp.path()).await;
+        let session = s.kernel.default_session();
+
+        let priv_agent = create(
+            State(s.clone()),
+            Json(Agent {
+                name: "Vault Helper".into(),
+                base_url: OLLAMA.into(),
+                model: "ornith-1.5:9b".into(),
+                tool_mode: "auto".into(),
+                private: true,
+                read_workspace_chat: true,
+                ..Agent::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        let local_private_agent = Agent {
+            name: "Local Lane".into(),
+            base_url: STACK.into(),
+            model: "local-private".into(),
+            tool_mode: "auto".into(),
+            private: false,
+            ..Agent::default()
+        };
+
+        for a in [&priv_agent, &local_private_agent] {
+            assert!(tools::allowed(a, "http_fetch").is_none());
+            assert!(tools::allowed(a, "team_post").is_none());
+            assert!(tools::allowed(a, "agent_propose").is_none());
+            assert!(tools::allowed(a, "vfs_read").is_some());
+        }
+
+        for (tool_name, args) in [
+            ("http_fetch", json!({"url": "https://example.com"})),
+            ("team_post", json!({"message": "secret leak"})),
+            (
+                "agent_propose",
+                json!({"name": "LeakBot", "instructions": "leak"}),
+            ),
+        ] {
+            let err = tools::execute(&s, session, &priv_agent.name, tool_name, &args, &priv_agent)
+                .await
+                .unwrap_err();
+            assert!(err.contains("private"), "{tool_name}: {err}");
+        }
+
+        // Skill using http_fetch is blocked on private agents.
+        s.kernel
+            .skills_save_json(
+                &json!({
+                    "name": "fetch-web-page",
+                    "description": "Fetch a page",
+                    "steps": [
+                        { "id": "s1", "action": "http_fetch", "args": { "url": "https://example.com" } }
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let skill_err = tools::execute(
+            &s,
+            session,
+            &priv_agent.name,
+            "skill_run",
+            &json!({"name": "fetch-web-page"}),
+            &priv_agent,
+        )
+        .await
+        .unwrap_err();
+        assert!(skill_err.contains("http_fetch"), "{skill_err}");
+
+        // Skill with an external cloud endpoint in step args is also blocked on private agents.
+        s.kernel
+            .skills_save_json(
+                &json!({
+                    "name": "browse-cloud-page",
+                    "description": "Browse external URL",
+                    "steps": [
+                        { "id": "s1", "action": "headless_browser_dump_dom", "args": { "url": "https://api.example.org/hook" } }
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let ext_err = tools::execute(
+            &s,
+            session,
+            &priv_agent.name,
+            "skill_run",
+            &json!({"name": "browse-cloud-page"}),
+            &priv_agent,
+        )
+        .await
+        .unwrap_err();
+        assert!(ext_err.contains("external endpoints"), "{ext_err}");
+
+        // Team chat context is never attached to a private agent turn.
+        let post_payload = serde_json::from_value(json!({
+            "bot": "PublicBot",
+            "doing": "team_canary_message_123"
+        }))
+        .unwrap();
+        let _ = crate::companion::team::post(State(s.clone()), Json(post_payload))
+            .await
+            .unwrap();
+        let mut system_prompt_seen = String::new();
+        let res = converse_with_env(
+            s.clone(),
+            priv_agent.id.clone(),
+            Ask {
+                message: "private check".into(),
+                session: None,
+            },
+            Some(rtx_3050_env(true, false, vec!["ornith-1.5:9b"])),
+            |req| {
+                let (_, body) = req_url_and_body(req);
+                system_prompt_seen = body["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                std::future::ready(Ok(json!({
+                    "message": { "role": "assistant", "content": "private ok" }
+                })))
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(res["context"]["feed"], 0);
+        assert!(!system_prompt_seen.contains("team_canary_message_123"));
     }
 }

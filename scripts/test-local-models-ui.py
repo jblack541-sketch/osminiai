@@ -135,19 +135,28 @@ def main() -> int:
             }
         )
         status, recs_8gb = http_json(base_url, f"/api/local-models/recommendations?{sim_query}")
+        sim_image_cat = recs_8gb.get("image") or {}
+        sim_image = sim_image_cat.get("recommended") or {}
+        sim_image_files = sim_image.get("files") or []
         sim_video = (recs_8gb.get("video") or {}).get("recommended") or {}
         sim_video_files = sim_video.get("files") or []
         check(
-            "simulated 8 GB RTX 3050 + 16 GB RAM picks Ornith 9B, Wan2.1 1.3B (verified SHA256s), and honest RAM note for FLUX",
+            "simulated 8 GB RTX 3050 + 16 GB RAM picks Ornith 9B, Z-Image-Turbo INT8 (12.2 GB, Apache-2.0, 3 verified files), and Wan2.1 1.3B (3 verified files)",
             status == 200
             and (recs_8gb.get("hardware") or {}).get("tier") == "mainstream8_gb"
             and ((recs_8gb.get("coding") or {}).get("recommended") or {}).get("id") == "coding-ornith-9b"
-            and (recs_8gb.get("image") or {}).get("supported_locally") is False
-            and "24 GB RAM" in str((recs_8gb.get("image") or {}).get("reason", ""))
+            and sim_image_cat.get("supported_locally") is True
+            and sim_image_cat.get("can_one_click_install") is True
+            and sim_image.get("id") == "image-z-image-turbo-int8"
+            and sim_image.get("name") == "Z-Image-Turbo INT8 (6-8 GB)"
+            and abs(float(sim_image.get("download_gb") or 0) - 12.2) < 0.05
+            and sim_image.get("license") == "Apache-2.0"
+            and len(sim_image_files) == 3
+            and all(len(str(f.get("sha256", ""))) == 64 and int(f.get("size_bytes") or 0) > 0 for f in sim_image_files)
             and sim_video.get("id") == "video-wan21-1.3b-fp16"
             and len(sim_video_files) == 3
             and all(len(str(f.get("sha256", ""))) == 64 and int(f.get("size_bytes") or 0) > 0 for f in sim_video_files),
-            f"coding={((recs_8gb.get('coding') or {}).get('recommended') or {}).get('id')} video={sim_video.get('id')} files={len(sim_video_files)}",
+            f"coding={((recs_8gb.get('coding') or {}).get('recommended') or {}).get('id')} image={sim_image.get('id')} ({len(sim_image_files)} files) video={sim_video.get('id')} ({len(sim_video_files)} files)",
         )
 
         # 2. POST /api/local-models/prefs roundtrip + security origin/agent checks
@@ -304,14 +313,30 @@ def main() -> int:
         )
         check("POST /api/local-models/install rejects unknown model_id with 400", status == 400, f"status={status}")
 
-        status, _ = http_json(
+        status, comfy_preview = http_json(
             base_url,
             "/api/local-models/install",
             method="POST",
-            payload={"model_id": "image-flux1-schnell-fp8", "approved": True},
+            payload={"model_id": "image-z-image-turbo-int8", "approved": False},
             extra_headers=local_origin,
         )
-        check("POST /api/local-models/install rejects ComfyUI model with 400", status == 400, f"status={status}")
+        comfy_preview_files = (comfy_preview.get("model") or {}).get("files") or []
+        check(
+            "POST /api/local-models/install preview for ComfyUI image-z-image-turbo-int8 returns 200 with needs_approval and 3 component files",
+            status == 200
+            and comfy_preview.get("status") == "needs_approval"
+            and comfy_preview.get("needs_approval") is True
+            and (comfy_preview.get("model") or {}).get("id") == "image-z-image-turbo-int8"
+            and len(comfy_preview_files) == 3
+            and all(
+                f.get("name")
+                and int(f.get("size_bytes") or 0) > 0
+                and len(str(f.get("sha256", ""))) == 64
+                and f.get("license") == "Apache-2.0"
+                for f in comfy_preview_files
+            ),
+            f"status={status} files={len(comfy_preview_files)} msg={comfy_preview.get('message', '')[:100]}",
+        )
 
         # 5. Playwright Chromium UI verification & TWO screenshots (CPU + simulated 8 GB GPU)
         cpu_shot_path = out_dir / "local-models-panel-cpu.png"
@@ -403,15 +428,22 @@ def main() -> int:
                 max_warns_8gb = page.evaluate(
                     "() => Math.max(...Array.from(document.querySelectorAll('#lm-cards .lm-card')).map(c => c.querySelectorAll('.lm-warn').length))"
                 )
+                image_card_8gb = page.locator("#lm-cards .lm-card").nth(1)
+                image_card_text = image_card_8gb.inner_text()
+                image_install_btn = image_card_8gb.get_by_role("button", name="Install")
+                has_image_install_btn = image_install_btn.count() == 1 and image_install_btn.is_visible()
                 check(
-                    "Simulated 8 GB RTX 3050 panel renders Ornith 1.5 9B, Wan2.1 1.3B, and honest FLUX RAM note",
+                    "Simulated 8 GB RTX 3050 panel renders Ornith 1.5 9B, Z-Image-Turbo INT8 (12.2 GB, Apache-2.0) with Install button, and Wan2.1 1.3B",
                     "NVIDIA GeForce RTX 3050" in hw_8gb_text
                     and "8.0 GB graphics memory" in hw_8gb_text
                     and "Ornith 1.5 9B" in cards_8gb_text
+                    and "Z-Image-Turbo INT8 (6-8 GB)" in image_card_text
+                    and "12.2 GB" in image_card_text
+                    and "Apache-2.0" in image_card_text
+                    and has_image_install_btn
                     and "Wan2.1 1.3B" in cards_8gb_text
-                    and "24 GB RAM" in cards_8gb_text
                     and max_warns_8gb <= 1,
-                    hw_8gb_text,
+                    f"{hw_8gb_text} | image_install_btn={has_image_install_btn}",
                 )
 
                 panel.scroll_into_view_if_needed()

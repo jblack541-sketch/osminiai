@@ -281,6 +281,7 @@
           .lm-card .lm-warn { font-size:13px; color:#fcd34d; margin:0 }
           .lm-card .lm-note { font-size:13px; color:var(--muted); margin:0 }
           .lm-confirm { margin-top:6px; padding:10px; border-radius:8px; background:var(--surface-2); border:1px solid rgba(16,185,129,.45); display:grid; gap:6px; font-size:13px }
+          .lm-files { margin:0; padding-left:16px; display:grid; gap:3px; font-size:12px; color:var(--muted) }
           .lm-progress { display:grid; gap:6px; margin-top:4px }
           .lm-progress[hidden] { display:none }
           .lm-progress progress { width:100%; height:10px; accent-color:var(--emerald) }
@@ -1413,7 +1414,9 @@
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = rec.installed ? "ghost" : "primary";
-          btn.textContent = rec.installed ? "Re-download in Ollama" : "Install";
+          btn.textContent = rec.installed
+            ? (m.runtime === "comfyui" ? "Re-verify in ComfyUI" : "Re-download in Ollama")
+            : "Install";
           const confirmSlot = document.createElement("div");
 
           btn.onclick = async () => {
@@ -1435,6 +1438,25 @@
               const diskLabel = preview.free_disk_gb > 0 ? preview.free_disk_gb.toFixed(1) + " GB free" : "Free disk unknown";
               details.append("Download size: " + m.download_gb.toFixed(1) + " GB · Free disk: " + diskLabel + " · License: ", licLink);
               box.append(msg, details);
+              const previewFiles = (preview.model && Array.isArray(preview.model.files)) ? preview.model.files : (Array.isArray(m.files) ? m.files : []);
+              if (previewFiles.length > 0) {
+                const flist = document.createElement("ul");
+                flist.className = "lm-files";
+                for (const f of previewFiles) {
+                  const li = document.createElement("li");
+                  const gb = f.size_bytes >= 1024 * 1024 * 1024
+                    ? (f.size_bytes / (1024 * 1024 * 1024)).toFixed(2) + " GB"
+                    : Math.max(1, Math.round(f.size_bytes / (1024 * 1024))) + " MB";
+                  const fLic = document.createElement("a");
+                  fLic.href = f.license_url;
+                  fLic.target = "_blank";
+                  fLic.rel = "noopener noreferrer";
+                  fLic.textContent = f.license;
+                  li.append(f.name + " (" + gb + ", ", fLic, ")");
+                  flist.append(li);
+                }
+                box.append(flist);
+              }
 
               const statusLine = document.createElement("div");
               statusLine.className = "lm-note";
@@ -1483,9 +1505,24 @@
               okBtn.onclick = async () => {
                 okBtn.disabled = cancelBtn.disabled = true;
                 setupSlot.replaceChildren();
-                statusLine.textContent = "Starting download in Ollama…";
+                statusLine.textContent = m.runtime === "comfyui"
+                  ? "Starting download into ComfyUI…"
+                  : "Starting download in Ollama…";
                 try {
                   const done = await request("/api/local-models/install", "POST", { model_id: m.id, approved: true });
+                  if (done.status === "comfyui_missing") {
+                    statusLine.textContent = done.message || "ComfyUI was not found on this PC.";
+                    okBtn.disabled = cancelBtn.disabled = false;
+                    const copyGuideBtn = document.createElement("button");
+                    copyGuideBtn.type = "button";
+                    copyGuideBtn.className = "primary";
+                    copyGuideBtn.textContent = "Copy Free AI Stack setup message";
+                    copyGuideBtn.onclick = () => {
+                      if ($("stack-copy")) $("stack-copy").click();
+                    };
+                    setupSlot.replaceChildren(copyGuideBtn);
+                    return;
+                  }
                   if (done.status === "ollama_missing") {
                     statusLine.textContent = done.message || "Ollama is not running on this PC.";
                     okBtn.disabled = cancelBtn.disabled = false;
@@ -1600,7 +1637,7 @@
         $("bot-info").textContent = (a.description ? a.description + " · " : "") + [a.model,a.base_url,"Shared context: "+([a.read_workspace_chat && "Team & feed",a.read_workspace_files && "workspace files"].filter(Boolean).join(", ") || "off")].join(" · ");
         $("bot-info").append(" ",pill("PC: "+modes[a.tool_mode]));
         if (a.private) $("bot-info").append(" ",pill("Private · This PC only",true));
-        if (a.use_local_router || a.model === "auto") $("bot-info").append(" ",pill("Auto local-models router"));
+        if (a.use_local_router) $("bot-info").append(" ",pill("Auto local-models router"));
         const url = current();
         const [history,{pending_approval:pending}] = await Promise.all([api(url+"/messages"),api(url+"/pending")]);
         if (a !== active()) return;

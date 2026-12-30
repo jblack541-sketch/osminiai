@@ -1,10 +1,12 @@
 //! Hardware-aware local model recommendations, local-vs-cloud job routing,
-//! and approval-gated background installation for Ollama coding models.
+//! approval-gated background installation for Ollama and ComfyUI models, and
+//! stock ComfyUI workflow generation with Ollama VRAM unloading.
 //!
 //! Every model in the verified catalog is permissively licensed (Apache-2.0 or
 //! MIT) and safe for commercial use. Private jobs never leave this PC, and paid
 //! cloud services always require explicit approval.
 
+use crate::approvals::BoundApprovalCheck;
 use crate::dashboard::{localhost_request, DashboardState};
 use crate::local_ai::LocalAiConfig;
 use axum::extract::{Query, State};
@@ -14,6 +16,7 @@ use axum::Json;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,9 +24,8 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
+const DEFAULT_COMFYUI_URL: &str = "http://127.0.0.1:8188";
 const PREFS_FILE_NAME: &str = "local-models.json";
-const COMFYUI_MANUAL_NOTE: &str =
-    "ComfyUI one-click download is coming next; you can place these files in ComfyUI today.";
 const KV_CACHE_HONEST_NOTE: &str = "Q8 KV cache (OLLAMA_KV_CACHE_TYPE=q8_0) is an Ollama server environment setting applied automatically when OSminiAI starts Ollama; it cannot be forced onto an already-running external Ollama instance.";
 
 // ---------------------------------------------------------------------------
@@ -142,9 +144,13 @@ impl HardwareProfile {
             honesty_notes.push(
                 "No graphics card with at least 4 GB of memory was found. Local coding runs slowly on your processor, and local images or video are not supported on this PC.".to_string(),
             );
-        } else if tier < VramTier::Mainstream8Gb {
+        } else if tier == VramTier::Low4Gb {
             honesty_notes.push(
-                "Local images and video need at least 8 GB of graphics memory. Local coding still runs on this PC.".to_string(),
+                "Local images need at least 6 GB of graphics memory and local video needs at least 8 GB. Local coding still runs on this PC.".to_string(),
+            );
+        } else if tier == VramTier::Mid6Gb {
+            honesty_notes.push(
+                "Local video needs at least 8 GB of graphics memory. Local coding and Z-Image-Turbo images can run on this PC.".to_string(),
             );
         }
 
@@ -643,6 +649,28 @@ pub fn catalog() -> Vec<CatalogModel> {
     vec![
         // Coding (Ollama, >= 16K context, tool calling)
         CatalogModel {
+            id: "coding-qwen35-0.8b".to_string(),
+            name: "Qwen3.5 0.8B".to_string(),
+            category: ModelCategory::Coding,
+            runtime: ModelRuntime::Ollama,
+            install_ref: "qwen3.5:0.8b".to_string(),
+            download_gb: 1.0,
+            min_vram_gb: 0.0,
+            min_ram_gb: 4.0,
+            recommended_ctx: Some(16384),
+            kv_cache_quant: Some("q8_0".to_string()),
+            keep_alive: Some("5m".to_string()),
+            license: "Apache-2.0".to_string(),
+            license_url: "https://huggingface.co/Qwen/Qwen3.5-0.8B".to_string(),
+            commercial_ok: true,
+            tool_calling: true,
+            min_tier: VramTier::CpuOnly,
+            tested: false,
+            note: Some("Ultra-light tool-calling fallback for CPU-only PCs (16K context).".to_string()),
+            equivalent_tags: vec!["qwen3.5:0.8b-q4_k_m".to_string()],
+            files: vec![],
+        },
+        CatalogModel {
             id: "coding-qwen35-2b".to_string(),
             name: "Qwen3.5 2B".to_string(),
             category: ModelCategory::Coding,
@@ -801,6 +829,61 @@ pub fn catalog() -> Vec<CatalogModel> {
             files: vec![],
         },
         // Image (ComfyUI, native safetensors with exact verified SHA256s)
+        CatalogModel {
+            id: "image-z-image-turbo-int8".to_string(),
+            name: "Z-Image-Turbo INT8 (6-8 GB)".to_string(),
+            category: ModelCategory::Image,
+            runtime: ModelRuntime::Comfyui,
+            install_ref: "Comfy-Org/z_image_turbo::split_files/diffusion_models/z_image_turbo_int8_convrot.safetensors".to_string(),
+            download_gb: 12.2,
+            min_vram_gb: 6.0,
+            min_ram_gb: 16.0,
+            recommended_ctx: None,
+            kv_cache_quant: None,
+            keep_alive: None,
+            license: "Apache-2.0".to_string(),
+            license_url: "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo".to_string(),
+            commercial_ok: true,
+            tool_calling: false,
+            min_tier: VramTier::Mid6Gb,
+            tested: false,
+            note: Some("Native stock ComfyUI Z-Image-Turbo INT8 (diffusion + Qwen3-4B FP8 text encoder + VAE; 100% Apache-2.0).".to_string()),
+            equivalent_tags: vec![],
+            files: vec![
+                ModelFile {
+                    name: "z_image_turbo_int8_convrot.safetensors".to_string(),
+                    repo: "Comfy-Org/z_image_turbo".to_string(),
+                    path: "split_files/diffusion_models/z_image_turbo_int8_convrot.safetensors"
+                        .to_string(),
+                    size_bytes: 6_201_001_296,
+                    sha256: "be517ebd47c912a5626a588e1aeea43e6be4a43c0cdcd2b48a2a780d9f358635"
+                        .to_string(),
+                    license: "Apache-2.0".to_string(),
+                    license_url: "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo".to_string(),
+                },
+                ModelFile {
+                    name: "qwen_3_4b_fp8_mixed.safetensors".to_string(),
+                    repo: "Comfy-Org/z_image_turbo".to_string(),
+                    path: "split_files/text_encoders/qwen_3_4b_fp8_mixed.safetensors".to_string(),
+                    size_bytes: 5_631_994_051,
+                    sha256: "72450b19758172c5a7273cf7de729d1c17e7f434a104a00167624cba94f68f15"
+                        .to_string(),
+                    license: "Apache-2.0".to_string(),
+                    license_url: "https://huggingface.co/Qwen/Qwen3-4B".to_string(),
+                },
+                ModelFile {
+                    name: "ae.safetensors".to_string(),
+                    repo: "Comfy-Org/z_image_turbo".to_string(),
+                    path: "split_files/vae/ae.safetensors".to_string(),
+                    size_bytes: 335_304_388,
+                    sha256: "afc8e28272cd15db3919bacdb6918ce9c1ed22e96cb12c4d5ed0fba823529e38"
+                        .to_string(),
+                    license: "Apache-2.0".to_string(),
+                    license_url: "https://huggingface.co/black-forest-labs/FLUX.1-schnell"
+                        .to_string(),
+                },
+            ],
+        },
         CatalogModel {
             id: "image-flux1-schnell-fp8".to_string(),
             name: "FLUX.1-schnell FP8 (all-in-one)".to_string(),
@@ -1126,13 +1209,9 @@ fn build_category_recommendation(
                 } else {
                     true
                 };
-                let can_one_click = model.runtime == ModelRuntime::Ollama;
-                let note = if can_one_click {
-                    None
-                } else {
-                    Some(COMFYUI_MANUAL_NOTE.to_string())
-                };
-                (installed, matched, enough_disk, can_one_click, note)
+                let can_one_click =
+                    matches!(model.runtime, ModelRuntime::Ollama | ModelRuntime::Comfyui);
+                (installed, matched, enough_disk, can_one_click, None)
             }
             None => (false, None, hw.free_disk_mb > 0, false, None),
         };
@@ -1160,7 +1239,7 @@ pub fn recommend_for_hardware(
     let (coding_rec, coding_ru, coding_reason, coding_warn) = match hw.tier {
         VramTier::CpuOnly => (
             Some("coding-qwen35-2b"),
-            None,
+            Some("coding-qwen35-0.8b"),
             "Best fit for a CPU-only PC: Qwen3.5 2B supports tool calling with a 16K context window.".to_string(),
             Some("Runs on your processor, so replies will be slow. Free cloud AI is faster for non-private tasks.".to_string()),
         ),
@@ -1190,28 +1269,55 @@ pub fn recommend_for_hardware(
         ),
     };
 
-    // Stock ComfyUI FLUX.1-schnell FP8 needs 12 GB+ VRAM + 16 GB+ RAM, OR 8 GB VRAM + 24 GB+ RAM.
-    // FLUX.1-schnell BF16 + encoders needs 24 GB+ VRAM + 32 GB+ RAM.
+    // Stock ComfyUI Z-Image-Turbo INT8 fits 6-8 GB VRAM + 16 GB RAM (12.2 GB, 100% Apache-2.0).
+    // FLUX.1-schnell FP8 fits 12-16 GB VRAM + 16 GB RAM (or 8 GB VRAM + 24 GB+ RAM as runner-up).
+    // FLUX.1-schnell BF16 + encoders fits 24 GB+ VRAM + 32 GB+ RAM.
     let (image_rec, image_ru, image_reason, image_warn) = match hw.tier {
-        VramTier::CpuOnly | VramTier::Low4Gb | VramTier::Mid6Gb => (
+        VramTier::CpuOnly | VramTier::Low4Gb => (
             None,
             None,
-            "Needs 12 GB VRAM (or 8 GB VRAM with 24 GB RAM) for stock ComfyUI.".to_string(),
+            "Needs at least 6 GB VRAM and 16 GB RAM for stock ComfyUI Z-Image-Turbo.".to_string(),
             None,
         ),
-        VramTier::Mainstream8Gb => {
-            if has_ram_gb(hw, 24.0) {
+        VramTier::Mid6Gb => {
+            if has_ram_gb(hw, 16.0) {
                 (
-                    Some("image-flux1-schnell-fp8"),
+                    Some("image-z-image-turbo-int8"),
                     None,
-                    format!("Native ComfyUI FLUX.1-schnell FP8 runs with CPU offload on 8 GB VRAM + 24 GB+ RAM. {COMFYUI_MANUAL_NOTE}"),
+                    "Native stock ComfyUI Z-Image-Turbo INT8 fits 6 GB VRAM + 16 GB RAM (12.2 GB, 100% Apache-2.0).".to_string(),
                     None,
                 )
             } else {
                 (
                     None,
                     None,
-                    "Needs 12 GB VRAM (or 8 GB VRAM with 24 GB RAM) for stock ComfyUI.".to_string(),
+                    "Needs at least 6 GB VRAM and 16 GB RAM for stock ComfyUI Z-Image-Turbo."
+                        .to_string(),
+                    None,
+                )
+            }
+        }
+        VramTier::Mainstream8Gb => {
+            if has_ram_gb(hw, 24.0) {
+                (
+                    Some("image-z-image-turbo-int8"),
+                    Some("image-flux1-schnell-fp8"),
+                    "Native stock ComfyUI Z-Image-Turbo INT8 fits 8 GB VRAM cleanly (12.2 GB, 100% Apache-2.0); FLUX.1-schnell FP8 is also available as a runner-up with 24 GB+ RAM.".to_string(),
+                    None,
+                )
+            } else if has_ram_gb(hw, 16.0) {
+                (
+                    Some("image-z-image-turbo-int8"),
+                    None,
+                    "Native stock ComfyUI Z-Image-Turbo INT8 fits 8 GB VRAM + 16 GB RAM cleanly (12.2 GB, 100% Apache-2.0).".to_string(),
+                    None,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    "Needs at least 6 GB VRAM and 16 GB RAM for stock ComfyUI Z-Image-Turbo."
+                        .to_string(),
                     None,
                 )
             }
@@ -1220,15 +1326,15 @@ pub fn recommend_for_hardware(
             if has_ram_gb(hw, 16.0) {
                 (
                     Some("image-flux1-schnell-fp8"),
-                    None,
-                    format!("Native ComfyUI FLUX.1-schnell FP8 all-in-one checkpoint fits 12-16 GB VRAM. {COMFYUI_MANUAL_NOTE}"),
+                    Some("image-z-image-turbo-int8"),
+                    "Native stock ComfyUI FLUX.1-schnell FP8 all-in-one checkpoint fits 12-16 GB VRAM + 16 GB RAM.".to_string(),
                     None,
                 )
             } else {
                 (
                     None,
                     None,
-                    "Needs at least 16 GB system RAM alongside 12 GB+ VRAM for stock ComfyUI."
+                    "Needs at least 6 GB VRAM and 16 GB RAM for stock ComfyUI Z-Image-Turbo."
                         .to_string(),
                     None,
                 )
@@ -1239,21 +1345,22 @@ pub fn recommend_for_hardware(
                 (
                     Some("image-flux1-schnell-full"),
                     Some("image-flux1-schnell-fp8"),
-                    format!("Native ComfyUI FLUX.1-schnell BF16 with full text encoders fits 24 GB+ VRAM and 32 GB+ RAM. {COMFYUI_MANUAL_NOTE}"),
+                    "Native stock ComfyUI FLUX.1-schnell BF16 with full text encoders fits 24 GB+ VRAM and 32 GB+ RAM.".to_string(),
                     None,
                 )
             } else if has_ram_gb(hw, 16.0) {
                 (
                     Some("image-flux1-schnell-fp8"),
-                    None,
-                    format!("Native ComfyUI FLUX.1-schnell FP8 fits 24 GB+ VRAM with 16 GB RAM (BF16 needs 32 GB RAM). {COMFYUI_MANUAL_NOTE}"),
+                    Some("image-z-image-turbo-int8"),
+                    "Native stock ComfyUI FLUX.1-schnell FP8 fits 24 GB+ VRAM with 16 GB RAM (BF16 needs 32 GB RAM).".to_string(),
                     None,
                 )
             } else {
                 (
                     None,
                     None,
-                    "Needs at least 16 GB system RAM for stock ComfyUI FLUX.1-schnell.".to_string(),
+                    "Needs at least 6 GB VRAM and 16 GB RAM for stock ComfyUI Z-Image-Turbo."
+                        .to_string(),
                     None,
                 )
             }
@@ -1273,7 +1380,8 @@ pub fn recommend_for_hardware(
                 (
                     Some("video-wan21-1.3b-fp16"),
                     None,
-                    format!("Short 480p Wan2.1 1.3B video generation fits 8 GB VRAM + 16 GB RAM. {COMFYUI_MANUAL_NOTE}"),
+                    "Short 480p Wan2.1 1.3B video generation fits 8 GB VRAM + 16 GB RAM."
+                        .to_string(),
                     None,
                 )
             } else {
@@ -1290,7 +1398,7 @@ pub fn recommend_for_hardware(
                 (
                     Some("video-wan21-1.3b-bf16"),
                     Some("video-wan21-1.3b-fp16"),
-                    format!("BF16 480p Wan2.1 1.3B fits 12-16 GB VRAM + 16 GB RAM. {COMFYUI_MANUAL_NOTE}"),
+                    "BF16 480p Wan2.1 1.3B fits 12-16 GB VRAM + 16 GB RAM.".to_string(),
                     None,
                 )
             } else {
@@ -1307,14 +1415,16 @@ pub fn recommend_for_hardware(
                 (
                     Some("video-wan21-14b-fp8"),
                     Some("video-wan21-1.3b-bf16"),
-                    format!("Higher-detail 480p/720p Wan2.1 14B FP8 fits 24 GB+ VRAM and 32 GB+ RAM. {COMFYUI_MANUAL_NOTE}"),
+                    "Higher-detail 480p/720p Wan2.1 14B FP8 fits 24 GB+ VRAM and 32 GB+ RAM."
+                        .to_string(),
                     None,
                 )
             } else if has_ram_gb(hw, 16.0) {
                 (
                     Some("video-wan21-1.3b-bf16"),
                     Some("video-wan21-1.3b-fp16"),
-                    format!("Wan2.1 1.3B BF16 fits 16 GB RAM (Wan2.1 14B FP8 needs 32 GB RAM). {COMFYUI_MANUAL_NOTE}"),
+                    "Wan2.1 1.3B BF16 fits 16 GB RAM (Wan2.1 14B FP8 needs 32 GB RAM)."
+                        .to_string(),
                     None,
                 )
             } else {
@@ -1448,7 +1558,7 @@ fn category_rec(recs: &RecommendationsResponse, category: ModelCategory) -> &Cat
 fn blocked_privacy_message(category: ModelCategory) -> String {
     match category {
         ModelCategory::Video => "This job is private, so OSminiAI will never send it online. Your current hardware cannot run local video generation (needs at least 8 GB VRAM and 16 GB RAM).".to_string(),
-        ModelCategory::Image => "This job is private, so OSminiAI will never send it online. Your current hardware cannot run local image generation (needs 12 GB VRAM, or 8 GB VRAM with 24 GB RAM).".to_string(),
+        ModelCategory::Image => "This job is private, so OSminiAI will never send it online. Your current hardware cannot run local image generation (needs at least 6 GB VRAM and 16 GB RAM for stock ComfyUI Z-Image-Turbo).".to_string(),
         ModelCategory::Coding => "This job is private, so OSminiAI will never send it online, and no local coding model is available for this hardware.".to_string(),
     }
 }
@@ -1780,7 +1890,7 @@ pub fn route_job(hw: &HardwareProfile, req: &RouteRequest) -> RouteDecision {
                         installed_match: None,
                         needs_install: false,
                         needs_confirmation: false,
-                        reason: "Needs 12 GB VRAM (or 8 GB VRAM with 24 GB RAM) for stock ComfyUI, and no online image service is configured.".to_string(),
+                        reason: "Needs at least 6 GB VRAM and 16 GB RAM for stock ComfyUI Z-Image-Turbo, and no online image service is configured.".to_string(),
                         warning: cat.warning.clone(),
                     }
                 }
@@ -2059,15 +2169,31 @@ impl InstallRegistry {
         if inner.status.job_id != job_id || inner.status.status == "cancelled" {
             return;
         }
-        let ctx = model.recommended_ctx.unwrap_or(16384);
+        if inner.status.total_bytes > 0 {
+            inner.status.completed_bytes = inner.status.total_bytes;
+        }
         inner.status.status = "installed".to_string();
         inner.status.phase = "installed".to_string();
         inner.status.percent = Some(100);
         inner.status.error = None;
-        inner.status.message = format!(
-            "Installed {} into Ollama (recommended settings: {} context, Q8 KV cache, 5m keep-alive).",
-            model.name, ctx
-        );
+        inner.status.message = match model.runtime {
+            ModelRuntime::Ollama => {
+                let ctx = model.recommended_ctx.unwrap_or(16384);
+                format!(
+                    "Installed {} into Ollama (recommended settings: {} context, Q8 KV cache, 5m keep-alive).",
+                    model.name, ctx
+                )
+            }
+            ModelRuntime::Comfyui => {
+                let n = model.files.len();
+                format!(
+                    "Installed {} ({} verified file{}) into ComfyUI.",
+                    model.name,
+                    n,
+                    if n == 1 { "" } else { "s" }
+                )
+            }
+        };
     }
 
     fn finish_err(&self, job_id: &str, err: String) {
@@ -2107,10 +2233,630 @@ pub struct InstallResponse {
     pub setup_payload: Option<serde_json::Value>,
 }
 
+/// Discover a local ComfyUI installation directory.
+/// Checks `OSMINIAI_COMFYUI_DIR` first, then `<home>/tools/comfyui`,
+/// `<home>/comfyui`, `~/ComfyUI`, and `C:\AI\ComfyUI` on Windows.
+pub fn discover_comfyui_dir(home: &Path) -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("OSMINIAI_COMFYUI_DIR") {
+        if !env_dir.is_empty() {
+            let candidate = PathBuf::from(env_dir);
+            if candidate.is_dir() {
+                return Some(candidate);
+            }
+        }
+    }
+    let mut candidates = vec![home.join("tools").join("comfyui"), home.join("comfyui")];
+    #[cfg(unix)]
+    {
+        if let Some(user_home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            candidates.push(PathBuf::from(user_home).join("ComfyUI"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(user_home) = std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()) {
+            candidates.push(PathBuf::from(user_home).join("ComfyUI"));
+        }
+        candidates.push(PathBuf::from(r"C:\AI\ComfyUI"));
+    }
+    candidates.into_iter().find(|p| p.is_dir())
+}
+
+/// Map a verified catalog `ModelFile` to its exact stock ComfyUI `models/` subfolder.
+pub fn comfyui_file_target(comfyui_dir: &Path, file: &ModelFile) -> PathBuf {
+    let file_name = Path::new(&file.name)
+        .file_name()
+        .or_else(|| Path::new(&file.path).file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("model.safetensors");
+    let subfolder = if file.path.contains("diffusion_models/") {
+        "diffusion_models"
+    } else if file.path.contains("text_encoders/")
+        || file.path.contains("clip_l")
+        || file.path.contains("t5xxl")
+    {
+        "text_encoders"
+    } else if file.path.contains("vae/") {
+        "vae"
+    } else {
+        "checkpoints"
+    };
+    comfyui_dir.join("models").join(subfolder).join(file_name)
+}
+
+fn comfyui_model_installed(comfyui_dir: &Path, model: &CatalogModel) -> bool {
+    if model.runtime != ModelRuntime::Comfyui || model.files.is_empty() {
+        return false;
+    }
+    model.files.iter().all(|file| {
+        let target = comfyui_file_target(comfyui_dir, file);
+        fs::metadata(target)
+            .map(|m| m.is_file() && m.len() == file.size_bytes)
+            .unwrap_or(false)
+    })
+}
+
+fn part_path_for(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+fn compute_file_sha256_blocking(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+async fn replace_file_atomic(part_path: &Path, dest_path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        if dest_path.exists() {
+            let _ = tokio::fs::remove_file(dest_path).await;
+        }
+    }
+    tokio::fs::rename(part_path, dest_path).await
+}
+
+fn comfyui_file_download_url(file: &ModelFile, base_url_override: Option<&str>) -> String {
+    let base = base_url_override
+        .unwrap_or("https://huggingface.co")
+        .trim_end_matches('/');
+    format!("{base}/{}/resolve/main/{}", file.repo, file.path)
+}
+
+/// Start a managed background multi-file ComfyUI download with skip-if-verified,
+/// HTTP Range resume to `.part`, streaming progress, cancellation, and SHA256
+/// verification before atomic rename into the target ComfyUI subfolder.
+pub(crate) async fn install_comfyui_model_with(
+    model: CatalogModel,
+    comfyui_dir: PathBuf,
+    base_url_override: Option<String>,
+    registry: Arc<InstallRegistry>,
+) -> Result<InstallResponse, (StatusCode, String)> {
+    if model.runtime != ModelRuntime::Comfyui || model.files.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Model '{}' is not a multi-file ComfyUI model.", model.id),
+        ));
+    }
+
+    let dir_for_disk = comfyui_dir.clone();
+    let free_disk_mb = tokio::task::spawn_blocking(move || detect_free_disk_mb(&dir_for_disk))
+        .await
+        .unwrap_or(0);
+    let free_disk_gb = ((free_disk_mb as f64 / 1024.0) * 10.0).round() / 10.0;
+    let total_file_bytes: u64 = model.files.iter().map(|f| f.size_bytes).sum();
+    let needed_mb = if total_file_bytes < 1024 * 1024 && base_url_override.is_some() {
+        1
+    } else {
+        needed_disk_mb(model.download_gb)
+    };
+    let enough_disk = free_disk_mb == 0 || free_disk_mb >= needed_mb;
+    if free_disk_mb > 0 && !enough_disk {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Not enough free disk space on the ComfyUI drive to download {} ({:.1} GB download plus 2 GB headroom required; only {:.1} GB free).",
+                model.name, model.download_gb, free_disk_gb
+            ),
+        ));
+    }
+
+    let initial_status = {
+        let mut inner = registry.inner.lock();
+        if is_active_job_status(&inner.status.status) {
+            if inner.status.model_id == model.id {
+                return Ok(InstallResponse {
+                    status: inner.status.status.clone(),
+                    needs_approval: false,
+                    model,
+                    free_disk_gb,
+                    enough_disk,
+                    message: inner.status.message.clone(),
+                    job_id: Some(inner.status.job_id.clone()),
+                    job: Some(inner.status.clone()),
+                    ollama_install_available: false,
+                    setup_endpoint: None,
+                    setup_payload: None,
+                });
+            }
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "Already downloading {}. Cancel that download or wait for it to finish before starting another.",
+                    inner.status.model_name
+                ),
+            ));
+        }
+
+        let job_id = format!("comfy-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let status = InstallJobStatus {
+            job_id: job_id.clone(),
+            model_id: model.id.clone(),
+            model_name: model.name.clone(),
+            status: "starting".to_string(),
+            phase: "starting".to_string(),
+            completed_bytes: 0,
+            total_bytes: total_file_bytes,
+            percent: Some(0),
+            message: format!("Starting ComfyUI download of {}…", model.name),
+            error: None,
+        };
+        inner.status = status.clone();
+
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let reg_bg = Arc::clone(&registry);
+        let job_id_bg = job_id.clone();
+        let model_bg = model.clone();
+        let handle = tokio::spawn(async move {
+            run_comfyui_download(
+                reg_bg,
+                job_id_bg,
+                model_bg,
+                comfyui_dir,
+                base_url_override,
+                cancel_rx,
+            )
+            .await;
+        });
+        inner.active = Some(ActivePull {
+            job_id,
+            cancel_tx,
+            abort_handle: handle.abort_handle(),
+        });
+        status
+    };
+
+    Ok(InstallResponse {
+        status: initial_status.status.clone(),
+        needs_approval: false,
+        model,
+        free_disk_gb,
+        enough_disk,
+        message: initial_status.message.clone(),
+        job_id: Some(initial_status.job_id.clone()),
+        job: Some(initial_status),
+        ollama_install_available: false,
+        setup_endpoint: None,
+        setup_payload: None,
+    })
+}
+
+async fn run_comfyui_download(
+    registry: Arc<InstallRegistry>,
+    job_id: String,
+    model: CatalogModel,
+    comfyui_dir: PathBuf,
+    base_url_override: Option<String>,
+    mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(120))
+        .user_agent("osminiai/1.0");
+    if base_url_override.is_some() {
+        builder = builder.no_proxy();
+    }
+    let client = match builder.build() {
+        Ok(c) => c,
+        Err(e) => {
+            registry.finish_err(
+                &job_id,
+                format!("Could not prepare ComfyUI download client: {e}"),
+            );
+            return;
+        }
+    };
+
+    let total_bytes: u64 = model.files.iter().map(|f| f.size_bytes).sum();
+    let file_count = model.files.len();
+    let mut completed_before_current: u64 = 0;
+
+    for (idx, file) in model.files.iter().enumerate() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        let file_num = idx + 1;
+        let dest = comfyui_file_target(&comfyui_dir, file);
+        if let Some(parent) = dest.parent() {
+            if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                registry.finish_err(
+                    &job_id,
+                    format!(
+                        "Could not create ComfyUI folder '{}': {e}",
+                        parent.display()
+                    ),
+                );
+                return;
+            }
+        }
+
+        // 1. Skip already-present file if its SHA256 matches.
+        if dest.is_file() {
+            let check_phase = format!(
+                "Checking existing {} ({}/{})",
+                file.name, file_num, file_count
+            );
+            registry.update_progress(
+                &job_id,
+                "verifying",
+                &check_phase,
+                Some(completed_before_current),
+                Some(total_bytes),
+                check_phase.clone(),
+            );
+            let dest_for_hash = dest.clone();
+            let hash_res =
+                tokio::task::spawn_blocking(move || compute_file_sha256_blocking(&dest_for_hash))
+                    .await;
+            if *cancel_rx.borrow() {
+                return;
+            }
+            if let Ok(Ok(actual_sha)) = hash_res {
+                if actual_sha.eq_ignore_ascii_case(&file.sha256) {
+                    completed_before_current =
+                        completed_before_current.saturating_add(file.size_bytes);
+                    let skip_phase = format!(
+                        "Verified existing {} ({}/{})",
+                        file.name, file_num, file_count
+                    );
+                    registry.update_progress(
+                        &job_id,
+                        "downloading",
+                        &skip_phase,
+                        Some(completed_before_current),
+                        Some(total_bytes),
+                        skip_phase.clone(),
+                    );
+                    continue;
+                }
+            }
+        }
+
+        // 2. Download to `<dest>.part` with HTTP Range resume.
+        let part_path = part_path_for(&dest);
+        let mut existing_part_len = tokio::fs::metadata(&part_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if file.size_bytes > 0 && existing_part_len > file.size_bytes {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            existing_part_len = 0;
+        }
+
+        let url = comfyui_file_download_url(file, base_url_override.as_deref());
+        let phase = format!("Downloading {} ({}/{})", file.name, file_num, file_count);
+        registry.update_progress(
+            &job_id,
+            "downloading",
+            &phase,
+            Some(completed_before_current.saturating_add(existing_part_len)),
+            Some(total_bytes),
+            phase.clone(),
+        );
+
+        let mut req_builder = client.get(&url);
+        if existing_part_len > 0 {
+            req_builder = req_builder.header(
+                reqwest::header::RANGE,
+                format!("bytes={existing_part_len}-"),
+            );
+        }
+
+        let mut resp = tokio::select! {
+            _ = cancel_rx.changed() => {
+                return;
+            }
+            res = req_builder.send() => match res {
+                Ok(r) => r,
+                Err(e) => {
+                    registry.finish_err(
+                        &job_id,
+                        format!("Could not download {}: {e}", file.name),
+                    );
+                    return;
+                }
+            }
+        };
+
+        // If server answers 416 Range Not Satisfiable, clear stale .part and restart cleanly.
+        if resp.status() == StatusCode::RANGE_NOT_SATISFIABLE && existing_part_len > 0 {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            existing_part_len = 0;
+            resp = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    return;
+                }
+                res = client.get(&url).send() => match res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        registry.finish_err(
+                            &job_id,
+                            format!("Could not download {}: {e}", file.name),
+                        );
+                        return;
+                    }
+                }
+            };
+        }
+
+        let status = resp.status();
+        let (mut out_file, mut file_written) =
+            if status == StatusCode::PARTIAL_CONTENT && existing_part_len > 0 {
+                match tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&part_path)
+                    .await
+                {
+                    Ok(f) => (f, existing_part_len),
+                    Err(e) => {
+                        registry.finish_err(
+                            &job_id,
+                            format!("Could not open {} for resume: {e}", part_path.display()),
+                        );
+                        return;
+                    }
+                }
+            } else if status == StatusCode::OK {
+                match tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&part_path)
+                    .await
+                {
+                    Ok(f) => (f, 0u64),
+                    Err(e) => {
+                        registry.finish_err(
+                            &job_id,
+                            format!("Could not create {}: {e}", part_path.display()),
+                        );
+                        return;
+                    }
+                }
+            } else {
+                registry.finish_err(
+                    &job_id,
+                    format!(
+                        "Download server returned HTTP {} for {}.",
+                        status.as_u16(),
+                        file.name
+                    ),
+                );
+                return;
+            };
+
+        loop {
+            if *cancel_rx.borrow() {
+                return;
+            }
+            let next_chunk = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    return;
+                }
+                chunk = resp.chunk() => chunk,
+            };
+            match next_chunk {
+                Ok(Some(bytes)) => {
+                    if let Err(e) = out_file.write_all(&bytes).await {
+                        registry.finish_err(
+                            &job_id,
+                            format!("Could not write {} to disk: {e}", file.name),
+                        );
+                        return;
+                    }
+                    file_written = file_written.saturating_add(bytes.len() as u64);
+                    let overall = completed_before_current.saturating_add(file_written);
+                    let msg = if total_bytes > 0 {
+                        let pct = ((overall as f64 / total_bytes as f64) * 100.0)
+                            .clamp(0.0, 100.0)
+                            .round() as u8;
+                        format!("{phase} ({pct}%)")
+                    } else {
+                        phase.clone()
+                    };
+                    registry.update_progress(
+                        &job_id,
+                        "downloading",
+                        &phase,
+                        Some(overall),
+                        Some(total_bytes),
+                        msg,
+                    );
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    registry.finish_err(
+                        &job_id,
+                        format!("Download of {} was interrupted: {e}", file.name),
+                    );
+                    return;
+                }
+            }
+        }
+
+        if let Err(e) = out_file.flush().await {
+            registry.finish_err(
+                &job_id,
+                format!("Could not flush {} to disk: {e}", file.name),
+            );
+            return;
+        }
+        drop(out_file);
+
+        // 3. Verify SHA256 over the final `.part` file before atomic rename.
+        let verify_phase = format!("Verifying {} ({}/{})", file.name, file_num, file_count);
+        registry.update_progress(
+            &job_id,
+            "verifying",
+            &verify_phase,
+            Some(completed_before_current.saturating_add(file_written)),
+            Some(total_bytes),
+            verify_phase.clone(),
+        );
+        let part_for_hash = part_path.clone();
+        let actual_sha = match tokio::task::spawn_blocking(move || {
+            compute_file_sha256_blocking(&part_for_hash)
+        })
+        .await
+        {
+            Ok(Ok(sha)) => sha,
+            Ok(Err(e)) => {
+                registry.finish_err(
+                    &job_id,
+                    format!("Could not verify SHA256 for {}: {e}", file.name),
+                );
+                return;
+            }
+            Err(e) => {
+                registry.finish_err(
+                    &job_id,
+                    format!("SHA256 verification task failed for {}: {e}", file.name),
+                );
+                return;
+            }
+        };
+
+        if *cancel_rx.borrow() {
+            return;
+        }
+
+        if !actual_sha.eq_ignore_ascii_case(&file.sha256) {
+            registry.finish_err(
+                &job_id,
+                format!(
+                    "SHA256 integrity mismatch for {}: expected {}, got {}. The unverified file was NOT installed.",
+                    file.name, file.sha256, actual_sha
+                ),
+            );
+            return;
+        }
+
+        if let Err(e) = replace_file_atomic(&part_path, &dest).await {
+            registry.finish_err(
+                &job_id,
+                format!(
+                    "Verified {}, but could not move it into {}: {e}",
+                    file.name,
+                    dest.display()
+                ),
+            );
+            return;
+        }
+
+        completed_before_current =
+            completed_before_current.saturating_add(file.size_bytes.max(file_written));
+    }
+
+    registry.finish_ok(&job_id, &model);
+}
+
 pub async fn install_model(
     home: &Path,
     req: InstallRequest,
 ) -> Result<InstallResponse, (StatusCode, String)> {
+    let Some(model) = find_model(req.model_id.trim()) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Unknown model ID '{}'. Choose a model from the verified catalog.",
+                req.model_id
+            ),
+        ));
+    };
+
+    if model.runtime == ModelRuntime::Comfyui {
+        let home_buf = home.to_path_buf();
+        let (comfy_dir, free_disk_mb) = tokio::task::spawn_blocking(move || {
+            let dir = discover_comfyui_dir(&home_buf);
+            let disk_path = dir.clone().unwrap_or(home_buf);
+            let mb = detect_free_disk_mb(&disk_path);
+            (dir, mb)
+        })
+        .await
+        .unwrap_or((None, 0));
+
+        let free_disk_gb = ((free_disk_mb as f64 / 1024.0) * 10.0).round() / 10.0;
+        let needed_mb = needed_disk_mb(model.download_gb);
+        let enough_disk = free_disk_mb > 0 && free_disk_mb >= needed_mb;
+
+        if !req.approved {
+            let count = model.files.len();
+            let message = format!(
+                "Download {} ({} file{}, {:.1} GB total) into ComfyUI on this PC?",
+                model.name,
+                count,
+                if count == 1 { "" } else { "s" },
+                model.download_gb
+            );
+            return Ok(InstallResponse {
+                status: "needs_approval".to_string(),
+                needs_approval: true,
+                model,
+                free_disk_gb,
+                enough_disk,
+                message,
+                job_id: None,
+                job: None,
+                ollama_install_available: false,
+                setup_endpoint: None,
+                setup_payload: None,
+            });
+        }
+
+        let Some(comfyui_dir) = comfy_dir else {
+            return Ok(InstallResponse {
+                status: "comfyui_missing".to_string(),
+                needs_approval: false,
+                model,
+                free_disk_gb,
+                enough_disk: free_disk_mb == 0 || enough_disk,
+                message: "ComfyUI was not found on this PC. Set up ComfyUI using OSminiAI's Free AI Stack setup guide (free-ai-stack), or set OSMINIAI_COMFYUI_DIR if ComfyUI is installed elsewhere, then try again.".to_string(),
+                job_id: None,
+                job: None,
+                ollama_install_available: false,
+                setup_endpoint: None,
+                setup_payload: None,
+            });
+        };
+
+        return install_comfyui_model_with(model, comfyui_dir, None, Arc::clone(&INSTALL_JOBS))
+            .await;
+    }
+
     let home_buf = home.to_path_buf();
     let hw = tokio::task::spawn_blocking(move || detect_hardware(&home_buf))
         .await
@@ -2488,6 +3234,856 @@ async fn run_streaming_pull(
 }
 
 // ---------------------------------------------------------------------------
+// Stock ComfyUI workflow builders, Ollama VRAM unload, and media generation
+// ---------------------------------------------------------------------------
+
+/// Build a stock ComfyUI API prompt graph for local text-to-image generation
+/// (no custom nodes required).
+pub fn build_text_to_image_workflow(
+    model_id: &str,
+    prompt: &str,
+    negative_prompt: &str,
+    width: u32,
+    height: u32,
+    steps: u32,
+    seed: u64,
+) -> serde_json::Value {
+    let w = if width == 0 { 1024 } else { width };
+    let h = if height == 0 { 1024 } else { height };
+    match model_id {
+        "image-flux1-schnell-fp8" => {
+            let s = if steps == 0 { 4 } else { steps };
+            json!({
+                "1": {
+                    "class_type": "CheckpointLoaderSimple",
+                    "inputs": {
+                        "ckpt_name": "flux1-schnell-fp8.safetensors"
+                    }
+                },
+                "2": {
+                    "class_type": "CLIPTextEncode",
+                    "inputs": {
+                        "text": prompt,
+                        "clip": ["1", 1]
+                    }
+                },
+                "3": {
+                    "class_type": "CLIPTextEncode",
+                    "inputs": {
+                        "text": negative_prompt,
+                        "clip": ["1", 1]
+                    }
+                },
+                "4": {
+                    "class_type": "EmptySD3LatentImage",
+                    "inputs": {
+                        "width": w,
+                        "height": h,
+                        "batch_size": 1
+                    }
+                },
+                "5": {
+                    "class_type": "KSampler",
+                    "inputs": {
+                        "model": ["1", 0],
+                        "seed": seed,
+                        "steps": s,
+                        "cfg": 1.0,
+                        "sampler_name": "euler",
+                        "scheduler": "simple",
+                        "positive": ["2", 0],
+                        "negative": ["3", 0],
+                        "latent_image": ["4", 0],
+                        "denoise": 1.0
+                    }
+                },
+                "6": {
+                    "class_type": "VAEDecode",
+                    "inputs": {
+                        "samples": ["5", 0],
+                        "vae": ["1", 2]
+                    }
+                },
+                "7": {
+                    "class_type": "SaveImage",
+                    "inputs": {
+                        "images": ["6", 0],
+                        "filename_prefix": "osminiai_flux1_schnell"
+                    }
+                }
+            })
+        }
+        "image-flux1-schnell-full" => {
+            let s = if steps == 0 { 4 } else { steps };
+            json!({
+                "1": {
+                    "class_type": "CheckpointLoaderSimple",
+                    "inputs": {
+                        "ckpt_name": "flux1-schnell.safetensors"
+                    }
+                },
+                "2": {
+                    "class_type": "DualCLIPLoader",
+                    "inputs": {
+                        "clip_name1": "t5xxl_fp8_e4m3fn.safetensors",
+                        "clip_name2": "clip_l.safetensors",
+                        "type": "flux"
+                    }
+                },
+                "3": {
+                    "class_type": "CLIPTextEncode",
+                    "inputs": {
+                        "text": prompt,
+                        "clip": ["2", 0]
+                    }
+                },
+                "4": {
+                    "class_type": "CLIPTextEncode",
+                    "inputs": {
+                        "text": negative_prompt,
+                        "clip": ["2", 0]
+                    }
+                },
+                "5": {
+                    "class_type": "EmptySD3LatentImage",
+                    "inputs": {
+                        "width": w,
+                        "height": h,
+                        "batch_size": 1
+                    }
+                },
+                "6": {
+                    "class_type": "KSampler",
+                    "inputs": {
+                        "model": ["1", 0],
+                        "seed": seed,
+                        "steps": s,
+                        "cfg": 1.0,
+                        "sampler_name": "euler",
+                        "scheduler": "simple",
+                        "positive": ["3", 0],
+                        "negative": ["4", 0],
+                        "latent_image": ["5", 0],
+                        "denoise": 1.0
+                    }
+                },
+                "7": {
+                    "class_type": "VAEDecode",
+                    "inputs": {
+                        "samples": ["6", 0],
+                        "vae": ["1", 2]
+                    }
+                },
+                "8": {
+                    "class_type": "SaveImage",
+                    "inputs": {
+                        "images": ["7", 0],
+                        "filename_prefix": "osminiai_flux1_schnell_full"
+                    }
+                }
+            })
+        }
+        _ => {
+            let s = if steps == 0 { 8 } else { steps };
+            json!({
+                "1": {
+                    "class_type": "UNETLoader",
+                    "inputs": {
+                        "unet_name": "z_image_turbo_int8_convrot.safetensors",
+                        "weight_dtype": "default"
+                    }
+                },
+                "2": {
+                    "class_type": "CLIPLoader",
+                    "inputs": {
+                        "clip_name": "qwen_3_4b_fp8_mixed.safetensors",
+                        "type": "lumina2"
+                    }
+                },
+                "3": {
+                    "class_type": "VAELoader",
+                    "inputs": {
+                        "vae_name": "ae.safetensors"
+                    }
+                },
+                "4": {
+                    "class_type": "CLIPTextEncode",
+                    "inputs": {
+                        "text": prompt,
+                        "clip": ["2", 0]
+                    }
+                },
+                "5": {
+                    "class_type": "CLIPTextEncode",
+                    "inputs": {
+                        "text": negative_prompt,
+                        "clip": ["2", 0]
+                    }
+                },
+                "6": {
+                    "class_type": "EmptySD3LatentImage",
+                    "inputs": {
+                        "width": w,
+                        "height": h,
+                        "batch_size": 1
+                    }
+                },
+                "7": {
+                    "class_type": "KSampler",
+                    "inputs": {
+                        "model": ["1", 0],
+                        "seed": seed,
+                        "steps": s,
+                        "cfg": 1.0,
+                        "sampler_name": "euler",
+                        "scheduler": "simple",
+                        "positive": ["4", 0],
+                        "negative": ["5", 0],
+                        "latent_image": ["6", 0],
+                        "denoise": 1.0
+                    }
+                },
+                "8": {
+                    "class_type": "VAEDecode",
+                    "inputs": {
+                        "samples": ["7", 0],
+                        "vae": ["3", 0]
+                    }
+                },
+                "9": {
+                    "class_type": "SaveImage",
+                    "inputs": {
+                        "images": ["8", 0],
+                        "filename_prefix": "osminiai_z_image_turbo"
+                    }
+                }
+            })
+        }
+    }
+}
+
+/// Build a stock ComfyUI API prompt graph for local Wan2.1 text-to-video generation
+/// (no custom nodes required).
+pub fn build_text_to_video_workflow(
+    model_id: &str,
+    prompt: &str,
+    negative_prompt: &str,
+    width: u32,
+    height: u32,
+    length: u32,
+    steps: u32,
+    seed: u64,
+) -> serde_json::Value {
+    let w = if width == 0 { 832 } else { width };
+    let h = if height == 0 { 480 } else { height };
+    let len = if length == 0 { 33 } else { length };
+    let s = if steps == 0 { 20 } else { steps };
+    let unet_name = match model_id {
+        "video-wan21-1.3b-bf16" => "wan2.1_t2v_1.3B_bf16.safetensors",
+        "video-wan21-14b-fp8" => "wan2.1_t2v_14B_fp8_e4m3fn.safetensors",
+        _ => "wan2.1_t2v_1.3B_fp16.safetensors",
+    };
+    json!({
+        "1": {
+            "class_type": "UNETLoader",
+            "inputs": {
+                "unet_name": unet_name,
+                "weight_dtype": "default"
+            }
+        },
+        "2": {
+            "class_type": "CLIPLoader",
+            "inputs": {
+                "clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+                "type": "wan"
+            }
+        },
+        "3": {
+            "class_type": "VAELoader",
+            "inputs": {
+                "vae_name": "wan_2.1_vae.safetensors"
+            }
+        },
+        "4": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {
+                "text": prompt,
+                "clip": ["2", 0]
+            }
+        },
+        "5": {
+            "class_type": "CLIPTextEncode",
+            "inputs": {
+                "text": negative_prompt,
+                "clip": ["2", 0]
+            }
+        },
+        "6": {
+            "class_type": "EmptyHunyuanLatentVideo",
+            "inputs": {
+                "width": w,
+                "height": h,
+                "length": len,
+                "batch_size": 1
+            }
+        },
+        "7": {
+            "class_type": "KSampler",
+            "inputs": {
+                "model": ["1", 0],
+                "seed": seed,
+                "steps": s,
+                "cfg": 6.0,
+                "sampler_name": "uni_pc",
+                "scheduler": "simple",
+                "positive": ["4", 0],
+                "negative": ["5", 0],
+                "latent_image": ["6", 0],
+                "denoise": 1.0
+            }
+        },
+        "8": {
+            "class_type": "VAEDecode",
+            "inputs": {
+                "samples": ["7", 0],
+                "vae": ["3", 0]
+            }
+        },
+        "9": {
+            "class_type": "SaveAnimatedWEBP",
+            "inputs": {
+                "images": ["8", 0],
+                "filename_prefix": "osminiai_wan21_video",
+                "fps": 16.0,
+                "lossless": false,
+                "quality": 85,
+                "method": "default"
+            }
+        }
+    })
+}
+
+/// Immediately unload any Ollama models currently resident in GPU VRAM via
+/// `GET {ollama_base}/api/ps` + `POST {ollama_base}/api/chat` (`keep_alive: 0`).
+pub async fn unload_ollama_models(ollama_base: &str) -> Vec<String> {
+    let Ok(base) = validate_loopback_ollama_url(ollama_base) else {
+        return Vec::new();
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return Vec::new();
+    };
+    let ps_url = format!("{base}/api/ps");
+    let Ok(resp) = client.get(&ps_url).send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    let names: Vec<String> = body["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            m["name"]
+                .as_str()
+                .or_else(|| m["model"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .collect();
+
+    let mut unloaded = Vec::new();
+    let chat_url = format!("{base}/api/chat");
+    for name in names {
+        let res = client
+            .post(&chat_url)
+            .json(&json!({
+                "model": name,
+                "messages": [],
+                "keep_alive": 0,
+            }))
+            .send()
+            .await;
+        if let Ok(r) = res {
+            if r.status().is_success() {
+                unloaded.push(name);
+            }
+        }
+    }
+    unloaded
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MediaGenerateRequest {
+    pub category: ModelCategory,
+    pub prompt: String,
+    #[serde(default)]
+    pub negative_prompt: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub length: Option<u32>,
+    #[serde(default)]
+    pub steps: Option<u32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default)]
+    pub privacy: Option<PrivacyLevel>,
+    #[serde(default)]
+    pub override_mode: Option<RouteOverride>,
+    #[serde(default)]
+    pub free_cloud_available: bool,
+    #[serde(default)]
+    pub paid_cloud_available: bool,
+    #[serde(default)]
+    pub hardware: Option<HardwareOverrideInput>,
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+fn media_paid_cloud_binding_key(
+    category: ModelCategory,
+    model_id: Option<&str>,
+    prompt: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(category.as_str().as_bytes());
+    hasher.update(b":");
+    hasher.update(model_id.unwrap_or("").trim().as_bytes());
+    hasher.update(b":");
+    hasher.update(prompt.trim().as_bytes());
+    format!(
+        "media:{}:{}",
+        category.as_str(),
+        hex::encode(hasher.finalize())
+    )
+}
+
+pub(crate) async fn submit_media_generate_with(
+    state: &DashboardState,
+    req: MediaGenerateRequest,
+    ollama_base: &str,
+    comfyui_base: &str,
+) -> (StatusCode, serde_json::Value) {
+    if !matches!(req.category, ModelCategory::Image | ModelCategory::Video) {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({
+                "ok": false,
+                "error": "Media generation supports 'image' or 'video' categories only."
+            }),
+        );
+    }
+    if req.prompt.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            json!({
+                "ok": false,
+                "error": "Prompt cannot be empty."
+            }),
+        );
+    }
+
+    let home = state.kernel.config().home.clone();
+    let hw = match req.hardware {
+        Some(h) => HardwareProfile::from_specs(
+            h.gpu_name,
+            h.gpu_vendor,
+            h.vram_mb,
+            h.ram_mb,
+            h.free_disk_mb,
+        ),
+        None => {
+            let home_for_hw = home.clone();
+            tokio::task::spawn_blocking(move || detect_hardware(&home_for_hw))
+                .await
+                .unwrap_or_else(|_| HardwareProfile::from_specs(None, "none", 0, 0, 0))
+        }
+    };
+
+    let privacy = if req.private || req.privacy == Some(PrivacyLevel::Private) {
+        PrivacyLevel::Private
+    } else {
+        req.privacy.unwrap_or(PrivacyLevel::Public)
+    };
+    let override_mode = req
+        .override_mode
+        .unwrap_or_else(|| load_prefs(&home).override_mode);
+
+    // NEVER trust any caller-supplied paid_cloud_approved boolean.
+    let decision = route_job(
+        &hw,
+        &RouteRequest {
+            category: req.category,
+            privacy,
+            override_mode,
+            complexity: JobComplexity::Standard,
+            paid_cloud_approved: false,
+            free_cloud_available: req.free_cloud_available,
+            paid_cloud_available: req.paid_cloud_available,
+            installed_ollama: Vec::new(),
+        },
+    );
+
+    match decision.target {
+        RouteTarget::BlockedPrivacy => (
+            StatusCode::CONFLICT,
+            json!({
+                "ok": false,
+                "status": "blocked_privacy",
+                "route": decision,
+                "error": decision.reason,
+            }),
+        ),
+        RouteTarget::NeedsPaidApproval | RouteTarget::PaidCloud => {
+            if privacy == PrivacyLevel::Private {
+                return (
+                    StatusCode::CONFLICT,
+                    json!({
+                        "ok": false,
+                        "status": "blocked_privacy",
+                        "route": decision,
+                        "error": blocked_privacy_message(req.category),
+                    }),
+                );
+            }
+            let session_id = req
+                .session
+                .clone()
+                .unwrap_or_else(|| state.kernel.default_session().to_string());
+            let binding_key = media_paid_cloud_binding_key(
+                req.category,
+                req.model_id.as_deref(),
+                &req.prompt,
+            );
+            match state
+                .kernel
+                .approvals()
+                .check_and_consume_bound_approval("paid_cloud_media", &binding_key)
+            {
+                BoundApprovalCheck::Pending(existing_id) => (
+                    StatusCode::OK,
+                    json!({
+                        "ok": false,
+                        "status": "pending_paid_approval",
+                        "needs_paid_approval": true,
+                        "approval_id": existing_id,
+                        "route": decision,
+                        "message": format!(
+                            "Paid cloud {} generation is still waiting for your approval. Open Approvals to allow or deny request {existing_id}.",
+                            req.category.as_str()
+                        ),
+                    }),
+                ),
+                BoundApprovalCheck::DeniedConsumed(denied_id) => (
+                    StatusCode::OK,
+                    json!({
+                        "ok": false,
+                        "status": "paid_cloud_denied",
+                        "needs_paid_approval": false,
+                        "approval_id": denied_id,
+                        "route": decision,
+                        "message": "Paid cloud media generation was denied. Nothing was sent online.",
+                    }),
+                ),
+                BoundApprovalCheck::ApprovedConsumed(approved_id) => (
+                    StatusCode::OK,
+                    json!({
+                        "ok": true,
+                        "status": "approved_paid_cloud",
+                        "approval_id": approved_id,
+                        "route": decision,
+                        "message": "Paid cloud media generation was approved for this single job.",
+                    }),
+                ),
+                BoundApprovalCheck::None => match state.kernel.approvals().enqueue_pending(
+                    "paid_cloud_media",
+                    &format!("Allow paid cloud {} generation", req.category.as_str()),
+                    Some(&session_id),
+                    json!({
+                        "category": req.category.as_str(),
+                        "binding_key": binding_key,
+                        "reason": decision.reason,
+                    }),
+                ) {
+                    Ok(appr) => (
+                        StatusCode::OK,
+                        json!({
+                            "ok": false,
+                            "status": "pending_paid_approval",
+                            "needs_paid_approval": true,
+                            "approval_id": appr.id,
+                            "route": decision,
+                            "message": format!(
+                                "Paid cloud {} generation needs your approval before anything is sent online. Open Approvals to allow or deny request {}.",
+                                req.category.as_str(),
+                                appr.id
+                            ),
+                        }),
+                    ),
+                    Err(e) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({
+                            "ok": false,
+                            "error": format!("Could not create paid cloud approval request: {e}"),
+                        }),
+                    ),
+                },
+            }
+        }
+        RouteTarget::FreeCloud => (
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "status": "routed_free_cloud",
+                "route": decision,
+                "message": decision.reason,
+            }),
+        ),
+        RouteTarget::Local => {
+            let selected_model_id = match req.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(explicit) => {
+                    let Some(m) = find_model(explicit) else {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            json!({
+                                "ok": false,
+                                "error": format!("Unknown model ID '{explicit}'.")
+                            }),
+                        );
+                    };
+                    if m.category != req.category || m.runtime != ModelRuntime::Comfyui {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            json!({
+                                "ok": false,
+                                "error": format!(
+                                    "Model '{explicit}' does not match category '{}'.",
+                                    req.category.as_str()
+                                )
+                            }),
+                        );
+                    }
+                    m.id
+                }
+                None => match decision.model.as_ref() {
+                    Some(m) => m.id.clone(),
+                    None => {
+                        return (
+                            StatusCode::CONFLICT,
+                            json!({
+                                "ok": false,
+                                "status": "unsupported_hardware",
+                                "route": decision,
+                                "error": decision.reason,
+                            }),
+                        );
+                    }
+                },
+            };
+
+            let Ok(validated_comfyui) = validate_loopback_ollama_url(comfyui_base) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "ok": false,
+                        "error": "ComfyUI address must stay on this PC (loopback only)."
+                    }),
+                );
+            };
+
+            let unloaded_ollama = unload_ollama_models(ollama_base).await;
+            let seed = req.seed.unwrap_or(42);
+            let workflow = match req.category {
+                ModelCategory::Image => build_text_to_image_workflow(
+                    &selected_model_id,
+                    &req.prompt,
+                    &req.negative_prompt,
+                    req.width.unwrap_or(1024),
+                    req.height.unwrap_or(1024),
+                    req.steps.unwrap_or(0),
+                    seed,
+                ),
+                ModelCategory::Video => build_text_to_video_workflow(
+                    &selected_model_id,
+                    &req.prompt,
+                    &req.negative_prompt,
+                    req.width.unwrap_or(832),
+                    req.height.unwrap_or(480),
+                    req.length.unwrap_or(33),
+                    req.steps.unwrap_or(0),
+                    seed,
+                ),
+                ModelCategory::Coding => unreachable!(),
+            };
+
+            let client = match reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(15))
+                .build()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({
+                            "ok": false,
+                            "error": format!("Could not build ComfyUI client: {e}")
+                        }),
+                    );
+                }
+            };
+
+            let prompt_url = format!("{validated_comfyui}/prompt");
+            match client
+                .post(&prompt_url)
+                .json(&json!({ "prompt": workflow }))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let comfy_body: serde_json::Value = resp.json().await.unwrap_or_default();
+                    let prompt_id = comfy_body["prompt_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    (
+                        StatusCode::OK,
+                        json!({
+                            "ok": true,
+                            "status": "queued",
+                            "prompt_id": prompt_id,
+                            "model_id": selected_model_id,
+                            "unloaded_ollama_models": unloaded_ollama,
+                            "workflow": workflow,
+                            "route": decision,
+                            "comfyui_response": comfy_body,
+                        }),
+                    )
+                }
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    let detail = resp.text().await.unwrap_or_default();
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        json!({
+                            "ok": false,
+                            "status": "comfyui_error",
+                            "error": format!("ComfyUI rejected the workflow (HTTP {code}): {}", detail.trim()),
+                            "unloaded_ollama_models": unloaded_ollama,
+                            "route": decision,
+                        }),
+                    )
+                }
+                Err(_) => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({
+                        "ok": false,
+                        "status": "comfyui_not_running",
+                        "error": format!(
+                            "ComfyUI is not running at {validated_comfyui}. Start ComfyUI on this PC, then try again."
+                        ),
+                        "unloaded_ollama_models": unloaded_ollama,
+                        "workflow": workflow,
+                        "route": decision,
+                    }),
+                ),
+            }
+        }
+    }
+}
+
+pub async fn api_media_generate(
+    State(state): State<DashboardState>,
+    Json(req): Json<MediaGenerateRequest>,
+) -> Response {
+    let home = state.kernel.config().home.clone();
+    let ollama_base = configured_ollama_base(&home);
+    let (status, body) =
+        submit_media_generate_with(&state, req, &ollama_base, DEFAULT_COMFYUI_URL).await;
+    (status, Json(body)).into_response()
+}
+
+pub async fn api_sample_workflows() -> Json<serde_json::Value> {
+    Json(json!({
+        "text_to_image": {
+            "z_image_turbo_int8": build_text_to_image_workflow(
+                "image-z-image-turbo-int8",
+                "a clean studio photograph of a ceramic coffee mug on a wooden desk, natural morning light",
+                "blurry, watermark, low quality",
+                1024,
+                1024,
+                8,
+                42
+            ),
+            "flux1_schnell_fp8": build_text_to_image_workflow(
+                "image-flux1-schnell-fp8",
+                "a clean studio photograph of a ceramic coffee mug on a wooden desk, natural morning light",
+                "",
+                1024,
+                1024,
+                4,
+                42
+            ),
+            "flux1_schnell_full": build_text_to_image_workflow(
+                "image-flux1-schnell-full",
+                "a clean studio photograph of a ceramic coffee mug on a wooden desk, natural morning light",
+                "",
+                1024,
+                1024,
+                4,
+                42
+            )
+        },
+        "text_to_video": {
+            "wan21_1_3b_fp16": build_text_to_video_workflow(
+                "video-wan21-1.3b-fp16",
+                "gentle ocean waves rolling onto a quiet sandy beach at sunrise, smooth camera motion",
+                "flicker, distorted, watermark",
+                832,
+                480,
+                33,
+                20,
+                42
+            ),
+            "wan21_1_3b_bf16": build_text_to_video_workflow(
+                "video-wan21-1.3b-bf16",
+                "gentle ocean waves rolling onto a quiet sandy beach at sunrise, smooth camera motion",
+                "flicker, distorted, watermark",
+                832,
+                480,
+                33,
+                20,
+                42
+            ),
+            "wan21_14b_fp8": build_text_to_video_workflow(
+                "video-wan21-14b-fp8",
+                "gentle ocean waves rolling onto a quiet sandy beach at sunrise, smooth camera motion",
+                "flicker, distorted, watermark",
+                832,
+                480,
+                33,
+                20,
+                42
+            )
+        }
+    }))
+}
+
+// ---------------------------------------------------------------------------
 // Axum HTTP handlers
 // ---------------------------------------------------------------------------
 
@@ -2573,6 +4169,18 @@ pub async fn api_recommendations(
     let mut recs = recommend_for_hardware(&hw, &installed_ollama);
     recs.override_mode = prefs.override_mode;
     recs.ollama_running = ollama_running;
+    if let Some(comfy_dir) = discover_comfyui_dir(&home) {
+        if let Some(ref model) = recs.image.recommended {
+            if comfyui_model_installed(&comfy_dir, model) {
+                recs.image.installed = true;
+            }
+        }
+        if let Some(ref model) = recs.video.recommended {
+            if comfyui_model_installed(&comfy_dir, model) {
+                recs.video.installed = true;
+            }
+        }
+    }
     Json(recs)
 }
 
@@ -2693,7 +4301,23 @@ mod tests {
     #[test]
     fn catalog_verified_sha256s_licenses_contexts_and_no_sana_or_gguf() {
         let items = catalog();
-        assert_eq!(items.len(), 12, "expected 7 coding + 2 image + 3 video models");
+        assert_eq!(items.len(), 14, "expected 8 coding + 3 image + 3 video models");
+        assert_eq!(
+            items.iter().filter(|m| m.category == ModelCategory::Coding).count(),
+            8
+        );
+        assert_eq!(
+            items.iter().filter(|m| m.category == ModelCategory::Image).count(),
+            3
+        );
+        assert_eq!(
+            items.iter().filter(|m| m.category == ModelCategory::Video).count(),
+            3
+        );
+        let z_img = find_model("image-z-image-turbo-int8").expect("Z-Image-Turbo INT8 in catalog");
+        assert_eq!(z_img.files.len(), 3);
+        assert_eq!(z_img.license, "Apache-2.0");
+        assert!(find_model("coding-qwen35-0.8b").is_some());
 
         for model in &items {
             assert!(
@@ -2798,37 +4422,50 @@ mod tests {
         assert_eq!(hw0.gpu_vendor, "none");
         let r0 = recommend_for_hardware(&hw0, &[]);
         assert_eq!(r0.coding.recommended.as_ref().unwrap().id, "coding-qwen35-2b");
+        assert_eq!(r0.coding.runner_up.as_ref().unwrap().id, "coding-qwen35-0.8b");
         assert_eq!(r0.coding.recommended.as_ref().unwrap().recommended_ctx, Some(16384));
         assert!(!r0.image.supported_locally);
+        assert!(r0.image.reason.contains("6 GB VRAM"));
         assert!(!r0.video.supported_locally);
         assert!(r0.kv_cache_note.contains("OLLAMA_KV_CACHE_TYPE=q8_0"));
 
-        // 2. Low4Gb & Mid6Gb -> Qwen3.5 4B, no Sana image, no video
-        for vram in [4096, 6144] {
-            let hw = hw_for_vram(vram, disk_100gb);
-            let r = recommend_for_hardware(&hw, &[]);
-            assert_eq!(r.coding.recommended.as_ref().unwrap().id, "coding-qwen35-4b");
-            assert!(!r.image.supported_locally);
-            assert!(!r.video.supported_locally);
-        }
+        // 2a. Low4Gb -> Qwen3.5 4B, no image, no video
+        let hw4 = hw_for_vram(4096, disk_100gb);
+        let r4 = recommend_for_hardware(&hw4, &[]);
+        assert_eq!(r4.coding.recommended.as_ref().unwrap().id, "coding-qwen35-4b");
+        assert!(!r4.image.supported_locally);
+        assert!(!r4.video.supported_locally);
 
-        // 3. Mainstream8Gb with 16 GB RAM -> Ornith 9B + Wan2.1 1.3B, NO FLUX.1-schnell FP8
+        // 2b. Mid6Gb with 16 GB RAM -> Qwen3.5 4B + Z-Image-Turbo INT8, no video
+        let hw6 = hw_for_vram_ram(6144, 16 * 1024, disk_100gb);
+        let r6 = recommend_for_hardware(&hw6, &[]);
+        assert_eq!(r6.coding.recommended.as_ref().unwrap().id, "coding-qwen35-4b");
+        assert!(r6.image.supported_locally);
+        assert!(r6.image.can_one_click_install);
+        assert_eq!(r6.image.recommended.as_ref().unwrap().id, "image-z-image-turbo-int8");
+        assert!(!r6.video.supported_locally);
+
+        // 3. Mainstream8Gb with 16 GB RAM -> Ornith 9B + Z-Image-Turbo INT8 + Wan2.1 1.3B
         let hw8_16 = hw_for_vram_ram(8192, 16 * 1024, disk_100gb);
         let r8_16 = recommend_for_hardware(&hw8_16, &["local-coder:9b".to_string()]);
         assert_eq!(r8_16.coding.recommended.as_ref().unwrap().id, "coding-ornith-9b");
         assert!(r8_16.coding.installed);
         assert_eq!(r8_16.coding.installed_match.as_deref(), Some("local-coder:9b"));
         assert_eq!(r8_16.coding.runner_up.as_ref().unwrap().id, "coding-qwen35-9b");
-        assert!(!r8_16.image.supported_locally);
-        assert!(r8_16.image.reason.contains("24 GB RAM"));
+        assert!(r8_16.image.supported_locally);
+        assert!(r8_16.image.can_one_click_install);
+        assert_eq!(r8_16.image.recommended.as_ref().unwrap().id, "image-z-image-turbo-int8");
+        assert!(r8_16.image.runner_up.is_none());
         assert!(r8_16.video.supported_locally);
+        assert!(r8_16.video.can_one_click_install);
         assert_eq!(r8_16.video.recommended.as_ref().unwrap().id, "video-wan21-1.3b-fp16");
 
-        // 4. Mainstream8Gb with 24 GB RAM -> FLUX.1-schnell FP8 IS supported locally
+        // 4. Mainstream8Gb with 24 GB RAM -> Z-Image-Turbo INT8 primary + FLUX.1-schnell FP8 runner-up
         let hw8_24 = hw_for_vram_ram(8192, 24 * 1024, disk_100gb);
         let r8_24 = recommend_for_hardware(&hw8_24, &[]);
         assert!(r8_24.image.supported_locally);
-        assert_eq!(r8_24.image.recommended.as_ref().unwrap().id, "image-flux1-schnell-fp8");
+        assert_eq!(r8_24.image.recommended.as_ref().unwrap().id, "image-z-image-turbo-int8");
+        assert_eq!(r8_24.image.runner_up.as_ref().unwrap().id, "image-flux1-schnell-fp8");
 
         // 5. Mainstream8Gb with 8 GB RAM -> neither Image nor Video supported locally
         let hw8_8 = hw_for_vram_ram(8192, 8 * 1024, disk_100gb);
@@ -2836,11 +4473,12 @@ mod tests {
         assert!(!r8_8.image.supported_locally);
         assert!(!r8_8.video.supported_locally);
 
-        // 6. High12To16Gb with 16 GB RAM -> Ornith 9B + FLUX.1-schnell FP8 + Wan2.1 1.3B BF16
+        // 6. High12To16Gb with 16 GB RAM -> Ornith 9B + FLUX.1-schnell FP8 (Z-Image-Turbo runner-up) + Wan2.1 1.3B BF16
         let hw16 = hw_for_vram_ram(16384, 16 * 1024, disk_100gb);
         let r16 = recommend_for_hardware(&hw16, &[]);
         assert_eq!(r16.coding.recommended.as_ref().unwrap().id, "coding-ornith-9b");
         assert_eq!(r16.image.recommended.as_ref().unwrap().id, "image-flux1-schnell-fp8");
+        assert_eq!(r16.image.runner_up.as_ref().unwrap().id, "image-z-image-turbo-int8");
         assert_eq!(r16.video.recommended.as_ref().unwrap().id, "video-wan21-1.3b-bf16");
 
         // 7. Enthusiast24Gb with 32 GB RAM
@@ -3170,5 +4808,541 @@ mod tests {
         )
         .await;
         assert_eq!(remote_err.unwrap_err().0, StatusCode::BAD_REQUEST);
+    }
+
+    fn sha256_bytes(data: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(data);
+        hex::encode(h.finalize())
+    }
+
+    async fn spawn_mock_file_server(
+        files: std::collections::HashMap<String, Vec<u8>>,
+    ) -> (String, Arc<StdMutex<Vec<(String, Option<String>)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(StdMutex::new(Vec::<(String, Option<String>)>::new()));
+        let files_arc = Arc::new(files);
+        let reqs_bg = Arc::clone(&requests);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let files_req = Arc::clone(&files_arc);
+                let reqs_req = Arc::clone(&reqs_bg);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&buf);
+                    let mut lines = req_text.lines();
+                    let first = lines.next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let mut range_hdr: Option<String> = None;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("range") {
+                                range_hdr = Some(v.trim().to_string());
+                            }
+                        }
+                    }
+                    reqs_req.lock().unwrap().push((path.clone(), range_hdr.clone()));
+
+                    let Some(payload) = files_req.get(&path) else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    };
+
+                    if let Some(range) = range_hdr {
+                        if let Some(start_str) = range
+                            .strip_prefix("bytes=")
+                            .and_then(|s| s.strip_suffix('-'))
+                        {
+                            if let Ok(start) = start_str.parse::<usize>() {
+                                if start < payload.len() {
+                                    let slice = &payload[start..];
+                                    let head = format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                                        slice.len(),
+                                        start,
+                                        payload.len() - 1,
+                                        payload.len()
+                                    );
+                                    let _ = stream.write_all(head.as_bytes()).await;
+                                    let _ = stream.write_all(slice).await;
+                                    let _ = stream.shutdown().await;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(payload).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), requests)
+    }
+
+    async fn wait_for_terminal_job(reg: &InstallRegistry) -> InstallJobStatus {
+        for _ in 0..120 {
+            let st = reg.status();
+            if !is_active_job_status(&st.status) && st.status != "idle" {
+                return st;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        reg.status()
+    }
+
+    fn test_comfy_model(files: Vec<ModelFile>) -> CatalogModel {
+        CatalogModel {
+            id: "image-test-comfy".to_string(),
+            name: "Test Comfy Model".to_string(),
+            category: ModelCategory::Image,
+            runtime: ModelRuntime::Comfyui,
+            install_ref: "Test-Org/test::model.safetensors".to_string(),
+            download_gb: 0.01,
+            min_vram_gb: 6.0,
+            min_ram_gb: 16.0,
+            recommended_ctx: None,
+            kv_cache_quant: None,
+            keep_alive: None,
+            license: "Apache-2.0".to_string(),
+            license_url: "https://huggingface.co/Test-Org/test".to_string(),
+            commercial_ok: true,
+            tool_calling: false,
+            min_tier: VramTier::Mid6Gb,
+            tested: false,
+            note: None,
+            equivalent_tags: vec![],
+            files,
+        }
+    }
+
+    #[tokio::test]
+    async fn comfyui_multifile_download_resume_skip_and_corruption() {
+        let diff_bytes = b"diffusion-weights-0123456789abcdef".to_vec();
+        let text_bytes = b"qwen3-text-encoder-payload-abcdef0123456789".to_vec();
+        let vae_bytes = b"ae-vae-weights-9876543210".to_vec();
+        let ckpt_bytes = b"all-in-one-checkpoint-data".to_vec();
+
+        let f_diff = ModelFile {
+            name: "z_image_turbo_int8_convrot.safetensors".to_string(),
+            repo: "Comfy-Org/z_image_turbo".to_string(),
+            path: "split_files/diffusion_models/z_image_turbo_int8_convrot.safetensors".to_string(),
+            size_bytes: diff_bytes.len() as u64,
+            sha256: sha256_bytes(&diff_bytes),
+            license: "Apache-2.0".to_string(),
+            license_url: "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo".to_string(),
+        };
+        let f_text = ModelFile {
+            name: "qwen_3_4b_fp8_mixed.safetensors".to_string(),
+            repo: "Comfy-Org/z_image_turbo".to_string(),
+            path: "split_files/text_encoders/qwen_3_4b_fp8_mixed.safetensors".to_string(),
+            size_bytes: text_bytes.len() as u64,
+            sha256: sha256_bytes(&text_bytes),
+            license: "Apache-2.0".to_string(),
+            license_url: "https://huggingface.co/Qwen/Qwen3-4B".to_string(),
+        };
+        let f_vae = ModelFile {
+            name: "ae.safetensors".to_string(),
+            repo: "Comfy-Org/z_image_turbo".to_string(),
+            path: "split_files/vae/ae.safetensors".to_string(),
+            size_bytes: vae_bytes.len() as u64,
+            sha256: sha256_bytes(&vae_bytes),
+            license: "Apache-2.0".to_string(),
+            license_url: "https://huggingface.co/black-forest-labs/FLUX.1-schnell".to_string(),
+        };
+        let f_ckpt = ModelFile {
+            name: "flux1-schnell-fp8.safetensors".to_string(),
+            repo: "Comfy-Org/flux1-schnell".to_string(),
+            path: "flux1-schnell-fp8.safetensors".to_string(),
+            size_bytes: ckpt_bytes.len() as u64,
+            sha256: sha256_bytes(&ckpt_bytes),
+            license: "Apache-2.0".to_string(),
+            license_url: "https://huggingface.co/Comfy-Org/flux1-schnell".to_string(),
+        };
+
+        let mut served = std::collections::HashMap::new();
+        served.insert(
+            "/Comfy-Org/z_image_turbo/resolve/main/split_files/diffusion_models/z_image_turbo_int8_convrot.safetensors".to_string(),
+            diff_bytes.clone(),
+        );
+        served.insert(
+            "/Comfy-Org/z_image_turbo/resolve/main/split_files/text_encoders/qwen_3_4b_fp8_mixed.safetensors".to_string(),
+            text_bytes.clone(),
+        );
+        served.insert(
+            "/Comfy-Org/z_image_turbo/resolve/main/split_files/vae/ae.safetensors".to_string(),
+            vae_bytes.clone(),
+        );
+        served.insert(
+            "/Comfy-Org/flux1-schnell/resolve/main/flux1-schnell-fp8.safetensors".to_string(),
+            ckpt_bytes.clone(),
+        );
+        served.insert(
+            "/Comfy-Org/corrupt/resolve/main/split_files/vae/bad.safetensors".to_string(),
+            b"corrupted-bytes".to_vec(),
+        );
+
+        let (base_url, requests) = spawn_mock_file_server(served).await;
+
+        // 1. Multi-file download + SHA256 verification into correct ComfyUI subfolders.
+        let comfy_dir = tempfile::tempdir().unwrap();
+        let model = test_comfy_model(vec![f_diff.clone(), f_text.clone(), f_vae.clone(), f_ckpt.clone()]);
+        let reg1 = InstallRegistry::new();
+        let resp1 = install_comfyui_model_with(
+            model.clone(),
+            comfy_dir.path().to_path_buf(),
+            Some(base_url.clone()),
+            Arc::clone(&reg1),
+        )
+        .await
+        .unwrap();
+        assert!(is_active_job_status(&resp1.status));
+        let final1 = wait_for_terminal_job(&reg1).await;
+        assert_eq!(final1.status, "installed", "err={:?}", final1.error);
+        assert_eq!(final1.percent, Some(100));
+        assert_eq!(
+            fs::read(comfy_dir.path().join("models/diffusion_models/z_image_turbo_int8_convrot.safetensors")).unwrap(),
+            diff_bytes
+        );
+        assert_eq!(
+            fs::read(comfy_dir.path().join("models/text_encoders/qwen_3_4b_fp8_mixed.safetensors")).unwrap(),
+            text_bytes
+        );
+        assert_eq!(
+            fs::read(comfy_dir.path().join("models/vae/ae.safetensors")).unwrap(),
+            vae_bytes
+        );
+        assert_eq!(
+            fs::read(comfy_dir.path().join("models/checkpoints/flux1-schnell-fp8.safetensors")).unwrap(),
+            ckpt_bytes
+        );
+
+        // 2. Skipping already-present verified files makes ZERO HTTP requests.
+        requests.lock().unwrap().clear();
+        let reg_skip = InstallRegistry::new();
+        install_comfyui_model_with(
+            model.clone(),
+            comfy_dir.path().to_path_buf(),
+            Some(base_url.clone()),
+            Arc::clone(&reg_skip),
+        )
+        .await
+        .unwrap();
+        let final_skip = wait_for_terminal_job(&reg_skip).await;
+        assert_eq!(final_skip.status, "installed");
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "already-present verified files must be skipped without HTTP requests"
+        );
+
+        // 3. Resume from an existing `.part` file using HTTP Range.
+        let resume_dir = tempfile::tempdir().unwrap();
+        let target_text = comfyui_file_target(resume_dir.path(), &f_text);
+        fs::create_dir_all(target_text.parent().unwrap()).unwrap();
+        let part_text = part_path_for(&target_text);
+        let prefix_len = 12usize;
+        fs::write(&part_text, &text_bytes[..prefix_len]).unwrap();
+        requests.lock().unwrap().clear();
+
+        let reg_resume = InstallRegistry::new();
+        install_comfyui_model_with(
+            test_comfy_model(vec![f_text.clone()]),
+            resume_dir.path().to_path_buf(),
+            Some(base_url.clone()),
+            Arc::clone(&reg_resume),
+        )
+        .await
+        .unwrap();
+        let final_resume = wait_for_terminal_job(&reg_resume).await;
+        assert_eq!(final_resume.status, "installed", "err={:?}", final_resume.error);
+        assert_eq!(fs::read(&target_text).unwrap(), text_bytes);
+        assert!(!part_text.exists(), ".part file should be renamed on success");
+        let sent_reqs = requests.lock().unwrap().clone();
+        assert_eq!(sent_reqs.len(), 1);
+        assert_eq!(sent_reqs[0].1.as_deref(), Some("bytes=12-"));
+
+        // 4. Rejecting a corrupted file whose SHA256 does not match (must NOT rename).
+        let corrupt_dir = tempfile::tempdir().unwrap();
+        let f_bad = ModelFile {
+            name: "bad.safetensors".to_string(),
+            repo: "Comfy-Org/corrupt".to_string(),
+            path: "split_files/vae/bad.safetensors".to_string(),
+            size_bytes: 15,
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            license: "Apache-2.0".to_string(),
+            license_url: "https://huggingface.co/Comfy-Org/corrupt".to_string(),
+        };
+        let bad_dest = comfyui_file_target(corrupt_dir.path(), &f_bad);
+        let reg_bad = InstallRegistry::new();
+        install_comfyui_model_with(
+            test_comfy_model(vec![f_bad]),
+            corrupt_dir.path().to_path_buf(),
+            Some(base_url),
+            Arc::clone(&reg_bad),
+        )
+        .await
+        .unwrap();
+        let final_bad = wait_for_terminal_job(&reg_bad).await;
+        assert_eq!(final_bad.status, "failed");
+        assert!(
+            final_bad
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("sha256")
+        );
+        assert!(
+            !bad_dest.exists(),
+            "corrupted file must NOT be renamed to destination"
+        );
+    }
+
+    #[tokio::test]
+    async fn unload_ollama_models_calls_ps_and_chat_keep_alive_zero() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let chat_bodies = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+        let bodies_bg = Arc::clone(&chat_bodies);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let bodies_req = Arc::clone(&bodies_bg);
+                tokio::spawn(async move {
+                    let mut raw_bytes = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    let mut header_end: Option<usize> = None;
+                    let mut content_len: usize = 0;
+                    loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw_bytes.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&raw_bytes[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw_bytes.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&raw_bytes);
+                    let resp_body = if req.starts_with("GET /api/ps ") {
+                        r#"{"models":[{"name":"ornith-1.5:9b"},{"name":"qwen3.5:0.8b"}]}"#
+                    } else if req.starts_with("POST /api/chat ") {
+                        if let Some(end) = header_end {
+                            let slice = &raw_bytes[end..(end + content_len).min(raw_bytes.len())];
+                            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(slice) {
+                                bodies_req.lock().unwrap().push(v);
+                            }
+                        }
+                        r#"{"done":true}"#
+                    } else {
+                        r#"{}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let unloaded = unload_ollama_models(&format!("http://{addr}")).await;
+        assert_eq!(unloaded, vec!["ornith-1.5:9b", "qwen3.5:0.8b"]);
+        let sent = chat_bodies.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        for (idx, expected_name) in ["ornith-1.5:9b", "qwen3.5:0.8b"].iter().enumerate() {
+            assert_eq!(sent[idx]["model"], *expected_name);
+            assert_eq!(sent[idx]["messages"], json!([]));
+            assert_eq!(sent[idx]["keep_alive"], 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn workflows_skills_and_media_generate_privacy_and_approval() {
+        // 1. Validate built-in workflow graphs.
+        let z_wf = build_text_to_image_workflow("image-z-image-turbo-int8", "a red fox", "", 1024, 1024, 8, 7);
+        assert_eq!(z_wf["1"]["class_type"], "UNETLoader");
+        assert_eq!(z_wf["1"]["inputs"]["unet_name"], "z_image_turbo_int8_convrot.safetensors");
+        assert_eq!(z_wf["2"]["class_type"], "CLIPLoader");
+        assert_eq!(z_wf["2"]["inputs"]["type"], "lumina2");
+        assert_eq!(z_wf["7"]["inputs"]["steps"], 8);
+
+        let flux_wf = build_text_to_image_workflow("image-flux1-schnell-fp8", "a red fox", "", 1024, 1024, 4, 7);
+        assert_eq!(flux_wf["1"]["class_type"], "CheckpointLoaderSimple");
+        assert_eq!(flux_wf["5"]["inputs"]["steps"], 4);
+
+        let wan_wf = build_text_to_video_workflow("video-wan21-1.3b-fp16", "ocean waves", "", 832, 480, 33, 20, 7);
+        assert_eq!(wan_wf["1"]["class_type"], "UNETLoader");
+        assert_eq!(wan_wf["2"]["inputs"]["type"], "wan");
+        assert_eq!(wan_wf["6"]["class_type"], "EmptyHunyuanLatentVideo");
+        assert_eq!(wan_wf["9"]["class_type"], "SaveAnimatedWEBP");
+
+        // 2. Validate shipped skill JSON files parse cleanly.
+        let img_skill = crate::skills::parse_skill_json(include_str!("../skills/local-image-generate.json"))
+            .expect("skills/local-image-generate.json must parse");
+        assert_eq!(img_skill.name, "local-image-generate");
+        let vid_skill = crate::skills::parse_skill_json(include_str!("../skills/local-video-generate.json"))
+            .expect("skills/local-video-generate.json must parse");
+        assert_eq!(vid_skill.name, "local-video-generate");
+
+        // 3. Privacy & paid-cloud ApprovalGate enforcement in submit_media_generate_with.
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::companion::team::tests::state(tmp.path()).await;
+
+        let (priv_status, priv_body) = submit_media_generate_with(
+            &state,
+            MediaGenerateRequest {
+                category: ModelCategory::Video,
+                prompt: "private family clip".to_string(),
+                negative_prompt: String::new(),
+                model_id: None,
+                width: None,
+                height: None,
+                length: None,
+                steps: None,
+                seed: None,
+                private: true,
+                privacy: None,
+                override_mode: Some(RouteOverride::ForceCloud),
+                free_cloud_available: true,
+                paid_cloud_available: true,
+                hardware: Some(HardwareOverrideInput {
+                    gpu_name: Some("4GB GPU".to_string()),
+                    gpu_vendor: "nvidia".to_string(),
+                    vram_mb: 4096,
+                    ram_mb: 16384,
+                    free_disk_mb: 51200,
+                }),
+                session: None,
+            },
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+        )
+        .await;
+        assert_eq!(priv_status, StatusCode::CONFLICT);
+        assert_eq!(priv_body["status"], "blocked_privacy");
+
+        let paid_req = MediaGenerateRequest {
+            category: ModelCategory::Image,
+            prompt: "public landscape".to_string(),
+            negative_prompt: String::new(),
+            model_id: None,
+            width: None,
+            height: None,
+            length: None,
+            steps: None,
+            seed: None,
+            private: false,
+            privacy: Some(PrivacyLevel::Public),
+            override_mode: Some(RouteOverride::Auto),
+            free_cloud_available: false,
+            paid_cloud_available: true,
+            hardware: Some(HardwareOverrideInput {
+                gpu_name: None,
+                gpu_vendor: "none".to_string(),
+                vram_mb: 0,
+                ram_mb: 16384,
+                free_disk_mb: 51200,
+            }),
+            session: None,
+        };
+        let (p1_status, p1_body) = submit_media_generate_with(
+            &state,
+            paid_req.clone(),
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+        )
+        .await;
+        assert_eq!(p1_status, StatusCode::OK);
+        assert_eq!(p1_body["status"], "pending_paid_approval");
+        let appr_id = p1_body["approval_id"].as_str().unwrap().to_string();
+        state
+            .kernel
+            .approvals()
+            .decide(&appr_id, crate::approvals::ApprovalDecision::Allow)
+            .unwrap();
+        let (p2_status, p2_body) = submit_media_generate_with(
+            &state,
+            paid_req,
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+        )
+        .await;
+        assert_eq!(p2_status, StatusCode::OK);
+        assert_eq!(p2_body["status"], "approved_paid_cloud");
+
+        // 4. Local run returns clear comfyui_not_running when ComfyUI isn't listening.
+        let (down_status, down_body) = submit_media_generate_with(
+            &state,
+            MediaGenerateRequest {
+                category: ModelCategory::Image,
+                prompt: "studio mug".to_string(),
+                negative_prompt: String::new(),
+                model_id: None,
+                width: None,
+                height: None,
+                length: None,
+                steps: None,
+                seed: None,
+                private: true,
+                privacy: None,
+                override_mode: Some(RouteOverride::Auto),
+                free_cloud_available: false,
+                paid_cloud_available: false,
+                hardware: Some(HardwareOverrideInput {
+                    gpu_name: Some("RTX 3050".to_string()),
+                    gpu_vendor: "nvidia".to_string(),
+                    vram_mb: 8192,
+                    ram_mb: 16384,
+                    free_disk_mb: 51200,
+                }),
+                session: None,
+            },
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+        )
+        .await;
+        assert_eq!(down_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(down_body["status"], "comfyui_not_running");
     }
 }

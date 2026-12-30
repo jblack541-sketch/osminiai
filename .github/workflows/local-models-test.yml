@@ -40,6 +40,32 @@ jobs:
       - name: Test Local Models API and Dashboard UI
         run: python3 scripts/test-local-models-ui.py target/debug/osminiai "$RUNNER_TEMP/local-models-qa"
 
+      - name: Test live Ollama pull/inference and real ComfyUI workflow validation
+        run: |
+          mkdir -p "$RUNNER_TEMP/local-models-qa"
+          curl -fsSL https://ollama.com/install.sh | sh
+          sudo systemctl stop ollama 2>/dev/null || true
+          pkill -x ollama 2>/dev/null || true
+          OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve > "$RUNNER_TEMP/local-models-qa/ollama.log" 2>&1 < /dev/null &
+          OLLAMA_PID=$!
+          trap 'kill "$OLLAMA_PID" 2>/dev/null || true' EXIT
+          ready=0
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "Ollama failed to become ready within 30s"
+            cat "$RUNNER_TEMP/local-models-qa/ollama.log" || true
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/ComfyUI"
+          git clone --depth 1 https://github.com/comfyanonymous/ComfyUI.git "$RUNNER_TEMP/ComfyUI"
+          python3 scripts/test-local-models-live.py target/debug/osminiai "$RUNNER_TEMP/local-models-qa" "$RUNNER_TEMP/ComfyUI"
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:

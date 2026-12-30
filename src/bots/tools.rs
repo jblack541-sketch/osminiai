@@ -85,8 +85,8 @@ const LOCAL_CORE_TOOLS: &[&str] = &[
 
 pub(super) fn allowed(a: &Agent, name: &str) -> Option<bool> {
     if a.tool_mode == "off"
-        || (name == "http_fetch"
-            && (a.private || a.model.trim().eq_ignore_ascii_case("local-private")))
+        || (is_effective_private(a)
+            && matches!(name, "http_fetch" | "team_post" | "agent_propose"))
     {
         return None;
     }
@@ -253,6 +253,117 @@ pub(super) fn sensitive(path: &str) -> bool {
     })
 }
 
+fn is_local_url_host(url: &reqwest::Url) -> bool {
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
+fn next_http_pos(s: &str) -> Option<usize> {
+    match (s.find("http://"), s.find("https://")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn string_has_external_endpoint(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    let mut orig = text;
+    while let Some(pos) = next_http_pos(rest) {
+        let candidate_full = &orig[pos..];
+        let end = candidate_full
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+            })
+            .unwrap_or(candidate_full.len());
+        let candidate = &candidate_full[..end];
+        match reqwest::Url::parse(candidate) {
+            Ok(url) => {
+                if !is_local_url_host(&url) {
+                    return true;
+                }
+            }
+            Err(_) => {
+                return true;
+            }
+        }
+        let advance = pos + 4;
+        rest = &rest[advance..];
+        orig = &orig[advance..];
+    }
+    false
+}
+
+fn value_has_external_endpoint(v: &Value) -> bool {
+    match v {
+        Value::String(s) => string_has_external_endpoint(s),
+        Value::Array(items) => items.iter().any(value_has_external_endpoint),
+        Value::Object(map) => map.iter().any(|(k, val)| {
+            if matches!(
+                k.to_ascii_lowercase().as_str(),
+                "url" | "endpoint" | "api_base" | "base_url" | "webhook"
+            ) {
+                if let Some(s) = val.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return match reqwest::Url::parse(trimmed) {
+                            Ok(u) => !is_local_url_host(&u),
+                            Err(_) => true,
+                        };
+                    }
+                }
+            }
+            value_has_external_endpoint(val)
+        }),
+        _ => false,
+    }
+}
+
+fn check_skill_privacy(
+    k: &crate::kernel::Kernel,
+    skill_name: &str,
+    visited: &mut std::collections::HashSet<String>,
+) -> std::result::Result<(), String> {
+    if !visited.insert(skill_name.to_string()) {
+        return Ok(());
+    }
+    let rec = k.skills_get(skill_name).map_err(|e| e.to_string())?;
+    for dep in &rec.skill.depends_on {
+        check_skill_privacy(k, dep, visited)?;
+    }
+    for step in &rec.skill.steps {
+        if step.action == "http_fetch" {
+            return Err(format!(
+                "Blocked skill '{skill_name}': private agents cannot run skills that use http_fetch."
+            ));
+        }
+        if step.action == "run_skill" {
+            let target = step
+                .args
+                .get("name")
+                .or_else(|| step.args.get("skill"))
+                .and_then(Value::as_str)
+                .or(step.tool.as_deref())
+                .ok_or_else(|| {
+                    format!("Blocked skill '{skill_name}': unknown nested skill target.")
+                })?;
+            if target.contains("{{") {
+                return Err(format!(
+                    "Blocked skill '{skill_name}': private agents cannot run dynamic nested skills."
+                ));
+            }
+            check_skill_privacy(k, target, visited)?;
+        }
+        if value_has_external_endpoint(&step.args) {
+            return Err(format!(
+                "Blocked skill '{skill_name}': private agents cannot run skills that contact external endpoints."
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn execute(
     s: &DashboardState,
     id: &str,
@@ -261,6 +372,11 @@ pub(super) async fn execute(
     v: &Value,
     agent: &Agent,
 ) -> std::result::Result<String, String> {
+    if is_effective_private(agent)
+        && matches!(name, "http_fetch" | "team_post" | "agent_propose")
+    {
+        return Err("Tool blocked for private agents to keep your data on this PC.".into());
+    }
     let k = &s.kernel;
     let get = |key: &str| v[key].as_str().ok_or_else(|| format!("Missing {key}"));
     let path = v["path"].as_str().unwrap_or("");
@@ -375,23 +491,34 @@ pub(super) async fn execute(
             json!(r)
         }
         "skill_run" => {
-            let vars = run!(serde_json::from_value(
-                v.get("params").cloned().unwrap_or(json!({}))
-            ));
-            let result = run!(k.skills_run(id, get("name")?, vars, false).await);
+            let skill_name = get("name")?;
+            let params_val = v.get("params").cloned().unwrap_or(json!({}));
+            if is_effective_private(agent) {
+                let mut visited = std::collections::HashSet::new();
+                check_skill_privacy(k, skill_name, &mut visited)?;
+                if value_has_external_endpoint(&params_val) {
+                    return Err(
+                        "Blocked skill parameters: private agents cannot contact external endpoints."
+                            .into(),
+                    );
+                }
+            }
+            let vars = run!(serde_json::from_value(params_val));
+            let result = run!(k.skills_run(id, skill_name, vars, false).await);
             if !result.ok {
                 return Err(json!(result).to_string());
             }
             json!(result)
         }
-        "adapter_run" => json!(run!(
-            k.adapter_run(
-                id,
-                get("tool")?,
-                v.get("params").cloned().unwrap_or(json!({}))
-            )
-            .await
-        )),
+        "adapter_run" => {
+            let params_val = v.get("params").cloned().unwrap_or(json!({}));
+            if is_effective_private(agent) && value_has_external_endpoint(&params_val) {
+                return Err(
+                    "Blocked adapter call: private agents cannot contact external endpoints.".into(),
+                );
+            }
+            json!(run!(k.adapter_run(id, get("tool")?, params_val).await))
+        }
         "http_fetch" => {
             let r = run!(
                 k.http_fetch(

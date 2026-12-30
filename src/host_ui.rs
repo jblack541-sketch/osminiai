@@ -47,7 +47,8 @@ pub async fn exclude_agents(req: Request, next: Next) -> Result<Response, Status
         && (path.starts_with("/api/approvals")
             || path == "/api/local-models/install"
             || path == "/api/local-models/install/cancel"
-            || path == "/api/local-models/prefs");
+            || path == "/api/local-models/prefs"
+            || path == "/api/local-models/media/generate");
     if is_protected_post {
         if h.contains_key("x-osminiai-team")
             || !localhost_request(h)
@@ -91,6 +92,10 @@ mod exclude_agents_tests {
                 post(|| async { StatusCode::OK }),
             )
             .route("/api/local-models/prefs", post(|| async { StatusCode::OK }))
+            .route(
+                "/api/local-models/media/generate",
+                post(|| async { StatusCode::OK }),
+            )
             .layer(middleware::from_fn(exclude_agents))
     }
 
@@ -100,6 +105,7 @@ mod exclude_agents_tests {
             "/api/local-models/install",
             "/api/local-models/install/cancel",
             "/api/local-models/prefs",
+            "/api/local-models/media/generate",
         ] {
             // 1. Valid localhost + matching Origin + loopback peer -> 200 OK.
             let mut ok_req = Request::post(path)
