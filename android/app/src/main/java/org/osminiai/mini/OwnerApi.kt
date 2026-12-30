@@ -7,7 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /*
- * Owner-only calls to the PC (`/api/phone/*`). The PC accepts them only with this phone's
+ * Owner-only calls to the PC (`/api/phone/...`). The PC accepts them only with this phone's
  * scoped token and refuses agents with 403. Every decision carries the explicit `confirm`
  * string from [Confirmations], which the UI sends only after the owner confirms in a dialog.
  */

@@ -52,7 +52,7 @@ is for development only.
 | `MiniOverlayService`, `BubbleViews` | Foreground overlay bubble, drag/snap/dismiss, 10 s polling, notifications |
 | `MainActivity` | Pairing, connection test, setup checklist, voice settings |
 | `MiniChatActivity` | Team chat: filters, replies, speak, attachments, push-to-talk, send |
-| `OwnerActivity`, `OwnerApi`, `OwnerModels`, `Documents` | Files tab (OpenDocument picker, upload, download/share), Approvals tab (paid/spend-guard warning, confirm dialog) and Agents tab (start/stop with confirmation) over the owner-only `/api/phone/*` endpoints |
+| `OwnerActivity`, `OwnerApi`, `OwnerModels`, `Documents` | Files tab (OpenDocument picker, upload, download/share), Approvals tab (paid/spend-guard warning, confirm dialog) and Agents tab (start/stop with confirmation) over the owner-only `/api/phone/...` endpoints |
 
 ## Release build
 
