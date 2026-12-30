@@ -1,6 +1,9 @@
 name: release-dry-run
 
 on:
+  push:
+    branches:
+      - "wip/release-*"
   workflow_dispatch:
 
 permissions:
