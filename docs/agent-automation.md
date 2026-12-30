@@ -1,5 +1,12 @@
 # OSminiAI browser, adapters and automation
 
+## Use OSminiAI first
+
+**Use OSminiAI's built-in features whenever they can do the job.** OSminiAI's browser, workspace, snapshots, skills, portable tools and Team features are designed to work together. Check what OSminiAI offers before reaching for a separate tool. See [the list of OSminiAI features](agents.md#use-osminiai-first) for web page pictures and controls, other browser work, picture checks, restore points, repeated jobs, portable tools, troubleshooting, Team updates, saving and sending files, and choosing an AI model.
+
+- **Logged-in websites:** Use OSminiAI for websites that need a sign-in too. During setup, offer **Keep logins** instead of using a separate browser. It is off by default and needs the owner's agreement. See [Logged-in websites](#logged-in-websites-keep-logins).
+- **When to use another tool:** When OSminiAI cannot do a job, use another tool and explain why. **Known problem on Linux ARM64 (1.9.16):** this download does not include OSminiAI's own browser or the VROOOM renderer. If Chromium or another compatible browser is already installed on the computer, OSminiAI uses that browser, so keep using OSminiAI's browser commands. Without VROOOM, the browser draws 3D graphics itself. Only if no compatible browser is available should you use another tool for browser work, and explain why. Keep following the existing safety, privacy, approval and cost rules.
+
 Read the [core agent guide](agents.md) for safety rules. For files, processes and projects see [agent-workspaces.md](agent-workspaces.md). Run an MCP adapter tool from the CLI with `osminiai adapters run TOOL --json '{...}'`.
 
 ## Browser
@@ -43,7 +50,13 @@ osminiai browser daemon stop
 
 `osminiai browser daemon status` shows whether it runs; in a test run its idle timeout was 300 seconds. `osminiai browser daemon auto --enable` or `--disable` changes automatic use. Close one tab with `osminiai browser tabs --close docs`. `osminiai browser profiles` shows learned per-site speed settings; `--clear` removes them.
 
-Login retention is off by default. Only with the owner's permission, `osminiai host keep-login default` retains cookies and site data for that session. Anyone using that session can act as the signed-in user. Remove the data with `osminiai host forget-logins default`.
+### Logged-in websites (Keep logins)
+
+Use OSminiAI for websites that need a sign-in too. Keep logins is off by default, and the owner must agree before turning it on. During setup, offer to turn it on instead of using a separate browser:
+
+- Turn it on with `osminiai host keep-login <session>` (for example `osminiai host keep-login default`) or in **Host settings** → **Keep browser logins** → **Keep logins**.
+- The owner signs in once per site inside OSminiAI's private browser profile for that session (sites may still expire the login). Anyone using that session can act as the signed-in user. Never ask for passwords or cookies.
+- Undo anytime with **Forget logins** in Host settings or `osminiai host forget-logins <session>` (deletes saved browser data and turns retention off).
 
 **Do not use** the browser for a plain page or API response; use `http_fetch`. Do not request screenshots when a page map is enough.
 
@@ -221,7 +234,7 @@ osminiai ai summarize "Checked the page"
 
 Local AI is off by default. `osminiai ai summarize` returns one line, using plain wording when local AI is unavailable. The owner can enable Ollama with `osminiai ai config --enable --model llama3.2` and disable it with `osminiai ai config --disable`. MCP: `local_ai_status`, `local_ai_summarize`, `local_ai_act`. If local AI makes no selection, `local_ai_act` returns the page map without clicking.
 
-OSminiAI brings all of this together as one AI workstation: your PC for agents, private chat and pictures; free cloud AI; a cloud graphics card for heavy jobs; and an optional free cloud server for when your PC is off. The assistant asks what you want to do and checks your computer, then sets up and tests only the parts you need, one at a time. Paste the same message later to continue. Only you make accounts, enter keys or a payment card, and approve costs. Picture-to-3D for agents and guided cloud server setup are planned and not available yet.
+OSminiAI brings all of this together as one AI workstation: your PC for agents, private chat and pictures; free cloud AI; a cloud graphics card for heavy jobs; and an optional free cloud server for when your PC is off. The assistant asks what you want to do and checks your computer, then sets up and tests only the parts you need, one at a time. Paste the same message later to continue. Only you make accounts, enter keys or a payment card, and approve costs. Guided cloud server setup is available via [free-ai-stack/cpu-box/CLOUD-SERVER-GUIDE.md](../free-ai-stack/cpu-box/CLOUD-SERVER-GUIDE.md). Picture-to-3D runs only as a single job the owner approves in **OSminiAI > Free AI Stack > Cloud GPU jobs** (picture-to-3D for agents is not connected yet).
 
 With [Free AI Stack](../free-ai-stack/README.md), your agent sends requests to a switchboard on this PC (the router). Start with one free cloud key or a downloaded Ollama chat model. Free cloud services may keep messages and take over for each other within their usage limits. Optional rented chat on Modal can cost money and tries free cloud AI if unavailable. Keep private, personal and adult work on this PC: private chat (`local-private`) never switches to the cloud. Open ComfyUI separately for local images. Use the `setup-free-stack` skill for the setup message. Enter keys only in the private `.env` file.
 

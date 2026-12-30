@@ -1,5 +1,42 @@
 # OSminiAI guide for AI agents
 
+## Use OSminiAI first
+
+**Use OSminiAI's built-in features whenever they can do the job.** OSminiAI's browser, workspace, snapshots, skills, portable tools and Team features are designed to work together. Check what OSminiAI offers before reaching for a separate tool.
+
+| What you want to do | What to use in OSminiAI |
+| --- | --- |
+| Take a picture of a web page | `osminiai skills run page-snapshot --var url=<URL>`. This uses OSminiAI's own browser when it is included. In an earlier test on 1.9.15, it took about 4 seconds. If the skill is missing, see [Browser, adapters and automation](agent-automation.md#skills-and-workflow-packs). |
+| See a page's buttons, links and fields | `osminiai browser page-map <URL>` |
+| Read or use a web page without opening a browser window | `osminiai adapters list` shows the available tools; `osminiai adapters run <tool>` runs one, such as `osminiai adapters run headless_browser_dump_dom --url <URL>` |
+| Compare two pictures or check if a picture is blank | `osminiai visual diff <BEFORE> <AFTER>` and `osminiai visual check <IMAGE>` (PNG pictures) |
+| Save a restore point and undo workspace changes | `osminiai snapshot create <NAME>`, `osminiai snapshot list` and `osminiai snapshot rollback <ID>` |
+| Repeat a job | Saved steps with `osminiai skills`, or record them with `osminiai record` |
+| Add a portable tool | `osminiai tools catalog` and `osminiai tools install <NAME>`, with the owner's permission |
+| Check what is wrong or missing | `osminiai doctor` |
+| Send progress updates and read replies | `osminiai team post --bot <NAME> --doing "<UPDATE>"` and `osminiai team inbox`. Check `osminiai team route --bot <NAME> --json` before replying; see [Team](agent-team.md). |
+| Save, download or send a result | **Save / send** in the dashboard. In-app agents can use `offer_file`. See [Save, Download and Send](agent-workspaces.md#save-download-and-send-offer_file). |
+| Use free or private AI, or choose an AI model | The Free AI Stack switchboard (router) at `http://127.0.0.1:4000/v1`, following the [privacy rules](../free-ai-stack/osminiai-skill/free-stack/SKILL.md). To choose a model, use **Recommend a model** on the dashboard's **Agents** tab. |
+
+### Websites that need a sign-in
+
+Use OSminiAI for websites that need a sign-in too. The **Keep logins** setting remembers the sign-in. It is off by default, and the owner must agree before you turn it on.
+
+- **During setup:** offer to turn on **Keep logins**, with the owner's OK, instead of using a separate browser.
+- **Turn it on:** run `osminiai host keep-login <session>` (usually `osminiai host keep-login default`), or open **Host settings**, enter the session under **Keep browser logins**, and click **Keep logins**.
+- **Sign in:** the owner signs in once per site inside OSminiAI's own private browser profile for that session. A website may still ask for a new sign-in later. Never ask the owner for passwords or session cookies. Anyone using that session can act as the signed-in user.
+- **Turn it off:** click **Forget logins** in **Host settings**, or run `osminiai host forget-logins <session>`. This deletes that session's saved browser data and turns off Keep logins. If the browser is busy, close it first. Ask the owner before deleting their saved logins.
+
+If the owner chooses not to turn on Keep logins, leave it off and follow the owner's choice.
+
+### When to use another tool
+
+When OSminiAI cannot do a job, use another tool and explain why.
+
+- **Known problem on Linux ARM64 (1.9.16):** this download does not include OSminiAI's own browser or the VROOOM renderer. If Chromium or another compatible browser is already installed on the computer, OSminiAI uses that browser, so keep using OSminiAI's browser commands. Without VROOOM, the browser draws 3D graphics itself. Only if no compatible browser is available should you use another tool for browser work, and explain why.
+
+Keep following the existing safety, privacy, approval and cost rules.
+
 ## Helping the owner in the dashboard
 
 Never ask for keys in chat, print keys or display `.env`. Follow [Free AI Stack setup](../free-ai-stack/AGENT-SETUP.md) for installation and verification.
@@ -17,9 +54,9 @@ This guide covers v1.9.16. **The context box is included in v1.9.15.**
 ## Start
 
 1. Run `osminiai --version`. If it is missing and the user wants it installed, use the installer for their platform:
-   - Linux x86_64: `curl -fsSL https://osminiai.org/install.sh | sh`
+   - Linux x86_64 or Linux ARM64 (Ubuntu 24.04 or newer): `curl -fsSL https://osminiai.org/install.sh | sh`
    - Windows x64 PowerShell: `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "`$ErrorActionPreference='Stop'; irm https://osminiai.org/install.ps1 | iex"`
-   - Use Windows x64 or Linux x86_64. There is no native macOS or ARM release; an agent on another system can connect to a host on either platform.
+   - Supported platforms are Windows x64, Linux x86_64, and Linux ARM64 (`aarch64`, Ubuntu 24.04 or newer). **Linux ARM64 problem:** the v1.9.16 Linux ARM64 release does not include the bundled OSminiBrowser or the VROOOM renderer. There is still no native macOS release; an agent on macOS can connect to a host on Windows or Linux over HTTP.
 2. Choose one writable data directory and keep using it. `--home` overrides `OSMINIAI_HOME`; otherwise the home is `.osminiai` in the current directory. Keep it outside project folders.
 3. Connect your agent and restart it:
 
