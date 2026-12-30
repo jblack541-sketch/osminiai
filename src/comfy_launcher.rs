@@ -2,12 +2,16 @@
 //!
 //! Security invariants:
 //! - Never executes arbitrary commands or lets an agent/model pick the binary.
-//! - Strictly validates known ComfyUI directory layouts (Windows portable, Git+venv,
-//!   Desktop bundled), canonicalizes `root`, `python_exe`, and `main_py`, enforces that
-//!   both regular files stay inside canonical `root` (no `..` or symlink escape),
-//!   `main_py` filename is `main.py`, and `python_exe` filename is `python`, `python3`,
-//!   or `python.exe`.
+//! - Strictly validates known ComfyUI directory layouts (Windows portable and Git+venv on
+//!   Windows/Linux/macOS; ComfyUI Desktop is intentionally unsupported until its
+//!   `config.json`/`--base-directory` layout is verified).
+//! - Canonicalizes `root`, `main_py`, and `python_exe.parent()` (without resolving `python_exe`
+//!   itself so Unix venv symlinks like `venv/bin/python` -> `/usr/bin/python3.12` remain intact
+//!   and activate the venv properly), enforces that both `main_py` and `python_exe.parent()` stay
+//!   inside canonical `root`, `main_py` filename is `main.py`, and `python_exe` filename is
+//!   `python`, `python3`, or `python.exe`.
 //! - Refuses any non-loopback or non-`http://` ComfyUI URL before launching anything.
+//! - Always passes `--disable-auto-launch` so ComfyUI never pops open a browser window.
 //! - Single-flight launch lock ensures concurrent media requests launch ComfyUI at most once.
 //! - Never tracks, interrupts, or stops a ComfyUI instance that was already running (user-started).
 
@@ -24,7 +28,6 @@ use std::time::{Duration, Instant};
 pub enum ComfyLayout {
     WindowsPortable,
     GitVenv,
-    DesktopBundled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,11 +72,13 @@ fn managed_slot() -> &'static Mutex<Option<ManagedComfy>> {
 
 /// Validate that a candidate `(root, python_exe, main_py)` tuple satisfies all
 /// safety invariants:
-/// - `root`, `python_exe`, and `main_py` canonicalize cleanly.
-/// - `python_exe` and `main_py` are regular files.
-/// - Both canonical paths stay strictly inside canonical `root` (no `..` or symlink escape).
-/// - `main_py` filename is `main.py`.
-/// - `python_exe` filename is `python`, `python3`, or `python.exe`.
+/// - `root`, `main_py`, and `python_exe.parent()` canonicalize cleanly.
+/// - `python_exe` itself is NOT canonicalized so Unix venv symlinks (e.g. `venv/bin/python` ->
+///   `/usr/bin/python3.12`) remain valid and preserve venv activation when launched.
+/// - `python_exe` contains no `..` components, exists (`symlink_metadata`), resolves to a regular
+///   file (`metadata().is_file()`), and has filename `python`, `python3`, or `python.exe`.
+/// - `canonical(python_exe.parent())` and `canonical(main_py)` stay inside `canonical(root)`.
+/// - `main_py` is a regular file named `main.py`.
 pub fn validate_comfyui_paths(
     root: &Path,
     python_exe: &Path,
@@ -83,24 +88,55 @@ pub fn validate_comfyui_paths(
     if !root.is_dir() {
         return Err("ComfyUI root folder does not exist.".to_string());
     }
+    if python_exe
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("ComfyUI Python executable path cannot contain '..'.".to_string());
+    }
     let canon_root = dunce::canonicalize(root)
         .map_err(|e| format!("Could not resolve ComfyUI root folder: {e}"))?;
-    let canon_py = dunce::canonicalize(python_exe)
-        .map_err(|e| format!("Could not resolve ComfyUI Python executable: {e}"))?;
     let canon_main = dunce::canonicalize(main_py)
         .map_err(|e| format!("Could not resolve ComfyUI main.py: {e}"))?;
 
-    if !canon_py.is_file() {
-        return Err("ComfyUI Python path is not a regular file.".to_string());
+    let py_parent = python_exe
+        .parent()
+        .ok_or_else(|| "ComfyUI Python executable must have a parent folder.".to_string())?;
+    let canon_py_parent = dunce::canonicalize(py_parent)
+        .map_err(|e| format!("Could not resolve ComfyUI Python folder: {e}"))?;
+
+    if !canon_py_parent.starts_with(&canon_root) {
+        return Err("ComfyUI Python executable escapes the ComfyUI root folder.".to_string());
     }
     if !canon_main.is_file() {
         return Err("ComfyUI main.py path is not a regular file.".to_string());
     }
-    if !canon_py.starts_with(&canon_root) {
-        return Err("ComfyUI Python executable escapes the ComfyUI root folder.".to_string());
-    }
     if !canon_main.starts_with(&canon_root) {
         return Err("ComfyUI main.py escapes the ComfyUI root folder.".to_string());
+    }
+
+    let raw_py_os_name = python_exe
+        .file_name()
+        .ok_or_else(|| "ComfyUI Python executable must have a filename.".to_string())?;
+    let raw_py_name = raw_py_os_name
+        .to_str()
+        .map(|s| s.to_ascii_lowercase());
+    let is_allowed_py = |name: Option<&str>| matches!(name, Some("python" | "python3" | "python.exe"));
+    if !is_allowed_py(raw_py_name.as_deref()) {
+        return Err(
+            "ComfyUI Python executable must be named python, python3, or python.exe.".to_string(),
+        );
+    }
+
+    // Preserve the unresolved filename inside the canonical parent directory so Unix venv
+    // symlinks (venv/bin/python -> /usr/bin/python3.12) stay inside the venv when spawned.
+    let preserved_py = canon_py_parent.join(raw_py_os_name);
+    fs::symlink_metadata(&preserved_py)
+        .map_err(|e| format!("ComfyUI Python executable does not exist: {e}"))?;
+    let py_meta = fs::metadata(&preserved_py)
+        .map_err(|e| format!("ComfyUI Python executable target could not be read: {e}"))?;
+    if !py_meta.is_file() {
+        return Err("ComfyUI Python path is not a regular file.".to_string());
     }
 
     let raw_main_name = main_py.file_name().and_then(|n| n.to_str());
@@ -109,30 +145,22 @@ pub fn validate_comfyui_paths(
         return Err("ComfyUI entry script must be named main.py.".to_string());
     }
 
-    let raw_py_name = python_exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    let canon_py_name = canon_py
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    let is_allowed_py = |name: Option<&str>| matches!(name, Some("python" | "python3" | "python.exe"));
-    if !is_allowed_py(raw_py_name.as_deref()) || !is_allowed_py(canon_py_name.as_deref()) {
-        return Err(
-            "ComfyUI Python executable must be named python, python3, or python.exe.".to_string(),
-        );
-    }
-
     Ok(ValidatedComfyInstall {
         root: canon_root,
-        python_exe: canon_py,
+        python_exe: preserved_py,
         main_py: canon_main,
         layout,
     })
 }
 
-/// Inspect a candidate directory against the three allowed ComfyUI layouts.
+/// Inspect a candidate directory against the two verified ComfyUI layouts:
+/// 1. `WindowsPortable`: `<root>/python_embeded/python.exe` + `<root>/ComfyUI/main.py`
+///    (also accepts `<root>/ComfyUI` when its parent has `python_embeded/python.exe`).
+/// 2. `GitVenv` (Windows/Linux/macOS): `<root>/main.py` (or `<root>/ComfyUI/main.py`) +
+///    `<root>/(venv|.venv)/(Scripts/python.exe | bin/python3 | bin/python)`.
+///
+/// Note: ComfyUI Desktop is intentionally unsupported until its `config.json` /
+/// `--base-directory` layout is verified.
 pub fn validate_comfyui_install(candidate: &Path) -> Option<ValidatedComfyInstall> {
     if !candidate.is_dir() {
         return None;
@@ -158,7 +186,23 @@ pub fn validate_comfyui_install(candidate: &Path) -> Option<ValidatedComfyInstal
         return Some(valid);
     }
 
-    // 2. Git + venv:
+    // Also support Windows portable when the user saved `<portable>/ComfyUI`.
+    let direct_main = candidate.join("main.py");
+    if direct_main.is_file() {
+        if let Some(parent) = candidate.parent() {
+            let sibling_portable_py = parent.join("python_embeded").join("python.exe");
+            if let Ok(valid) = validate_comfyui_paths(
+                parent,
+                &sibling_portable_py,
+                &direct_main,
+                ComfyLayout::WindowsPortable,
+            ) {
+                return Some(valid);
+            }
+        }
+    }
+
+    // 2. Git + venv (Windows/Linux/macOS):
     //    main.py at <root>/main.py or <root>/ComfyUI/main.py
     //    python at <root>/(venv|.venv)/Scripts/python.exe (Win) or
     //              <root>/(venv|.venv)/bin/python3 or python (Unix)
@@ -182,134 +226,80 @@ pub fn validate_comfyui_install(candidate: &Path) -> Option<ValidatedComfyInstal
         }
     }
 
-    // 3. Desktop bundled:
-    //    <root>/main.py + bundled resources python, OR
-    //    <parent>/ComfyUI/main.py + sibling <parent>/.venv or <parent>/resources python
-    let direct_main = candidate.join("main.py");
-    if direct_main.is_file() {
-        let bundled_inside = [
-            candidate.join("resources").join("python").join("python.exe"),
-            candidate.join("resources").join("python").join("bin").join("python3"),
-            candidate.join("resources").join("python").join("bin").join("python"),
-            candidate.join("resources").join(".venv").join("Scripts").join("python.exe"),
-            candidate.join("resources").join(".venv").join("bin").join("python3"),
-            candidate.join("resources").join(".venv").join("bin").join("python"),
-        ];
-        for py in &bundled_inside {
-            if let Ok(valid) =
-                validate_comfyui_paths(candidate, py, &direct_main, ComfyLayout::DesktopBundled)
-            {
-                return Some(valid);
-            }
-        }
-
-        // Check sibling `.venv` / `resources` python when `candidate` is `.../ComfyUI`
-        // (e.g. `%LOCALAPPDATA%\Programs\@comfyorgcomfyui-electron\resources\ComfyUI`).
-        if let Some(parent) = candidate.parent() {
-            // Also check Windows portable when user saved `<portable>/ComfyUI`.
-            let sibling_portable_py = parent.join("python_embeded").join("python.exe");
-            if let Ok(valid) = validate_comfyui_paths(
-                parent,
-                &sibling_portable_py,
-                &direct_main,
-                ComfyLayout::WindowsPortable,
-            ) {
-                return Some(valid);
-            }
-
-            let sibling_desktop_py = [
-                parent.join(".venv").join("Scripts").join("python.exe"),
-                parent.join(".venv").join("bin").join("python3"),
-                parent.join(".venv").join("bin").join("python"),
-                parent.join("venv").join("Scripts").join("python.exe"),
-                parent.join("venv").join("bin").join("python3"),
-                parent.join("venv").join("bin").join("python"),
-                parent.join("resources").join("python").join("python.exe"),
-                parent.join("resources").join("python").join("bin").join("python3"),
-                parent.join("resources").join("python").join("bin").join("python"),
-                parent.join("python").join("python.exe"),
-                parent.join("python").join("bin").join("python3"),
-                parent.join("python").join("bin").join("python"),
-            ];
-            for py in &sibling_desktop_py {
-                if let Ok(valid) =
-                    validate_comfyui_paths(parent, py, &direct_main, ComfyLayout::DesktopBundled)
-                {
-                    return Some(valid);
-                }
-            }
-        }
-    }
-
     None
 }
 
-fn candidate_comfyui_dirs(home: &Path, saved_dir: Option<&str>) -> Vec<PathBuf> {
+fn candidate_comfyui_dirs(
+    home: &Path,
+    saved_dir: Option<&str>,
+    include_host_defaults: bool,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(saved) = saved_dir.map(str::trim).filter(|s| !s.is_empty()) {
         dirs.push(PathBuf::from(saved));
     }
-    if let Some(env_dir) = std::env::var_os("OSMINIAI_COMFYUI_DIR").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(env_dir));
-    }
-    if let Some(env_dir) = std::env::var_os("COMFYUI_DIR").filter(|v| !v.is_empty()) {
-        dirs.push(PathBuf::from(env_dir));
+
+    if include_host_defaults {
+        if let Some(env_dir) = std::env::var_os("OSMINIAI_COMFYUI_DIR").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(env_dir));
+        }
+        if let Some(env_dir) = std::env::var_os("COMFYUI_DIR").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(env_dir));
+        }
+
+        #[cfg(windows)]
+        {
+            dirs.push(PathBuf::from(r"C:\AI\ComfyUI"));
+            if let Some(user_profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+                let up = PathBuf::from(user_profile);
+                dirs.push(up.join("ComfyUI"));
+                dirs.push(up.join("ComfyUI_windows_portable"));
+                dirs.push(up.join("Desktop").join("ComfyUI_windows_portable"));
+            }
+            dirs.push(PathBuf::from(r"C:\ComfyUI_windows_portable"));
+            dirs.push(PathBuf::from(r"C:\ComfyUI"));
+        }
+
+        #[cfg(not(windows))]
+        {
+            if let Some(user_home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                let uh = PathBuf::from(user_home);
+                dirs.push(uh.join("ComfyUI"));
+                dirs.push(uh.join("AI").join("ComfyUI"));
+            }
+            dirs.push(PathBuf::from("/opt/ComfyUI"));
+        }
     }
 
-    #[cfg(windows)]
-    {
-        dirs.push(PathBuf::from(r"C:\AI\ComfyUI"));
-        if let Some(user_profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-            let up = PathBuf::from(user_profile);
-            dirs.push(up.join("ComfyUI"));
-            dirs.push(up.join("ComfyUI_windows_portable"));
-            dirs.push(up.join("Desktop").join("ComfyUI_windows_portable"));
-        }
-        dirs.push(PathBuf::from(r"C:\ComfyUI_windows_portable"));
-        dirs.push(PathBuf::from(r"C:\ComfyUI"));
-        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            let la = PathBuf::from(local_app);
-            dirs.push(
-                la.join("Programs")
-                    .join("@comfyorgcomfyui-electron")
-                    .join("resources")
-                    .join("ComfyUI"),
-            );
-            dirs.push(la.join("ComfyUI"));
-        }
-        dirs.push(home.join("tools").join("comfyui"));
-        dirs.push(home.join("comfyui"));
-    }
-
-    #[cfg(not(windows))]
-    {
-        if let Some(user_home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            let uh = PathBuf::from(user_home);
-            dirs.push(uh.join("ComfyUI"));
-            dirs.push(uh.join("AI").join("ComfyUI"));
-        }
-        dirs.push(PathBuf::from("/opt/ComfyUI"));
-        dirs.push(PathBuf::from(
-            "/Applications/ComfyUI.app/Contents/Resources/ComfyUI",
-        ));
-        dirs.push(home.join("tools").join("comfyui"));
-        dirs.push(home.join("comfyui"));
-    }
-
+    dirs.push(home.join("tools").join("comfyui"));
+    dirs.push(home.join("comfyui"));
     dirs
 }
 
 /// Discover and strictly validate a local ComfyUI installation.
-pub fn discover_validated_comfyui(
+/// When `include_host_defaults` is `false`, only `saved_dir` and OSminiAI's `home`
+/// subdirectories are scanned (never ambient `COMFYUI_DIR` or host paths like
+/// `C:\AI\ComfyUI`, `~/ComfyUI`, or `/opt/ComfyUI`).
+pub fn discover_validated_comfyui_in(
     home: &Path,
     saved_dir: Option<&str>,
+    include_host_defaults: bool,
 ) -> Option<ValidatedComfyInstall> {
-    for candidate in candidate_comfyui_dirs(home, saved_dir) {
+    for candidate in candidate_comfyui_dirs(home, saved_dir, include_host_defaults) {
         if let Some(valid) = validate_comfyui_install(&candidate) {
             return Some(valid);
         }
     }
     None
+}
+
+/// Discover and strictly validate a local ComfyUI installation.
+/// Automatically disables host-default scanning during tests for CI isolation.
+pub fn discover_validated_comfyui(
+    home: &Path,
+    saved_dir: Option<&str>,
+) -> Option<ValidatedComfyInstall> {
+    discover_validated_comfyui_in(home, saved_dir, !cfg!(test))
 }
 
 /// Validate that a ComfyUI base URL uses `http://` and a loopback host
@@ -376,7 +366,8 @@ pub(crate) fn build_comfyui_command(
         ComfyLayout::WindowsPortable => {
             cmd.arg("-s")
                 .arg(r"ComfyUI\main.py")
-                .arg("--windows-standalone-build");
+                .arg("--windows-standalone-build")
+                .arg("--disable-auto-launch");
             if low_vram {
                 cmd.arg("--lowvram").arg("--disable-smart-memory");
             }
@@ -386,8 +377,8 @@ pub(crate) fn build_comfyui_command(
                 .arg(&port_str);
             cmd.current_dir(&install.root);
         }
-        ComfyLayout::GitVenv | ComfyLayout::DesktopBundled => {
-            cmd.arg(&install.main_py);
+        ComfyLayout::GitVenv => {
+            cmd.arg(&install.main_py).arg("--disable-auto-launch");
             if low_vram {
                 cmd.arg("--lowvram").arg("--disable-smart-memory");
             }
@@ -741,7 +732,122 @@ mod tests {
                 validate_comfyui_install(sym_root.path()).is_none(),
                 "symlink escaping root must be rejected"
             );
+
+            // Also reject symlinked venv/bin directory escaping root.
+            let outside_bin = tempfile::tempdir().unwrap();
+            fs::write(outside_bin.path().join("python3"), b"stub").unwrap();
+            let bad_bin_root = tempfile::tempdir().unwrap();
+            fs::create_dir_all(bad_bin_root.path().join(".venv")).unwrap();
+            std::os::unix::fs::symlink(
+                outside_bin.path(),
+                bad_bin_root.path().join(".venv/bin"),
+            )
+            .unwrap();
+            fs::write(bad_bin_root.path().join("main.py"), b"# comfy").unwrap();
+            assert!(
+                validate_comfyui_install(bad_bin_root.path()).is_none(),
+                "symlinked venv/bin escaping root must be rejected"
+            );
         }
+
+        // 7. Reject unverified ComfyUI Desktop bundled layout
+        let desktop_tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(desktop_tmp.path().join("resources/python/bin")).unwrap();
+        fs::write(desktop_tmp.path().join("resources/python/bin/python3"), b"stub").unwrap();
+        fs::write(desktop_tmp.path().join("main.py"), b"# comfy").unwrap();
+        assert!(
+            validate_comfyui_install(desktop_tmp.path()).is_none(),
+            "unverified Desktop layout must not be accepted"
+        );
+
+        // 8. Test isolation: include_host_defaults=false never returns host paths
+        let empty_home = tempfile::tempdir().unwrap();
+        let candidates = candidate_comfyui_dirs(empty_home.path(), None, false);
+        assert_eq!(
+            candidates,
+            vec![
+                empty_home.path().join("tools").join("comfyui"),
+                empty_home.path().join("comfyui"),
+            ]
+        );
+        assert!(discover_validated_comfyui_in(empty_home.path(), None, false).is_none());
+    }
+
+    #[test]
+    fn build_comfyui_command_disables_auto_launch_for_all_layouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (layout, py, main) in [
+            (
+                ComfyLayout::WindowsPortable,
+                tmp.path().join("python_embeded").join("python.exe"),
+                tmp.path().join("ComfyUI").join("main.py"),
+            ),
+            (
+                ComfyLayout::GitVenv,
+                tmp.path().join("venv").join("bin").join("python3"),
+                tmp.path().join("main.py"),
+            ),
+        ] {
+            let install = ValidatedComfyInstall {
+                root: tmp.path().to_path_buf(),
+                python_exe: py,
+                main_py: main,
+                layout,
+            };
+            let cmd = build_comfyui_command(&install, 8188, 8192, tmp.path());
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.iter().any(|a| a == "--disable-auto-launch"),
+                "layout {layout:?} must pass --disable-auto-launch, got {args:?}"
+            );
+            if layout == ComfyLayout::WindowsPortable {
+                assert!(args.iter().any(|a| a == "--windows-standalone-build"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_real_symlinked_venv_is_accepted_and_preserves_venv_python_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let venv_dir = tmp.path().join("venv");
+        let status = Command::new("python3")
+            .args(["-m", "venv", venv_dir.to_str().unwrap()])
+            .status()
+            .expect("python3 must be available on Unix test host");
+        assert!(
+            status.success(),
+            "python3 -m venv failed with status {status}"
+        );
+        fs::write(tmp.path().join("main.py"), b"# comfy").unwrap();
+
+        let fake_home = tempfile::tempdir().unwrap();
+        let discovered = discover_validated_comfyui(
+            fake_home.path(),
+            Some(tmp.path().to_str().unwrap()),
+        )
+        .expect("discover_validated_comfyui must accept real Unix symlinked venv");
+
+        assert_eq!(discovered.layout, ComfyLayout::GitVenv);
+        let canon_root = dunce::canonicalize(tmp.path()).unwrap();
+        assert_eq!(discovered.root, canon_root);
+        assert!(
+            discovered.python_exe.starts_with(canon_root.join("venv").join("bin")),
+            "python_exe must preserve unresolved venv/bin path, got {}",
+            discovered.python_exe.display()
+        );
+        let fname = discovered
+            .python_exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap();
+        assert!(matches!(fname, "python" | "python3"));
+        // Verify the entry is indeed a symlink on this Unix system or inside venv/bin
+        assert!(fs::symlink_metadata(&discovered.python_exe).is_ok());
+        assert!(fs::metadata(&discovered.python_exe).unwrap().is_file());
     }
 
     #[test]

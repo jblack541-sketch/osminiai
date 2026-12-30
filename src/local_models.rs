@@ -1501,6 +1501,7 @@ pub fn recommend_for_hardware(
 pub enum RouteOverride {
     #[default]
     Auto,
+    #[serde(alias = "local_only")]
     ForceLocal,
     ForceCloud,
 }
@@ -2280,8 +2281,8 @@ pub struct InstallResponse {
 }
 
 /// Discover a local ComfyUI installation directory.
-/// Checks saved `prefs.comfyui_dir` first, then `OSMINIAI_COMFYUI_DIR`, then
-/// common Windows/Unix installation directories.
+/// Checks saved `prefs.comfyui_dir` first, then `OSMINIAI_COMFYUI_DIR` and common
+/// Windows/Unix installation directories (skipped during tests for CI isolation).
 pub fn discover_comfyui_dir(home: &Path) -> Option<PathBuf> {
     if let Some(saved) = load_prefs(home).comfyui_dir {
         let trimmed = saved.trim();
@@ -2292,46 +2293,33 @@ pub fn discover_comfyui_dir(home: &Path) -> Option<PathBuf> {
             }
         }
     }
-    if let Some(env_dir) = std::env::var_os("OSMINIAI_COMFYUI_DIR") {
-        if !env_dir.is_empty() {
-            let candidate = PathBuf::from(env_dir);
-            if candidate.is_dir() {
-                return Some(candidate);
+    let mut candidates = vec![home.join("tools").join("comfyui"), home.join("comfyui")];
+    if !cfg!(test) {
+        if let Some(env_dir) = std::env::var_os("OSMINIAI_COMFYUI_DIR") {
+            if !env_dir.is_empty() {
+                let candidate = PathBuf::from(env_dir);
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            candidates.push(PathBuf::from(r"C:\AI\ComfyUI"));
+            candidates.push(PathBuf::from(r"C:\AI\ComfyUI_windows_portable\ComfyUI"));
+            if let Some(user_home) = std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()) {
+                let uh = PathBuf::from(user_home);
+                candidates.push(uh.join("Documents").join("ComfyUI"));
+                candidates.push(uh.join("ComfyUI"));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(user_home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+                candidates.push(PathBuf::from(user_home).join("ComfyUI"));
             }
         }
     }
-    #[cfg(windows)]
-    let candidates = {
-        let mut list = vec![
-            PathBuf::from(r"C:\AI\ComfyUI"),
-            PathBuf::from(r"C:\AI\ComfyUI_windows_portable\ComfyUI"),
-        ];
-        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            list.push(
-                PathBuf::from(local_app)
-                    .join("Programs")
-                    .join("@comfyorgcomfyui-electron")
-                    .join("resources")
-                    .join("ComfyUI"),
-            );
-        }
-        if let Some(user_home) = std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()) {
-            let uh = PathBuf::from(user_home);
-            list.push(uh.join("Documents").join("ComfyUI"));
-            list.push(uh.join("ComfyUI"));
-        }
-        list.push(home.join("tools").join("comfyui"));
-        list.push(home.join("comfyui"));
-        list
-    };
-    #[cfg(not(windows))]
-    let candidates = {
-        let mut list = vec![home.join("tools").join("comfyui"), home.join("comfyui")];
-        if let Some(user_home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            list.push(PathBuf::from(user_home).join("ComfyUI"));
-        }
-        list
-    };
     candidates.into_iter().find(|p| p.is_dir())
 }
 
@@ -4973,6 +4961,8 @@ pub struct MediaGenerateRequest {
     #[serde(default)]
     pub length: Option<u32>,
     #[serde(default)]
+    pub duration_secs: Option<u32>,
+    #[serde(default)]
     pub steps: Option<u32>,
     #[serde(default)]
     pub seed: Option<u64>,
@@ -5008,8 +4998,6 @@ pub struct MediaGenerateRequest {
     pub seed_input_key: Option<String>,
     #[serde(default)]
     pub cloud_provider: Option<String>,
-    #[serde(default)]
-    pub approval_token: Option<String>,
 }
 
 fn resolve_custom_workflow_input(
@@ -5224,6 +5212,17 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
 
     let home = state.kernel.config().home.clone();
     let prefs = load_prefs(&home);
+    let has_explicit_custom_wf = req
+        .custom_workflow
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        || req
+            .custom_workflow_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
     let mut custom_wf = match resolve_custom_workflow_input(&prefs, &req) {
         Ok(v) => v,
         Err(msg) => {
@@ -5253,11 +5252,31 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
         }
     };
 
-    let privacy = if req.private || req.privacy == Some(PrivacyLevel::Private) {
+    // Privacy check: treat explicit private flags OR prompts containing obvious secrets/SSNs
+    // (even from non-private agents) as strictly private so they NEVER leave this PC.
+    let sensitive_prompt_kind = crate::cloud_media::prompt_contains_sensitive_data(&req.prompt);
+    let contains_stored_secret =
+        crate::cloud_media::prompt_contains_stored_secret(&home, &req.prompt);
+    let privacy = if req.private
+        || req.privacy == Some(PrivacyLevel::Private)
+        || sensitive_prompt_kind.is_some()
+        || contains_stored_secret
+    {
         PrivacyLevel::Private
     } else {
         req.privacy.unwrap_or(PrivacyLevel::Public)
     };
+    let privacy_block_reason = if let Some(kind) = sensitive_prompt_kind {
+        format!(
+            "This prompt appears to contain sensitive data ({kind}), so OSminiAI blocked it from cloud media providers."
+        )
+    } else if contains_stored_secret {
+        "This prompt contains a saved OSminiAI secret, so OSminiAI blocked it from cloud media providers."
+            .to_string()
+    } else {
+        blocked_privacy_message(req.category)
+    };
+
     let override_mode = req.override_mode.unwrap_or(prefs.override_mode);
     let explicit_cloud_provider = req
         .cloud_provider
@@ -5265,22 +5284,35 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // Explicit cloud provider request: hard-block Private jobs, else execute cloud directly.
+    // Explicit cloud provider request:
+    // - ForceLocal MUST NEVER call cloud.
+    // - Private / sensitive prompts MUST NEVER call cloud.
     if explicit_cloud_provider.is_some() {
+        if override_mode == RouteOverride::ForceLocal {
+            return (
+                StatusCode::CONFLICT,
+                json!({
+                    "ok": false,
+                    "status": "local_only_override",
+                    "error": "Cloud media is disabled while 'Prefer this PC' (local-only) mode is enabled. Switch to Auto or Prefer online to use cloud media.",
+                }),
+            );
+        }
         if privacy == PrivacyLevel::Private {
             return (
                 StatusCode::CONFLICT,
                 json!({
                     "ok": false,
                     "status": "blocked_privacy",
-                    "error": blocked_privacy_message(req.category),
+                    "error": privacy_block_reason,
                 }),
             );
         }
-        match cloud_opts {
+        return match cloud_opts {
             Some(opts) => {
-                return crate::cloud_media::execute_cloud_media_with(
+                crate::cloud_media::execute_cloud_media_with(
                     &home,
+                    &state.kernel.approvals(),
                     &prefs,
                     &req,
                     privacy,
@@ -5289,11 +5321,12 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                     wait_for_completion,
                     opts,
                 )
-                .await;
+                .await
             }
             None => {
-                return crate::cloud_media::execute_cloud_media(
+                crate::cloud_media::execute_cloud_media(
                     &home,
+                    &state.kernel.approvals(),
                     &prefs,
                     &req,
                     privacy,
@@ -5301,20 +5334,23 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                     registry,
                     wait_for_completion,
                 )
-                .await;
+                .await
             }
-        }
+        };
     }
 
-    let ignore_process_env = cloud_opts
+    let allow_ambient_sources = cloud_opts
         .as_ref()
-        .is_some_and(|o| o.ignore_process_env);
+        .map(|o| o.allow_ambient_sources)
+        .unwrap_or(!cfg!(test));
     let cloud_avail = crate::cloud_media::cloud_availability_for(
         &home,
         &prefs,
         req.category,
-        ignore_process_env,
+        allow_ambient_sources,
     );
+    let can_fallback_to_cloud =
+        cloud_avail.any() && override_mode != RouteOverride::ForceLocal && !has_explicit_custom_wf;
 
     // Auto-pick saved CustomComfyWorkflow when no explicit custom workflow or model_id is passed
     // and no catalog ComfyUI model for this category is installed.
@@ -5353,19 +5389,35 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
     if custom_wf.is_none() {
         match decision.target {
             RouteTarget::BlockedPrivacy => {
+                let err = if sensitive_prompt_kind.is_some() || contains_stored_secret {
+                    privacy_block_reason.clone()
+                } else {
+                    decision.reason.clone()
+                };
                 return (
                     StatusCode::CONFLICT,
                     json!({
                         "ok": false,
                         "status": "blocked_privacy",
                         "route": decision,
-                        "error": decision.reason,
+                        "error": err,
                     }),
                 );
             }
             RouteTarget::FreeCloud
             | RouteTarget::NeedsPaidApproval
             | RouteTarget::PaidCloud => {
+                if override_mode == RouteOverride::ForceLocal {
+                    return (
+                        StatusCode::CONFLICT,
+                        json!({
+                            "ok": false,
+                            "status": "local_only_override",
+                            "route": decision,
+                            "error": decision.reason,
+                        }),
+                    );
+                }
                 if privacy == PrivacyLevel::Private {
                     return (
                         StatusCode::CONFLICT,
@@ -5373,7 +5425,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                             "ok": false,
                             "status": "blocked_privacy",
                             "route": decision,
-                            "error": blocked_privacy_message(req.category),
+                            "error": privacy_block_reason,
                         }),
                     );
                 }
@@ -5382,6 +5434,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                         Some(opts) => {
                             crate::cloud_media::execute_cloud_media_with(
                                 &home,
+                                &state.kernel.approvals(),
                                 &prefs,
                                 &req,
                                 privacy,
@@ -5395,6 +5448,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                         None => {
                             crate::cloud_media::execute_cloud_media(
                                 &home,
+                                &state.kernel.approvals(),
                                 &prefs,
                                 &req,
                                 privacy,
@@ -5458,7 +5512,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
             None => match decision.model.clone() {
                 Some(m) => Some(m),
                 None => {
-                    if cloud_avail.any() && override_mode != RouteOverride::ForceLocal {
+                    if can_fallback_to_cloud {
                         if privacy == PrivacyLevel::Private {
                             return (
                                 StatusCode::CONFLICT,
@@ -5466,7 +5520,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                                     "ok": false,
                                     "status": "blocked_privacy",
                                     "route": decision,
-                                    "error": blocked_privacy_message(req.category),
+                                    "error": privacy_block_reason,
                                 }),
                             );
                         }
@@ -5474,6 +5528,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                             Some(opts) => {
                                 crate::cloud_media::execute_cloud_media_with(
                                     &home,
+                                    &state.kernel.approvals(),
                                     &prefs,
                                     &req,
                                     privacy,
@@ -5487,6 +5542,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                             None => {
                                 crate::cloud_media::execute_cloud_media(
                                     &home,
+                                    &state.kernel.approvals(),
                                     &prefs,
                                     &req,
                                     privacy,
@@ -5535,8 +5591,102 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
         );
     }
 
-    // Step 1: Check ComfyUI is reachable FIRST WITHOUT unloading Ollama; if down, try managed auto-start.
+    // Check catalog model / ComfyUI folder availability ONCE before deciding whether to auto-launch ComfyUI.
+    let (discovered_comfy_dir, catalog_model_installed) = if let Some(ref model) =
+        selected_catalog_model
+    {
+        let model_clone = model.clone();
+        let home_for_dir = home.clone();
+        let override_for_dir = comfyui_dir_override.clone();
+        tokio::task::spawn_blocking(move || {
+            let comfy_dir = override_for_dir.or_else(|| discover_comfyui_dir(&home_for_dir));
+            let installed = comfy_dir
+                .as_deref()
+                .is_some_and(|dir| comfyui_model_installed(dir, &model_clone));
+            (comfy_dir, installed)
+        })
+        .await
+        .unwrap_or((None, false))
+    } else {
+        (None, true)
+    };
+
+    // Step 1: Check ComfyUI is reachable FIRST WITHOUT unloading Ollama.
+    // If down, DO NOT auto-launch ComfyUI unless a catalog model for `req.category` is installed
+    // OR we have a saved/explicit `CustomComfyWorkflow`!
     if !check_comfyui_reachable(&validated_comfyui).await {
+        if custom_wf.is_none() && !catalog_model_installed {
+            if can_fallback_to_cloud {
+                if privacy == PrivacyLevel::Private {
+                    return (
+                        StatusCode::CONFLICT,
+                        json!({
+                            "ok": false,
+                            "status": "blocked_privacy",
+                            "error": privacy_block_reason,
+                            "route": decision,
+                        }),
+                    );
+                }
+                return match cloud_opts {
+                    Some(opts) => {
+                        crate::cloud_media::execute_cloud_media_with(
+                            &home,
+                            &state.kernel.approvals(),
+                            &prefs,
+                            &req,
+                            privacy,
+                            workspace,
+                            registry,
+                            wait_for_completion,
+                            opts,
+                        )
+                        .await
+                    }
+                    None => {
+                        crate::cloud_media::execute_cloud_media(
+                            &home,
+                            &state.kernel.approvals(),
+                            &prefs,
+                            &req,
+                            privacy,
+                            workspace,
+                            registry,
+                            wait_for_completion,
+                        )
+                        .await
+                    }
+                };
+            }
+            if discovered_comfy_dir.is_some() {
+                let model_id = selected_catalog_model
+                    .as_ref()
+                    .map(|m| m.id.clone())
+                    .unwrap_or_default();
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "ok": false,
+                        "status": "model_not_installed",
+                        "model_id": model_id,
+                        "error": COMFYUI_MODEL_MISSING_MSG,
+                        "route": decision,
+                    }),
+                );
+            }
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "ok": false,
+                    "status": "comfyui_not_running",
+                    "error": format!(
+                        "ComfyUI is not running at {validated_comfyui} and no local ComfyUI installation with models was found. Start ComfyUI on this PC, then try again."
+                    ),
+                    "route": decision,
+                }),
+            );
+        }
+
         let saved_dir_str = comfyui_dir_override
             .as_ref()
             .map(|p| p.to_string_lossy().to_string())
@@ -5557,7 +5707,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
 
         if let Err(start_err) = start_result {
             registry.clear_starting_if_not_active();
-            if cloud_avail.any() && override_mode != RouteOverride::ForceLocal {
+            if can_fallback_to_cloud {
                 if privacy == PrivacyLevel::Private {
                     return (
                         StatusCode::CONFLICT,
@@ -5575,6 +5725,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                     Some(opts) => {
                         crate::cloud_media::execute_cloud_media_with(
                             &home,
+                            &state.kernel.approvals(),
                             &prefs,
                             &req,
                             privacy,
@@ -5588,6 +5739,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                     None => {
                         crate::cloud_media::execute_cloud_media(
                             &home,
+                            &state.kernel.approvals(),
                             &prefs,
                             &req,
                             privacy,
@@ -5629,19 +5781,8 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
     // Step 3: Check catalog model files are installed (including extra_model_paths.yaml!)
     // unless using a user-supplied or auto-picked custom workflow.
     if let Some(ref model) = selected_catalog_model {
-        let model_clone = model.clone();
-        let home_for_dir = home.clone();
-        let installed = tokio::task::spawn_blocking(move || {
-            let comfy_dir = comfyui_dir_override.or_else(|| discover_comfyui_dir(&home_for_dir));
-            comfy_dir
-                .as_deref()
-                .is_some_and(|dir| comfyui_model_installed(dir, &model_clone))
-        })
-        .await
-        .unwrap_or(false);
-
-        if !installed {
-            if cloud_avail.any() && override_mode != RouteOverride::ForceLocal {
+        if !catalog_model_installed {
+            if can_fallback_to_cloud {
                 if privacy == PrivacyLevel::Private {
                     return (
                         StatusCode::CONFLICT,
@@ -5658,6 +5799,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                     Some(opts) => {
                         crate::cloud_media::execute_cloud_media_with(
                             &home,
+                            &state.kernel.approvals(),
                             &prefs,
                             &req,
                             privacy,
@@ -5671,6 +5813,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                     None => {
                         crate::cloud_media::execute_cloud_media(
                             &home,
+                            &state.kernel.approvals(),
                             &prefs,
                             &req,
                             privacy,
@@ -6019,7 +6162,7 @@ pub async fn run_media_generate_sync(
         true,
     )
     .await;
-    if status.is_success() && (body["ok"] == true || body["needs_approval"] == true) {
+    if status.is_success() && (body["ok"] == true || body["needs_paid_approval"] == true) {
         Ok(body)
     } else {
         let msg = body["error"]
@@ -6506,6 +6649,7 @@ mod tests {
             width: None,
             height: None,
             length: None,
+            duration_secs: None,
             steps: None,
             seed: None,
             private: false,
@@ -6524,7 +6668,6 @@ mod tests {
             seed_node_id: None,
             seed_input_key: None,
             cloud_provider: None,
-            approval_token: None,
         }
     }
 
@@ -8362,15 +8505,21 @@ mod tests {
         let workspace = tmp.path().join("ws");
         fs::create_dir_all(&workspace).unwrap();
 
-        let mut prefs = load_prefs(&state.kernel.config().home);
-        prefs.cloud_media.cloudflare_account_id = Some("acct-fallback".to_string());
-        prefs.cloud_media.cloudflare_api_token = Some("tok-fallback-secret".to_string());
-        save_prefs(&state.kernel.config().home, &prefs).unwrap();
+        crate::cloud_media::update_cloud_media_config(
+            &state.kernel.config().home,
+            crate::cloud_media::CloudMediaConfigUpdate {
+                cloudflare_account_id: Some("acct-fallback".to_string()),
+                cloudflare_api_token: Some("tok-fallback-secret".to_string()),
+                cloudflare_free_plan_confirmed: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
 
         let cloud_opts = crate::cloud_media::CloudMediaTestOptions {
             cloudflare_base: Some(format!("http://{addr}")),
             allow_loopback_for_test: true,
-            ignore_process_env: true,
+            allow_ambient_sources: false,
             ..Default::default()
         };
 
@@ -8404,7 +8553,129 @@ mod tests {
         assert_eq!(p_body["status"], "blocked_privacy");
         assert_eq!(hits.load(Ordering::SeqCst), 0, "private job must NEVER call cloud");
 
-        // 2. Non-private job automatically falls back from missing ComfyUI -> free Cloudflare image.
+        // 2. Non-private job with ForceLocal MUST NEVER fall through to cloud!
+        let mut local_only_req = base_media_req(ModelCategory::Image, "a local mug");
+        local_only_req.override_mode = Some(RouteOverride::ForceLocal);
+        local_only_req.hardware = Some(hw_8gb.clone());
+        let (lo_st, lo_body) = execute_media_generate_with_cloud_opts(
+            &state,
+            local_only_req,
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            workspace.clone(),
+            None,
+            MediaJobRegistry::new(),
+            Duration::from_millis(15),
+            true,
+            Some(cloud_opts.clone()),
+        )
+        .await;
+        assert_eq!(lo_st, StatusCode::SERVICE_UNAVAILABLE, "body={lo_body}");
+        assert_eq!(lo_body["status"], "comfyui_not_running");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "ForceLocal must NEVER call cloud");
+
+        // 3. Explicit custom_workflow failing locally MUST NEVER silently fall through to cloud!
+        let wf_path = tmp.path().join("explicit_local_only.json");
+        fs::write(
+            &wf_path,
+            r#"{"6":{"class_type":"CLIPTextEncode","inputs":{"text":"old"}}}"#,
+        )
+        .unwrap();
+        let mut explicit_wf_req = base_media_req(ModelCategory::Image, "custom local art");
+        explicit_wf_req.custom_workflow_path = Some(wf_path.to_string_lossy().to_string());
+        explicit_wf_req.hardware = Some(hw_8gb.clone());
+        let (wf_st, wf_body) = execute_media_generate_with_cloud_opts(
+            &state,
+            explicit_wf_req,
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            workspace.clone(),
+            None,
+            MediaJobRegistry::new(),
+            Duration::from_millis(15),
+            true,
+            Some(cloud_opts.clone()),
+        )
+        .await;
+        assert_eq!(wf_st, StatusCode::SERVICE_UNAVAILABLE, "body={wf_body}");
+        assert_eq!(wf_body["status"], "comfyui_not_running");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "explicit custom_workflow must NEVER fall through to cloud"
+        );
+
+        // 4. Sensitive prompt from a non-private request is blocked from cloud!
+        let mut sens_req = base_media_req(
+            ModelCategory::Image,
+            "banner with token ghp_1234567890abcdef1234567890abcdef1234",
+        );
+        sens_req.private = false;
+        sens_req.privacy = Some(PrivacyLevel::Public);
+        sens_req.hardware = Some(hw_8gb.clone());
+        let (sens_st, sens_body) = execute_media_generate_with_cloud_opts(
+            &state,
+            sens_req,
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            workspace.clone(),
+            None,
+            MediaJobRegistry::new(),
+            Duration::from_millis(15),
+            true,
+            Some(cloud_opts.clone()),
+        )
+        .await;
+        assert_eq!(sens_st, StatusCode::CONFLICT, "body={sens_body}");
+        assert_eq!(sens_body["status"], "blocked_privacy");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "sensitive prompt must NEVER call cloud"
+        );
+
+        // 5. Does NOT auto-launch ComfyUI when ComfyUI exists on disk but has NO installed models!
+        let fake_comfy = tempfile::tempdir().unwrap();
+        fs::create_dir_all(fake_comfy.path().join("venv/bin")).unwrap();
+        // Put a script that would create a marker file if executed — proves ensure_comfyui_running is NEVER called.
+        let marker = tmp.path().join("comfy_launched_marker");
+        let py_stub = fake_comfy.path().join("venv/bin/python3");
+        fs::write(
+            &py_stub,
+            format!("#!/bin/sh\ntouch {}\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&py_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(fake_comfy.path().join("main.py"), b"# comfy").unwrap();
+
+        let mut no_model_req = base_media_req(ModelCategory::Image, "a local-only chair");
+        no_model_req.override_mode = Some(RouteOverride::ForceLocal);
+        no_model_req.hardware = Some(hw_8gb.clone());
+        let (nm_st, nm_body) = execute_media_generate_with_cloud_opts(
+            &state,
+            no_model_req,
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            workspace.clone(),
+            Some(fake_comfy.path().to_path_buf()),
+            MediaJobRegistry::new(),
+            Duration::from_millis(15),
+            true,
+            Some(cloud_opts.clone()),
+        )
+        .await;
+        assert_eq!(nm_st, StatusCode::BAD_REQUEST, "body={nm_body}");
+        assert_eq!(nm_body["status"], "model_not_installed");
+        assert!(
+            !marker.exists(),
+            "ComfyUI must NOT be auto-launched when no catalog model or custom workflow exists"
+        );
+
+        // 6. Non-private job automatically falls back from missing ComfyUI -> confirmed-free Cloudflare image.
         let mut pub_req = base_media_req(ModelCategory::Image, "a blue ceramic mug");
         pub_req.private = false;
         pub_req.privacy = Some(PrivacyLevel::Public);

@@ -3728,7 +3728,10 @@ mod local_models_run_tests {
         );
         let props = &media_schema["function"]["parameters"]["properties"];
         assert!(props.get("cloud_provider").is_some());
-        assert!(props.get("approval_token").is_some());
+        assert!(
+            props.get("approval_token").is_none(),
+            "media_generate schema must NOT expose approval_token (no agent self-approval)"
+        );
         let cap_prompt = local_capabilities(&local_auto);
         assert!(
             cap_prompt.contains("media_generate")
@@ -3763,6 +3766,307 @@ mod local_models_run_tests {
             saw_active_during_send,
             "OllamaRunGuard must increment ACTIVE_OLLAMA_RUNS during Ollama inference"
         );
+    }
+
+    #[tokio::test]
+    async fn ask_tool_mode_exposes_media_generate_and_pauses_for_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::companion::team::tests::state(tmp.path()).await;
+
+        let ask_agent = create(
+            State(s.clone()),
+            Json(Agent {
+                name: "Ask Media Bot".into(),
+                base_url: OLLAMA.into(),
+                model: "ornith-1.5:9b".into(),
+                tool_mode: "ask".into(),
+                private: false,
+                ..Agent::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        // Default Agent::default() must remain read-only (never silently widen permissions).
+        assert_eq!(Agent::default().tool_mode, "read-only");
+
+        // tool_mode == "ask" exposes media_generate in LOCAL_CORE_TOOLS as a write tool (Some(true)).
+        assert_eq!(tools::allowed(&ask_agent, "media_generate"), Some(true));
+        let local_schemas = tools::schemas_for(&ask_agent, true);
+        let media_schema = local_schemas
+            .iter()
+            .find(|t| t["function"]["name"] == "media_generate")
+            .expect("tool_mode == 'ask' must expose media_generate in LOCAL_CORE_TOOLS schemas");
+        assert!(
+            media_schema["function"]["parameters"]["properties"]
+                .get("approval_token")
+                .is_none()
+        );
+
+        // Plain-language image request pauses for normal user tool approval instead of running immediately.
+        let res = converse_with_env(
+            s.clone(),
+            ask_agent.id.clone(),
+            Ask {
+                message: "make me a picture of a red apple on a table".into(),
+                session: None,
+            },
+            Some(rtx_3050_env(false, false, vec!["ornith-1.5:9b"])),
+            |_| {
+                std::future::ready(Ok(json!({
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call-img-1",
+                            "function": {
+                                "name": "media_generate",
+                                "arguments": {
+                                    "category": "image",
+                                    "prompt": "a red apple on a wooden table"
+                                }
+                            }
+                        }]
+                    }
+                })))
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+
+        assert!(
+            res["pending_approval"].is_object(),
+            "tool_mode == 'ask' must pause for user tool approval on media_generate: {res}"
+        );
+        assert_eq!(res["pending_approval"]["tool"], "media_generate");
+    }
+
+    #[tokio::test]
+    async fn agent_calling_media_generate_cannot_self_approve_paid_cloud() {
+        use axum::{routing::post as ax_post, Json as AxJson, Router as AxRouter};
+        use base64::Engine as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::companion::team::tests::state(tmp.path()).await;
+        let home = s.kernel.config().home.clone();
+        let session_id = s.kernel.default_session().to_string();
+
+        // Configure paid xAI provider in secret store.
+        crate::cloud_media::update_cloud_media_config(
+            &home,
+            crate::cloud_media::CloudMediaConfigUpdate {
+                xai_api_key: Some("xai-agent-test-key".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let agent = create(
+            State(s.clone()),
+            Json(Agent {
+                name: "Auto Media Bot".into(),
+                base_url: OLLAMA.into(),
+                model: "ornith-1.5:9b".into(),
+                tool_mode: "auto".into(),
+                private: false,
+                ..Agent::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        // 1. Agent calls tools::execute("media_generate") directly (even attempting to pass a bogus approval_token).
+        let first_raw = tools::execute(
+            &s,
+            &session_id,
+            &agent.id,
+            "media_generate",
+            &json!({
+                "category": "image",
+                "prompt": "a red apple on a table",
+                "cloud_provider": "xai",
+                "approval_token": "cma_forged_self_approval"
+            }),
+            &agent,
+        )
+        .await
+        .expect("pending approval returns structured JSON result");
+        let first_json: Value = serde_json::from_str(&first_raw).unwrap();
+        assert_eq!(first_json["ok"], false);
+        assert_eq!(first_json["status"], "pending");
+        assert_eq!(first_json["needs_paid_approval"], true);
+        assert!(first_json.get("approval_token").is_none());
+        let appr_id = first_json["approval_id"].as_str().unwrap().to_string();
+
+        // Verify a real ApprovalGate entry is queued with kind == "paid_cloud_media".
+        let pending = s.kernel.approvals().pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, appr_id);
+        assert_eq!(pending[0].kind, "paid_cloud_media");
+
+        // 2. Agent retries (attempting to self-approve) — stays pending with SAME approval_id!
+        let second_raw = tools::execute(
+            &s,
+            &session_id,
+            &agent.id,
+            "media_generate",
+            &json!({
+                "category": "image",
+                "prompt": "a red apple on a table",
+                "cloud_provider": "xai",
+                "approval_token": appr_id
+            }),
+            &agent,
+        )
+        .await
+        .unwrap();
+        let second_json: Value = serde_json::from_str(&second_raw).unwrap();
+        assert_eq!(second_json["status"], "pending");
+        assert_eq!(second_json["approval_id"], appr_id);
+        assert_eq!(s.kernel.approvals().pending().len(), 1);
+
+        // 3. Human denies -> agent gets 403 error.
+        s.kernel
+            .approvals()
+            .decide(&appr_id, crate::approvals::ApprovalDecision::Deny)
+            .unwrap();
+        let denied_err = tools::execute(
+            &s,
+            &session_id,
+            &agent.id,
+            "media_generate",
+            &json!({
+                "category": "image",
+                "prompt": "a red apple on a table",
+                "cloud_provider": "xai"
+            }),
+            &agent,
+        )
+        .await
+        .unwrap_err();
+        assert!(denied_err.contains("denied"), "expected denial error: {denied_err}");
+
+        // 4. End-to-end human Allow -> executes ONCE against mock server -> second call requires FRESH human approval!
+        let valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRagent-approved-png";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(valid_png);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = AxRouter::new().route(
+            "/v1/images/generations",
+            ax_post(move || {
+                let h = Arc::clone(&hits_c);
+                let data = b64.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    AxJson(json!({ "data": [{ "b64_json": data }] }))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ws = s.kernel.session(&session_id).unwrap().vfs.workspace().to_path_buf();
+        let prefs = crate::local_models::load_prefs(&home);
+        let req = crate::local_models::MediaGenerateRequest {
+            category: crate::local_models::ModelCategory::Image,
+            prompt: "a red apple on a table".to_string(),
+            negative_prompt: String::new(),
+            model_id: None,
+            width: None,
+            height: None,
+            length: None,
+            duration_secs: None,
+            steps: None,
+            seed: None,
+            private: false,
+            privacy: Some(crate::local_models::PrivacyLevel::Public),
+            override_mode: None,
+            free_cloud_available: false,
+            paid_cloud_available: false,
+            hardware: None,
+            session: Some(session_id.clone()),
+            custom_workflow: None,
+            custom_workflow_path: None,
+            prompt_node_id: None,
+            prompt_input_key: None,
+            negative_node_id: None,
+            negative_input_key: None,
+            seed_node_id: None,
+            seed_input_key: None,
+            cloud_provider: Some("xai".to_string()),
+        };
+        let cloud_opts = crate::cloud_media::CloudMediaTestOptions {
+            xai_base: Some(format!("http://{addr}")),
+            allow_loopback_for_test: true,
+            allow_ambient_sources: false,
+            ..Default::default()
+        };
+
+        let (st_pend, body_pend) = crate::cloud_media::execute_cloud_media_with(
+            &home,
+            &s.kernel.approvals(),
+            &prefs,
+            &req,
+            crate::local_models::PrivacyLevel::Public,
+            ws.clone(),
+            crate::local_models::MediaJobRegistry::new(),
+            true,
+            cloud_opts.clone(),
+        )
+        .await;
+        assert_eq!(st_pend, StatusCode::ACCEPTED);
+        let allow_id = body_pend["approval_id"].as_str().unwrap().to_string();
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        s.kernel
+            .approvals()
+            .decide(&allow_id, crate::approvals::ApprovalDecision::Allow)
+            .unwrap();
+
+        let (st_ok, body_ok) = crate::cloud_media::execute_cloud_media_with(
+            &home,
+            &s.kernel.approvals(),
+            &prefs,
+            &req,
+            crate::local_models::PrivacyLevel::Public,
+            ws.clone(),
+            crate::local_models::MediaJobRegistry::new(),
+            true,
+            cloud_opts.clone(),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "body={body_ok}");
+        assert_eq!(body_ok["ok"], true);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Consumed approval cannot be reused: second call requires a fresh human approval.
+        let (st_again, body_again) = crate::cloud_media::execute_cloud_media_with(
+            &home,
+            &s.kernel.approvals(),
+            &prefs,
+            &req,
+            crate::local_models::PrivacyLevel::Public,
+            ws,
+            crate::local_models::MediaJobRegistry::new(),
+            true,
+            cloud_opts,
+        )
+        .await;
+        assert_eq!(st_again, StatusCode::ACCEPTED);
+        assert_eq!(body_again["needs_paid_approval"], true);
+        assert_ne!(body_again["approval_id"], allow_id);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 
     #[tokio::test]

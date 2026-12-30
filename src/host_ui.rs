@@ -51,7 +51,8 @@ pub async fn exclude_agents(req: Request, next: Next) -> Result<Response, Status
             || path == "/api/local-models/comfyui-dir"
             || path == "/api/local-models/media/generate"
             || path == "/api/local-models/media/cancel"
-            || path == "/api/local-models/media/custom-workflow");
+            || path == "/api/local-models/media/custom-workflow"
+            || path == "/api/local-models/cloud-media/config");
     if is_protected_post {
         if h.contains_key("x-osminiai-team")
             || !localhost_request(h)
@@ -111,6 +112,10 @@ mod exclude_agents_tests {
                 "/api/local-models/media/custom-workflow",
                 post(|| async { StatusCode::OK }),
             )
+            .route(
+                "/api/local-models/cloud-media/config",
+                post(|| async { StatusCode::OK }),
+            )
             .layer(middleware::from_fn(exclude_agents))
     }
 
@@ -124,6 +129,7 @@ mod exclude_agents_tests {
             "/api/local-models/media/generate",
             "/api/local-models/media/cancel",
             "/api/local-models/media/custom-workflow",
+            "/api/local-models/cloud-media/config",
         ] {
             // 1. Valid localhost + matching Origin + loopback peer -> 200 OK.
             let mut ok_req = Request::post(path)
