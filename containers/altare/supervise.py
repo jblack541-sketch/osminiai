@@ -108,7 +108,8 @@ def base_env():
 
 def commands():
     py = APP / "venv" / "bin" / "python"
-    svc = APP / "free-ai-stack" / "cpu-box" / "cloud_server_service.py"
+    # The service finds its kit (and .env) next to itself, so run the copy on /data.
+    svc = KIT / "cpu-box" / "cloud_server_service.py"
     binary = APP / "bin" / "osminiai"
     cmds = {
         "router": [str(py), str(svc), "router"],

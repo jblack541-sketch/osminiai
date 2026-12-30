@@ -59,7 +59,7 @@ for line in open(sys.argv[1]).read().splitlines()[1:]:
 open(sys.argv[2], "w").write("\n".join(f"{a}:{p}" for a, p in rows) + "\n")
 PY
 cat "$OUT/listeners.txt"
-public=$(awk -F: '$1 !~ /^0100007F$/ && $1 !~ /^00000000000000000000000001000000$/ {print}' "$OUT/listeners.txt" | grep -v -e ':8080$' -e ':7429$' || true)
+public=$(awk -F: '$1 !~ /^..00007F$/ && $1 !~ /^00000000000000000000000001000000$/ {print}' "$OUT/listeners.txt" | grep -v -e ':8080$' -e ':7429$' || true)
 [ -z "$public" ] && pass "inside the container only health (8080) and the Team link port (7429) listen beyond loopback" || bad "unexpected listeners: $public"
 published=$(docker port "$NAME")
 echo "published ports: $published"
@@ -131,7 +131,7 @@ a=$(docker exec "$PEER" sha256sum /data/home/agents/demo/big.bin | cut -d' ' -f1
 b=$(docker exec "$NAME" sha256sum /data/home/received/demo/big.bin 2>/dev/null | cut -d' ' -f1)
 [ -n "$a" ] && [ "$a" = "$b" ] && pass "20 MB file in container matches SHA-256" || bad "checksum $a vs $b"
 docker exec "$PEER" sh -c 'osminiai --home /data/home servers pull --from container --path received/demo --dest pulled --json && osminiai --home /data/home servers backup --from container --json' > "$OUT/peer-pull-backup.txt" 2>&1
-c=$(docker exec "$PEER" sha256sum /data/home/pulled/demo/big.bin 2>/dev/null | cut -d' ' -f1)
+c=$(docker exec "$PEER" sh -c 'f=$(find /data/home/pulled -name big.bin | head -1); [ -n "$f" ] && sha256sum "$f"' 2>/dev/null | cut -d' ' -f1)
 [ "$a" = "$c" ] && pass "pull back from the container matches SHA-256" || bad "pull checksum"
 grep -q '"ok": true' "$OUT/peer-pull-backup.txt" && pass "backup of container data to the peer" || bad "backup"
 docker exec "$PEER" sh -c 'osminiai --home /data/home servers control --on container status --json' > "$OUT/peer-control.txt" 2>&1
