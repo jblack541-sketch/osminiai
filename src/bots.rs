@@ -528,15 +528,33 @@ fn is_effective_private(a: &Agent) -> bool {
     if a.private || a.model.trim().eq_ignore_ascii_case("local-private") {
         return true;
     }
-    let job = model_match::Job {
-        name: a.name.clone(),
-        instructions: a.system_prompt.clone(),
-        privacy: String::new(),
-        read_workspace_chat: a.read_workspace_chat,
-        read_workspace_files: a.read_workspace_files,
-        tool_mode: a.tool_mode.clone(),
-    };
-    model_match::privacy_of(&job) == "private"
+    // Check explicit private/adult wording in name/instructions without matching
+    // bare "explicit" (e.g. "Explicit Cloud Bot" or "explicit instructions").
+    const PRIVATE_KEYWORDS: &[&str] = &[
+        "private",
+        "personal",
+        "adult",
+        "18+",
+        "nsfw",
+        "nude",
+        "naked",
+        "sexually explicit",
+        "explicit content",
+        "explicit adult",
+        "sexual",
+        "erotic",
+        "roguecard",
+        "medical",
+        "health record",
+        "password",
+        "confidential",
+        "finance",
+        "bank",
+        "diary",
+        "journal",
+    ];
+    let text = format!("{} {}", a.name, a.system_prompt).to_ascii_lowercase();
+    PRIVATE_KEYWORDS.iter().any(|w| text.contains(w))
 }
 
 fn uses_local_router(a: &Agent) -> bool {

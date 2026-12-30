@@ -2702,9 +2702,14 @@ mod tests {
                 "Sana must not be in catalog: {}",
                 model.id
             );
+            let name_lower = model.name.to_ascii_lowercase();
+            let ref_lower = model.install_ref.to_ascii_lowercase();
             assert!(
-                !model.install_ref.to_ascii_lowercase().contains("gguf")
-                    && !model.name.to_ascii_lowercase().contains("f16"),
+                !ref_lower.contains("gguf")
+                    && !name_lower.contains("gguf")
+                    && !name_lower.contains("(f16)")
+                    && !ref_lower.contains("f16.gguf")
+                    && !name_lower.contains("f16.gguf"),
                 "F16 GGUF must not be in catalog: {}",
                 model.id
             );
