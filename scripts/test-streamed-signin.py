@@ -1351,7 +1351,7 @@ def main():
         cdp.wait_for(
             """(() => {
               const img = document.getElementById('signinImg');
-              const cur = document.getElementById('signinCurrentUrl');
+              const cur = document.getElementById('signinGoUrl');
               return Boolean(
                 signin.sessionId
                 && cur && cur.value.includes('/login')
@@ -1378,7 +1378,7 @@ def main():
               };
               const img = document.getElementById('signinImg');
               const note = document.querySelector('.signin-note');
-              const cur = document.getElementById('signinCurrentUrl');
+              const cur = document.getElementById('signinGoUrl');
               const go = document.getElementById('signinGoUrl');
               const back = document.getElementById('signinBack');
               const reload = document.getElementById('signinReload');
@@ -1393,7 +1393,7 @@ def main():
                 current_url_has_login: cur.value.includes('/login'),
                 buttons_visible: vis(back) && vis(reload) && vis(openBtn) && vis(done),
                 controls_enabled: !back.disabled && !reload.disabled && !done.disabled,
-                honest_note_visible: vis(note) && (note.textContent || '').toLowerCase().includes('headless browser'),
+                honest_note_visible: vis(note) && (note.textContent || '').toLowerCase().includes('sign in here'),
                 img_visible: vis(img) && imgRect.width >= 400 && imgRect.height >= 250,
                 img_natural_dims: [img.naturalWidth, img.naturalHeight],
                 img_rendered_dims: [Math.round(imgRect.width), Math.round(imgRect.height)],
@@ -1446,7 +1446,7 @@ def main():
 
         # Wait for the popup target (/popup-login) to open and take over the stream
         cdp.wait_for(
-            "document.getElementById('signinCurrentUrl').value.includes('/popup-login')",
+            "document.getElementById('signinGoUrl').value.includes('/popup-login')",
             timeout=20.0,
             label="stream switch to /popup-login popup",
         )
@@ -1474,7 +1474,7 @@ def main():
 
         # Verify popup authenticated, called window.close(), and stream returned cleanly to opener (/login)
         cdp.wait_for(
-            "document.getElementById('signinCurrentUrl').value.includes('/login')",
+            "document.getElementById('signinGoUrl').value.includes('/login')",
             timeout=20.0,
             label="stream return to opener (/login) after popup window.close()",
         )
@@ -1512,7 +1512,7 @@ def main():
         )
         cdp.click_element("document.getElementById('signinOpenBtn')", label="Go button in modal")
         cdp.wait_for(
-            "document.getElementById('signinCurrentUrl').value.endsWith('/dashboard')",
+            "document.getElementById('signinGoUrl').value.endsWith('/dashboard')",
             timeout=15.0,
             label="modal navigation to /dashboard",
         )
@@ -1527,7 +1527,7 @@ def main():
         cdp.click_element("document.getElementById('signinBack')", label="Back button in modal")
         wait_modal_input_idle(cdp, min_count=before_back + 1)
         cdp.wait_for(
-            "document.getElementById('signinCurrentUrl').value.endsWith('/login')",
+            "document.getElementById('signinGoUrl').value.endsWith('/login')",
             timeout=15.0,
             label="modal Back navigation to /login",
         )
@@ -1574,7 +1574,7 @@ def main():
         }
         assert inactive_after_close, "Sign-in session did not become inactive after clicking Done signing in"
 
-        # Stop the outer headless browser cleanly before subsequent CLI jobs
+        # Stop the outer sign in here cleanly before subsequent CLI jobs
         outer_browser.stop()
         outer_browser = None
 

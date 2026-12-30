@@ -1763,7 +1763,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    #[test]
     fn ffmpeg_resolver_falls_back_to_dated_autobuild_asset() {
         let release = serde_json::json!({
             "tag_name": "autobuild-2026-12-30-12-43",
@@ -1787,6 +1786,7 @@ mod tests {
         assert_eq!(url, "https://example.test/static.tar.xz");
     }
 
+    #[test]
     fn rejects_unsafe_tool_names() {
         assert!(validate_tool_name("ffmpeg").is_ok());
         assert!(validate_tool_name("../x").is_err());

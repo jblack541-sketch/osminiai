@@ -45,7 +45,7 @@ Run <code>osminiai host key</code> with the same home to generate a new key. Kee
 <form id="secret" autocomplete="off"><input name="name" required placeholder="Secret name"><select name="kind"><option value="env">Command environment</option><option value="header">HTTP header</option></select>
 <input name="target" required placeholder="Command or https://host"><input name="key" required placeholder="Variable or header"><input name="value" type="password" required placeholder="Secret value"><button>Set secret</button></form><div id="secrets"></div></section>
 <section><h2>Keep browser logins</h2><strong>Anyone running tools as this session can use its signed-in accounts.</strong>
-<p class="muted">Click <b>Sign in</b> on a session below to sign in inside OSminiAI's bundled browser. Saved cookies stay in that session's private profile and are never shown here. Some sites (such as Google) may block sign-in in a headless browser.</p>
+<p class="muted">Click <b>Sign in</b> on a session below to sign in inside OSminiAI's bundled browser. Saved cookies stay in that session's private profile and are never shown here. Some sites, like Google, may not let you sign in here.</p>
 <form id="login"><input required name="session" placeholder="Session ID"><button>Keep logins</button></form><div id="logins"></div></section>
 <section><h2>Pending approvals</h2>Review the full action. Allow grants one identical retry within five minutes of the request.<div id="requests"></div></section>
 <section><h2>Writable projects</h2>
@@ -70,11 +70,7 @@ Run <code>osminiai host key</code> with the same home to generate a new key. Kee
    <input id="signinGoUrl" class="modal-url" type="text" placeholder="https://example.com/login" required>
    <button type="submit" id="signinOpenBtn">Open</button>
   </form>
-  <div class="modal-bar">
-   <span class="muted">Current URL:</span>
-   <input id="signinCurrentUrl" class="modal-url readonly-url" type="text" readonly placeholder="Not connected yet" aria-label="Current page URL">
-  </div>
-  <p class="signin-note">Some sites (such as Google) may block sign-in in a headless browser.</p>
+  <p class="signin-note">Some sites, like Google, may not let you sign in here.</p>
   <p id="signinStatus" role="status">Enter the site address above and click Open. Click inside the page to type or paste (Ctrl+V).</p>
   <div id="signinStage" class="signin-stage" tabindex="0">
    <span id="signinPlaceholder" class="muted">Enter a site URL above to start the sign-in browser.</span>
@@ -174,7 +170,6 @@ function openSignInModal(profileSession){
  signin.sessionId=null
  stopPolling()
  $('signinTitle').textContent='Sign in · '+profileSession
- $('signinCurrentUrl').value=''
  $('signinGoUrl').value=''
  $('signinImg').hidden=true
  $('signinImg').removeAttribute('src')
@@ -192,7 +187,6 @@ async function closeSignInModal(){
  $('signinImg').hidden=true
  $('signinImg').removeAttribute('src')
  $('signinPlaceholder').hidden=false
- $('signinCurrentUrl').value=''
  $('signinModal').hidden=true
  if(sid){
   try{
@@ -220,7 +214,7 @@ async function pollFrame(){
    stopPolling()
    return
   }
-  $('signinCurrentUrl').value=data.url||''
+  if(data.url&&document.activeElement!==$('signinGoUrl'))$('signinGoUrl').value=data.url
   if(data.width)signin.width=data.width
   if(data.height)signin.height=data.height
   if(data.frame_b64){
@@ -246,7 +240,7 @@ async function sendSigninInput(payload){
    return
   }
   const data=await r.json()
-  if(data.url)$('signinCurrentUrl').value=data.url
+  if(data.url&&document.activeElement!==$('signinGoUrl'))$('signinGoUrl').value=data.url
  }catch(e){
   $('signinStatus').textContent='Input error: '+e.message
  }
@@ -269,7 +263,7 @@ $('signinNav').onsubmit=async e=>{
   const data=await r.json().catch(()=>({error:'Failed to start sign-in'}))
   if(!r.ok)throw Error(data.error||'Failed to start sign-in')
   signin.sessionId=data.session_id
-  $('signinCurrentUrl').value=data.url||url
+  $('signinGoUrl').value=data.url||url
   setSigninControls(true)
   $('signinStatus').textContent='Connected. Click inside the page to interact, type, or paste (Ctrl+V). Click Done signing in when finished.'
   $('signinStage').focus()
