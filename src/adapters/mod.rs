@@ -1173,7 +1173,7 @@ impl AdapterRegistry {
                 // Scripts stay on this computer when Blender is installed here.
             } else {
                 return Err(OsMiniError::msg(
-                    "Blender scripts cannot be sent to another computer. Only rendering a .blend file can run on a linked PC.".into(),
+                    "Blender scripts cannot be sent to another computer. Only rendering a .blend file can run on a linked PC.",
                 ));
             }
         }
