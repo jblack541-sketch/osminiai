@@ -149,11 +149,25 @@ pub(super) struct Engine {
 impl Engine {
     pub(super) fn load(model: &Path, library: &Path) -> Result<Self, &'static str> {
         let library = library.canonicalize().map_err(|_| "ONNX Runtime missing")?;
-        let env = ort::init_from(library)
-            .map_err(|_| "Mini voice needs the Microsoft Visual C++ Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe")?
-            .build()
-            .map_err(|_| "ONNX Runtime unavailable")?;
-        let session = Session::builder(&env)
+        static ORT_ENV: std::sync::OnceLock<ort::environment::Environment> =
+            std::sync::OnceLock::new();
+        let env = if let Some(existing) = ORT_ENV.get() {
+            existing
+        } else {
+            let built = ort::init_from(library)
+                .map_err(|_| {
+                    if cfg!(windows) {
+                        "Mini voice needs the Microsoft Visual C++ Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe"
+                    } else {
+                        "ONNX Runtime library failed to load"
+                    }
+                })?
+                .build()
+                .map_err(|_| "ONNX Runtime unavailable")?;
+            let _ = ORT_ENV.set(built);
+            ORT_ENV.get().ok_or("ONNX Runtime unavailable")?
+        };
+        let session = Session::builder(env)
             .map_err(|_| "session unavailable")?
             .with_intra_threads(2)
             .map_err(|_| "thread setup failed")?

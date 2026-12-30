@@ -1,0 +1,74 @@
+name: linux-voice-test
+
+on:
+  push:
+    branches:
+      - "wip/linux-voice"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-voice:
+    name: linux-voice-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify runner architecture
+        shell: bash
+        run: |
+          uname -m
+          test "$(uname -m)" = "${{ matrix.arch }}"
+      - name: Run voice and setup unit tests (offline)
+        run: |
+          cargo test --locked --lib -- companion::team::voice cli::setup
+      - name: Run real Linux Mini voice setup and WAV synthesis test
+        env:
+          OSMINIAI_VOICE_REPORT_OUT: ${{ runner.temp }}/voice-proof/voice-report-${{ matrix.arch }}.json
+          OSMINIAI_VOICE_WAV_OUT: ${{ runner.temp }}/voice-proof/hello-${{ matrix.arch }}.wav
+        run: |
+          unset OSMINIAI_ORT_DYLIB
+          mkdir -p "$RUNNER_TEMP/voice-proof"
+          cargo test --locked --test linux_voice_e2e -- --ignored --nocapture
+          cat "$OSMINIAI_VOICE_REPORT_OUT"
+      - name: "Verify CLI osminiai setup --voice and osminiai doctor --json end-to-end"
+        run: |
+          unset OSMINIAI_ORT_DYLIB
+          cargo build --locked --bin osminiai
+          HOME_DIR="$RUNNER_TEMP/cli-voice-home"
+          mkdir -p "$HOME_DIR"
+          ./target/debug/osminiai --home "$HOME_DIR" setup --voice --json | tee "$RUNNER_TEMP/voice-proof/setup-${{ matrix.arch }}.json"
+          test -f "$HOME_DIR/models/kokoro/libonnxruntime.so"
+          test -f "$HOME_DIR/models/kokoro/kokoro-v1.0.int8.onnx"
+          ./target/debug/osminiai --home "$HOME_DIR" doctor --json | tee "$RUNNER_TEMP/voice-proof/doctor-${{ matrix.arch }}.json"
+          python3 -c '
+          import json, sys
+          setup = json.load(open(sys.argv[1]))
+          assert setup.get("ok") is True and setup.get("voice") == "installed", f"unexpected setup output: {setup}"
+          doc = json.load(open(sys.argv[2]))
+          voice = [c for c in doc["checks"] if c["name"] == "voice"]
+          assert voice and voice[0]["ok"] is True, f"doctor voice check failed: {voice}"
+          print("CLI setup + doctor voice checks OK:", setup, voice[0])
+          ' "$RUNNER_TEMP/voice-proof/setup-${{ matrix.arch }}.json" "$RUNNER_TEMP/voice-proof/doctor-${{ matrix.arch }}.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-voice-report-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/voice-proof/voice-report-${{ matrix.arch }}.json
+            ${{ runner.temp }}/voice-proof/setup-${{ matrix.arch }}.json
+            ${{ runner.temp }}/voice-proof/doctor-${{ matrix.arch }}.json
+          if-no-files-found: warn

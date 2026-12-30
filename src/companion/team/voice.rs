@@ -1,10 +1,20 @@
 //! The watch loop owns playback. A separate worker prepares the model and
 //! synthesizes audio so that mute never waits for inference or downloads.
 mod download;
-pub(crate) fn setup(dir: &std::path::Path) -> crate::Result<()> {
+pub(crate) use download::auto_runtime_supported;
+pub fn runtime_library_path(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    download::runtime_library_path(dir)
+}
+pub fn setup(dir: &std::path::Path) -> crate::Result<()> {
     download::prepare(dir, || true, |_| {})
         .map(drop)
         .map_err(crate::OsMiniError::msg)
+}
+pub fn synthesize_from_dir(dir: &std::path::Path, text: &str) -> crate::Result<Vec<u8>> {
+    let mut engine = download::prepare(dir, || false, |_| {}).map_err(crate::OsMiniError::msg)?;
+    engine
+        .synth(text)
+        .ok_or_else(|| crate::OsMiniError::msg(NO_AUDIO))
 }
 mod kokoro;
 use super::{Attachment, Team, MAX};
@@ -332,10 +342,12 @@ impl Worker {
             self.started = None;
             return;
         }
+        let dir = hub.team().home.join("models/kokoro");
         if mode == "off"
             || (mode == "log" && !log_synth())
             || (cfg!(test) && !log_synth())
-            || (!cfg!(windows) && std::env::var_os("OSMINIAI_ORT_DYLIB").is_none())
+            || (!download::auto_runtime_supported()
+                && download::runtime_library_path(&dir).is_none())
         {
             return;
         }
@@ -356,7 +368,6 @@ impl Worker {
         *state.availability.lock() = Availability::Preparing("Checking Mini's voice…".into());
         let hub = hub.clone();
         std::thread::spawn(move || {
-            let dir = hub.team().home.join("models/kokoro");
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // Preparing prevents new standalone loads. Wait for any in-flight
                 // phone synthesis and take ownership of its engine if present.
@@ -366,7 +377,7 @@ impl Worker {
                     None => download::prepare(
                         &dir,
                         || {
-                            cfg!(windows)
+                            download::auto_runtime_supported()
                                 && !cfg!(test)
                                 && mode != "log"
                                 && !hub.shutdown_requested()

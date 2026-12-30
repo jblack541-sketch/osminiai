@@ -37,11 +37,7 @@ fn user_path(mode: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 fn runtime(dir: &Path) -> bool {
-    if cfg!(windows) {
-        dir.join("onnxruntime.dll").is_file()
-    } else {
-        env::var_os("OSMINIAI_ORT_DYLIB").is_some_and(|p| Path::new(&p).is_file())
-    }
+    team::voice::runtime_library_path(dir).is_some()
 }
 pub(super) async fn checks(home: &Path, report: &mut Value) {
     let path = env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| {
@@ -86,7 +82,11 @@ pub(super) async fn checks(home: &Path, report: &mut Value) {
         "voice",
         runtime(&home.join("models/kokoro")),
         false,
-        "Run osminiai setup --voice or set OSMINIAI_ORT_DYLIB on Unix",
+        if team::voice::auto_runtime_supported() {
+            "Run osminiai setup --voice"
+        } else {
+            "Run osminiai setup --voice or set OSMINIAI_ORT_DYLIB on Unix"
+        },
     );
     let missing = env::var("OSMINIAI_DOCTOR_SIMULATE_NO_VCREDIST").as_deref() == Ok("1");
     if cfg!(windows) || missing {
@@ -192,7 +192,7 @@ pub(super) async fn run(
     }
     if voice {
         let dir = home.join("models/kokoro");
-        if cfg!(windows) || runtime(&dir) {
+        if team::voice::auto_runtime_supported() || runtime(&dir) {
             tokio::task::spawn_blocking(move || team::voice::setup(&dir))
                 .await
                 .map_err(|_| E::msg("Voice setup failed"))??;
@@ -465,5 +465,26 @@ mod tests {
         assert_eq!(result["shortcut"], "skipped");
         assert_eq!(result["autostart"], "installed");
         assert_eq!(result["paths"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn voice_runtime_uses_automatic_library_discovery() {
+        if env::var_os("OSMINIAI_ORT_DYLIB").is_some() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!runtime(tmp.path()));
+
+        #[cfg(target_os = "linux")]
+        {
+            fs::write(tmp.path().join("libonnxruntime.so"), b"\x7fELFstub").unwrap();
+            assert!(runtime(tmp.path()));
+        }
+
+        #[cfg(windows)]
+        {
+            fs::write(tmp.path().join("onnxruntime.dll"), b"MZstub").unwrap();
+            assert!(runtime(tmp.path()));
+        }
     }
 }
