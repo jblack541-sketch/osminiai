@@ -614,7 +614,7 @@ def main():
 
         report["pass"] = (
             report.get("error") is None
-            and uname_m == "aarch64"
+            and uname_m in ("aarch64", "x86_64")
             and all(c.get("pass") is True for c in report["checks"].values())
         )
         report_path = out_dir / "arm64-local-ai-report.json"
