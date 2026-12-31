@@ -1408,7 +1408,10 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
             });
         }
     }
-    drive(
+    let watch_flag = crate::watch::turn_started(&id, &q.message);
+    let watch_id = id.clone();
+    let _watch_busy = crate::watch::BusyMark::enter(&id);
+    let result = drive(
         &s,
         &r,
         Turn {
@@ -1423,8 +1426,13 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
         },
         None,
         send,
+        watch_flag,
     )
-    .await
+    .await;
+    if let Err((_, Json(body))) = &result {
+        crate::watch::turn_failed(&watch_id, body["error"].as_str().unwrap_or("The agent could not finish."));
+    }
+    result
 }
 fn local_capabilities(a: &Agent) -> &'static str {
     if a.tool_mode == "off" {
@@ -1596,7 +1604,13 @@ async fn resume<F: std::future::Future<Output = Response>>(
         }
         Ok((r.clone(), p.turn))
     })?;
-    drive(&s, &r, t, Some(q.approve), send).await
+    let watch_flag = crate::watch::turn_started(&id, t.user["content"].as_str().unwrap_or(""));
+    let _watch_busy = crate::watch::BusyMark::enter(&id);
+    let result = drive(&s, &r, t, Some(q.approve), send, watch_flag).await;
+    if let Err((_, Json(body))) = &result {
+        crate::watch::turn_failed(&id, body["error"].as_str().unwrap_or("The agent could not finish."));
+    }
+    result
 }
 fn is_malformed_tool_call(c: &Value) -> bool {
     let name = c["function"]["name"].as_str().map(str::trim).unwrap_or("");
@@ -1616,6 +1630,7 @@ async fn drive<F: std::future::Future<Output = Response>>(
     mut t: Turn,
     mut decision: Option<bool>,
     mut send: impl FnMut(reqwest::RequestBuilder) -> F,
+    watch_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Json<Value>> {
     let home = &s.kernel.config().home;
     let a = &r.agent;
@@ -1646,7 +1661,12 @@ async fn drive<F: std::future::Future<Output = Response>>(
     let mut finalizing = false;
     let mut local_retried = false;
     let mut escalated_to_cloud = false;
+    let mut stopped = false;
     let reply = loop {
+        if crate::watch::is_cancelled(&watch_flag) {
+            stopped = true;
+            break "Stopped.".into();
+        }
         if let Some(call) = t.queue.front().cloned() {
             let name = call["function"]["name"].as_str().unwrap_or("");
             let args = &call["function"]["arguments"];
@@ -1676,7 +1696,10 @@ async fn drive<F: std::future::Future<Output = Response>>(
                 };
                 tokio::time::timeout(
                     tool_timeout,
-                    tools::execute(s, &t.session, &secrets.text(&a.name), name, args, a),
+                    crate::watch::scope_agent(
+                        &a.id,
+                        tools::execute(s, &t.session, &secrets.text(&a.name), name, args, a),
+                    ),
                 )
                 .await
                 .unwrap_or_else(|_| Err("Tool timed out".into()))
@@ -1707,6 +1730,7 @@ async fn drive<F: std::future::Future<Output = Response>>(
                     }
                 }
             }
+            crate::watch::step_done(&a.id, &step);
             t.steps.push(step);
             if approved == Some(false) {
                 break "Action denied. No further tools ran.".into();
@@ -1792,7 +1816,18 @@ async fn drive<F: std::future::Future<Output = Response>>(
         } else {
             None
         };
-        let send_result = send(req).await;
+        let send_result = tokio::select! {
+            biased;
+            _ = async {
+                while !crate::watch::is_cancelled(&watch_flag) {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            } => {
+                stopped = true;
+                break "Stopped.".into();
+            }
+            v = send(req) => v,
+        };
         drop(ollama_guard);
         let mut data = match send_result {
             Ok(v) => v,
@@ -1892,6 +1927,9 @@ async fn drive<F: std::future::Future<Output = Response>>(
         t.turns
             .push(json!({"role":"assistant","content":m["content"],"tool_calls":normalized}));
     };
+    if stopped {
+        crate::watch::turn_stopped(&a.id);
+    }
     if pending.is_none() && active_local_run && !escalated_to_cloud {
         save_local_note(
             home,

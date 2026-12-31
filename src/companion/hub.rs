@@ -199,6 +199,18 @@ impl CompanionHub {
         (hub, shutdown_rx)
     }
 
+    /// Watch screen: connected-app runs as plain JSON.
+    pub(crate) fn watch_runs(&self) -> serde_json::Value {
+        serde_json::to_value(&*self.runs().lock()).unwrap_or_else(|_| serde_json::json!([]))
+    }
+
+    /// Watch screen: stop one connected-app run.
+    pub(crate) fn watch_stop_run(&self, id: &str) -> Option<bool> {
+        let mut runs = self.runs().lock();
+        let run = runs.iter_mut().find(|r| r.watch_id() == id)?;
+        Some(run.stop().is_ok())
+    }
+
     pub(crate) fn team(&self) -> &super::team::Team {
         &self.inner.team
     }

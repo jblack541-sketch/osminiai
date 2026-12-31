@@ -2113,3 +2113,66 @@ pub(crate) async fn tailnet(State(s): State<DashboardState>, Json(body): Json<Va
     }
     Ok(Json(s.companion.remote().tailnet(action).await))
 }
+
+impl Team {
+    /// Read-only Team bot cards for the Watch screen. Never includes tokens or addresses.
+    pub(crate) fn watch_bots(&self) -> Vec<Value> {
+        self.refresh();
+        let guard = self.log.lock();
+        let Some(log) = guard.as_ref() else { return vec![] };
+        let mut names: Vec<String> = log.bots.keys().cloned().collect();
+        for p in &log.posts {
+            if !names.contains(&p.bot) {
+                names.push(p.bot.clone());
+            }
+        }
+        let now = crate::watch::now_ms();
+        names
+            .into_iter()
+            .map(|name| {
+                let posts: Vec<&Update> = log.posts.iter().filter(|p| p.bot == name).collect();
+                let last = posts.last().copied();
+                let recent = last.is_some_and(|p| now.saturating_sub(p.at) < 10 * 60 * 1000);
+                let needs_you = last.is_some_and(|p| p.needs_you);
+                let status = if needs_you {
+                    "waiting"
+                } else if recent {
+                    "working"
+                } else {
+                    "idle"
+                };
+                let steps: Vec<Value> = posts
+                    .iter()
+                    .rev()
+                    .take(12)
+                    .rev()
+                    .map(|p| json!({"text": p.doing, "ok": true, "at_ms": p.at}))
+                    .collect();
+                let approvals: Vec<Value> = if needs_you {
+                    let p = last.unwrap();
+                    vec![json!({
+                        "kind": "team",
+                        "text": p.question.clone().unwrap_or_else(|| p.doing.clone()),
+                        "answer_in": "Team",
+                    })]
+                } else {
+                    vec![]
+                };
+                json!({
+                    "id": format!("team:{name}"),
+                    "kind": "team",
+                    "name": name,
+                    "status": status,
+                    "task": last.map(|p| p.doing.clone()).unwrap_or_default(),
+                    "steps": steps,
+                    "error": null,
+                    "approvals": approvals,
+                    "screen": null,
+                    "can_stop": false,
+                    "can_open_chat": false,
+                    "updated_ms": last.map(|p| p.at).unwrap_or(0),
+                })
+            })
+            .collect()
+    }
+}

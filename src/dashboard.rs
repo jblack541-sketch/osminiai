@@ -94,7 +94,13 @@ pub async fn ui_page() -> Response {
         DASHBOARD_HTML
             .replace(
                 "</head>",
-                concat!("<style>\n", include_str!("ui_shell.css"), "\n</style></head>"),
+                concat!(
+                    "<style>\n",
+                    include_str!("ui_shell.css"),
+                    "\n</style><style>\n",
+                    include_str!("watch_ui.css"),
+                    "\n</style></head>"
+                ),
             )
             .replace("/* picture picker */", include_str!("chat_pictures.js"))
             .replace("/* share actions */", include_str!("share_actions.js"))
@@ -111,6 +117,8 @@ pub async fn ui_page() -> Response {
                     include_str!("modal_jobs_ui.js"),
                     "\n</script><script>\n",
                     include_str!("ui_shell.js"),
+                    "\n</script><script>\n",
+                    include_str!("watch_ui.js"),
                     "\n</script></body>"
                 ),
             ),

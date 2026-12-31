@@ -331,6 +331,10 @@ impl Kernel {
         self.inner.adapters.read().pool().idle_tab_id().await
     }
 
+    pub(crate) fn adapters_pool(&self) -> std::sync::Arc<crate::adapters::pool::BrowserPool> {
+        self.inner.adapters.read().pool()
+    }
+
     pub fn adapters_list(&self) -> Vec<AdapterInfo> {
         self.inner.adapters.read().list()
     }

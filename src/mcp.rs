@@ -120,6 +120,11 @@ impl McpServer {
             let tool = name.to_owned();
             let result = tokio::task::spawn_blocking(move || crate::desktop_control::call(&home, &tool, args))
                 .await.unwrap_or_else(|_| Err(OsMiniError::msg("desktop worker failed")));
+            if name == "desktop_screenshot" {
+                if let Ok(content) = &result {
+                    crate::watch::note_desktop_frame(content);
+                }
+            }
             return Ok(match result {
                 Ok(content) => json!({"content":[content],"isError":false}),
                 Err(e) => json!({"content":[{"type":"text","text":e.to_string()}],"isError":true}),

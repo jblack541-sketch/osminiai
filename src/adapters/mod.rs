@@ -1495,6 +1495,26 @@ impl CdpSession {
     }
 
     async fn close(mut self) {
+        // Watch screen: remember which agent used the browser and keep a picture
+        // of the page before the tab is handed back (only for agent tool calls).
+        if crate::watch::current_agent().is_some() && self.current_url != "about:blank" {
+            crate::watch::note_browser_use(&self.current_url, self.live_name.as_deref());
+            if let Ok(Ok(mut client)) = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                cdp::CdpClient::connect(&self.page_ws),
+            )
+            .await
+            {
+                if let Ok(Ok(bytes)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    client.capture_jpeg(55),
+                )
+                .await
+                {
+                    crate::watch::note_browser_frame(bytes);
+                }
+            }
+        }
         if self.tab_checked_out {
             if let Some(pool) = &self.pool {
                 pool.release_live_tab_with_telemetry(

@@ -44,6 +44,7 @@ pub mod tools;
 pub mod updater;
 pub mod usage_log;
 pub mod vfs;
+pub mod watch;
 pub mod wasm;
 
 pub use config::{Capabilities, KernelConfig};

@@ -1494,3 +1494,40 @@ mod tests {
         ))
     }
 }
+
+impl BrowserPool {
+    /// Watch screen: take a small picture of a browser tab that is still open,
+    /// without navigating or changing it. Returns the JPEG and the tab URL.
+    pub async fn watch_capture(&self, tab: Option<&str>) -> Option<(Vec<u8>, String)> {
+        let (page_ws, url) = {
+            let inner = self.inner.lock().await;
+            let live = match tab {
+                Some(name) => inner.live_tabs.get(name),
+                None => None,
+            };
+            if let Some(live) = live {
+                (live.page_ws.clone(), live.url.clone())
+            } else {
+                return None;
+            }
+        };
+        if page_ws.is_empty() {
+            return None;
+        }
+        let mut client = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            crate::adapters::cdp::CdpClient::connect(&page_ws),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client.capture_jpeg(55),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        Some((bytes, url))
+    }
+}
