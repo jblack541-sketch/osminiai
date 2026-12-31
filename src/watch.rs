@@ -426,8 +426,10 @@ struct LocalAgent {
 
 fn local_agents(home: &std::path::Path) -> Vec<LocalAgent> {
     let path = home.join("agents").join("agents.json");
+    if !path.exists() {
+        let _ = crate::bots::ensure_default_agents(home);
+    }
     let Ok(data) = std::fs::read(&path) else {
-        // Before any agent is saved, the chat list shows the two starter agents.
         return vec![];
     };
     let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&data) else { return vec![] };
@@ -774,6 +776,19 @@ fn clear_pending(home: &std::path::Path, id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watch_seeds_stable_agents_on_first_read() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = local_agents(home.path());
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].name, "Workspace Assistant");
+        assert_eq!(agents[1].name, "Local Private");
+        assert!(agents[1].private);
+        let again = local_agents(home.path());
+        assert_eq!(agents[0].id, again[0].id);
+        assert_eq!(agents[1].id, again[1].id);
+    }
 
     #[test]
     fn plain_words_for_common_steps() {

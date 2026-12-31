@@ -254,6 +254,7 @@ pub(super) fn error(path: &Path, err: std::io::Error) -> OsMiniError {
 #[cfg(windows)]
 #[derive(Default)]
 pub(super) struct Batch {
+    repair_failure: Option<PathBuf>,
     paths: Vec<(PathBuf, PathBuf)>,
     files: Vec<tempfile::TempPath>,
     dirs: Vec<tempfile::TempDir>,
@@ -371,7 +372,7 @@ impl Batch {
             .join(" ");
         let exe = std::env::current_exe()?;
         let cwd = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-        let job = json!({"files":files,"parent":std::process::id(),"exe":exe,"restart":relaunch,"arguments":arguments,"cwd":cwd});
+        let job = json!({"repairFailure":self.repair_failure,"files":files,"parent":std::process::id(),"exe":exe,"restart":relaunch,"arguments":arguments,"cwd":cwd});
         let shell =
             PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
                 .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
@@ -637,18 +638,72 @@ fn subsystem(path: &Path) -> std::io::Result<u16> {
     Ok(u16::from_le_bytes([pe[92], pe[93]]))
 }
 
+enum RepairGuard {
+    Running,
+    Backoff,
+    Acquired(File),
+}
+
+// The file may outlive the download, but its OS lock cannot. The worker
+// opens a separate exclusive handle before signalling ready, overlapping
+// this lock until the parent exits.
+fn repair_guard(dir: &Path, failure: &Path) -> std::io::Result<RepairGuard> {
+    let open = |name: &str| {
+        fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(name))
+    };
+    let lock = open(".osminiai-repair.lock")?;
+    match lock.try_lock() {
+        Ok(()) => (),
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(RepairGuard::Running),
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+    }
+    #[cfg(windows)]
+    if let Err(e) = open(".osminiai-repair-worker.lock") {
+        if e.raw_os_error() == Some(32) {
+            return Ok(RepairGuard::Running);
+        }
+        return Err(e);
+    }
+    if failure.try_exists()?
+        && failure
+            .metadata()?
+            .modified()?
+            .elapsed()
+            .is_ok_and(|age| age < Duration::from_secs(30))
+    {
+        return Ok(RepairGuard::Backoff);
+    }
+    Ok(RepairGuard::Acquired(lock))
+}
+
+fn verify_repair(dir: &Path, desktop: bool, browser: bool) -> Result<()> {
+    if desktop && subsystem(&dir.join(PROGRAMS[1]))? != 2 {
+        return Err(OsMiniError::Invalid(
+            "Expected a GUI desktop executable".into(),
+        ));
+    }
+    if browser {
+        validate_browser(&dir.join("osminibrowser"))?;
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub async fn startup_repair() -> bool {
-    if std::env::var_os("OSMINIAI_NO_REPAIR").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        return false;
-    }
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
     let Some(dir) = exe.parent() else {
         return false;
     };
+    let name = exe.file_name().unwrap().to_string_lossy();
     let log = |message: &str| {
+        let message = format!("{message} (exe={name})");
         eprintln!("OSminiAI repair: {message}");
         if let Ok(mut file) = fs::OpenOptions::new()
             .create(true)
@@ -658,6 +713,10 @@ pub async fn startup_repair() -> bool {
             let _ = writeln!(file, "{} repair: {message}", chrono::Utc::now());
         }
     };
+    if std::env::var_os("OSMINIAI_NO_REPAIR").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        log("skipped: OSMINIAI_NO_REPAIR");
+        return false;
+    }
     match repair(&exe, dir, &log).await {
         Ok(exit) => exit,
         Err(e) => {
@@ -677,65 +736,111 @@ async fn repair(exe: &Path, dir: &Path, log: &dyn Fn(&str)) -> Result<bool> {
         return Ok(false);
     }
     let tag = format!("v{}", current_version());
-    let stamp = dir.join(format!(".osminiai-repair-{tag}"));
-    if stamp
-        .metadata()
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < Duration::from_secs(900))
-    {
-        return Ok(false);
-    }
-    fs::write(stamp, b"")?;
-    log(&format!(
-        "restoring {tag} (desktop={broken_desktop}, browser={broken_browser})"
-    ));
-    let api = format!(
-        "{}/tags/{tag}",
-        latest_release_url().trim_end_matches("/latest")
-    );
-    let info = fetch_latest_release(&api).await?;
-    if info.tag != tag {
-        return Err(OsMiniError::Invalid("Unexpected repair release tag".into()));
-    }
-    let work = tempfile::tempdir()?;
-    let archive = download_verified_archive(&info, work.path(), |_, _| {}).await?;
-    let cli = extract_osminiai_binary(&archive.archive_path, &work.path().join("release"))?;
-    let root = cli.parent().unwrap();
-    let mut batch = Batch::default();
-    if broken_browser {
-        batch.browser(&root.join("osminibrowser"), dir)?;
-    }
-    if broken_desktop {
-        let source = root.join(PROGRAMS[1]);
-        if subsystem(&source)? != 2 {
-            return Err(OsMiniError::Invalid(
-                "Expected a GUI desktop executable".into(),
-            ));
+    // Ignore legacy empty stamps, which were written before downloading.
+    let failure = dir.join(format!(".osminiai-repair-{tag}.failed"));
+    let _lock = match repair_guard(dir, &failure)? {
+        RepairGuard::Running => {
+            log("skipped: another repair is running");
+            // Don't keep the image locked while the worker tries to replace it.
+            return Ok(true);
         }
-        batch.replace(&desktop, &fs::read(source)?)?;
-    }
-    // Windows may allow renaming the running image. Even then, wait
-    // for the old desktop to exit before launching its GUI replacement.
-    let repairing_self = broken_desktop
-        && exe
-            .file_name()
-            .unwrap()
-            .eq_ignore_ascii_case(std::ffi::OsStr::new(PROGRAMS[1]));
-    if repairing_self {
-        batch.defer(true, exe)?;
-    } else if !batch.finish(true)? {
-        log("repair complete");
+        RepairGuard::Backoff => {
+            log("skipped: 30 second backoff after failure");
+            return Ok(false);
+        }
+        RepairGuard::Acquired(lock) => lock,
+    };
+    let broken_desktop = broken_desktop && matches!(subsystem(&desktop), Ok(3));
+    let broken_browser = broken_browser && validate_browser(&browser).is_err();
+    if !broken_desktop && !broken_browser {
+        log("skipped: already repaired");
         return Ok(false);
     }
-    log("staged for repair and restart after exit");
-    Ok(true)
+    let result = async {
+        log(&format!(
+            "restoring {tag} (desktop={broken_desktop}, browser={broken_browser})"
+        ));
+        let api = format!(
+            "{}/tags/{tag}",
+            latest_release_url().trim_end_matches("/latest")
+        );
+        let info = fetch_latest_release(&api)
+            .await
+            .map_err(|e| OsMiniError::Other(format!("release fetch: {e}")))?;
+        if info.tag != tag {
+            return Err(OsMiniError::Invalid("Unexpected repair release tag".into()));
+        }
+        let work = tempfile::tempdir()?;
+        let archive = download_verified_archive(&info, work.path(), |_, _| {})
+            .await
+            .map_err(|e| OsMiniError::Other(format!("archive download: {e}")))?;
+        let cli = extract_osminiai_binary(&archive.archive_path, &work.path().join("release"))?;
+        let root = cli.parent().unwrap();
+        let mut batch = Batch::default();
+        batch.repair_failure = Some(failure.clone());
+        if broken_browser {
+            batch.browser(&root.join("osminibrowser"), dir)?;
+        }
+        if broken_desktop {
+            let source = root.join(PROGRAMS[1]);
+            if subsystem(&source)? != 2 {
+                return Err(OsMiniError::Invalid(
+                    "Expected a GUI desktop executable".into(),
+                ));
+            }
+            batch.replace(&desktop, &fs::read(source)?)?;
+        }
+        // Windows may allow renaming the running image. Even then, wait
+        // for the old desktop to exit before launching its GUI replacement.
+        let repairing_self = broken_desktop
+            && exe
+                .file_name()
+                .unwrap()
+                .eq_ignore_ascii_case(std::ffi::OsStr::new(PROGRAMS[1]));
+        if repairing_self {
+            batch.defer(true, exe)?;
+        } else if !batch.finish(true)? {
+            verify_repair(dir, broken_desktop, broken_browser)
+                .map_err(|e| OsMiniError::Other(format!("verification after swap: {e}")))?;
+            log("repair complete");
+            return Ok(false);
+        }
+        log("staged for repair and restart after exit");
+        Ok(true)
+    }
+    .await;
+    match result {
+        Ok(exit) => Ok(exit),
+        Err(e) => {
+            log(&format!("failed: {e}"));
+            if let Err(error) = fs::write(failure, b"failed") {
+                log(&format!("failed to record backoff: {error}"));
+            }
+            Ok(false)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_retries_interrupted_downloads_but_serializes_live_attempts() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        fs::write(dir.join(".osminiai-repair-v1.9.12"), b"").unwrap();
+        let failed = dir.join(".osminiai-repair-v1.9.12.failed");
+        let guard = || repair_guard(dir, &failed).unwrap();
+        let RepairGuard::Acquired(lock) = guard() else {
+            panic!()
+        };
+        assert!(matches!(guard(), RepairGuard::Running));
+        drop(lock);
+        assert!(matches!(guard(), RepairGuard::Acquired(_)));
+        fs::write(&failed, b"failed").unwrap();
+        assert!(matches!(guard(), RepairGuard::Backoff));
+    }
 
     // Exercise the actual job boundary. The locker only lets go once
     // Start-Process -Wait returns. The restarted test must survive the worker.
@@ -797,6 +902,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         panic!("missing restart: {:?}", fs::read_to_string(log));
+    }
+
+    #[test]
+    fn completed_repair_requires_gui_and_valid_browser() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let desktop = dir.join(PROGRAMS[1]);
+        let browser = dir.join("osminibrowser");
+        fs::create_dir(&browser).unwrap();
+        fs::write(&desktop, pe_image(3)).unwrap();
+        assert!(verify_repair(dir, true, false).is_err());
+        fs::write(&desktop, pe_image(2)).unwrap();
+        assert!(verify_repair(dir, true, true).is_err());
+        fs::write(browser.join("headless_shell.exe"), pe_image(3)).unwrap();
+        verify_repair(dir, true, true).unwrap();
     }
 
     fn pe_image(kind: u8) -> [u8; 158] {

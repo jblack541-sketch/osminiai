@@ -1,12 +1,12 @@
 # $path is supplied by the encoded launcher. Never evaluate job data as code.
 $ErrorActionPreference = 'Stop'
 $job = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
-if (!$job.files) { exit 1 }
+$exeName = [IO.Path]::GetFileName($job.exe)
 $dir = [IO.Path]::GetDirectoryName($path)
 $log = [IO.Path]::Combine([IO.Path]::GetDirectoryName($job.exe), 'osminiai-update.log')
 function LogMessage($message) {
     try {
-        [IO.File]::AppendAllText($log, ([DateTime]::UtcNow.ToString('o') + " worker=$PID " + $message + [Environment]::NewLine))
+        [IO.File]::AppendAllText($log, ([DateTime]::UtcNow.ToString('o') + " worker=$PID exe=$exeName " + $message + [Environment]::NewLine))
     } catch {}
 }
 function MoveItemExact($item, $source, $destination, $phase) {
@@ -58,7 +58,35 @@ function RestoreBatch($installed, $backups) {
     }
     if ($failed.Count) { throw ($failed -join ', ') }
 }
+# The staged sources passed Rust validation. Confirm the same files arrived
+# intact before removing backups or restarting a potentially damaged image.
+function RepairHashes($files, $property) {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($item in $files) {
+            $root = $item.$property
+            if ($item.directory) {
+                $paths = [IO.Directory]::GetFiles($root, '*', [IO.SearchOption]::AllDirectories)
+                [Array]::Sort($paths, [StringComparer]::Ordinal)
+            } else { $paths = @($root) }
+            foreach ($filePath in $paths) {
+                $stream = [IO.File]::OpenRead($filePath)
+                try {
+                    $relative = $filePath.Substring($root.Length)
+                    $relative + '=' + [Convert]::ToBase64String($hash.ComputeHash($stream))
+                } finally { $stream.Dispose() }
+            }
+        }
+    } finally { $hash.Dispose() }
+}
+$workerLock = $null
+$committed = $false
 try {
+    if (!$job.files) { throw 'Missing swap files' }
+    if ($job.repairFailure) {
+        $lockPath = [IO.Path]::Combine([IO.Path]::GetDirectoryName($job.exe), '.osminiai-repair-worker.lock')
+        $workerLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    }
     $parentProcess = Get-Process -Id $job.parent
     [void]$parentProcess.Handle
     # Publish only after closing the file so the parent can rename it immediately.
@@ -68,7 +96,8 @@ try {
     $exited = $parentProcess.WaitForExit(120000)
     $parentProcess.Dispose()
     $go = [IO.Path]::Combine($dir, 'go')
-    if (![IO.File]::Exists($go)) { exit 1 }
+    if (![IO.File]::Exists($go)) { throw 'Missing swap authorization' }
+    $committed = $true
     try {
         [IO.File]::Delete($go)
         [IO.File]::Delete($path)
@@ -76,6 +105,7 @@ try {
     } catch { LogMessage 'handoff cleanup failed' }
     try {
         if (!$exited) { throw 'Parent did not exit within two minutes.' }
+        if ($job.repairFailure) { $expected = (RepairHashes $job.files 'stage') -join "`n" }
         $deadline = [DateTime]::UtcNow.AddMinutes(2)
         $attempt = 0
         $lastFailure = ''
@@ -94,6 +124,14 @@ try {
                     MoveItemExact $file $file.stage $file.target 'install'
                     $installed = @($file) + $installed
                 }
+                if ($job.repairFailure) {
+                    try {
+                        $actual = (RepairHashes $job.files 'target') -join "`n"
+                        if ($expected -cne $actual) { throw 'Installed files differ from validated files' }
+                    } catch {
+                        throw "verification after swap failed: $($_.Exception.Message)"
+                    }
+                }
                 break
             } catch {
                 $failure = $_.Exception.Message
@@ -102,6 +140,7 @@ try {
                     $lastFailure = $failure
                 }
                 RestoreBatch $installed $backups
+                if ($failure -like 'verification after swap failed:*') { throw $failure }
                 if ([DateTime]::UtcNow -ge $deadline) { throw "timeout after $attempt attempts: $failure" }
                 Start-Sleep -Milliseconds 250
             }
@@ -149,5 +188,11 @@ try {
     }
 } catch {
     LogMessage "failed: $($_.Exception.Message)"
+    if ($committed -and $job.repairFailure) {
+        try { [IO.File]::WriteAllText($job.repairFailure, 'failed') }
+        catch { LogMessage "failed to record backoff: $($_.Exception.Message)" }
+    }
     exit 1
+} finally {
+    if ($workerLock) { $workerLock.Dispose() }
 }

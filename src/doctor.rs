@@ -295,7 +295,11 @@ pub fn human_report(report: &Value) -> String {
             }
         }
     }
-    if let Some(libs) = vrooom.get("required_libs").and_then(Value::as_object) {
+    if let Some(libs) = vrooom
+        .get("required_libs")
+        .and_then(Value::as_object)
+        .filter(|_| str_field("os") == "linux")
+    {
         let mut lib_lines = Vec::new();
         for (lib, resolved) in libs {
             lib_lines.push(format!("{lib}: {}", if resolved == &Value::Bool(true) { "ok" } else { "missing" }));
@@ -453,6 +457,16 @@ mod tests {
             report.get("configured_cpu_renderer").and_then(Value::as_str),
             Some("vrooom")
         );
+    }
+
+    #[test]
+    fn windows_report_omits_linux_libraries() {
+        let mut inputs = GraphicsInputs::synthetic("windows", false);
+        inputs.vrooom = not_applicable_vrooom_status("windows");
+        let text = human_report(&build_report("1.9.21", &inputs));
+        assert!(text.contains("not applicable on windows"));
+        assert!(!text.contains("required libs:"));
+        assert!(!text.contains(".so."));
     }
 
     #[test]

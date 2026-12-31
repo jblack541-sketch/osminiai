@@ -330,6 +330,10 @@ fn db<T>(home: &Dir, write: bool, f: impl FnOnce(&mut Vec<Record>) -> Result<T>)
     }
     Ok(value)
 }
+pub(crate) fn ensure_default_agents(home: &Dir) -> Result<()> {
+    db(home, false, |_| Ok(()))
+}
+
 async fn list(State(s): State<DashboardState>) -> Result<Json<Vec<Agent>>> {
     db(&s.kernel.config().home, false, |rows| {
         Ok(Json(rows.iter().map(|r| r.agent.clone()).collect()))
