@@ -309,7 +309,7 @@ fun UnifiedChatScreen(
                     if (filesToSend.isNotEmpty()) {
                         phoneCall(cfg, store) { it.uploadFiles(active.id, text, filesToSend) }
                     } else {
-                        phoneCall(cfg, store) { it.sendMessage(active.id, text) }
+                        phoneCall(cfg, store) { it.sendMessage(active.id, text, replyTo = null) }
                     }
                     if (overrideText == null) input = ""
                     attached = emptyList()
@@ -526,10 +526,12 @@ fun UnifiedChatScreen(
                 items(allChoices) { choice ->
                     InlineChoiceCard(choice = choice) { opt ->
                         val runChoice: suspend () -> Unit = {
-                            val cfg = config ?: return@InlineChoiceCard
-                            phoneCall(cfg, store) { it.generateMediaFromChoice(opt.payloadJson) }
-                            extraChoice = null
-                            refreshAll()
+                            val cfg = config
+                            if (cfg != null) {
+                                phoneCall(cfg, store) { it.generateMediaFromChoice(opt.payloadJson) }
+                                extraChoice = null
+                                refreshAll()
+                            }
                         }
                         if (opt.paid) {
                             confirmDialog = PendingConfirm(
@@ -547,7 +549,7 @@ fun UnifiedChatScreen(
                 }
             } else if (active?.isTeam == true) {
                 // Team-connected bot thread (keeps existing Team chat, files & Needs-you working)
-                val feed = TeamParser.timeline(teamChat, active.id)
+                val feed = TeamParser.feed(teamChat, active.id)
                 if (feed.isEmpty()) {
                     item { EmptyChatHint(activeName, "Send a message to $activeName on your PC.") }
                 }
