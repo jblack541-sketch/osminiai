@@ -3209,3 +3209,52 @@ body.shell-ready.view-chat #bot-thread article p {
 #updates-popover h2 { margin: 0 0 10px; }
 #updates-popover .row { flex-direction: column; align-items: stretch; }
 #updates-popover[hidden], button[id$="install-update"][hidden] { display: none !important; }
+
+/* Built-in agent */
+#shell-workspace > main[hidden], #shell-auto-agent[hidden] { display: none !important; }
+#shell-auto-agent {
+  flex: 1;
+  min-width: 0;
+  overflow: auto;
+  padding: clamp(12px, 3vw, 32px);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+#shell-auto-agent .auto-card {
+  max-width: 860px;
+  margin: 0 auto 16px;
+  padding: 18px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+#shell-auto-agent h2, #shell-auto-agent summary { margin: 0; font-size: 17px; font-weight: 650; }
+#shell-auto-agent summary { cursor: pointer; }
+#shell-auto-agent details[open] summary { margin-bottom: 14px; }
+#shell-auto-agent .auto-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+#shell-auto-agent :is(textarea, input:not([type=checkbox]), button) {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 9px 13px;
+  font: inherit;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+#shell-auto-agent textarea { margin-top: 14px; resize: vertical; width: 100%; }
+#shell-auto-agent input:not([type=checkbox]) { flex: 1 1 160px; }
+#shell-auto-agent input[type=checkbox] { width: auto; vertical-align: middle; }
+#shell-auto-agent button:enabled { cursor: pointer; }
+#shell-auto-agent button:enabled:hover { border-color: currentColor; }
+#shell-auto-agent button:disabled { opacity: .5; }
+#shell-auto-agent .auto-primary { color: white; background: #3655bc; }
+#shell-auto-agent .auto-provider { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 5px; }
+#shell-auto-agent .auto-provider label { margin-left: auto; }
+#shell-auto-agent .auto-provider span, #shell-auto-agent [role=status] { color: var(--muted); font-size: 13px; }
+#shell-auto-agent .auto-log { max-height: 32vh; overflow: auto; white-space: pre-wrap; line-height: 1.6; margin-top: 10px; }
+#shell-auto-agent .auto-check { width: fit-content; padding: 2px 9px; border-radius: 12px; background: #688af52b; font-size: 13px; }
+#shell-auto-agent .auto-recent { display: grid; gap: 5px; }
+#shell-auto-agent .auto-recent button { text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#shell-auto-agent [role=alert]:not(:empty) { position: sticky; bottom: 0; background: var(--surface); padding: 12px; border: 1px solid #cb7042; }

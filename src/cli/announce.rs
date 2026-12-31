@@ -88,6 +88,7 @@ fn named(label: &str, name: &str) -> String {
 fn summary(command: &Commands) -> Option<[String; 3]> {
     use Commands::*;
     let (verb, object) = match command {
+        Agent { .. } => return None,
         Connect(_)
         | Disconnect(_)
         | Guide { .. }

@@ -1,4 +1,5 @@
 extern crate self as osminiai;
+pub mod agent;
 pub mod cli;
 pub mod connect;
 pub mod guide;

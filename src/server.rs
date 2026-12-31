@@ -89,6 +89,7 @@ pub fn router_with_signin(
     // Keep token controls outside the permissive CORS layer.
     use crate::companion::team;
     let controls = Router::new()
+        .merge(crate::agent::api::routes())
         .merge(crate::bots::routes())
         .merge(crate::watch::routes())
         .merge(crate::modal_jobs::routes())

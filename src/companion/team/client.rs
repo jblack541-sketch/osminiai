@@ -1532,6 +1532,23 @@ fn connection(home: &Path, path: &Path) -> Connection {
         proxy: var("PROXY").or(saved.proxy),
     }
 }
+pub(crate) async fn agent_post(home: &Path, message: &str) -> Result<Option<Value>> {
+    let c = connection(home, &credentials_dir(home).join("connection.json"));
+    if c.validate().is_err() {
+        return Ok(None);
+    }
+    let bot = bot_name(Some("agent".into()), c.bot.clone())?;
+    let mut post = Post {
+        usage: usage_log::today(home, &bot),
+        bot,
+        using_osminiai: Some(true),
+        dedupe_key: Some(uuid::Uuid::new_v4().to_string()),
+        ..prompt(Some(message.into()), false, None, vec![], false)?
+    };
+    redact(&mut post, &crate::secrets::Store::load(home)?)?;
+    c.submit(post, false).await.map(Some)
+}
+
 pub(crate) async fn reachable(home: &Path) -> bool {
     connection(home, &credentials_dir(home).join("connection.json"))
         .request("check", &json!({}), 0)

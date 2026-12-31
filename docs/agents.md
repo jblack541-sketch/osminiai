@@ -111,6 +111,7 @@ Read only the page you need:
 - [Team](agent-team.md): pairing, posts, inbox, routing, outbox, wake, remote access, context box (in v1.9.15) and phone.
 - [Install and maintain](agent-setup.md): installation, connecting clients, servers, updates, rollback, uninstall and usage logging.
 - [Servers and file transfer](agent-servers.md): spare-PC server setup, connecting servers, send, pull, sync, backup, remote control and guides for AI tools.
+- [Built-in multi-model agent](agent.md): `osminiai agent` (`osminiai agent run`, `osminiai agent export`, `osminiai agent providers`, `osminiai agent status`, `osminiai agent resume`), free provider failover, context continuity, and OSminiAI-first tools.
 
 The complete reference for **your installed version** is `osminiai guide --format json`, or the MCP resource `osminiai://guide`. It is long; prefer `osminiai COMMAND --help` or the relevant MCP `tools/list` entry.
 
