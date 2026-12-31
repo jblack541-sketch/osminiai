@@ -270,7 +270,7 @@ impl AdapterRegistry {
             out.push(AdapterInfo {
                 id: format!("custom:{}", detected.name),
                 name: format!("Custom {}", detected.name),
-                available: true,
+                available: detected.runnable,
                 binary: detected.path.clone(),
                 tools: vec!["headless_custom_run".into()],
             });
@@ -1175,6 +1175,16 @@ impl AdapterRegistry {
             return Err(OsMiniError::Policy("blender adapter is disabled".into()));
         }
         let binary = discover_blender(&self.file_config);
+        if binary.is_none() {
+            if let Some(message) = crate::tool_detect::unavailable_for("blender") {
+                let explicit_remote = args["remote"] == true || args.get("peer").is_some();
+                let can_use_remote = tool == "headless_blender_render"
+                    && (explicit_remote || !crate::servers::peers_empty(&self.home));
+                if !can_use_remote {
+                    return Err(OsMiniError::Other(message));
+                }
+            }
+        }
         let stage = StageDir::create(&self.runs_root())?;
         let timeout_ms = self.adapter_timeout(args, "blender");
         let output = arg_str(args, "output").unwrap_or_else(|| "render.png".into());
@@ -1355,9 +1365,15 @@ impl AdapterRegistry {
             .find(|c| c.name == name)
             .cloned()
             .or_else(|| detected_catalog_adapter(&name))
-            .ok_or_else(|| OsMiniError::NotFound(format!("custom adapter {name}")))?;
+            .ok_or_else(|| match crate::tool_detect::unavailable_for(&name) {
+                Some(message) => OsMiniError::Other(message),
+                None => OsMiniError::NotFound(format!("custom adapter {name}")),
+            })?;
         let binary = discover_custom(&self.file_config, &cfg)
-            .ok_or_else(|| OsMiniError::NotFound(format!("binary for custom adapter {name}")))?;
+            .ok_or_else(|| match crate::tool_detect::unavailable_for(&name) {
+                Some(message) => OsMiniError::Other(message),
+                None => OsMiniError::NotFound(format!("binary for custom adapter {name}")),
+            })?;
         let cmd_args = string_array(args, "args");
         custom::check_custom_args(&cfg, &cmd_args)?;
 
@@ -1696,6 +1712,8 @@ fn discover_system_browser(cfg: &AdapterFileConfig) -> Option<PathBuf> {
         &extra,
         &browser_standard_locations(),
     )
+    .filter(|path| crate::tool_detect::adapter_can_run("browser", path))
+    .or_else(|| crate::tool_detect::detected_path("chrome"))
 }
 
 fn discover_headless_shell(cfg: &AdapterFileConfig) -> Option<PathBuf> {
@@ -1802,13 +1820,18 @@ fn discover_blender(cfg: &AdapterFileConfig) -> Option<PathBuf> {
     }
     let override_path = cfg.overrides.get("blender").map(PathBuf::from);
     let extra: Vec<PathBuf> = cfg.extra_paths.iter().map(PathBuf::from).collect();
-    find_binary(
+    let found = find_binary(
         blender_binary_names(),
         override_path.as_deref(),
         &extra,
         &blender_standard_locations(),
-    )
-    .or_else(|| crate::tool_detect::detected_path("blender"))
+    );
+    if let Some(path) = found {
+        if crate::tool_detect::adapter_can_run("blender", &path) {
+            return Some(path);
+        }
+    }
+    crate::tool_detect::detected_path("blender")
 }
 
 
@@ -1832,7 +1855,7 @@ fn detected_catalog_adapter(name: &str) -> Option<discover::CustomAdapterConfig>
 fn discover_custom(cfg: &AdapterFileConfig, custom: &CustomAdapterConfig) -> Option<PathBuf> {
     if let Some(over) = cfg.overrides.get(&custom.name) {
         let path = PathBuf::from(over);
-        if discover::is_executable(&path) {
+        if discover::is_executable(&path) && crate::tool_detect::adapter_can_run(&custom.name, &path) {
             return Some(path);
         }
     }
@@ -1848,9 +1871,11 @@ fn discover_custom(cfg: &AdapterFileConfig, custom: &CustomAdapterConfig) -> Opt
         None
     };
     if let Some(found) = find_binary(&names, override_ref, &extra, &[]) {
-        return Some(found);
+        if crate::tool_detect::adapter_can_run(&custom.name, &found) {
+            return Some(found);
+        }
     }
-    // No portable copy: use a copy already installed on this computer.
+    // No portable copy: use a working copy already installed on this computer.
     crate::tool_detect::detected_path(&custom.name)
 }
 
@@ -2018,6 +2043,48 @@ pub(crate) fn spawn_browser_daemon(
 }
 
 pub(crate) async fn spawn_adapter(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    timeout_ms: u64,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> Result<ExecOut> {
+    if crate::tool_detect::is_silent_blender_launcher(program) {
+        // The Store launcher discards Blender's console output. Redirect it to
+        // temporary files inside Blender and return those contents.
+        let logs = tempfile::Builder::new().prefix("osminiai-blender-").tempdir()?;
+        let out_path = logs.path().join("stdout.txt");
+        let err_path = logs.path().join("stderr.txt");
+        let adapted = blender::silent_launcher_args(args, &out_path, &err_path)?;
+        let mut exec = spawn_adapter_inner(program, &adapted, cwd, timeout_ms, stdout_limit, stderr_limit).await?;
+        let read = |p: &Path, limit: usize| -> String {
+            use std::io::Read;
+            let mut data = Vec::new();
+            if let Ok(f) = std::fs::File::open(p) {
+                let _ = f.take(limit as u64).read_to_end(&mut data);
+            }
+            String::from_utf8_lossy(&data).into_owned()
+        };
+        let out = read(&out_path, stdout_limit);
+        let err = read(&err_path, stderr_limit);
+        if !out.is_empty() {
+            exec.stdout.push_str(&out);
+        }
+        if !err.is_empty() {
+            exec.stderr.push_str(&err);
+        }
+        if !out_path.exists() && exec.status == 0 {
+            return Err(OsMiniError::Other(
+                "The Microsoft Store version of Blender closed without running the background job. Install a portable copy of blender in Tools.".into(),
+            ));
+        }
+        return Ok(exec);
+    }
+    spawn_adapter_inner(program, args, cwd, timeout_ms, stdout_limit, stderr_limit).await
+}
+
+async fn spawn_adapter_inner(
     program: &Path,
     args: &[String],
     cwd: &Path,

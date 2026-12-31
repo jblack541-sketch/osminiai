@@ -3979,13 +3979,22 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
       (catalog.tools || []).forEach((tool) => {
         const tr = document.createElement("tr");
         let status;
-        if (tool.installed) {
+        if (tool.installed && tool.portable_runnable === false) {
+          status = "<span class='pill warn'>Portable copy installed — OSminiAI couldn't start it</span>"
+            + "<div class='muted'>" + escapeHtml(tool.portable_path || "") + "</div>"
+            + (tool.found_runnable === true ? "<div class='muted'>The copy already on this PC can be used: " + escapeHtml(tool.found_path || "") + "</div>" : "");
+        } else if (tool.installed) {
           status = "<span class='pill'>Portable copy installed</span>";
-        } else if (tool.found_on_pc) {
+        } else if (tool.found_on_pc && tool.found_runnable === true) {
           status = "<span class='pill'>Found on this PC</span>"
             + "<div class='muted'>" + escapeHtml(tool.found_version || "Version not reported") + "</div>"
             + "<div class='muted'>" + escapeHtml(tool.found_path || "") + "</div>"
             + "<div class='muted'>Used by default" + (tool.found_source ? " · " + escapeHtml(tool.found_source) : "") + "</div>";
+        } else if (tool.found_on_pc) {
+          status = "<span class='pill warn'>" + escapeHtml(tool.found_error || "Found on this PC — OSminiAI couldn't start it") + "</span>"
+            + (tool.found_version ? "<div class='muted'>" + escapeHtml(tool.found_version) + "</div>" : "")
+            + "<div class='muted'>" + escapeHtml(tool.found_path || "") + "</div>"
+            + "<div class='muted'>Not used. Install a portable copy to use " + escapeHtml(tool.name) + " in OSminiAI.</div>";
         } else {
           status = "<span class='pill off'>Not installed</span>";
         }
@@ -3996,9 +4005,10 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
         preview.textContent = "Dry Run";
         preview.addEventListener("click", () => installCatalogTool(tool.name, true));
         const install = document.createElement("button");
-        const foundOnly = !tool.installed && tool.found_on_pc;
+        const foundOnly = !tool.installed && tool.found_on_pc && tool.found_runnable === true;
+        const blocked = !tool.installed && tool.found_on_pc && !foundOnly;
         install.className = foundOnly ? "ghost" : "primary";
-        install.textContent = tool.installed ? "Reinstall" : foundOnly ? "Install portable copy" : "Install";
+        install.textContent = tool.installed ? "Reinstall" : foundOnly || blocked ? "Install portable copy" : "Install";
         install.addEventListener("click", () => installCatalogTool(tool.name, false));
         if (foundOnly) {
           const use = document.createElement("button");
@@ -4064,7 +4074,9 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
       body.replaceChildren();
       (adapters.adapters || []).forEach((adapter) => {
         const tr = document.createElement("tr");
-        const status = adapter.available ? "<span class='pill'>Available</span>" : "<span class='pill off'>Not found</span>";
+        const status = adapter.available ? "<span class='pill'>Available</span>"
+          : adapter.message ? "<span class='pill warn'>" + escapeHtml(adapter.message) + "</span>"
+          : "<span class='pill off'>Not found</span>";
         tr.innerHTML =
           "<td>" + escapeHtml(adapter.name) + "<div class='muted'>" + escapeHtml((adapter.tools || []).join(", ")) + "</div></td>" +
           "<td>" + status + "</td>" +

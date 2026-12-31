@@ -512,10 +512,13 @@ pub fn catalog_status_with(home: &Path, rescan: bool) -> Vec<Value> {
                 "apt_pkg": entry.apt_pkg,
                 "installed": is_installed,
                 "portable_path": portable.map(|t| t.binary.clone()),
+                "portable_runnable": portable.map(|t| crate::tool_detect::adapter_can_run(&entry.name, Path::new(&t.binary))),
                 "found_on_pc": found.is_some(),
                 "found_path": found.and_then(|d| d.path.clone()),
                 "found_version": found.and_then(|d| d.version.clone()),
                 "found_source": found.and_then(|d| d.source.clone()),
+                "found_runnable": found.map(|d| d.runnable).unwrap_or(false),
+                "found_error": found.and_then(|d| d.launch_error.clone()),
                 "os": current_os(),
             })
         })
@@ -532,7 +535,10 @@ pub fn use_detected_tool(home: &Path, name: &str) -> Result<Value> {
         .find(|e| e.name == name)
         .ok_or_else(|| OsMiniError::NotFound(format!("catalog tool {name}")))?;
     let path = crate::tool_detect::detected_path(name)
-        .ok_or_else(|| OsMiniError::NotFound(format!("{name} was not found on this PC")))?;
+        .ok_or_else(|| match crate::tool_detect::unavailable_for(name) {
+            Some(message) => OsMiniError::Invalid(message),
+            None => OsMiniError::NotFound(format!("{name} was not found on this PC")),
+        })?;
     let adapter = entry.adapter.clone().unwrap_or_else(|| name.to_string());
     if adapter == "blender" || adapter == "browser" {
         crate::adapters::discover::set_adapter_override(home, &adapter, &path)?;

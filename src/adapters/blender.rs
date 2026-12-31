@@ -188,6 +188,48 @@ set_device(device)
     )
 }
 
+/// Add a Python startup step that captures output from the Microsoft Store launcher.
+pub(crate) fn silent_launcher_args(args: &[String], out: &Path, err: &Path) -> Result<Vec<String>> {
+    // JSON strings are valid Python strings for these paths when written as ASCII
+    // or with forward slashes; keep non-ASCII characters escaped.
+    fn py(path: &Path) -> String {
+        let text = dunce::simplified(path).to_string_lossy().replace('\\', "/");
+        let mut encoded = String::from("\"");
+        for c in text.chars() {
+            match c {
+                '"' => encoded.push_str("\\\""),
+                c if c.is_ascii() && !c.is_control() => encoded.push(c),
+                c => encoded.push_str(&format!("\\U{:08x}", c as u32)),
+            }
+        }
+        encoded.push('"');
+        encoded
+    }
+    let o = py(out);
+    let e = py(err);
+    let expr = format!(
+        "import os, sys\n\
+for _fd, _p, _n in ((1, {o}, 'stdout'), (2, {e}, 'stderr')):\n\
+    _h = os.open(_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)\n\
+    try:\n        os.dup2(_h, _fd)\n    except OSError:\n        pass\n\
+    setattr(sys, _n, os.fdopen(_h, 'w', buffering=1, encoding='utf-8', errors='replace'))\n"
+    );
+    let mut result: Vec<String> = vec![
+        "-b".into(),
+        "--python-expr".into(),
+        expr,
+    ];
+    // Blender reloads no Python state when opening a file, but re-run the capture
+    // after loading a scene in case the scene changed output. Keep the user's order.
+    result.extend(args.iter().cloned());
+    if !args.iter().take_while(|a| a.as_str() != "--").any(|a| a == "-b" || a == "--background") {
+        return Err(OsMiniError::Invalid(
+            "The Microsoft Store version of Blender is only started in background mode.".into(),
+        ));
+    }
+    Ok(result)
+}
+
 fn normalize_engine(raw: &str) -> Result<String> {
     match raw.trim().to_ascii_uppercase().as_str() {
         "EEVEE" | "BLENDER_EEVEE" | "BLENDER_EEVEE_NEXT" => Ok("EEVEE".into()),

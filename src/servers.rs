@@ -676,7 +676,8 @@ async fn execute_render(home: &Path, job: &Path, b: &Value, peer: &str, linked: 
     }
     let output = path("output")?.unwrap_or("render.png");
     let binary = crate::adapters::discover_blender_for_home(home)
-        .ok_or_else(|| E::msg("Blender is not installed on this computer."))?;
+        .ok_or_else(|| E::msg(crate::tool_detect::unavailable_for("blender")
+            .unwrap_or_else(|| "Blender is not installed on this computer.".into())))?;
     let job = fs::canonicalize(job)?;
     let checked = |rel: &str| -> Result<PathBuf> {
         let p = resolve(&job, &Node::default(), rel, true).map_err(E::msg)?;
@@ -1082,6 +1083,11 @@ pub(crate) fn run_remote_blender(
     local_inputs: &[(String, PathBuf)], out_dir: &Path,
 ) -> Result<Value> {
     let Some((peer, _)) = find_render_peer(home, peer_name)? else {
+        if !local_has_blender(home) {
+            if let Some(message) = crate::tool_detect::unavailable_for("blender") {
+                return Err(E::msg(message));
+            }
+        }
         return Err(E::msg(if !local_has_blender(home) {
             "This computer has no Blender installed and no linked PC with Blender and remote rendering enabled was found. On the PC run 'osminiai servers link-code' and 'osminiai servers allow-render on'. Copy the code file privately here and run 'osminiai servers add --name pc --code-file link-code.txt'."
         } else {

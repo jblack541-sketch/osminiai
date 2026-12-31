@@ -559,8 +559,22 @@ async fn info(State(state): State<AppState>) -> Json<Value> {
 }
 
 async fn adapters(State(state): State<AppState>) -> Json<Value> {
+    let adapters: Vec<Value> = state.kernel.adapters_list().into_iter().map(|adapter| {
+        let message = if adapter.available {
+            None
+        } else {
+            let name = adapter.id.strip_prefix("custom:").unwrap_or(&adapter.id);
+            let name = if name == "browser" { "chrome" } else { name };
+            crate::tool_detect::unavailable_for(name)
+        };
+        let mut value = json!(adapter);
+        if let Some(message) = message {
+            value["message"] = json!(message);
+        }
+        value
+    }).collect();
     Json(json!({
-        "adapters": state.kernel.adapters_list(),
+        "adapters": adapters,
         "mounts": state.kernel.mounts_list(),
         "timeouts": state.kernel.adapter_timeouts(),
     }))

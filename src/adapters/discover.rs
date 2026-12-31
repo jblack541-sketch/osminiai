@@ -101,14 +101,17 @@ pub fn set_adapter_override(home: &Path, name: &str, binary: &Path) -> Result<Ad
     if name.is_empty() {
         return Err(OsMiniError::Invalid("adapter name is required".into()));
     }
-    if !is_executable(binary) && !binary.is_file() {
+    if !is_executable(binary) && !binary.is_file() && !(cfg!(windows) && binary.symlink_metadata().is_ok()) {
         return Err(OsMiniError::NotFound(format!(
             "adapter binary {}",
             binary.display()
         )));
     }
     let mut cfg = load_adapter_config(home);
-    let stored = if binary.exists() {
+    let alias = cfg!(windows)
+        && binary.to_string_lossy().to_ascii_lowercase().replace('/', "\\")
+            .contains("\\microsoft\\windowsapps\\");
+    let stored = if binary.exists() && !alias {
         std::fs::canonicalize(binary)
             .unwrap_or_else(|_| binary.to_path_buf())
             .display()
