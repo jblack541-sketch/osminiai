@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -431,10 +432,22 @@ class OwnerEmulatorE2eTest {
         }
         val helperAgent = unified.agents.first { it.name == "Helper Bot" && it.isBuiltin }
 
-        // Prepare a valid 1x1 PNG for the photo picker
-        val pngBytes = Base64.getDecoder().decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
-        )
+        // Prepare a landscape test image for the photo picker
+        val fixture = android.graphics.Bitmap.createBitmap(480, 240, android.graphics.Bitmap.Config.ARGB_8888)
+        fixture.eraseColor(android.graphics.Color.rgb(34, 92, 117))
+        val canvas = android.graphics.Canvas(fixture)
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        paint.color = android.graphics.Color.rgb(255, 211, 105)
+        canvas.drawCircle(365f, 65f, 35f, paint)
+        paint.color = android.graphics.Color.rgb(45, 150, 120)
+        canvas.drawRect(0f, 160f, 480f, 240f, paint)
+        paint.color = android.graphics.Color.WHITE
+        paint.textSize = 38f
+        canvas.drawText("Phone photo", 30f, 125f, paint)
+        val photoBytes = java.io.ByteArrayOutputStream()
+        fixture.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, photoBytes)
+        fixture.recycle()
+        val pngBytes = photoBytes.toByteArray()
         val sharedDir = File(targetContext.cacheDir, "shared").apply { mkdirs() }
         val photoFile = File(sharedDir, "phone-shot.png")
         photoFile.writeBytes(pngBytes)
@@ -481,7 +494,7 @@ class OwnerEmulatorE2eTest {
                 Espresso.closeSoftKeyboard()
                 composeRule.onNodeWithTag("chat_send_button").assertIsEnabled().performClick()
                 composeRule.waitUntil(25_000) {
-                    composeRule.onAllNodesWithText("Check this photo", substring = true)
+                    composeRule.onAllNodesWithText("Mock reply from Helper Bot: got 'Check this photo", substring = true)
                         .fetchSemanticsNodes().isNotEmpty()
                 }
                 composeRule.waitForIdle()
@@ -505,7 +518,14 @@ class OwnerEmulatorE2eTest {
                     helperGet("/screencap?name=builtin-chat-missing-image-approval.png")
                     throw t
                 }
+                composeRule.waitUntil(15_000) {
+                    composeRule.onAllNodesWithContentDescription("generated-art.png").fetchSemanticsNodes().isNotEmpty()
+                }
                 composeRule.waitForIdle()
+                composeRule.onNodeWithText("generated-art.png").assertIsDisplayed()
+                composeRule.onNodeWithContentDescription("generated-art.png").assertIsDisplayed()
+                composeRule.onNodeWithTag("inline_allow_button").assertIsDisplayed()
+                composeRule.onNodeWithTag("inline_deny_button").assertIsDisplayed()
                 assertTrue(helperGet("/screencap?name=builtin-chat-image-approval.png").getBoolean("ok"))
 
                 // Tap inline Allow and confirm
@@ -524,7 +544,7 @@ class OwnerEmulatorE2eTest {
                 composeRule.waitUntil(25_000) {
                     composeRule.onAllNodesWithTag("inline_deny_button").fetchSemanticsNodes().isNotEmpty()
                 }
-                composeRule.onNodeWithTag("inline_deny_button").performClick()
+                composeRule.onNodeWithTag("inline_deny_button").assertIsDisplayed().performClick()
                 composeRule.waitUntil(10_000) {
                     composeRule.onAllNodesWithText("Yes, deny").fetchSemanticsNodes().isNotEmpty()
                 }

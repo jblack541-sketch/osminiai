@@ -103,7 +103,9 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -327,32 +329,41 @@ fun UnifiedChatScreen(
         }
     }
 
-    // Keep the newest message and any inline approval or choice card in view.
-    // scrollToItem alone pins the last item to the top, which pushes the item
-    // just above it (for example a generated image) off the top of the screen.
-    // After that, scroll by whatever still sticks out past the bottom edge.
-    // Re-run when item sizes change too: an image finishes loading after the
-    // item count is already final, grows the card, and can push the approval
-    // card below the composer.
-    LaunchedEffect(selectedAgent?.id) {
-        snapshotFlow {
-            val info = listState.layoutInfo
-            buildString {
-                append(info.totalItemsCount)
-                info.visibleItemsInfo.forEach { item ->
-                    append('|').append(item.index).append(':').append(item.size)
-                }
-            }
-        }.collect {
-            val count = listState.layoutInfo.totalItemsCount
-            if (count > 0) {
-                listState.scrollToItem(count - 1)
+    // Follow new content only. Watching layout itself made every manual scroll
+    // jump back to the bottom and could scroll during layout.
+    val chatContentKey = listOf<Any?>(
+        selectedAgent?.id,
+        selectedAgent?.kind,
+        builtinSnapshot?.let {
+            listOf<Any?>(
+                it.messages.size,
+                it.messages.lastOrNull(),
+                it.pendingApproval?.id,
+                it.gateApprovals.map { approval -> approval.id },
+                it.mediaChoices,
+                it.mediaJobs,
+            )
+        },
+        if (selectedAgent?.isTeam == true) teamChat else null,
+        extraChoice,
+        sending,
+        error,
+    )
+    LaunchedEffect(chatContentKey) {
+        // Wait until the new content and any approval panel have been laid out.
+        withFrameNanos { }
+        withFrameNanos { }
+        val count = listState.layoutInfo.totalItemsCount
+        if (count > 0) {
+            listState.scrollToItem(count - 1)
+            withFrameNanos { }
+            var attempts = 0
+            while (listState.canScrollForward && attempts < 5) {
                 val info = listState.layoutInfo
-                val last = info.visibleItemsInfo.lastOrNull()
-                if (last != null) {
-                    val overflow = (last.offset + last.size) - info.viewportEndOffset
-                    if (overflow > 0) listState.scrollBy(overflow.toFloat())
-                }
+                val viewport = (info.viewportEndOffset - info.viewportStartOffset).coerceAtLeast(1)
+                listState.scrollBy(viewport.toFloat() * 2f)
+                withFrameNanos { }
+                attempts++
             }
         }
     }
@@ -447,7 +458,7 @@ fun UnifiedChatScreen(
         // Message Thread
         LazyColumn(
             state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
+            modifier = Modifier.weight(1f).fillMaxWidth().testTag("chat_messages"),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -478,76 +489,6 @@ fun UnifiedChatScreen(
                             }
                         }
                     }
-                }
-                // Inline built-in tool approval card
-                val pend = snap?.pendingApproval
-                if (pend != null) {
-                    item {
-                        InlineApprovalCard(
-                            title = "Permission needed: ${pend.tool}",
-                            summary = pend.summary.ifBlank { pend.message },
-                            paidNote = null,
-                            onAllow = {
-                                confirmDialog = PendingConfirm(
-                                    title = "Allow ${pend.tool}?",
-                                    body = pend.summary.ifBlank { "Let $activeName run this step?" },
-                                    confirmLabel = "Yes, allow",
-                                    action = {
-                                        val cfg = config ?: return@PendingConfirm
-                                        phoneCall(cfg, store) { it.decideBuiltinApproval(active.id, pend.id, true) }
-                                        refreshAll()
-                                    },
-                                )
-                            },
-                            onDeny = {
-                                confirmDialog = PendingConfirm(
-                                    title = "Deny ${pend.tool}?",
-                                    body = "Stop this step and tell $activeName not to run it?",
-                                    confirmLabel = "Yes, deny",
-                                    action = {
-                                        val cfg = config ?: return@PendingConfirm
-                                        phoneCall(cfg, store) { it.decideBuiltinApproval(active.id, pend.id, false) }
-                                        refreshAll()
-                                    },
-                                )
-                            },
-                        )
-                    }
-                }
-                // Inline gate / paid-cloud approval cards
-                items(snap?.gateApprovals.orEmpty(), key = { "gate_" + it.id }) { item ->
-                    val priceNote = if (item.paid && item.estimatedCostUsd != null) {
-                        String.format("Estimated cost: $%.2f", item.estimatedCostUsd)
-                    } else if (item.paid) "Paid service" else null
-                    InlineApprovalCard(
-                        title = if (item.paid) "Paid option needs your OK" else "Approval needed",
-                        summary = item.summary.ifBlank { item.kind },
-                        paidNote = priceNote,
-                        onAllow = {
-                            confirmDialog = PendingConfirm(
-                                title = "Approve this?",
-                                body = item.summary.ifBlank { item.kind },
-                                confirmLabel = "Yes, approve",
-                                action = {
-                                    val cfg = config ?: return@PendingConfirm
-                                    phoneCall(cfg, store) { it.decideApproval(item.id, true) }
-                                    refreshAll()
-                                },
-                            )
-                        },
-                        onDeny = {
-                            confirmDialog = PendingConfirm(
-                                title = "Deny this?",
-                                body = item.summary.ifBlank { item.kind },
-                                confirmLabel = "Yes, deny",
-                                action = {
-                                    val cfg = config ?: return@PendingConfirm
-                                    phoneCall(cfg, store) { it.decideApproval(item.id, false) }
-                                    refreshAll()
-                                },
-                            )
-                        },
-                    )
                 }
                 // Inline media choice cards before paid
                 val allChoices = buildList {
@@ -600,6 +541,91 @@ fun UnifiedChatScreen(
                         Spacer(Modifier.width(8.dp))
                         Text("$activeName is replying…", color = MiniColors.Muted, fontSize = 12.sp)
                     }
+                }
+            }
+            item(key = "chat_bottom_anchor") {
+                Spacer(Modifier.height(1.dp))
+            }
+        }
+
+        // Pending decisions stay above the composer, even while images load.
+        val snap = builtinSnapshot
+        if (active?.isBuiltin == true && (snap?.pendingApproval != null || !snap?.gateApprovals.isNullOrEmpty())) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 280.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                // Inline built-in tool approval card
+                val pend = snap?.pendingApproval
+                if (pend != null) {
+                        InlineApprovalCard(
+                            title = "Permission needed: ${pend.tool}",
+                            summary = pend.summary.ifBlank { pend.message },
+                            paidNote = null,
+                            onAllow = {
+                                confirmDialog = PendingConfirm(
+                                    title = "Allow ${pend.tool}?",
+                                    body = pend.summary.ifBlank { "Let $activeName run this step?" },
+                                    confirmLabel = "Yes, allow",
+                                    action = {
+                                        val cfg = config ?: return@PendingConfirm
+                                        phoneCall(cfg, store) { it.decideBuiltinApproval(active.id, pend.id, true) }
+                                        refreshAll()
+                                    },
+                                )
+                            },
+                            onDeny = {
+                                confirmDialog = PendingConfirm(
+                                    title = "Deny ${pend.tool}?",
+                                    body = "Stop this step and tell $activeName not to run it?",
+                                    confirmLabel = "Yes, deny",
+                                    action = {
+                                        val cfg = config ?: return@PendingConfirm
+                                        phoneCall(cfg, store) { it.decideBuiltinApproval(active.id, pend.id, false) }
+                                        refreshAll()
+                                    },
+                                )
+                            },
+                        )
+                }
+                // Inline gate / paid-cloud approval cards
+                snap?.gateApprovals.orEmpty().forEach { item ->
+                    val priceNote = if (item.paid && item.estimatedCostUsd != null) {
+                        String.format("Estimated cost: $%.2f", item.estimatedCostUsd)
+                    } else if (item.paid) "Paid service" else null
+                    InlineApprovalCard(
+                        title = if (item.paid) "Paid option needs your OK" else "Approval needed",
+                        summary = item.summary.ifBlank { item.kind },
+                        paidNote = priceNote,
+                        onAllow = {
+                            confirmDialog = PendingConfirm(
+                                title = "Approve this?",
+                                body = item.summary.ifBlank { item.kind },
+                                confirmLabel = "Yes, approve",
+                                action = {
+                                    val cfg = config ?: return@PendingConfirm
+                                    phoneCall(cfg, store) { it.decideApproval(item.id, true) }
+                                    refreshAll()
+                                },
+                            )
+                        },
+                        onDeny = {
+                            confirmDialog = PendingConfirm(
+                                title = "Deny this?",
+                                body = item.summary.ifBlank { item.kind },
+                                confirmLabel = "Yes, deny",
+                                action = {
+                                    val cfg = config ?: return@PendingConfirm
+                                    phoneCall(cfg, store) { it.decideApproval(item.id, false) }
+                                    refreshAll()
+                                },
+                            )
+                        },
+                    )
                 }
             }
         }
@@ -879,13 +905,19 @@ private fun InlineMediaCard(
         modifier = Modifier.fillMaxWidth().testTag("media_card_" + media.name),
     ) {
         Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            if (media.image && bmp != null) {
-                Image(
-                    bitmap = bmp!!.asImageBitmap(),
-                    contentDescription = media.name,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 220.dp).clip(RoundedCornerShape(8.dp)),
-                )
+            if (media.image) {
+                // Reserve the same space before and after loading so later messages don't jump.
+                val current = bmp
+                if (current != null) {
+                    Image(
+                        bitmap = current.asImageBitmap(),
+                        contentDescription = media.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxWidth().height(120.dp).clip(RoundedCornerShape(8.dp)),
+                    )
+                } else {
+                    Box(Modifier.fillMaxWidth().height(120.dp).clip(RoundedCornerShape(8.dp)))
+                }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
@@ -895,7 +927,10 @@ private fun InlineMediaCard(
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(Modifier.width(6.dp))
-                Text(media.name, color = MiniColors.Text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                val displayName = if (media.path.replace('\\', '/').contains("/phone-chat-uploads/"))
+                    media.name.replace(Regex("^[0-9a-f]{32}-"), "")
+                else media.name
+                Text(displayName, color = MiniColors.Text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }

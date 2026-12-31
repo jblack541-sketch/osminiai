@@ -404,15 +404,21 @@ def make_helper_handler(state: HelperState):
                 img_path.write_bytes(make_png(120, 80, (155, 107, 255)))
                 agents_file = state.home_dir / "agents" / "agents.json"
                 rows = json.loads(agents_file.read_text(encoding="utf-8"))
+                found = False
                 for row in rows:
                     if row.get("agent", {}).get("name") == "Helper Bot":
+                        found = True
                         row.setdefault("messages", []).append({
                             "role": "assistant",
                             "content": "Here is your generated image.",
                             "files": [str(img_path)],
                         })
                         break
-                agents_file.write_text(json.dumps(rows), encoding="utf-8")
+                if not found:
+                    return self.send_json(500, {"ok": False, "error": "Helper Bot not found while seeding media"})
+                temp_agents = agents_file.with_suffix(".json.seed-tmp")
+                temp_agents.write_text(json.dumps(rows), encoding="utf-8")
+                temp_agents.replace(agents_file)
                 return self.send_json(200, {"ok": True, "name": "generated-art.png", "path": str(img_path)})
 
             if parsed.path == "/trigger-approval":
