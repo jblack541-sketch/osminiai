@@ -1913,6 +1913,29 @@
         }, 80);
       }
 
+      // Fresh setups with no AI yet: turn the technical "start the router" error into plain next steps,
+      // and if the user asked for an image or video, show the same setup choices as the + menu.
+      function explainNoAiChatFailure(agentId, sentMessage, errText) {
+        if (!botStatusEl) return;
+        var active = activeAgentObj();
+        if (!active || active.id !== agentId) return;
+        var raw = String(errText || "") + " " + String(botStatusEl.textContent || "");
+        var noAi = /start-router|Start Ollama|Ollama is not running|router key|No AI is set up|connection refused|error sending request/i.test(raw);
+        if (!noAi) return;
+        var intent = detectMediaIntent(sentMessage || "");
+        if (intent && typeof renderMediaSetupChoicesCard === "function") {
+          botStatusEl.textContent = "";
+          renderMediaSetupChoicesCard(intent.category, "No AI is set up to make this yet. Choose how to set it up:");
+          var input = $("bot-input");
+          if (input && input.value.trim() === String(sentMessage || "").trim()) {
+            input.value = "";
+            if (window.resizeChatComposer) window.resizeChatComposer();
+          }
+          return;
+        }
+        botStatusEl.textContent = "No AI is connected yet, so this agent can't reply. Open AI setup to connect a free online AI key or start private chat (Ollama) on this PC. Your message is still in the box.";
+      }
+
       function renderMediaSetupChoicesCard(category, errText) {
         if (!botThreadEl) return;
         var a = activeAgentObj();
@@ -2793,6 +2816,9 @@
               if (!res.ok) {
                 syncMediaJobs();
                 syncInlineApprovals();
+                res.clone().text().then(function (errText) {
+                  setTimeout(function () { explainNoAiChatFailure(agentId, sentMessage, errText); }, 120);
+                }).catch(function () {});
                 return;
               }
               res.clone().json().then(function (data) {
