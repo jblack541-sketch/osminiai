@@ -692,7 +692,10 @@ pub(super) struct Run {
     status: &'static str,
 }
 impl Run {
-    fn stop(&mut self) -> io::Result<()> {
+    pub(crate) fn watch_id(&self) -> &str {
+        &self.id
+    }
+    pub(crate) fn stop(&mut self) -> io::Result<()> {
         if self.status == "running" {
             #[cfg(unix)]
             if unsafe { libc::kill(-(self.pid as i32), libc::SIGKILL) } != 0 {

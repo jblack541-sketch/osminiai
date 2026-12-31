@@ -89,6 +89,7 @@ pub fn router_with_signin(
     use crate::companion::team;
     let controls = Router::new()
         .merge(crate::bots::routes())
+        .merge(crate::watch::routes())
         .merge(crate::modal_jobs::routes())
         .merge(crate::servers::routes())
         .route("/api/team",get(team::view).post(team::settings))

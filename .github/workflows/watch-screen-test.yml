@@ -1,0 +1,51 @@
+name: watch-screen-test
+
+on:
+  push:
+    branches:
+      - "wip/watch-screen"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-and-browser-ui:
+    name: full-rust-tests-and-watch-browser-ui
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run full Rust test suite with -D warnings
+        run: RUSTFLAGS="-D warnings" cargo test --locked --all-targets
+
+      - name: Windows cross-check
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+          RUSTFLAGS="-D warnings" cargo check --locked --all-targets --target x86_64-pc-windows-gnu
+
+      - name: Build debug binary
+        run: cargo build --locked
+
+      - name: Install Playwright Python (uses system Chrome or Chromium)
+        run: |
+          python3 -m pip install --break-system-packages playwright
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            python3 -m playwright install chromium
+          fi
+
+      - name: Run existing UI redesign live browser test
+        run: node scripts/test-ui-redesign.mjs target/debug/osminiai "$RUNNER_TEMP/watch-qa/redesign-shots"
+
+      - name: Run Watch screen live browser test
+        run: node scripts/test-watch-screen.mjs target/debug/osminiai "$RUNNER_TEMP/watch-qa/watch-shots"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: watch-screen-qa
+          path: ${{ runner.temp }}/watch-qa
+          if-no-files-found: warn
