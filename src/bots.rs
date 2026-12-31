@@ -4009,6 +4009,23 @@ mod local_models_run_tests {
             res["pending_approval"].is_null(),
             "tool_mode == 'ask' must NOT double-ask with a separate tool pending_approval on media_generate: {res}"
         );
+        // Paid approval is not queued until the user picks paid on the choice card.
+        let pending = s.kernel.approvals().pending();
+        assert_eq!(pending.len(), 0);
+        let chosen = crate::local_models::MediaGenerateRequest {
+            paid_choice_confirmed: true,
+            session: Some(s.kernel.default_session().to_string()),
+            cloud_provider: Some("xai".to_string()),
+            ..serde_json::from_value(json!({"category":"image","prompt":"a red apple on a wooden table"})).unwrap()
+        };
+        let (_cst, chosen_json) = crate::local_models::submit_media_generate_with(
+            &s,
+            chosen,
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+        )
+        .await;
+        assert_eq!(chosen_json["needs_paid_approval"], true, "body={chosen_json}");
         let pending = s.kernel.approvals().pending();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].kind, "paid_cloud_media");
@@ -4104,13 +4121,31 @@ mod local_models_run_tests {
             &agent,
         )
         .await
-        .expect("pending approval returns structured JSON result");
-        let first_json: Value = serde_json::from_str(&first_raw).unwrap();
-        assert_eq!(first_json["ok"], false);
-        assert_eq!(first_json["status"], "pending");
-        assert_eq!(first_json["needs_paid_approval"], true);
-        assert!(first_json.get("approval_token").is_none());
-        let appr_id = first_json["approval_id"].as_str().unwrap().to_string();
+        .unwrap_or_else(|e| e);
+        // Paid is only offered after the user picks it on the choice card: the agent's
+        // call (even with a forged approval_token) gets the choice card and queues NO approval.
+        assert!(first_raw.contains("Choose how to make this image"), "{first_raw}");
+        assert!(!first_raw.contains("approval_id"), "{first_raw}");
+        assert!(s.kernel.approvals().pending().is_empty());
+
+        // The user picks "use paid online" on the choice card (UI request).
+        let chosen = crate::local_models::MediaGenerateRequest {
+            paid_choice_confirmed: true,
+            category: crate::local_models::ModelCategory::Image,
+            prompt: "a red apple on a table".to_string(),
+            session: Some(session_id.clone()),
+            cloud_provider: Some("xai".to_string()),
+            ..serde_json::from_value(json!({"category":"image","prompt":"a red apple on a table"})).unwrap()
+        };
+        let (_cst, choice_json) = crate::local_models::submit_media_generate_with(
+            &s,
+            chosen,
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+        )
+        .await;
+        assert_eq!(choice_json["needs_paid_approval"], true, "body={choice_json}");
+        let appr_id = choice_json["approval_id"].as_str().unwrap().to_string();
 
         // Verify a real ApprovalGate entry is queued with kind == "paid_cloud_media".
         let pending = s.kernel.approvals().pending();
@@ -4158,7 +4193,13 @@ mod local_models_run_tests {
         )
         .await
         .unwrap_err();
-        assert!(denied_err.contains("denied"), "expected denial error: {denied_err}");
+        // After a denial the agent is sent back to the choice card, and no new paid
+        // approval is queued behind the user's back.
+        assert!(
+            denied_err.contains("denied") || denied_err.contains("Choose how to make this image"),
+            "expected denial error: {denied_err}"
+        );
+        assert!(s.kernel.approvals().pending().is_empty());
 
         // 4. End-to-end human Allow -> executes ONCE against mock server -> second call requires FRESH human approval!
         let valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRagent-approved-png";
@@ -4185,6 +4226,7 @@ mod local_models_run_tests {
         let ws = s.kernel.session(&session_id).unwrap().vfs.workspace().to_path_buf();
         let prefs = crate::local_models::load_prefs(&home);
         let req = crate::local_models::MediaGenerateRequest {
+            paid_choice_confirmed: false,
             category: crate::local_models::ModelCategory::Image,
             prompt: "a red apple on a table".to_string(),
             negative_prompt: String::new(),
@@ -4232,7 +4274,25 @@ mod local_models_run_tests {
             cloud_opts.clone(),
         )
         .await;
-        assert_eq!(st_pend, StatusCode::ACCEPTED);
+        // The earlier denial is reported once (the agent's retry now stops at the choice
+        // card instead of consuming it); the next request asks for a fresh approval.
+        let (st_pend, body_pend) = if st_pend == StatusCode::FORBIDDEN {
+            crate::cloud_media::execute_cloud_media_with(
+                &home,
+                &s.kernel.approvals(),
+                &prefs,
+                &req,
+                crate::local_models::PrivacyLevel::Public,
+                ws.clone(),
+                crate::local_models::MediaJobRegistry::new(),
+                true,
+                cloud_opts.clone(),
+            )
+            .await
+        } else {
+            (st_pend, body_pend)
+        };
+        assert_eq!(st_pend, StatusCode::ACCEPTED, "body={body_pend}");
         let allow_id = body_pend["approval_id"].as_str().unwrap().to_string();
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 

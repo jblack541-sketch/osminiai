@@ -2829,6 +2829,7 @@ mod tests {
 
     fn sample_req(category: ModelCategory, prompt: &str) -> MediaGenerateRequest {
         MediaGenerateRequest {
+            paid_choice_confirmed: false,
             category,
             prompt: prompt.to_string(),
             negative_prompt: String::new(),

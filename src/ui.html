@@ -3691,7 +3691,8 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
 
     async function loadStatus() {
       const data = await api("/v1/status?" + sessionParam());
-      $("live").textContent = "Online · " + fmtUptime(data.uptime_ms);
+      $("live").textContent = "App running · " + fmtUptime(data.uptime_ms);
+      $("live").title = "OSminiAI is running. This does not mean an AI is connected.";
       $("live").className = "pill";
       const counts = data.counts || {};
       const stats = [

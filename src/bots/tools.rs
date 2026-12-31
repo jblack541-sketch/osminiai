@@ -563,6 +563,7 @@ pub(super) async fn execute(
             let workspace = session_obj.vfs.workspace().to_path_buf();
             let effective_private = is_effective_private(agent);
             let req = crate::local_models::MediaGenerateRequest {
+                paid_choice_confirmed: false,
                 category,
                 prompt,
                 negative_prompt,

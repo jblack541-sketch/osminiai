@@ -246,6 +246,10 @@ pub fn router_with_signin(
             get(crate::local_models::api_comfyui_status),
         )
         .route(
+            "/api/local-models/media/found-workflows",
+            get(crate::local_models::api_found_workflows),
+        )
+        .route(
             "/api/local-models/media/generate",
             post(crate::local_models::api_media_generate),
         )

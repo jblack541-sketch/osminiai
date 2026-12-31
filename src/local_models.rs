@@ -4124,15 +4124,32 @@ pub fn patch_custom_workflow(
             }
         };
 
+        // A single encoder can feed both positive and negative, e.g.
+        // TextEncodeQwenImage21 outputs 0 = positive, 1 = negative. Such a node is
+        // still the positive prompt node when a sampler uses its output as positive.
+        let shared_pos_neg: HashSet<String> = positive_refs
+            .intersection(&negative_refs)
+            .cloned()
+            .collect();
         let detected = node_ids
             .iter()
             .find_map(|id| {
-                if positive_refs.contains(id) && !negative_refs.contains(id) {
+                if shared_pos_neg.contains(id) {
                     let key = is_text_prompt_node(graph.get(id)?)?;
                     Some((id.clone(), key))
                 } else {
                     None
                 }
+            })
+            .or_else(|| {
+                node_ids.iter().find_map(|id| {
+                    if positive_refs.contains(id) && !negative_refs.contains(id) {
+                    let key = is_text_prompt_node(graph.get(id)?)?;
+                    Some((id.clone(), key))
+                } else {
+                    None
+                }
+            })
             })
             .or_else(|| {
                 node_ids.iter().find_map(|id| {
@@ -5287,7 +5304,11 @@ pub struct MediaGenerateRequest {
     pub session: Option<String>,
     #[serde(default)]
     pub agent_id: Option<String>,
+    /// Set only after the user picked "use paid online" on the in-chat choice card.
+    /// Without it, a request that could only run on a paid service returns the
+    /// choice card instead of queueing a paid approval.
     #[serde(default)]
+    pub paid_choice_confirmed: bool,
     pub custom_workflow: Option<String>,
     #[serde(default)]
     pub custom_workflow_path: Option<String>,
@@ -5615,6 +5636,24 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                 }),
             );
         }
+        if !req.paid_choice_confirmed
+            && !state
+                .kernel
+                .approvals()
+                .pending()
+                .iter()
+                .any(|a| a.kind == "paid_cloud_media")
+            && cloud_would_be_paid_only(&home, &prefs, &req, cloud_opts.as_ref().map(|o| o.allow_ambient_sources).unwrap_or(!cfg!(test)))
+        {
+            return remember_and_return_media_choice(media_choice_response(
+                &home,
+                &prefs,
+                &req,
+                &hw,
+                cloud_opts.as_ref().map(|o| o.allow_ambient_sources).unwrap_or(!cfg!(test)),
+                comfyui_dir_override.as_deref(),
+            ));
+        }
         return match cloud_opts {
             Some(opts) => {
                 crate::cloud_media::execute_cloud_media_with(
@@ -5679,6 +5718,47 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
         .unwrap_or(None);
     }
 
+    // Next: ComfyUI workflows the user already has on this PC (saved by ComfyUI itself,
+    // not registered in OSminiAI). Only when no catalog model and no saved workflow apply.
+    if custom_wf.is_none()
+        && !has_explicit_model_id
+        && !has_explicit_custom_wf
+        && override_mode != RouteOverride::ForceCloud
+    {
+        let prefs_c = prefs.clone();
+        let home_c = home.clone();
+        let override_c = comfyui_dir_override.clone();
+        let cat = req.category;
+        let catalog_installed = tokio::task::spawn_blocking(move || {
+            let dir = override_c
+                .clone()
+                .or_else(|| discover_comfyui_dir(&home_c));
+            let installed = dir.as_deref().is_some_and(|d| {
+                catalog().iter().any(|m| {
+                    m.category == cat
+                        && m.runtime == ModelRuntime::Comfyui
+                        && comfyui_model_installed(d, m)
+                })
+            });
+            (installed, prefs_c.comfyui_dir.clone(), override_c)
+        })
+        .await
+        .unwrap_or((false, None, None));
+        if !catalog_installed.0 {
+            custom_wf = pick_found_workflow(
+                &home,
+                req.category,
+                catalog_installed.2.or_else(|| catalog_installed.1.clone().map(PathBuf::from)),
+                comfyui_base,
+                catalog_installed.1.clone().or_else(|| {
+                    comfyui_dir_override.as_ref().map(|p| p.to_string_lossy().to_string())
+                }),
+                hw.vram_mb,
+            )
+            .await;
+        }
+    }
+
     let decision = route_job(
         &hw,
         &RouteRequest {
@@ -5737,6 +5817,24 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                     );
                 }
                 if cloud_avail.any() {
+                    if !req.paid_choice_confirmed
+                        && !state
+                            .kernel
+                            .approvals()
+                            .pending()
+                            .iter()
+                            .any(|a| a.kind == "paid_cloud_media")
+                        && cloud_would_be_paid_only(&home, &prefs, &req, allow_ambient_sources)
+                    {
+                        return remember_and_return_media_choice(media_choice_response(
+                            &home,
+                            &prefs,
+                            &req,
+                            &hw,
+                            allow_ambient_sources,
+                            comfyui_dir_override.as_deref(),
+                        ));
+                    }
                     return match cloud_opts {
                         Some(opts) => {
                             crate::cloud_media::execute_cloud_media_with(
@@ -5830,6 +5928,24 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                                     "error": privacy_block_reason,
                                 }),
                             );
+                        }
+                        if !req.paid_choice_confirmed
+                            && !state
+                                .kernel
+                                .approvals()
+                                .pending()
+                                .iter()
+                                .any(|a| a.kind == "paid_cloud_media")
+                            && cloud_would_be_paid_only(&home, &prefs, &req, allow_ambient_sources)
+                        {
+                            return remember_and_return_media_choice(media_choice_response(
+                                &home,
+                                &prefs,
+                                &req,
+                                &hw,
+                                allow_ambient_sources,
+                                comfyui_dir_override.as_deref(),
+                            ));
                         }
                         return match cloud_opts {
                             Some(opts) => {
@@ -5948,6 +6064,24 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                         }),
                     );
                 }
+                if !req.paid_choice_confirmed
+                    && !state
+                        .kernel
+                        .approvals()
+                        .pending()
+                        .iter()
+                        .any(|a| a.kind == "paid_cloud_media")
+                    && cloud_would_be_paid_only(&home, &prefs, &req, allow_ambient_sources)
+                {
+                    return remember_and_return_media_choice(media_choice_response(
+                        &home,
+                        &prefs,
+                        &req,
+                        &hw,
+                        allow_ambient_sources,
+                        comfyui_dir_override.as_deref(),
+                    ));
+                }
                 return match cloud_opts {
                     Some(opts) => {
                         crate::cloud_media::execute_cloud_media_with(
@@ -6048,6 +6182,24 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                             }),
                         );
                     }
+                    if !req.paid_choice_confirmed
+                        && !state
+                            .kernel
+                            .approvals()
+                            .pending()
+                            .iter()
+                            .any(|a| a.kind == "paid_cloud_media")
+                        && cloud_would_be_paid_only(&home, &prefs, &req, allow_ambient_sources)
+                    {
+                        return remember_and_return_media_choice(media_choice_response(
+                            &home,
+                            &prefs,
+                            &req,
+                            &hw,
+                            allow_ambient_sources,
+                            comfyui_dir_override.as_deref(),
+                        ));
+                    }
                     return match cloud_opts {
                         Some(opts) => {
                             crate::cloud_media::execute_cloud_media_with(
@@ -6127,6 +6279,24 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                         }),
                     );
                 }
+                if !req.paid_choice_confirmed
+                    && !state
+                        .kernel
+                        .approvals()
+                        .pending()
+                        .iter()
+                        .any(|a| a.kind == "paid_cloud_media")
+                    && cloud_would_be_paid_only(&home, &prefs, &req, allow_ambient_sources)
+                {
+                    return remember_and_return_media_choice(media_choice_response(
+                        &home,
+                        &prefs,
+                        &req,
+                        &hw,
+                        allow_ambient_sources,
+                        comfyui_dir_override.as_deref(),
+                    ));
+                }
                 return match cloud_opts {
                     Some(opts) => {
                         crate::cloud_media::execute_cloud_media_with(
@@ -6172,6 +6342,13 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
 
     // Step 4: Random seed by default & clamp parameters, then build/patch workflow.
     let seed = req.seed.unwrap_or_else(random_media_seed);
+    let custom_wf = match custom_wf {
+        Some((label, path, mapping)) => {
+            let converted = convert_ui_workflow_file_if_needed(&home, &path, &validated_comfyui).await;
+            Some((label, converted.unwrap_or(path), mapping))
+        }
+        None => None,
+    };
     let (selected_model_id, workflow) = if let Some((label, path, mapping)) = custom_wf {
         let raw_json = match load_custom_workflow_json(&path) {
             Ok(v) => v,
@@ -6678,7 +6855,14 @@ pub async fn api_media_jobs(
     }
     // Return most recent jobs first.
     jobs.reverse();
-    Json(json!({ "jobs": jobs }))
+    let choices = pending_media_choices_for(
+        query
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    );
+    Json(json!({ "jobs": jobs, "media_choices": choices }))
 }
 
 pub async fn api_comfyui_status(State(state): State<DashboardState>) -> Json<serde_json::Value> {
@@ -7187,6 +7371,8 @@ pub async fn api_install_cancel() -> Json<serde_json::Value> {
 // Unit & integration tests
 // ---------------------------------------------------------------------------
 
+include!("found_workflows.rs");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7199,6 +7385,7 @@ mod tests {
 
     fn base_media_req(category: ModelCategory, prompt: &str) -> MediaGenerateRequest {
         MediaGenerateRequest {
+            paid_choice_confirmed: false,
             category,
             prompt: prompt.to_string(),
             negative_prompt: String::new(),

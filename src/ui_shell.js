@@ -93,6 +93,11 @@
     if (!agent) return "";
     if (agent.private || agent.model === "local-private") return "Private · this PC only";
     if (agent.use_local_router) return "Auto · picked for this PC";
+    var st = window.__shellStackStatus || null;
+    var noAi = !!(st && st.router === false && st.ollama === false);
+    if (noAi && (agent.model === "reason-fast" || agent.model === "reason-smart" || agent.model === "reason-deep" || agent.use_local_router)) {
+      return "No AI connected yet";
+    }
     if (agent.model === "reason-fast") return "Free cloud · Quick answers";
     if (agent.model === "reason-smart" || agent.model === "reason-deep") {
       return "Free cloud · Writing and planning";
@@ -1809,6 +1814,9 @@
             return { jobs: [] };
           }
           var rawJobs = (data && Array.isArray(data.jobs)) ? data.jobs : [];
+          if (data && Array.isArray(data.media_choices) && data.media_choices.length && typeof showServerMediaChoice === "function") {
+            data.media_choices.forEach(function (ch) { showServerMediaChoice(ch); });
+          }
           // API returns most recent first; render oldest-to-newest so latest is at bottom.
           var jobs = rawJobs.slice().reverse();
 
@@ -1936,7 +1944,57 @@
         botStatusEl.textContent = "No AI is connected yet, so this agent can't reply. Open AI setup to connect a free online AI key or start private chat (Ollama) on this PC. Your message is still in the box.";
       }
 
-      function renderMediaSetupChoicesCard(category, errText) {
+      var shownMediaChoices = {};
+      function showServerMediaChoice(ch) {
+        if (!ch || !botThreadEl) return;
+        var key = String(ch.agent_id || "") + "|" + String(ch.category || "") + "|" + String(ch.created_ms || "") + "|" + String(ch.prompt || "");
+        if (shownMediaChoices[key]) return;
+        var a = activeAgentObj();
+        if (ch.agent_id && a && a.id !== ch.agent_id) return;
+        shownMediaChoices[key] = true;
+        var payload = {
+          category: ch.category || "image",
+          prompt: ch.prompt || "",
+          session: currentSessionId(),
+          private: isAgentPrivate(a)
+        };
+        if (a && a.id) payload.agent_id = a.id;
+        renderMediaSetupChoicesCard(payload.category, ch.message, ch, payload);
+      }
+
+      async function runMediaChoiceRequest(payload, category) {
+        if (botStatusEl) botStatusEl.textContent = "Starting " + (category === "video" ? "video" : "image") + " request…";
+        try {
+          var res = await fetch("/api/local-models/media/generate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          var txt = await res.text();
+          var data = {};
+          try { data = txt ? JSON.parse(txt) : {}; } catch (_) { data = { error: txt }; }
+          if (botStatusEl) botStatusEl.textContent = "";
+          if (data && data.needs_media_choice === true) {
+            renderMediaSetupChoicesCard(category, data.message, data, payload);
+            return;
+          }
+          if (data && data.needs_paid_approval === true) {
+            showToast("Approval needed — review in chat");
+            syncInlineApprovals();
+            return;
+          }
+          if (!(res.ok && data.ok !== false)) {
+            renderMediaSetupChoicesCard(category, (data && (data.error || data.message)) || ("HTTP " + res.status));
+            return;
+          }
+          await syncMediaJobs();
+        } catch (err) {
+          if (botStatusEl) botStatusEl.textContent = "";
+          renderMediaSetupChoicesCard(category, (err && err.message) ? err.message : "Could not start.");
+        }
+      }
+
+      function renderMediaSetupChoicesCard(category, errText, choice, retryPayload) {
         if (!botThreadEl) return;
         var a = activeAgentObj();
         var isPrivate = isAgentPrivate(a);
@@ -1946,6 +2004,40 @@
 
         var actions = [];
         var privNote = null;
+        var foundList = null;
+        var found = (choice && Array.isArray(choice.found_workflows)) ? choice.found_workflows : (shellState.foundWorkflows || []);
+        if (found.length) {
+          foundList = el("div", { class: "shell-found-workflows" }, [
+            el("p", { class: "shell-media-setup-note", text: "ComfyUI workflows already on this PC:" })
+          ]);
+          found.forEach(function (w) {
+            var usable = w.auto_usable || w.format === "ui";
+            var kindText = w.kind === "image_edit" ? "edits a picture" : (w.kind === "video" ? "video" : "makes images from text");
+            var fmt = w.format === "api" ? "API format" : "editor format";
+            var row = el("div", { class: "shell-wf-item" }, [
+              el("div", { class: "shell-wf-info" }, [
+                el("strong", { text: w.name }),
+                el("span", { class: "pill off", text: fmt + " · " + kindText }),
+                el("div", { class: "shell-wf-path", text: w.path || "" }),
+                w.note && !(w.format === "api" && w.auto_usable) ? el("div", { class: "shell-media-setup-note", text: w.note }) : null
+              ])
+            ]);
+            if (retryPayload && usable && w.kind === category) {
+              row.appendChild(el("button", {
+                type: "button",
+                class: "primary",
+                text: "Use my ComfyUI workflow",
+                onclick: function () {
+                  card.remove();
+                  var p = Object.assign({}, retryPayload, { custom_workflow_path: w.path });
+                  delete p.paid_choice_confirmed;
+                  runMediaChoiceRequest(p, category);
+                }
+              }));
+            }
+            foundList.appendChild(row);
+          });
+        }
         if (isPrivate) {
           privNote = el("p", {
             class: "shell-media-setup-note",
@@ -1967,16 +2059,21 @@
             }));
           }
         } else if (canLocal) {
+          var ls = choice && choice.local_setup;
+          var localText = "Set up on this PC";
+          if (ls && ls.download_gb) {
+            localText += " (download about " + Number(ls.download_gb).toFixed(1) + " GB" + (ls.fits_disk === false ? ", not enough free disk space" : (ls.free_disk_gb ? ", fits: " + ls.free_disk_gb + " GB free" : "")) + ")";
+          }
           actions.push(el("button", {
             type: "button",
             class: "primary",
-            text: "Set up on this PC",
+            text: localText,
             onclick: function () { openAiSetup("pc"); }
           }));
           actions.push(el("button", {
             type: "button",
             class: "ghost",
-            text: "Connect an online service",
+            text: "Connect a free service",
             onclick: openCloudMediaSetup
           }));
         } else {
@@ -1994,6 +2091,22 @@
           }));
         }
 
+        if (!isPrivate && retryPayload && choice && choice.paid) {
+          var cost = choice.paid.estimated_cost_usd;
+          var paidText = "Use paid online" + (cost ? " (about $" + Number(cost).toFixed(3).replace(/0+$/, "").replace(/\.$/, "") + " per " + (category === "video" ? "video" : "image") + ")" : " (asks for your approval first)");
+          actions.push(el("button", {
+            type: "button",
+            class: "ghost",
+            text: paidText,
+            onclick: function () {
+              card.remove();
+              var p = Object.assign({}, retryPayload, { paid_choice_confirmed: true });
+              if (choice.paid.provider) p.cloud_provider = choice.paid.provider;
+              runMediaChoiceRequest(p, category);
+            }
+          }));
+        }
+
         var card = el("article", { class: "shell-inline-card shell-msg-agent shell-media-setup-card" }, [
           el("div", { class: "shell-inline-card-head" }, [
             el("strong", { text: catLabel + " setup needed" }),
@@ -2004,6 +2117,7 @@
             text: errText || (catLabel + " generation is not set up yet.")
           }),
           privNote,
+          foundList,
           el("div", { class: "shell-media-actions" }, actions)
         ]);
         var tray = $("shell-media-jobs-tray");
@@ -2038,6 +2152,11 @@
           var data = {};
           try { data = txt ? JSON.parse(txt) : {}; } catch (_) { data = { error: txt }; }
 
+          if (data && data.needs_media_choice === true) {
+            if (botStatusEl) botStatusEl.textContent = "";
+            renderMediaSetupChoicesCard(category, data.message, data, payload);
+            return;
+          }
           if (data && data.needs_paid_approval === true) {
             if (botStatusEl) botStatusEl.textContent = "";
             showToast("Approval needed — review in chat");
@@ -3281,6 +3400,38 @@
           shellState.comfyWorkflows = list;
           renderServerWorkflows(list);
         } catch (_) {}
+
+        try {
+          var foundRes = await fetchJson("/api/local-models/media/found-workflows");
+          var found = (foundRes && Array.isArray(foundRes.workflows)) ? foundRes.workflows : [];
+          shellState.foundWorkflows = found;
+          renderFoundWorkflows(found);
+        } catch (_) {}
+      }
+
+      var foundWorkflowsBox = el("div", { class: "shell-found-workflows", id: "shell-found-workflows" });
+      function renderFoundWorkflows(found) {
+        foundWorkflowsBox.replaceChildren();
+        foundWorkflowsBox.appendChild(el("h4", { text: "Workflows already on this PC" }));
+        if (!found.length) {
+          foundWorkflowsBox.appendChild(el("p", { class: "muted", text: "No saved ComfyUI workflows were found on this PC." }));
+          return;
+        }
+        foundWorkflowsBox.appendChild(el("p", { class: "muted", text: "Found in ComfyUI's saved workflows and nearby folders. OSminiAI only reads these files and never changes them." }));
+        found.forEach(function (w) {
+          var kindText = w.kind === "image_edit" ? "edits a picture" : (w.kind === "video" ? "video" : "makes images from text");
+          var how = w.format === "api"
+            ? (w.auto_usable ? "Ready to use automatically" : w.note)
+            : "Editor format: converted automatically when ComfyUI starts, or open it in ComfyUI and use Export (API)";
+          foundWorkflowsBox.appendChild(el("div", { class: "shell-wf-item" }, [
+            el("div", { class: "shell-wf-info" }, [
+              el("strong", { text: w.name }),
+              el("span", { class: "pill off", text: (w.format === "api" ? "API format" : "Editor format") + " · " + kindText }),
+              el("div", { class: "shell-wf-path", text: w.path || "" }),
+              el("div", { class: "shell-media-setup-note", text: how })
+            ])
+          ]));
+        });
       }
 
       comfyDirSaveBtn.addEventListener("click", async function () {
@@ -3376,7 +3527,8 @@
           ]),
           el("div", { class: "shell-comfy-row" }, [wfSaveBtn]),
           wfStatus,
-          wfSavedBox
+          wfSavedBox,
+          foundWorkflowsBox
         ])
       ]);
 
@@ -4509,6 +4661,7 @@
         try {
           var s = await fetchJson("/api/free-stack/status");
           shellState.stackStatus = s;
+          window.__shellStackStatus = s;
 
           // Status bar pills (AI router, Private chat, ComfyUI)
           if (s.router === true) {
