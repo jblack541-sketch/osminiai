@@ -1383,6 +1383,31 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
     for turn in &mut turns {
         secrets.clean(turn);
     }
+    if target.is_local_run && crate::local_models::local_media_generation_active() {
+        let home_for_hw = home.clone();
+        let vram_mb = tokio::task::spawn_blocking(move || {
+            crate::local_models::detect_hardware(&home_for_hw).vram_mb
+        })
+        .await
+        .unwrap_or(0);
+        // 8-12 GB cards cannot hold the local chat model and ComfyUI together.
+        if vram_mb == 0 || vram_mb <= 12288 {
+            let reply = "An image or video is still being made on this PC. Local chat is paused until it finishes, so the graphics card is not overloaded. Try again in a minute.".to_string();
+            return db(&home, true, |rows| {
+                let current = find(rows, &a.id)?;
+                current.messages.push(json!({"role":"user","content":q.message}));
+                current.messages.push(json!({"role":"assistant","content":reply}));
+                Ok(Json(json!({
+                    "reply": reply,
+                    "status": "deferred",
+                    "context": json!({"feed": 0, "files": 0}),
+                    "tool_steps": [],
+                    "pending_approval": null,
+                    "escalated_to_cloud": false,
+                })))
+            });
+        }
+    }
     drive(
         &s,
         &r,
@@ -1683,6 +1708,15 @@ async fn drive<F: std::future::Future<Output = Response>>(
             }
             t.turns
                 .push(json!({"role":"tool","tool_call_id":call["id"],"content":output}));
+            if ok && name == "media_generate" && active_local_run {
+                let parsed: Value = serde_json::from_str(&output).unwrap_or(Value::Null);
+                let started = parsed["ok"] == true
+                    && parsed["job_id"].as_str().is_some()
+                    && parsed["needs_paid_approval"] != true;
+                if started {
+                    break "Started making it. The finished file will be attached here when it is ready.".into();
+                }
+            }
             continue;
         }
         if a.model == "burst-llm" && !uses_local_router(a) {
