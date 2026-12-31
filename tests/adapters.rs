@@ -29,6 +29,10 @@ fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
 fn blender_stub() -> &'static str {
     if cfg!(windows) {
         r#"@echo off
+if "%~1"=="--version" (
+  echo Blender 5.3.1
+  exit /b 0
+)
 setlocal EnableExtensions DisableDelayedExpansion
 set "OUT="
 set "PREV="
@@ -54,6 +58,10 @@ exit /b 0
 "#
     } else {
         r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo 'Blender 5.3.1'
+  exit 0
+fi
 out=""
 prev=""
 for arg in "$@"; do
@@ -88,12 +96,20 @@ exit 0
 fn custom_stub() -> &'static str {
     if cfg!(windows) {
         r#"@echo off
+if "%~1"=="-version" (
+  echo ffmpeg version test
+  exit /b 0
+)
 if exist in.txt copy /y in.txt out.txt >nul
 echo custom-ok
 exit /b 0
 "#
     } else {
         r#"#!/bin/sh
+if [ "$1" = "-version" ]; then
+  echo 'ffmpeg version test'
+  exit 0
+fi
 if [ -f in.txt ]; then
   cp in.txt out.txt
 fi
@@ -1789,9 +1805,9 @@ async fn kernel_usage_captures_child_stderr_and_resets_streak() {
     .unwrap();
     let stubs = dir.path().join("stubs");
     let failing_stub = if cfg!(windows) {
-        "@echo off\necho broken>&2\necho TOKEN=hidden>&2\nexit /b 3\n"
+        "@echo off\nif \"%~1\"==\"-version\" (\necho ffmpeg version test\nexit /b 0\n)\necho broken>&2\necho TOKEN=hidden>&2\nexit /b 3\n"
     } else {
-        "#!/bin/sh\necho broken >&2\necho TOKEN=hidden >&2\nexit 3\n"
+        "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo ffmpeg version test; exit 0; fi\necho broken >&2\necho TOKEN=hidden >&2\nexit 3\n"
     };
     write_stub(&stubs, "ffmpeg-stub", failing_stub);
     let run = || {
