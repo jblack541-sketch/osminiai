@@ -5,6 +5,19 @@
 - Mini phone: **general files** (#24). The phone can pick any document with the system file picker, send it to a bot, list every file in Team and download or share it (PDF, text, zip, Office files and pictures). The PC refuses programs and scripts, files whose content does not match their extension, empty files and uploads over 8 MB.
 - Mini phone: **approvals and agents** (#25). New owner-only `/api/phone/*` endpoints list waiting approvals (including paid cloud GPU jobs with cost and the monthly limit), approve or deny them, list launchable agents and runs, and start or stop an agent. They accept only the paired phone's token; agents, the bot token, the Remote Agent Feed token and unpaired callers get 403. Every decision needs an explicit `confirm` string (`approve:<id>`, `deny:<id>`, `start:<agent>`, `stop:<run>`) sent after the owner taps Confirm on the phone, otherwise 428. Paid approvals keep the monthly spend guard: an over-limit job is refused and billing is checked again before it starts. Raw `command` launches are never accepted from the phone.
 
+## v1.9.21
+
+**What's new:**
+- Automatic tool detection: scans your computer for already-installed tools (Blender, ffmpeg, Node, Python, Git, ImageMagick, yt-dlp, Ollama, LM Studio, ComfyUI) and shows them in the Catalog as installed so you don't have to download duplicates.
+- Watch screen: see what agents are doing right now, review steps and tool runs, request an approved desktop screenshot, and click Stop to halt after the current step.
+- Redesigned Android Mini companion 1.9.21 (`versionCode` 21): compact dark home with built-in agents and Team bots together, Agents/Watch/Tools tabs, full-screen chat with agent switcher, `+` menu for photos/files, image cards, and approvals pinned above the composer. Signed with the same pinned release key as 1.9.18–1.9.20.
+
+**Know these limits up front:**
+- Tool detection is untested on macOS, and a closed ComfyUI Desktop is not detected.
+- Watch desktop view is not live (each screenshot needs approval), team bots and connected apps were not tested with real ones, Stop takes effect after the current step, and Watch was tested only on Linux and Windows.
+- Mini was tested only on an Android 14 Pixel 6 emulator with a mocked model; paid choice, real media, voice, and the floating bubble were not tested end to end; there is no iOS app; private agents need `osminiai host phone-control allow` on the PC (off by default).
+- Still-relevant 1.9.20 limits: no macOS build yet; online image/video services tested only against stand-ins; online video is paid only; ComfyUI Desktop is not auto-started; local chat pauses during local image/video generation on small GPUs (12 GB VRAM or less); catalog image/video models not yet tested on real hardware; Linux ComfyUI auto-start is unit-tested only; editor-format ComfyUI workflows with subgraphs/Reroute/PrimitiveNode/muted nodes need Export (API); Linux Wayland input remains experimental; Android Mini does not include desktop AI setup screens.
+
 ## v1.9.20
 
 > Note: v1.9.19 was never published (its Windows build failed a timing test), so v1.9.20 is the next release after v1.9.18.

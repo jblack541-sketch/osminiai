@@ -64,9 +64,15 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.9.20:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.20/osminiai-v1.9.20-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.20/osminiai-v1.9.20-win64.zip) · [Linux ARM64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.20/osminiai-v1.9.20-linux-arm64.tar.gz) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.20/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.9.21:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.21/osminiai-v1.9.21-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.21/osminiai-v1.9.21-win64.zip) · [Linux ARM64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.21/osminiai-v1.9.21-linux-arm64.tar.gz) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.21/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
-## What's new in v1.9.20
+## What's new in v1.9.21
+
+- **Automatic tool detection.** OSminiAI detects tools already installed on your computer (Blender, ffmpeg, Node, Python, Git, ImageMagick, yt-dlp, Ollama, LM Studio, ComfyUI) and shows them in the Catalog.
+- **Watch screen.** Follow what agents are doing right now, request an approved desktop screenshot, and use **Stop** (takes effect after the current step).
+- **Redesigned Android Mini companion (1.9.21, `versionCode` 21).** Dark home with built-in agents and Team bots together, Agents/Watch/Tools tabs, full-screen chat with agent switcher, `+` menu, image cards, and approvals pinned above the composer.
+
+### Earlier in v1.9.20
 
 - **Redesigned Agents and AI layout.** Chat is now the main view with an agent sidebar, inline approvals, an Agent details drawer, and a dedicated **AI setup** page (**This PC**, **Free cloud AI**, **Rented GPU jobs**, **Servers & other computers**).
 - **Plain-language images & video with local-first routing.** Ask any normal agent (including the built-in Workspace Assistant) for an image. OSminiAI checks installed local models, saved workflows, ComfyUI workflows already on this PC (read-only), and free online services first, and shows an in-chat choice card before any paid approval.
@@ -230,7 +236,7 @@ This release also raises the auto-updater archive size limit from 64 MiB to 512 
 
 ## Quick start
 
-1. Download the v1.9.20 build for your computer from the links above and unpack it.
+1. Download the v1.9.21 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `OSminiAI-Desktop.exe` for a native desktop window with no console and no browser tab. If you double-click `osminiai.exe` and `OSminiAI-Desktop.exe` is beside it, OSminiAI opens that desktop window and exits. Desktop Mini still appears with a system tray icon.
    - **Linux (x86_64 and ARM64):** run `./osminiai-desktop` (or launch OSminiAI from your application menu after `osminiai setup --shortcut`) for the native desktop window, floating Desktop Mini, and system tray icon. Or run `./osminiai` / `osminiai ui` (which opens the dashboard window or falls back cleanly to your browser when no desktop display is running).
@@ -248,7 +254,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.9.20 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.9.21 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Agents and Team
 
