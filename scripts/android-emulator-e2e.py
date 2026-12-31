@@ -98,6 +98,10 @@ def wait_for_emulator():
         raise SystemExit("Android emulator did not finish booting")
     adb("shell", "input", "keyevent", "82", check=False)
     adb("shell", "wm", "dismiss-keyguard", check=False)
+    # A slow headless launcher can raise a system "isn't responding" dialog that takes
+    # window focus away from the app and breaks Espresso keyboard dismissal.
+    adb("shell", "settings", "put", "global", "hide_error_dialogs", "1", check=False)
+    adb("shell", "am", "force-stop", "com.google.android.apps.nexuslauncher", check=False)
 
 
 def emulator_info():
@@ -234,6 +238,26 @@ def make_helper_handler(state: HelperState):
                         "state": found["state"],
                         "writer_http_status": state.approval_writer_status,
                     }
+                return self.send_json(200, {"ok": True, "id": appr_id, "state": found["state"]})
+
+            if parsed.path == "/verify-approval-denied":
+                appr_id = (qs.get("id") or [""])[0]
+                found = None
+                for _ in range(40):
+                    code, body = http_call("GET", LOCAL_URL + "/api/approvals")
+                    if code == 200 and isinstance(body, dict):
+                        items = body.get("items", [])
+                        found = next((a for a in items if a.get("id") == appr_id), None)
+                        if found and found.get("state") == "denied":
+                            break
+                    time.sleep(0.25)
+                if state.approval_thread is not None:
+                    state.approval_thread.join(timeout=15)
+                http_call("POST", LOCAL_URL + "/api/approvals", {"enabled": False})
+                if not found or found.get("state") != "denied":
+                    return self.send_json(500, {"ok": False, "error": f"approval {appr_id} not denied: {found}"})
+                with state.lock:
+                    state.verifications["approval_denied"] = {"ok": True, "id": appr_id, "state": found["state"]}
                 return self.send_json(200, {"ok": True, "id": appr_id, "state": found["state"]})
 
             if parsed.path == "/verify-agent-stopped":

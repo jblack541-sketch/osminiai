@@ -508,6 +508,23 @@ class OwnerEmulatorE2eTest {
                 composeRule.onNodeWithText("Yes, approve").performClick()
                 val verified = helperGet("/verify-approval?id=${encode(approvalId)}")
                 assertTrue("inline approval must succeed on server", verified.optBoolean("ok", false))
+
+                // Deny a second inline approval and confirm the PC records the denial.
+                val triggerDeny = helperPost("/trigger-approval")
+                assertTrue(triggerDeny.getBoolean("ok"))
+                val denyId = triggerDeny.getString("id")
+                composeRule.waitUntil(25_000) {
+                    composeRule.onAllNodesWithTag("inline_deny_button").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.onNodeWithTag("inline_deny_button").performClick()
+                composeRule.waitUntil(10_000) {
+                    composeRule.onAllNodesWithText("Yes, deny").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.waitForIdle()
+                assertTrue(helperGet("/screencap?name=builtin-chat-deny.png").getBoolean("ok"))
+                composeRule.onNodeWithText("Yes, deny").performClick()
+                val denied = helperGet("/verify-approval-denied?id=${encode(denyId)}")
+                assertTrue("inline deny must be recorded on server", denied.optBoolean("ok", false))
             }
         } finally {
             Intents.release()
