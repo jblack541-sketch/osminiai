@@ -207,13 +207,16 @@ pub(crate) fn silent_launcher_args(args: &[String], out: &Path, err: &Path) -> R
     }
     let o = py(out);
     let e = py(err);
-    let expr = format!(
-        "import os, sys\n\
-for _fd, _p, _n in ((1, {o}, 'stdout'), (2, {e}, 'stderr')):\n\
-    _h = os.open(_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)\n\
-    try:\n        os.dup2(_h, _fd)\n    except OSError:\n        pass\n\
-    setattr(sys, _n, os.fdopen(_h, 'w', buffering=1, encoding='utf-8', errors='replace'))\n"
-    );
+    let expr = format!(concat!(
+        "import os, sys\n",
+        "for _fd, _p, _n in ((1, {o}, 'stdout'), (2, {e}, 'stderr')):\n",
+        "    _h = os.open(_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)\n",
+        "    try:\n",
+        "        os.dup2(_h, _fd)\n",
+        "    except OSError:\n",
+        "        pass\n",
+        "    setattr(sys, _n, os.fdopen(_h, 'w', buffering=1, encoding='utf-8', errors='replace'))\n",
+    ), o = o, e = e);
     let mut result: Vec<String> = vec![
         "-b".into(),
         "--python-expr".into(),
@@ -338,5 +341,23 @@ mod tests {
             .any(|w| w[0] == "--python" && w[1] == "tool.py"));
         assert!(args.contains(&"--".into()));
         assert_eq!(args.last().unwrap(), "out.png");
+    }
+
+    #[test]
+    fn silent_launcher_capture_preserves_background_arguments() {
+        let args = python_args(None, Path::new("user.py"), &["--version".into()]);
+        let got = silent_launcher_args(&args, Path::new("capture-out.txt"), Path::new("capture-err.txt")).unwrap();
+        assert_eq!(&got[..2], &["-b", "--python-expr"]);
+        assert_eq!(&got[3..], &args[..]);
+        #[cfg(unix)]
+        {
+            let checker = std::process::Command::new("python3")
+                .args(["-c", "import ast,sys; ast.parse(sys.argv[1])", &got[2]])
+                .output();
+            if let Ok(result) = checker {
+                assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            }
+        }
+        assert!(silent_launcher_args(&[], Path::new("o"), Path::new("e")).is_err());
     }
 }
