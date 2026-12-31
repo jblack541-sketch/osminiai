@@ -5,7 +5,9 @@
 - Mini phone: **general files** (#24). The phone can pick any document with the system file picker, send it to a bot, list every file in Team and download or share it (PDF, text, zip, Office files and pictures). The PC refuses programs and scripts, files whose content does not match their extension, empty files and uploads over 8 MB.
 - Mini phone: **approvals and agents** (#25). New owner-only `/api/phone/*` endpoints list waiting approvals (including paid cloud GPU jobs with cost and the monthly limit), approve or deny them, list launchable agents and runs, and start or stop an agent. They accept only the paired phone's token; agents, the bot token, the Remote Agent Feed token and unpaired callers get 403. Every decision needs an explicit `confirm` string (`approve:<id>`, `deny:<id>`, `start:<agent>`, `stop:<run>`) sent after the owner taps Confirm on the phone, otherwise 428. Paid approvals keep the monthly spend guard: an over-limit job is refused and billing is checked again before it starts. Raw `command` launches are never accepted from the phone.
 
-## v1.9.19
+## v1.9.20
+
+> Note: v1.9.19 was never published (its Windows build failed a timing test), so v1.9.20 is the next release after v1.9.18.
 
 **Know these limits up front:**
 - Online image and video services have only been tested against stand-ins (not live cloud APIs).
@@ -22,7 +24,7 @@
 - Automatic ComfyUI start ("auto-start ready" status pill) and GPU memory handoff on small GPUs.
 - Online images & video settings for Cloudflare Workers AI, xAI, fal.ai, OpenRouter, Google Gemini, and OpenAI-compatible endpoints behind the choice card and human approval gate.
 - Clearer fresh-setup labels ("App running", "No AI connected yet") and agent proposals scoped to the proposing agent.
-- Android Mini companion 1.9.19 (`versionCode` 19), signed with the same pinned release key as 1.9.18.
+- Android Mini companion 1.9.20 (`versionCode` 20), signed with the same pinned release key as 1.9.18.
 
 ## v1.9.18
 
