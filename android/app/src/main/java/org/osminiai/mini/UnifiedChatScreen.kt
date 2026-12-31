@@ -102,6 +102,7 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.snapshotFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -325,6 +326,16 @@ fun UnifiedChatScreen(
         }
     }
 
+    // Keep the newest message and any inline approval or choice card in view.
+    val threadSize = (builtinSnapshot?.messages?.size ?: 0) +
+        (builtinSnapshot?.gateApprovals?.size ?: 0) +
+        (builtinSnapshot?.mediaChoices?.size ?: 0) +
+        (if (builtinSnapshot?.pendingApproval != null) 1 else 0) +
+        teamChat.posts.size + teamChat.messages.size + (if (extraChoice != null) 1 else 0)
+    LaunchedEffect(selectedAgent?.id) {
+        snapshotFlow { listState.layoutInfo.totalItemsCount }
+            .collect { count -> if (count > 0) listState.scrollToItem(count - 1) }
+    }
     val active = selectedAgent
     val activeName = active?.name ?: "Mini"
     val activeStatus = active?.status ?: "ready"
