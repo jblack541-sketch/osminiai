@@ -282,6 +282,24 @@ fn registry_install_locations(needle: &str) -> Vec<PathBuf> {
     out
 }
 
+
+#[cfg(windows)]
+fn store_package_locations(package_name: &str) -> Vec<PathBuf> {
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &format!("(Get-AppxPackage -Name '{package_name}').InstallLocation"),
+    ]);
+    let text = run_capture(cmd, Duration::from_millis(4000)).unwrap_or_default();
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
 fn run_capture(mut cmd: Command, timeout: Duration) -> Option<String> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
