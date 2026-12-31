@@ -2994,3 +2994,192 @@ body.shell-ready.view-chat #bot-thread article p {
   body #shell-topbar #session { width: 98px; min-width: 90px; max-width: 98px; padding: 0 24px 0 8px; background-position: right 7px center; }
   body #shell-topbar #shell-toggle-details { padding: 5px 7px; }
 }
+
+/* ==================== Stage 5: Server-Sourced Media Jobs, Paid Media Approvals, Cloud Media & ComfyUI ==================== */
+#shell-media-jobs-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+}
+
+#shell-media-jobs-tray[hidden] {
+  display: none !important;
+}
+
+.shell-media-setup-note {
+  margin: 6px 0 2px !important;
+  font-size: 12.5px;
+  color: #fde68a;
+}
+
+.shell-inline-approval-meta {
+  font-size: 12.5px;
+  color: #fde68a;
+  overflow-wrap: anywhere;
+}
+
+.shell-cloud-media-home-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  cursor: pointer;
+  transition: border-color 0.12s ease;
+}
+
+.shell-cloud-media-home-row:hover {
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+#shell-cloud-media-card .shell-cm-callout {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border-left: 3px solid var(--amber);
+  background: rgba(245, 158, 11, 0.08);
+  color: #fde68a;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+#shell-cloud-media-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.shell-cm-row {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shell-cm-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.shell-cm-row-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.shell-cm-row-meta strong {
+  font-size: 13.5px;
+  color: var(--text);
+}
+
+.shell-cm-cats {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.shell-cm-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.shell-cm-edit {
+  margin-top: 2px !important;
+}
+
+.shell-cm-edit > summary {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--emerald);
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.shell-cm-form {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.shell-cm-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.shell-cm-check input {
+  margin-top: 3px;
+  flex-shrink: 0;
+}
+
+.shell-wf-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.shell-wf-list:empty {
+  display: none;
+}
+
+.shell-wf-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+
+.shell-wf-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.shell-wf-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.shell-wf-path {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shell-wf-remove-btn {
+  padding: 4px 10px !important;
+  font-size: 12px !important;
+  flex-shrink: 0;
+}

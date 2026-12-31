@@ -337,6 +337,11 @@
         resentPaidApprovals: {},
         pendingApprovals: [],
         activeMediaPoll: null,
+        activeMediaJobIds: {},
+        postApprovalPoll: null,
+        cloudMediaProviders: null,
+        comfyStatus: null,
+        comfyWorkflows: [],
         dockMode: null
       };
 
@@ -826,8 +831,14 @@
                 return n && n.nodeType === 1 && n.tagName === "ARTICLE" && !n.classList.contains("shell-inline-card");
               });
             });
+            var trayRemoved = mutations.some(function (m) {
+              return Array.prototype.slice.call(m.removedNodes).some(function (n) {
+                return n && n.nodeType === 1 && n.id === "shell-media-jobs-tray";
+              });
+            });
             tagThreadMessages();
             if (relevant) scheduleSyncThreadFileCards();
+            if (trayRemoved) scheduleSyncMediaJobs();
           }).observe(botThreadEl, { childList: true });
         }
       }
@@ -1095,7 +1106,7 @@
             loadOverviewCompactLists();
             if (shellState.activeSideTab === "files") loadSideFiles();
           }
-          restoreMediaCards();
+          syncMediaJobs();
         } catch (_) {}
       }
 
@@ -1515,7 +1526,7 @@
         openSkillPickerDock();
       });
 
-      // ---- Stage 2 Feature 3: Make image / Make video from chat ----
+      // ---- Stage 2 & Stage 5: Make image / Make video & Server-sourced media job cards ----
       function openMediaDock(category, prefillPrompt) {
         var isVideo = category === "video";
         shellState.dockMode = category;
@@ -1555,13 +1566,43 @@
         chatDockEl.replaceChildren(
           el("div", { class: "shell-dock-card" }, [
             el("div", { class: "shell-dock-head" }, [
-              el("strong", { text: isVideo ? "Make a video on this PC" : "Make an image on this PC" }),
+              el("strong", { text: isVideo ? "Make a video" : "Make an image" }),
               el("button", { type: "button", class: "ghost shell-dock-close", text: "×", "aria-label": "Close", onclick: closeChatDock })
             ]),
             form
           ])
         );
         try { promptInput.focus(); } catch (_) {}
+      }
+
+      function friendlyCloudMediaProvider(providerId) {
+        var id = String(providerId || "").toLowerCase();
+        if (id === "xai") return "xAI";
+        if (id === "fal") return "fal.ai";
+        if (id === "openrouter") return "OpenRouter";
+        if (id === "gemini") return "Google Gemini";
+        if (id === "cloudflare_workers_ai") return "Cloudflare Workers AI";
+        if (id === "openai_compatible") return "OpenAI-Compatible";
+        return providerId ? String(providerId) : "Online";
+      }
+
+      function formatMediaJobTitle(job) {
+        var cat = job && job.category === "video" ? "Video" : "Image";
+        var mid = String((job && job.model_id) || "").toLowerCase();
+        var phase = String((job && job.phase) || "").toLowerCase();
+        var isCloud = mid.indexOf("cloud:") === 0 || phase.indexOf("cloud") !== -1 || phase.indexOf("online") !== -1;
+        var source = "This PC (ComfyUI)";
+        if (mid.indexOf("cloudflare") !== -1) source = "Cloudflare Workers AI";
+        else if (mid.indexOf("xai") !== -1 || mid.indexOf("grok-imagine") !== -1) source = "xAI";
+        else if (mid.indexOf("fal") !== -1 || (isCloud && mid.indexOf("wan") !== -1)) source = "fal.ai";
+        else if (mid.indexOf("openrouter") !== -1) source = "OpenRouter";
+        else if (mid.indexOf("gemini") !== -1 || mid.indexOf("nano-banana") !== -1) source = "Google Gemini";
+        else if (mid.indexOf("openai_compatible") !== -1 || mid.indexOf("cloud:") === 0) source = "Online";
+        return cat + " · " + source;
+      }
+
+      function isMediaJobActive(status) {
+        return status === "starting" || status === "queued" || status === "running";
       }
 
       function stopMediaPoll() {
@@ -1571,231 +1612,461 @@
         }
       }
 
-      function readMediaCards() {
-        try { return JSON.parse(localStorage.getItem("shell-media-cards") || "[]") || []; } catch (_) { return []; }
-      }
-      function rememberMediaCard(agentId, rec) {
-        if (!agentId) return;
-        var list = readMediaCards();
-        rec.agentId = agentId;
-        rec.at = Date.now();
-        list.push(rec);
-        if (list.length > 60) list = list.slice(-60);
-        try { localStorage.setItem("shell-media-cards", JSON.stringify(list)); } catch (_) {}
-      }
-      function savedCustomWorkflows() {
-        try { return JSON.parse(localStorage.getItem("shell-custom-workflows") || "[]") || []; } catch (_) { return []; }
+      function startMediaPoll() {
+        if (shellState.activeMediaPoll) return;
+        shellState.activeMediaPoll = setInterval(function () {
+          if (shellState.panel !== "bot-chat") {
+            stopMediaPoll();
+            return;
+          }
+          syncMediaJobs();
+        }, 1200);
       }
 
-      // Re-draw finished/cancelled media cards for this agent after reload or agent switch.
-      function restoreMediaCards() {
-        if (!botThreadEl || shellState.panel !== "bot-chat") return;
-        var a = activeAgentObj();
-        if (!a) return;
-        Array.prototype.slice.call(botThreadEl.querySelectorAll(".shell-media-restored")).forEach(function (n) { n.remove(); });
-        var live = botThreadEl.querySelectorAll(".shell-media-card:not(.shell-media-restored)").length;
-        if (live) return;
-        readMediaCards().filter(function (r) { return r.agentId === a.id; }).forEach(function (r) {
-          var isVideo = r.category === "video";
-          var pill = el("span", { class: r.status === "completed" ? "pill" : (r.status === "failed" ? "pill bad" : "pill off"),
-            text: r.status === "completed" ? "Done" : (r.status === "failed" ? "Failed" : "Cancelled") });
-          var line = el("p", { class: "shell-media-status-text", text: r.status === "completed" ? (r.workspace_path ? "Saved to " + r.workspace_path : "Generation finished.") : (r.status === "failed" ? (r.error || "Generation failed.") : "Cancelled.") });
-          var kids = [
-            el("div", { class: "shell-inline-card-head" }, [el("strong", { text: isVideo ? "Video on this PC" : "Image on this PC" }), pill]),
-            el("p", { class: "muted", text: (isVideo ? "Make video: " : "Make image: ") + (r.prompt || "") }),
-            line
-          ];
-          if (r.status === "completed" && r.workspace_path) {
-            kids.push(createFileCard(r.workspace_path, { previewImage: isImagePath(r.workspace_path) || isVideoPath(r.workspace_path) }));
+      function stopPostApprovalPoll() {
+        if (shellState.postApprovalPoll) {
+          clearInterval(shellState.postApprovalPoll);
+          shellState.postApprovalPoll = null;
+        }
+      }
+
+      function startPostApprovalMediaPoll(agentId, approvedAtMs) {
+        stopPostApprovalPoll();
+        var ticks = 0;
+        var sawActive = false;
+        shellState.postApprovalPoll = setInterval(async function () {
+          ticks++;
+          if (ticks > 25) {
+            stopPostApprovalPoll();
+            return;
           }
-          botThreadEl.appendChild(el("article", { class: "shell-inline-card shell-msg-agent shell-media-card shell-media-restored" }, kids));
+          try {
+            var res = await syncMediaJobs();
+            var jobs = (res && Array.isArray(res.jobs)) ? res.jobs : [];
+            var hasActive = jobs.some(function (j) { return j && isMediaJobActive(j.status); });
+            if (hasActive) sawActive = true;
+            var recentDone = jobs.some(function (j) {
+              return j && (j.status === "completed" || j.status === "failed" || j.status === "cancelled")
+                && Number(j.updated_ms || 0) >= (approvedAtMs - 2000);
+            });
+            if (recentDone || (sawActive && !hasActive)) {
+              stopPostApprovalPoll();
+              var cur = activeAgentObj();
+              if (cur && (!agentId || cur.id === agentId)) {
+                var sel = $("bot-select");
+                if (sel) sel.dispatchEvent(new CustomEvent("shell-refresh-thread", { detail: { scroll: true } }));
+                setTimeout(function () { syncMediaJobs(); }, 350);
+              }
+            }
+          } catch (_) {}
+        }, 1200);
+      }
+
+      function ensureMediaJobsTray() {
+        if (!botThreadEl) return null;
+        var tray = $("shell-media-jobs-tray");
+        if (!tray) {
+          tray = el("div", { id: "shell-media-jobs-tray", hidden: true });
+        }
+        if (tray.parentNode !== botThreadEl || botThreadEl.lastElementChild !== tray) {
+          botThreadEl.appendChild(tray);
+        }
+        return tray;
+      }
+
+      function collectRenderedMessageFilePaths() {
+        var shown = {};
+        if (!botThreadEl) return shown;
+        var cards = botThreadEl.querySelectorAll(".shell-file-card[data-file-path]");
+        Array.prototype.forEach.call(cards, function (card) {
+          if (card.closest("#shell-media-jobs-tray")) return;
+          var p = cleanWorkspacePath(card.getAttribute("data-file-path") || "");
+          if (p) shown[p] = true;
         });
+        return shown;
+      }
+
+      function buildMediaJobCard(job) {
+        var title = formatMediaJobTitle(job);
+        var st = String((job && job.status) || "");
+        var wsPath = cleanWorkspacePath((job && job.workspace_path) || "");
+        var jobId = String((job && job.job_id) || "");
+
+        if (isMediaJobActive(st)) {
+          var statusPill = el("span", { class: "pill warn", text: "Working" });
+          var statusLine = el("p", {
+            class: "shell-media-status-text",
+            text: (job && job.phase) || "Working…"
+          });
+          var actionsRow = el("div", { class: "shell-media-actions" });
+          var cancelBtn = el("button", {
+            type: "button",
+            class: "ghost",
+            text: "Cancel",
+            onclick: async function () {
+              cancelBtn.disabled = true;
+              statusLine.textContent = "Cancelling…";
+              try {
+                var cancelRes = await fetchJson("/api/local-models/media/cancel", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({})
+                });
+                if (cancelRes && cancelRes.cancelled === true) {
+                  statusPill.className = "pill off";
+                  statusPill.textContent = "Cancelled";
+                  statusLine.textContent = "Cancelled.";
+                  actionsRow.replaceChildren();
+                  syncMediaJobs();
+                } else {
+                  cancelBtn.disabled = false;
+                  statusLine.textContent = "Nothing was cancelled. Refreshing status…";
+                  syncMediaJobs();
+                }
+              } catch (err) {
+                cancelBtn.disabled = false;
+                statusLine.textContent = "Could not cancel: " + ((err && err.message) || "request failed") + ".";
+              }
+            }
+          });
+          actionsRow.appendChild(cancelBtn);
+          return el("article", {
+            class: "shell-inline-card shell-msg-agent shell-media-card",
+            "data-job-id": jobId
+          }, [
+            el("div", { class: "shell-inline-card-head" }, [
+              el("strong", { text: title }),
+              statusPill
+            ]),
+            statusLine,
+            actionsRow
+          ]);
+        }
+
+        if (st === "completed") {
+          var doneKids = [
+            el("div", { class: "shell-inline-card-head" }, [
+              el("strong", { text: title }),
+              el("span", { class: "pill", text: "Done" })
+            ]),
+            el("p", {
+              class: "shell-media-status-text",
+              text: wsPath ? ("Saved to " + wsPath) : "Generation finished."
+            })
+          ];
+          if (wsPath) {
+            doneKids.push(createFileCard(wsPath, { previewImage: isImagePath(wsPath) || isVideoPath(wsPath) }));
+          }
+          return el("article", {
+            class: "shell-inline-card shell-msg-agent shell-media-card",
+            "data-job-id": jobId
+          }, doneKids);
+        }
+
+        var isCancelled = st === "cancelled";
+        return el("article", {
+          class: "shell-inline-card shell-msg-agent shell-media-card",
+          "data-job-id": jobId
+        }, [
+          el("div", { class: "shell-inline-card-head" }, [
+            el("strong", { text: title }),
+            el("span", { class: isCancelled ? "pill off" : "pill bad", text: isCancelled ? "Cancelled" : "Failed" })
+          ]),
+          el("p", {
+            class: "shell-media-status-text",
+            text: (job && job.error) || (isCancelled ? "Cancelled." : "Generation failed.")
+          })
+        ]);
+      }
+
+      var mediaJobsSyncTimer = null;
+      function scheduleSyncMediaJobs() {
+        clearTimeout(mediaJobsSyncTimer);
+        mediaJobsSyncTimer = setTimeout(function () {
+          syncMediaJobs();
+        }, 120);
+      }
+
+      async function syncMediaJobs() {
+        if (!botThreadEl || shellState.panel !== "bot-chat") {
+          stopMediaPoll();
+          return { jobs: [] };
+        }
+        var a = activeAgentObj();
+        if (!a) {
+          var emptyTray = $("shell-media-jobs-tray");
+          if (emptyTray) {
+            emptyTray.replaceChildren();
+            emptyTray.hidden = true;
+          }
+          stopMediaPoll();
+          return { jobs: [] };
+        }
+        var agentId = a.id;
+        try {
+          var data = await fetchJson("/api/local-models/media/jobs?agent_id=" + encodeURIComponent(agentId));
+          if (!activeAgentObj() || activeAgentObj().id !== agentId || shellState.panel !== "bot-chat") {
+            return { jobs: [] };
+          }
+          var rawJobs = (data && Array.isArray(data.jobs)) ? data.jobs : [];
+          // API returns most recent first; render oldest-to-newest so latest is at bottom.
+          var jobs = rawJobs.slice().reverse();
+
+          var prevActive = shellState.activeMediaJobIds[agentId] || {};
+          var nextActive = {};
+          var transitionedToComplete = false;
+          var anyActive = false;
+
+          jobs.forEach(function (job) {
+            if (!job || !job.job_id) return;
+            if (isMediaJobActive(job.status)) {
+              nextActive[job.job_id] = true;
+              anyActive = true;
+            } else if (job.status === "completed" && prevActive[job.job_id]) {
+              transitionedToComplete = true;
+            }
+          });
+          shellState.activeMediaJobIds[agentId] = nextActive;
+
+          var tray = ensureMediaJobsTray();
+          var shownPaths = collectRenderedMessageFilePaths();
+          var existingById = {};
+          Array.prototype.slice.call(tray.querySelectorAll(".shell-media-card[data-job-id]")).forEach(function (node) {
+            existingById[node.getAttribute("data-job-id") || ""] = node;
+          });
+
+          var desiredNodes = [];
+          var addedNewCard = false;
+          jobs.forEach(function (job) {
+            if (!job || !job.job_id) return;
+            var st = String(job.status || "");
+            var wsPath = cleanWorkspacePath(job.workspace_path || "");
+            if (st === "completed") {
+              if (wsPath) rememberAgentFiles(agentId, [wsPath]);
+              if (wsPath && shownPaths[wsPath]) return;
+            }
+            var sig = [
+              st,
+              job.phase || "",
+              wsPath,
+              job.error || "",
+              formatMediaJobTitle(job)
+            ].join("|");
+            var existing = existingById[job.job_id];
+            if (existing && existing.dataset.jobSig === sig) {
+              desiredNodes.push(existing);
+            } else {
+              var card = buildMediaJobCard(job);
+              card.dataset.jobSig = sig;
+              desiredNodes.push(card);
+              if (!existing) addedNewCard = true;
+            }
+          });
+
+          // Reconcile DOM children in order without flickering unchanged completed cards
+          var keepSet = desiredNodes;
+          Array.prototype.slice.call(tray.children).forEach(function (child) {
+            if (keepSet.indexOf(child) === -1) child.remove();
+          });
+          desiredNodes.forEach(function (node, idx) {
+            var currentAtIdx = tray.children[idx];
+            if (currentAtIdx !== node) {
+              tray.insertBefore(node, currentAtIdx || null);
+            }
+          });
+          tray.hidden = desiredNodes.length === 0;
+
+          if (addedNewCard && botThreadEl) {
+            botThreadEl.scrollTop = botThreadEl.scrollHeight;
+          }
+
+          if (anyActive) {
+            startMediaPoll();
+          } else {
+            stopMediaPoll();
+          }
+
+          if (transitionedToComplete) {
+            loadOverviewCompactLists();
+            if (shellState.activeSideTab === "files") loadSideFiles();
+            var sel = $("bot-select");
+            if (sel) {
+              sel.dispatchEvent(new CustomEvent("shell-refresh-thread", { detail: { scroll: true } }));
+            }
+            setTimeout(function () {
+              syncMediaJobs();
+            }, 400);
+          }
+          return { jobs: jobs };
+        } catch (_) {
+          return { jobs: [] };
+        }
+      }
+
+      function openCloudMediaSetup() {
+        openAiSetup("cloud");
+        setTimeout(function () {
+          var card = $("shell-cloud-media-card");
+          if (card) {
+            try { card.scrollIntoView({ behavior: "smooth", block: "start" }); } catch (_) {}
+          }
+        }, 80);
+      }
+
+      function renderMediaSetupChoicesCard(category, errText) {
+        if (!botThreadEl) return;
+        var a = activeAgentObj();
+        var isPrivate = isAgentPrivate(a);
+        var recs = shellState.localRecs;
+        var canLocal = !!(recs && recs[category] && recs[category].supported_locally);
+        var catLabel = category === "video" ? "Video" : "Image";
+
+        var actions = [];
+        var privNote = null;
+        if (isPrivate) {
+          privNote = el("p", {
+            class: "shell-media-setup-note",
+            text: "Private agents stay on this PC and never send prompts to online services."
+          });
+          if (canLocal) {
+            actions.push(el("button", {
+              type: "button",
+              class: "primary",
+              text: "Set up on this PC",
+              onclick: function () { openAiSetup("pc"); }
+            }));
+          } else {
+            actions.push(el("button", {
+              type: "button",
+              class: "ghost",
+              text: "Open This PC settings",
+              onclick: function () { openAiSetup("pc"); }
+            }));
+          }
+        } else if (canLocal) {
+          actions.push(el("button", {
+            type: "button",
+            class: "primary",
+            text: "Set up on this PC",
+            onclick: function () { openAiSetup("pc"); }
+          }));
+          actions.push(el("button", {
+            type: "button",
+            class: "ghost",
+            text: "Connect an online service",
+            onclick: openCloudMediaSetup
+          }));
+        } else {
+          actions.push(el("button", {
+            type: "button",
+            class: "primary",
+            text: "Connect an online service",
+            onclick: openCloudMediaSetup
+          }));
+          actions.push(el("button", {
+            type: "button",
+            class: "ghost",
+            text: "ComfyUI settings",
+            onclick: function () { openAiSetup("pc"); }
+          }));
+        }
+
+        var card = el("article", { class: "shell-inline-card shell-msg-agent shell-media-setup-card" }, [
+          el("div", { class: "shell-inline-card-head" }, [
+            el("strong", { text: catLabel + " setup needed" }),
+            el("span", { class: "pill warn", text: "Setup needed" })
+          ]),
+          el("p", {
+            class: "shell-media-status-text",
+            text: errText || (catLabel + " generation is not set up yet.")
+          }),
+          privNote,
+          el("div", { class: "shell-media-actions" }, actions)
+        ]);
+        var tray = $("shell-media-jobs-tray");
+        if (tray && tray.parentNode === botThreadEl) {
+          botThreadEl.insertBefore(card, tray);
+        } else {
+          botThreadEl.appendChild(card);
+        }
+        botThreadEl.scrollTop = botThreadEl.scrollHeight;
       }
 
       async function startMediaGeneration(category, promptText) {
-        var isVideo = category === "video";
-        var label = isVideo ? "Make video" : "Make image";
         var a = activeAgentObj();
-
-        appendSyntheticThreadCard("shell-msg-user shell-media-ask-card", [
-          el("span", { class: "pill", text: "You" }),
-          el("p", { text: label + ": " + promptText })
-        ]);
-
-        var statusPill = el("span", { class: "pill warn", text: "Starting…" });
-        var statusLine = el("p", { class: "shell-media-status-text", text: "Starting local " + category + " generation…" });
-        var actionsRow = el("div", { class: "shell-media-actions" });
-        var resultSlot = el("div", { class: "shell-media-result" });
-        var cancelBtn = el("button", {
-          type: "button",
-          class: "ghost",
-          text: "Cancel",
-          onclick: async function () {
-            cancelBtn.disabled = true;
-            statusLine.textContent = "Cancelling…";
-            var cancelRes = null;
-            try {
-              cancelRes = await fetchJson("/api/local-models/media/cancel", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({})
-              });
-            } catch (err) {
-              cancelBtn.disabled = false;
-              statusLine.textContent = "Could not cancel: " + ((err && err.message) || "request failed") + ". The job may still be running.";
-              return;
-            }
-            var cj = (cancelRes && cancelRes.job) || {};
-            if (cancelRes && cancelRes.cancelled) {
-              stopMediaPoll();
-              statusPill.className = "pill off";
-              statusPill.textContent = "Cancelled";
-              statusLine.textContent = "Cancelled.";
-              actionsRow.replaceChildren();
-              rememberMediaCard(a && a.id, { category: category, prompt: promptText, status: "cancelled" });
-            } else if (cj.status === "completed") {
-              showCompleted(cj);
-            } else if (cj.status === "failed") {
-              showFailed(cj.error || "Generation failed before it could be cancelled.");
-            } else {
-              cancelBtn.disabled = false;
-              statusLine.textContent = "Nothing was cancelled. The job may have already finished.";
-            }
-          }
-        });
-        actionsRow.appendChild(cancelBtn);
-
-        var mediaCardEl = appendSyntheticThreadCard("shell-msg-agent shell-media-card", [
-          el("div", { class: "shell-inline-card-head" }, [
-            el("strong", { text: isVideo ? "Video on this PC" : "Image on this PC" }),
-            statusPill
-          ]),
-          statusLine,
-          resultSlot,
-          actionsRow
-        ]);
-
-        function showSetupFallback(errText) {
-          stopMediaPoll();
-          statusPill.className = "pill bad";
-          statusPill.textContent = "Setup needed";
-          statusLine.textContent = errText || "Local media generation is not ready on this PC yet.";
-          var setupBtn = el("button", {
-            type: "button",
-            class: "primary",
-            text: "Set up in This PC",
-            onclick: function () { openAiSetup("pc"); }
-          });
-          actionsRow.replaceChildren(setupBtn);
+        if (botStatusEl) {
+          botStatusEl.textContent = "Starting " + (category === "video" ? "video" : "image") + " request…";
         }
-
-        function showFailed(errText) {
-          stopMediaPoll();
-          statusPill.className = "pill bad";
-          statusPill.textContent = "Failed";
-          statusLine.textContent = errText || "Generation failed.";
-          actionsRow.replaceChildren();
-          rememberMediaCard(a && a.id, { category: category, prompt: promptText, status: "failed", error: statusLine.textContent });
-        }
-
-        function showCompleted(job) {
-          stopMediaPoll();
-          var wsPath = job && job.workspace_path;
-          rememberMediaCard(a && a.id, { category: category, prompt: promptText, status: "completed", workspace_path: wsPath || "" });
-          statusPill.className = "pill";
-          statusPill.textContent = "Done";
-          statusLine.textContent = wsPath ? ("Saved to " + wsPath) : "Generation finished.";
-          actionsRow.replaceChildren();
-          resultSlot.replaceChildren();
-          if (wsPath) {
-            if (a) rememberAgentFiles(a.id, [wsPath]);
-            resultSlot.appendChild(createFileCard(wsPath, { previewImage: !isVideo && isImagePath(wsPath) }));
-            loadOverviewCompactLists();
-            if (shellState.activeSideTab === "files") loadSideFiles();
-          }
-        }
-
         try {
-          async function postGenerate(extra) {
-            var payload = {
-              category: category,
-              prompt: promptText,
-              session: currentSessionId(),
-              private: isAgentPrivate(a)
-            };
-            if (extra) Object.keys(extra).forEach(function (k) { payload[k] = extra[k]; });
-            var r0 = await fetch("/api/local-models/media/generate", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(payload)
-            });
-            var t0 = await r0.text();
-            var d0 = {};
-            try { d0 = t0 ? JSON.parse(t0) : {}; } catch (_) { d0 = { error: t0 }; }
-            return { res: r0, data: d0 };
-          }
-          var first = await postGenerate(null);
-          var res = first.res;
-          var data = first.data;
-          // No catalog model available: fall back to a custom workflow saved in This PC for this category.
-          if ((!res.ok || data.ok === false) && ["unsupported_hardware", "model_not_installed", "cloud_media_unavailable", "blocked_privacy"].indexOf(data.status) !== -1) {
-            var custom = savedCustomWorkflows().filter(function (w) { return w && w.category === category; }).pop();
-            if (custom) {
-              statusLine.textContent = "Using your custom workflow " + custom.name + "…";
-              var second = await postGenerate({ custom_workflow: custom.name });
-              res = second.res;
-              data = second.data;
-            }
-          }
-          if (!res.ok || data.ok === false) {
-            showSetupFallback(data.error || data.message || ("HTTP " + res.status));
-            return;
-          }
-          var initialJob = data.job || data;
-          if (initialJob && initialJob.status === "completed") {
-            showCompleted(initialJob);
-            return;
-          }
-          var targetJobId = (initialJob && initialJob.job_id) || data.job_id || "";
-          statusPill.textContent = (initialJob && initialJob.status) || "Running";
-          statusLine.textContent = (initialJob && initialJob.phase) || "Generating on this PC…";
+          var payload = {
+            category: category,
+            prompt: promptText,
+            session: currentSessionId(),
+            private: isAgentPrivate(a)
+          };
+          if (a && a.id) payload.agent_id = a.id;
 
-          stopMediaPoll();
-          shellState.activeMediaPoll = setInterval(async function () {
-            try {
-              var st = await fetchJson("/api/local-models/media/status");
-              if (!st) return;
-              if (targetJobId && st.job_id && st.job_id !== targetJobId) {
-                stopMediaPoll();
-                return;
-              }
-              if (st.status === "completed") {
-                showCompleted(st);
-              } else if (st.status === "cancelled") {
-                stopMediaPoll();
-                statusPill.className = "pill off";
-                statusPill.textContent = "Cancelled";
-                statusLine.textContent = "Cancelled.";
-                actionsRow.replaceChildren();
-              } else if (st.status === "failed" || st.status === "error") {
-                showFailed(st.error || "Local media generation failed.");
-              } else if (st.status === "idle") {
-                stopMediaPoll();
-                if (st.workspace_path) {
-                  showCompleted(st);
-                } else {
-                  statusPill.className = "pill off";
-                  statusPill.textContent = "Stopped";
-                  actionsRow.replaceChildren();
-                }
-              } else {
-                statusPill.textContent = st.status || "Running";
-                statusLine.textContent = st.phase || "Generating on this PC…";
-              }
-            } catch (_) {}
-          }, 1500);
+          var res = await fetch("/api/local-models/media/generate", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          var txt = await res.text();
+          var data = {};
+          try { data = txt ? JSON.parse(txt) : {}; } catch (_) { data = { error: txt }; }
+
+          if (data && data.needs_paid_approval === true) {
+            if (botStatusEl) botStatusEl.textContent = "";
+            showToast("Approval needed — review in chat");
+            syncInlineApprovals();
+            return;
+          }
+
+          if (res.ok && data.ok !== false) {
+            if (botStatusEl) botStatusEl.textContent = "";
+            await syncMediaJobs();
+            var initialJob = data.job || data;
+            if (initialJob && initialJob.status === "completed") {
+              var sel = $("bot-select");
+              if (sel) sel.dispatchEvent(new CustomEvent("shell-refresh-thread", { detail: { scroll: true } }));
+              setTimeout(function () { syncMediaJobs(); }, 350);
+            }
+            return;
+          }
+
+          if (botStatusEl) botStatusEl.textContent = "";
+          var setupStatuses = [
+            "unsupported_hardware",
+            "model_not_installed",
+            "cloud_media_unavailable",
+            "blocked_privacy",
+            "local_only_override"
+          ];
+          var errMsg = (data && (data.error || data.message)) || ("HTTP " + res.status);
+          if (setupStatuses.indexOf(data.status) !== -1) {
+            renderMediaSetupChoicesCard(category, errMsg);
+          } else {
+            var errCard = el("article", { class: "shell-inline-card shell-msg-agent shell-media-error-card" }, [
+              el("div", { class: "shell-inline-card-head" }, [
+                el("strong", { text: (category === "video" ? "Video" : "Image") + " request failed" }),
+                el("span", { class: "pill bad", text: "Failed" })
+              ]),
+              el("p", { class: "shell-media-status-text", text: errMsg })
+            ]);
+            var tray = $("shell-media-jobs-tray");
+            if (tray && tray.parentNode === botThreadEl) {
+              botThreadEl.insertBefore(errCard, tray);
+            } else if (botThreadEl) {
+              botThreadEl.appendChild(errCard);
+            }
+            if (botThreadEl) botThreadEl.scrollTop = botThreadEl.scrollHeight;
+          }
         } catch (err) {
-          showSetupFallback((err && err.message) ? err.message : "Could not start local media generation.");
+          if (botStatusEl) botStatusEl.textContent = "";
+          renderMediaSetupChoicesCard(
+            category,
+            (err && err.message) ? err.message : "Could not start media generation."
+          );
         }
       }
 
@@ -2118,8 +2389,22 @@
         inlineApprovalsEl.replaceChildren();
         inlineApprovalsEl.hidden = !list.length;
         list.forEach(function (item) {
+          var isPaidMedia = item.kind === "paid_cloud_media";
           var isPaid = item.kind === "paid_cloud";
-          var reasonText = (item.detail && item.detail.reason) || item.reason || "";
+          var detail = (item.detail && typeof item.detail === "object") ? item.detail : {};
+          var reasonText = detail.reason || item.reason || "";
+          var paidMediaMeta = "";
+          if (isPaidMedia) {
+            var metaParts = [];
+            if (detail.provider) metaParts.push(friendlyCloudMediaProvider(detail.provider));
+            if (detail.model) metaParts.push(String(detail.model));
+            if (detail.category) metaParts.push(String(detail.category));
+            var costText = (typeof detail.estimated_cost_usd === "number")
+              ? ("Est. $" + (Math.round(detail.estimated_cost_usd * 100) / 100 === detail.estimated_cost_usd ? detail.estimated_cost_usd.toFixed(2) : detail.estimated_cost_usd.toFixed(4).replace(/0+$/, "")))
+              : (detail.pricing_note || "Paid");
+            metaParts.push(costText);
+            paidMediaMeta = metaParts.join(" · ");
+          }
           var allowBtn = el("button", {
             type: "button",
             class: "primary",
@@ -2150,7 +2435,7 @@
                 if (botStatusEl) botStatusEl.textContent = "";
                 var sel = $("bot-select");
                 if (sel) sel.dispatchEvent(new CustomEvent("shell-refresh-thread", { detail: { scroll: decision === "allow" } }));
-                setTimeout(function () { syncInlineApprovals(); scheduleSyncThreadFileCards(); }, 400);
+                setTimeout(function () { syncInlineApprovals(); scheduleSyncThreadFileCards(); syncMediaJobs(); }, 400);
                 return;
               }
               await fetchJson("/api/approvals/" + encodeURIComponent(item.id) + "/decide", {
@@ -2167,7 +2452,23 @@
               });
               renderInlineApprovals();
 
-              var paidAgentId = (item.detail && item.detail.agent_id) || (savedPaid && savedPaid.id === item.id && savedPaid.agentId) || "";
+              if (isPaidMedia) {
+                var mediaAgentId = detail.agent_id || activeApprovalAgentId || "";
+                if (decision === "allow") {
+                  showToast("Approved — starting media job…");
+                  syncMediaJobs();
+                  startPostApprovalMediaPoll(mediaAgentId, Date.now());
+                } else {
+                  showToast("Denied");
+                  if (botStatusEl) {
+                    botStatusEl.textContent = "Paid media request denied. Nothing was sent online.";
+                  }
+                }
+                setTimeout(syncInlineApprovals, 250);
+                return;
+              }
+
+              var paidAgentId = detail.agent_id || (savedPaid && savedPaid.id === item.id && savedPaid.agentId) || "";
               var paidSavedMessage =
                 loadPaidMessage(item.id) ||
                 (savedPaid && savedPaid.id === item.id && savedPaid.message) ||
@@ -2273,12 +2574,18 @@
           allowBtn.addEventListener("click", function () { decide("allow"); });
           denyBtn.addEventListener("click", function () { decide("deny"); });
 
+          var badgeText = isPaidMedia
+            ? "Paid media approval"
+            : (isPaid ? "Paid cloud approval" : "Approval needed");
+          var titleText = item.summary || (isPaidMedia ? "Approve paid online media" : "Action requires your approval");
+
           inlineApprovalsEl.appendChild(
-            el("div", { class: "shell-inline-approval", "data-approval-id": item.id }, [
+            el("div", { class: "shell-inline-approval" + (isPaidMedia ? " is-paid-media" : ""), "data-approval-id": item.id }, [
               el("div", { class: "shell-inline-approval-copy" }, [
-                el("span", { class: "pill warn", text: isPaid ? "Paid cloud approval" : "Approval needed" }),
-                el("strong", { text: item.summary || "Action requires your approval" }),
-                reasonText ? el("div", { class: "shell-inline-approval-reason", text: reasonText }) : null,
+                el("span", { class: "pill warn", text: badgeText }),
+                el("strong", { text: titleText }),
+                paidMediaMeta ? el("div", { class: "shell-inline-approval-meta", text: paidMediaMeta }) : null,
+                (!isPaidMedia && reasonText) ? el("div", { class: "shell-inline-approval-reason", text: reasonText }) : null,
                 noteEl
               ]),
               el("div", { class: "shell-inline-approval-actions" }, [allowBtn, denyBtn])
@@ -2406,20 +2713,22 @@
           }
           window.__shellOutgoing = null;
           var text = (botInputEl.value || "").trim();
-          var intent = detectMediaIntent(text);
-          if (intent) {
-            ev.preventDefault();
-            ev.stopImmediatePropagation();
-            closeComposerMenu();
-            if (!intent.prompt) {
-              openMediaDock(intent.category, "");
-            } else {
-              botInputEl.value = "";
-              startMediaGeneration(intent.category, intent.prompt);
-            }
-            return;
-          }
           var a = activeAgentObj();
+          if (a && a.tool_mode === "off") {
+            var intent = detectMediaIntent(text);
+            if (intent) {
+              ev.preventDefault();
+              ev.stopImmediatePropagation();
+              closeComposerMenu();
+              if (!intent.prompt) {
+                openMediaDock(intent.category, "");
+              } else {
+                botInputEl.value = "";
+                startMediaGeneration(intent.category, intent.prompt);
+              }
+              return;
+            }
+          }
           if (a && text) {
             var att = shellState.attachedForAgent && shellState.attachedForAgent[a.id];
             if (att && att.length) {
@@ -2467,7 +2776,12 @@
             var agentId = decodeURIComponent(chatMatch[1]);
             if (sentMessage) shellState.pendingChatMessage[agentId] = sentMessage;
             promise.then(function (res) {
-              if (!res || !res.ok || typeof res.clone !== "function") return;
+              if (!res || typeof res.clone !== "function") return;
+              if (!res.ok) {
+                syncMediaJobs();
+                syncInlineApprovals();
+                return;
+              }
               res.clone().json().then(function (data) {
                 if (!data || typeof data !== "object") return;
                 if ((data.needs_paid_approval || data.pending_paid_approval) && data.approval_id) {
@@ -2481,18 +2795,28 @@
                   };
                   savePaidMessage(data.approval_id, sentMessage || shellState.pendingChatMessage[agentId] || "");
                   renderInlineApprovals();
-                  setTimeout(syncInlineApprovals, 150);
+                  setTimeout(function () {
+                    syncInlineApprovals();
+                    syncMediaJobs();
+                  }, 150);
                 } else {
                   if (Array.isArray(data.files) && data.files.length) {
                     rememberAgentFiles(agentId, data.files);
                   }
                   scheduleSyncThreadFileCards();
+                  syncMediaJobs();
+                  syncInlineApprovals();
                   setTimeout(function () {
                     loadOverviewCompactLists();
                     if (shellState.activeSideTab === "files") loadSideFiles();
+                    syncMediaJobs();
+                    syncInlineApprovals();
                   }, 250);
                 }
-              }).catch(function () {});
+              }).catch(function () {
+                syncMediaJobs();
+                syncInlineApprovals();
+              });
             }).catch(function () {});
           }
           return promise;
@@ -2639,13 +2963,25 @@
         );
       });
       var cloudManageBtn = el("button", { type: "button", id: "shell-open-cloud", class: "primary", text: "Manage online services" });
+      var cloudMediaHomePill = el("span", { class: "pill off", id: "shell-cloud-media-home-pill", text: "Not set up" });
+      var cloudMediaHomeBtn = el("button", {
+        type: "button",
+        id: "shell-open-cloud-media",
+        class: "ghost",
+        text: "Online images & video"
+      });
+      var cloudMediaHomeRow = el("div", { class: "shell-cloud-media-home-row" }, [
+        el("span", { class: "shell-service-name", text: "Images & video" }),
+        cloudMediaHomePill
+      ]);
 
       var cloudBox = el("div", { class: "shell-ai-box", "data-open-subview": "cloud" }, [
         el("h3", { text: "Free cloud AI" }),
         cloudPill,
         el("p", { text: "Online AI within free limits. If one service fails, another takes over. These companies may save your messages." }),
         cloudServiceList,
-        el("div", { class: "shell-ai-box-actions" }, [cloudManageBtn])
+        cloudMediaHomeRow,
+        el("div", { class: "shell-ai-box-actions" }, [cloudManageBtn, cloudMediaHomeBtn])
       ]);
 
       // Box 3: Rented GPU jobs
@@ -2776,7 +3112,10 @@
       // --- Sub-view 1: This PC (#shell-pc-view) ---
       var pcBackBtn = el("button", { type: "button", id: "shell-pc-back", class: "shell-back-btn", text: "← AI setup" });
       var pcComfyPill = el("span", { class: "pill off", text: "Checking…" });
-      var pcComfyNote = el("p", { class: "muted", text: "ComfyUI makes pictures on your own computer. Free, and stays on this PC when using local models." });
+      var pcComfyNote = el("p", {
+        class: "muted",
+        text: "ComfyUI makes pictures and video on your own computer. OSminiAI starts it automatically when your ComfyUI folder is saved below."
+      });
       var pcComfyCard = el("div", { class: "card shell-sub-card", id: "shell-pc-comfy-card" }, [
         el("div", { class: "shell-sub-card-head" }, [
           el("h3", { text: "Images on this PC (ComfyUI)" }),
@@ -2785,7 +3124,7 @@
         pcComfyNote
       ]);
 
-      // Stage 2 Feature 6: Simple UI in This PC (#shell-pc-view) for ComfyUI folder & custom workflow
+      // Stage 2 & Stage 5: Server-backed ComfyUI folder & custom workflow setup card
       var comfyDirInput = el("input", {
         type: "text",
         id: "shell-comfy-dir-input",
@@ -2825,6 +3164,83 @@
         text: "Save workflow"
       });
       var wfStatus = el("div", { id: "shell-wf-status", class: "shell-comfy-status", role: "status" });
+      var wfSavedBox = el("div", { id: "shell-wf-saved", class: "shell-wf-list" });
+
+      function renderServerWorkflows(workflows) {
+        var list = Array.isArray(workflows) ? workflows : [];
+        wfSavedBox.replaceChildren();
+        if (!list.length) return;
+        list.forEach(function (wf) {
+          if (!wf || !wf.name) return;
+          var catLabel = wf.category === "video" ? "Video" : "Image";
+          var removeBtn = el("button", {
+            type: "button",
+            class: "ghost shell-wf-remove-btn",
+            text: "Remove",
+            onclick: async function () {
+              removeBtn.disabled = true;
+              wfStatus.textContent = "Removing " + wf.name + "…";
+              try {
+                await fetchJson("/api/local-models/media/custom-workflow/" + encodeURIComponent(wf.name), {
+                  method: "DELETE"
+                });
+                wfStatus.textContent = "Removed workflow " + wf.name + ".";
+                showToast("Removed workflow " + wf.name);
+                await syncComfyUiCard();
+              } catch (err) {
+                removeBtn.disabled = false;
+                wfStatus.textContent = (err && err.message) ? err.message : "Could not remove workflow.";
+              }
+            }
+          });
+          wfSavedBox.appendChild(
+            el("div", { class: "shell-wf-row" }, [
+              el("div", { class: "shell-wf-meta" }, [
+                el("div", { class: "shell-wf-head" }, [
+                  el("strong", { text: wf.name }),
+                  el("span", { class: "pill off", text: catLabel })
+                ]),
+                wf.workflow_path ? el("div", { class: "shell-wf-path", text: wf.workflow_path }) : null
+              ]),
+              removeBtn
+            ])
+          );
+        });
+      }
+
+      async function syncComfyUiCard() {
+        try {
+          var status = await fetchJson("/api/local-models/comfyui/status");
+          shellState.comfyStatus = status;
+          var prefill = (status && (status.saved_dir || status.detected_dir)) || "";
+          if (prefill && (!comfyDirInput.value.trim() || document.activeElement !== comfyDirInput)) {
+            comfyDirInput.value = prefill;
+          }
+          if (status && status.running) {
+            pcComfyPill.className = "pill";
+            pcComfyPill.textContent = "Running";
+            comfyDirStatus.textContent = "Running at " + (status.running_url || "http://127.0.0.1:8188") + (status.started_by_us ? " · started automatically" : "");
+            pillComfy.className = "pill";
+            pillComfy.textContent = "Images on this PC (ComfyUI) · running";
+          } else if (status && status.layout) {
+            var layoutLabel = status.layout === "windows_portable" ? "Windows Portable" : "Git + venv";
+            pcComfyPill.className = "pill off";
+            pcComfyPill.textContent = "Auto-start ready";
+            comfyDirStatus.textContent = "Not running · auto-start ready (" + layoutLabel + ")";
+          } else {
+            pcComfyPill.className = "pill off";
+            pcComfyPill.textContent = "Not running";
+            comfyDirStatus.textContent = "Not running" + (status && status.detected_dir && !status.saved_dir ? (" · detected: " + status.detected_dir) : "");
+          }
+        } catch (_) {}
+
+        try {
+          var wfRes = await fetchJson("/api/local-models/media/custom-workflows");
+          var list = (wfRes && Array.isArray(wfRes.workflows)) ? wfRes.workflows : [];
+          shellState.comfyWorkflows = list;
+          renderServerWorkflows(list);
+        } catch (_) {}
+      }
 
       comfyDirSaveBtn.addEventListener("click", async function () {
         var dir = comfyDirInput.value.trim();
@@ -2844,6 +3260,7 @@
           comfyDirStatus.textContent = (res && res.message) || "Saved ComfyUI folder.";
           showToast("Saved ComfyUI folder");
           syncLocalModelsSummary();
+          await syncComfyUiCard();
         } catch (err) {
           comfyDirStatus.textContent = (err && err.message) ? err.message : "Could not save ComfyUI folder.";
         } finally {
@@ -2875,12 +3292,11 @@
             body: JSON.stringify(payload)
           });
           wfStatus.textContent = (res && res.message) || ("Saved custom workflow " + name + ".");
-          try {
-            var savedList = (res && Array.isArray(res.custom_workflows)) ? res.custom_workflows : savedCustomWorkflows().concat([{ name: name, category: category }]);
-            localStorage.setItem("shell-custom-workflows", JSON.stringify(savedList.map(function (w) { return { name: w.name, category: w.category }; })));
-          } catch (_) {}
-          renderSavedWorkflows();
+          wfNameInput.value = "";
+          wfPathInput.value = "";
+          wfNodeInput.value = "";
           showToast("Saved workflow " + name);
+          await syncComfyUiCard();
         } catch (err) {
           wfStatus.textContent = (err && err.message) ? err.message : "Could not save custom workflow.";
         } finally {
@@ -2919,16 +3335,9 @@
           ]),
           el("div", { class: "shell-comfy-row" }, [wfSaveBtn]),
           wfStatus,
-          el("div", { id: "shell-wf-saved", class: "shell-comfy-status" })
+          wfSavedBox
         ])
       ]);
-      function renderSavedWorkflows() {
-        var box = $("shell-wf-saved");
-        if (!box) return;
-        var list = savedCustomWorkflows();
-        box.textContent = list.length ? ("Saved workflows: " + list.map(function (w) { return w.name + " (" + w.category + ")"; }).join(", ")) : "";
-      }
-      renderSavedWorkflows();
 
       // Move the technical Q8 KV cache note under a collapsed Advanced section.
       (function hideKvNoteUnderAdvanced() {
@@ -2980,6 +3389,311 @@
       // --- Sub-view 2: Free cloud AI (#shell-cloud-view) ---
       var cloudBackBtn = el("button", { type: "button", id: "shell-cloud-back", class: "shell-back-btn", text: "← AI setup" });
       var cloudSubPill = el("span", { class: "pill off", text: "0 of 4 keys saved" });
+      var cloudMediaPill = el("span", { class: "pill off", id: "shell-cloud-media-pill", text: "Not set up" });
+      var cloudMediaStatusEl = el("div", { id: "shell-cm-status", class: "shell-comfy-status", role: "status" });
+      var cloudMediaListEl = el("div", { id: "shell-cloud-media-list" }, [
+        el("div", { class: "muted", text: "Checking online media providers…" })
+      ]);
+      var cloudMediaCard = el("div", { class: "card shell-sub-card", id: "shell-cloud-media-card" }, [
+        el("div", { class: "shell-sub-card-head" }, [
+          el("h3", { text: "Online images & video" }),
+          cloudMediaPill
+        ]),
+        el("p", {
+          class: "shell-cm-callout",
+          text: "Online video is paid (no free online video provider). Paid requests always ask for your approval in chat first."
+        }),
+        cloudMediaStatusEl,
+        cloudMediaListEl
+      ]);
+
+      function cloudMediaPriceBadge(p) {
+        if (!p) return { cls: "pill warn", text: "Paid" };
+        if (p.id === "cloudflare_workers_ai") {
+          return p.free_tier
+            ? { cls: "pill", text: "Free · 10k Neurons/day" }
+            : { cls: "pill warn", text: "Paid · asks first" };
+        }
+        if (p.id === "xai") return { cls: "pill warn", text: "Paid · $0.04/img, $0.02/s video" };
+        if (p.id === "fal") return { cls: "pill warn", text: "Paid · $0.15/video" };
+        if (p.id === "openrouter") return { cls: "pill warn", text: "Paid · $0.0225/img" };
+        if (p.id === "gemini") return { cls: "pill warn", text: "Paid · ~$0.08/img" };
+        if (p.id === "openai_compatible") return { cls: "pill warn", text: "Paid · custom" };
+        return p.free_tier ? { cls: "pill", text: "Free" } : { cls: "pill warn", text: "Paid" };
+      }
+
+      function cloudMediaCategoryLabel(cats) {
+        var list = Array.isArray(cats) ? cats : [];
+        var hasImg = list.indexOf("image") !== -1;
+        var hasVid = list.indexOf("video") !== -1;
+        if (hasImg && hasVid) return "Images & video";
+        if (hasVid) return "Video";
+        return "Images";
+      }
+
+      function cloudMediaReuseBadge(p) {
+        if (p && p.configured && p.key_source === "free_ai_stack_env") {
+          return { cls: "pill", text: "Reusing Free AI Stack key" };
+        }
+        if (p && p.configured && p.key_source === "env") {
+          return { cls: "pill", text: "Reusing environment key" };
+        }
+        if (p && p.configured) {
+          return { cls: "pill", text: "Key saved" };
+        }
+        return { cls: "pill off", text: "Not set up" };
+      }
+
+      function buildCloudMediaEditForm(p) {
+        var formFields = [];
+        var passwordInputs = [];
+        var buildPayload = null;
+
+        if (p.id === "cloudflare_workers_ai") {
+          var cfAccount = el("input", {
+            type: "text",
+            id: "shell-cm-cf-account",
+            placeholder: "Cloudflare Account ID"
+          });
+          var cfToken = el("input", {
+            type: "password",
+            id: "shell-cm-cf-token",
+            autocomplete: "off",
+            placeholder: "Cloudflare API token"
+          });
+          var cfFree = el("input", {
+            type: "checkbox",
+            id: "shell-cm-cf-free"
+          });
+          cfFree.checked = !!p.free_tier;
+          passwordInputs.push(cfToken);
+          formFields.push(
+            el("label", { class: "shell-comfy-field" }, [
+              el("span", { text: "Account ID" }),
+              cfAccount
+            ]),
+            el("label", { class: "shell-comfy-field" }, [
+              el("span", { text: "API token" }),
+              cfToken
+            ]),
+            el("label", { class: "shell-cm-check", for: "shell-cm-cf-free" }, [
+              cfFree,
+              el("span", { text: "I confirm this account is on Cloudflare Workers Free (free up to 10,000 Neurons/day)" })
+            ])
+          );
+          buildPayload = function () {
+            var out = { cloudflare_free_plan_confirmed: !!cfFree.checked };
+            if (cfAccount.value.trim()) out.cloudflare_account_id = cfAccount.value.trim();
+            if (cfToken.value.trim()) out.cloudflare_api_token = cfToken.value.trim();
+            return out;
+          };
+        } else if (p.id === "xai") {
+          var xaiKey = el("input", {
+            type: "password",
+            id: "shell-cm-xai-key",
+            autocomplete: "off",
+            placeholder: "xAI API key"
+          });
+          passwordInputs.push(xaiKey);
+          formFields.push(el("label", { class: "shell-comfy-field" }, [
+            el("span", { text: "API key" }),
+            xaiKey
+          ]));
+          buildPayload = function () {
+            var val = xaiKey.value.trim();
+            if (!val) return null;
+            return { xai_api_key: val };
+          };
+        } else if (p.id === "fal") {
+          var falKey = el("input", {
+            type: "password",
+            id: "shell-cm-fal-key",
+            autocomplete: "off",
+            placeholder: "fal.ai API key"
+          });
+          passwordInputs.push(falKey);
+          formFields.push(el("label", { class: "shell-comfy-field" }, [
+            el("span", { text: "API key" }),
+            falKey
+          ]));
+          buildPayload = function () {
+            var val = falKey.value.trim();
+            if (!val) return null;
+            return { fal_api_key: val };
+          };
+        } else if (p.id === "openrouter") {
+          var orKey = el("input", {
+            type: "password",
+            id: "shell-cm-openrouter-key",
+            autocomplete: "off",
+            placeholder: "Optional — reuses Free AI Stack key if saved"
+          });
+          passwordInputs.push(orKey);
+          formFields.push(el("label", { class: "shell-comfy-field" }, [
+            el("span", { text: "API key" }),
+            orKey
+          ]));
+          buildPayload = function () {
+            var val = orKey.value.trim();
+            if (!val) return null;
+            return { openrouter_api_key: val };
+          };
+        } else if (p.id === "gemini") {
+          var gemKey = el("input", {
+            type: "password",
+            id: "shell-cm-gemini-key",
+            autocomplete: "off",
+            placeholder: "Optional — reuses Free AI Stack key if saved"
+          });
+          passwordInputs.push(gemKey);
+          formFields.push(el("label", { class: "shell-comfy-field" }, [
+            el("span", { text: "API key" }),
+            gemKey
+          ]));
+          buildPayload = function () {
+            var val = gemKey.value.trim();
+            if (!val) return null;
+            return { gemini_api_key: val };
+          };
+        } else if (p.id === "openai_compatible") {
+          var oaiUrl = el("input", {
+            type: "url",
+            id: "shell-cm-oai-url",
+            placeholder: "https://..."
+          });
+          var oaiModel = el("input", {
+            type: "text",
+            id: "shell-cm-oai-model",
+            placeholder: "Model name",
+            value: p.default_image_model || ""
+          });
+          var oaiKey = el("input", {
+            type: "password",
+            id: "shell-cm-oai-key",
+            autocomplete: "off",
+            placeholder: "API key"
+          });
+          passwordInputs.push(oaiKey);
+          formFields.push(
+            el("label", { class: "shell-comfy-field" }, [
+              el("span", { text: "Base URL" }),
+              oaiUrl
+            ]),
+            el("label", { class: "shell-comfy-field" }, [
+              el("span", { text: "Model" }),
+              oaiModel
+            ]),
+            el("label", { class: "shell-comfy-field" }, [
+              el("span", { text: "API key" }),
+              oaiKey
+            ])
+          );
+          buildPayload = function () {
+            var out = {};
+            if (oaiUrl.value.trim()) out.openai_compatible_base_url = oaiUrl.value.trim();
+            if (oaiModel.value.trim()) out.openai_compatible_model = oaiModel.value.trim();
+            if (oaiKey.value.trim()) out.openai_compatible_api_key = oaiKey.value.trim();
+            return Object.keys(out).length ? out : null;
+          };
+        }
+
+        var saveBtn = el("button", {
+          type: "button",
+          class: "primary",
+          text: "Save",
+          onclick: async function () {
+            if (!buildPayload) return;
+            var body = buildPayload();
+            if (!body) {
+              cloudMediaStatusEl.textContent = "Enter credentials to save for " + p.name + ".";
+              return;
+            }
+            saveBtn.disabled = true;
+            cloudMediaStatusEl.textContent = "Saving " + p.name + "…";
+            try {
+              await fetchJson("/api/local-models/cloud-media/config", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(body)
+              });
+              passwordInputs.forEach(function (inp) { inp.value = ""; });
+              cloudMediaStatusEl.textContent = "Saved " + p.name + ".";
+              showToast("Saved " + p.name);
+              await syncCloudMediaProviders(true);
+            } catch (err) {
+              cloudMediaStatusEl.textContent = (err && err.message) ? err.message : ("Could not save " + p.name + ".");
+            } finally {
+              saveBtn.disabled = false;
+            }
+          }
+        });
+
+        return el("details", { class: "shell-cm-edit", "data-provider-id": p.id }, [
+          el("summary", { text: "Configure" }),
+          el("div", { class: "shell-cm-form" }, formFields.concat([
+            el("div", { class: "shell-comfy-row" }, [saveBtn])
+          ]))
+        ]);
+      }
+
+      async function syncCloudMediaProviders(force) {
+        if (!force && cloudMediaListEl.contains(document.activeElement)) {
+          return;
+        }
+        try {
+          var data = await fetchJson("/api/local-models/cloud-media/providers");
+          var providers = (data && Array.isArray(data.providers)) ? data.providers : [];
+          shellState.cloudMediaProviders = providers;
+
+          var readyCount = providers.filter(function (p) { return p && p.configured; }).length;
+          var summaryText = readyCount > 0 ? (readyCount + " ready") : "Not set up";
+          var summaryCls = "pill" + (readyCount > 0 ? "" : " off");
+          cloudMediaPill.textContent = summaryText;
+          cloudMediaPill.className = summaryCls;
+          cloudMediaHomePill.textContent = summaryText;
+          cloudMediaHomePill.className = summaryCls;
+
+          var openIds = {};
+          Array.prototype.slice.call(cloudMediaListEl.querySelectorAll("details.shell-cm-edit[open]")).forEach(function (d) {
+            var pid = d.getAttribute("data-provider-id");
+            if (pid) openIds[pid] = true;
+          });
+
+          cloudMediaListEl.replaceChildren();
+          if (!providers.length) {
+            cloudMediaListEl.appendChild(el("div", { class: "muted", text: "No online media providers available." }));
+            return;
+          }
+          providers.forEach(function (p) {
+            var price = cloudMediaPriceBadge(p);
+            var reuse = cloudMediaReuseBadge(p);
+            var editDet = buildCloudMediaEditForm(p);
+            if (openIds[p.id]) editDet.open = true;
+            cloudMediaListEl.appendChild(
+              el("div", { class: "shell-cm-row", "data-provider-id": p.id }, [
+                el("div", { class: "shell-cm-row-top" }, [
+                  el("div", { class: "shell-cm-row-meta" }, [
+                    el("strong", { text: p.name || p.id }),
+                    el("span", { class: "shell-cm-cats", text: cloudMediaCategoryLabel(p.categories) })
+                  ]),
+                  el("div", { class: "shell-cm-badges" }, [
+                    el("span", { class: price.cls, text: price.text }),
+                    el("span", { class: reuse.cls, text: reuse.text })
+                  ])
+                ]),
+                editDet
+              ])
+            );
+          });
+        } catch (_) {
+          if (!shellState.cloudMediaProviders) {
+            cloudMediaListEl.replaceChildren(
+              el("div", { class: "muted", text: "Could not load online media providers." })
+            );
+          }
+        }
+      }
+
       var cloudSetupSlot = el("div", { id: "shell-cloud-setup-slot" });
       var cloudView = el("div", { id: "shell-cloud-view", class: "shell-ai-subview", hidden: true }, [
         cloudBackBtn,
@@ -2993,6 +3707,7 @@
           cloudSubServiceList,
           el("p", { class: "muted", style: "margin-top:10px", text: "These companies may save your messages or use them to train AI. Keep private, personal or adult work on this PC." })
         ]),
+        cloudMediaCard,
         cloudSetupSlot
       ]);
 
@@ -3318,8 +4033,10 @@
           syncGpuStartupBanner();
         } else if (shellState.aiSubView === "cloud") {
           keepStackSetupInCloudView();
+          syncCloudMediaProviders();
         } else if (shellState.aiSubView === "pc") {
           syncLocalAiInfo();
+          syncComfyUiCard();
         }
         try { mainEl.scrollTop = 0; } catch (_) {}
         syncChrome();
@@ -3695,9 +4412,11 @@
         } catch (_) {}
       }
 
-      function formatLocalRecFact(rec, fallbackText) {
+      function formatLocalRecFact(rec, fallbackText, isMedia) {
         if (!rec) return fallbackText;
-        if (!rec.supported_locally || !rec.recommended) return "Not practical on this PC";
+        if (!rec.supported_locally || !rec.recommended) {
+          return isMedia ? "Not on this PC · use online" : "Not practical on this PC";
+        }
         var name = rec.recommended.name || "Local model";
         return rec.installed ? (name + " · installed") : "Not installed";
       }
@@ -3713,16 +4432,16 @@
           var data = await fetchJson(url);
           shellState.localRecs = data;
 
-          pcDlCoding.textContent = formatLocalRecFact(data.coding, "Not installed");
+          pcDlCoding.textContent = formatLocalRecFact(data.coding, "Not installed", false);
           var comfyRunning = shellState.stackStatus && shellState.stackStatus.comfyui === true;
           if (data.image && data.image.installed && data.image.recommended) {
             pcDlImages.textContent = data.image.recommended.name + " · installed";
           } else if (comfyRunning) {
             pcDlImages.textContent = "ComfyUI · running";
           } else {
-            pcDlImages.textContent = formatLocalRecFact(data.image, "Not installed");
+            pcDlImages.textContent = formatLocalRecFact(data.image, "Not installed", true);
           }
-          pcDlVideo.textContent = formatLocalRecFact(data.video, "Not installed");
+          pcDlVideo.textContent = formatLocalRecFact(data.video, "Not installed", true);
           if (data.override_mode) {
             autoRouteVal.textContent = overrideModeLabel(data.override_mode);
           }
@@ -3776,20 +4495,24 @@
           if (s.comfyui === true) {
             pillComfy.className = "pill";
             pillComfy.textContent = "Images on this PC (ComfyUI) · running";
-            pcComfyPill.className = "pill";
-            pcComfyPill.textContent = "Running";
-            pcComfyNote.textContent = "ComfyUI is running on this PC. Open the ComfyUI app to generate images locally for free.";
+            if (!shellState.comfyStatus) {
+              pcComfyPill.className = "pill";
+              pcComfyPill.textContent = "Running";
+            }
           } else if (s.comfyui === false) {
             pillComfy.className = "pill off";
             pillComfy.textContent = "Images on this PC (ComfyUI) · not found";
-            pcComfyPill.className = "pill off";
-            pcComfyPill.textContent = "Not running";
-            pcComfyNote.textContent = "ComfyUI didn't answer. Open ComfyUI if you want to make pictures on this PC, or skip it if you don't need local images.";
+            if (!shellState.comfyStatus) {
+              pcComfyPill.className = "pill off";
+              pcComfyPill.textContent = "Not running";
+            }
           } else {
             pillComfy.className = "pill off";
             pillComfy.textContent = "Images on this PC (ComfyUI) · unknown";
-            pcComfyPill.className = "pill off";
-            pcComfyPill.textContent = "Unknown";
+            if (!shellState.comfyStatus) {
+              pcComfyPill.className = "pill off";
+              pcComfyPill.textContent = "Unknown";
+            }
           }
 
           // Update Box 1: This PC
@@ -4330,6 +5053,14 @@
         ev.stopPropagation();
         setAiSubView("cloud");
       });
+      cloudMediaHomeBtn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        openCloudMediaSetup();
+      });
+      cloudMediaHomeRow.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        openCloudMediaSetup();
+      });
       gpuOpenBtn.addEventListener("click", function (ev) {
         ev.stopPropagation();
         setAiSubView("gpu");
@@ -4372,6 +5103,8 @@
           syncServersInfo();
           syncLocalModelsSummary();
           syncLocalAiInfo();
+          syncCloudMediaProviders(true);
+          syncComfyUiCard();
         }, 120);
       });
 
@@ -4419,6 +5152,8 @@
             syncStackStatus();
             syncServersInfo();
             syncLocalModelsSummary();
+            syncCloudMediaProviders(true);
+            syncComfyUiCard();
           }, 150);
         });
       }
@@ -4595,6 +5330,7 @@
             loadOverviewCompactLists();
             scheduleSyncThreadFileCards();
             syncInlineApprovals();
+            syncMediaJobs();
             if (shellState.activeSideTab === "skills") loadSideSkills();
             else if (shellState.activeSideTab === "files") loadSideFiles();
             else if (shellState.activeSideTab === "activity") loadSideActivity();
@@ -4602,6 +5338,8 @@
             syncStackStatus();
             syncServersInfo();
             syncLocalModelsSummary();
+            syncCloudMediaProviders();
+            syncComfyUiCard();
           } else if (panelId === "team") {
             syncTeam();
           }
@@ -4612,10 +5350,13 @@
       if (botSelectEl) {
         botSelectEl.addEventListener("change", function () {
           closeChatDock();
+          stopMediaPoll();
+          stopPostApprovalPoll();
           syncAgentPanel();
           loadOverviewCompactLists();
           scheduleSyncThreadFileCards();
           syncInlineApprovals();
+          syncMediaJobs();
           if (shellState.activeSideTab === "files") loadSideFiles();
         });
         if (window.MutationObserver) {
@@ -4694,9 +5435,12 @@
       syncStackStatus();
       syncServersInfo();
       syncLocalModelsSummary();
+      syncCloudMediaProviders();
+      syncComfyUiCard();
       loadOverviewCompactLists();
       scheduleSyncThreadFileCards();
       syncInlineApprovals();
+      syncMediaJobs();
 
       // Background refresh to keep sidebar, approvals & status boxes fresh
       setInterval(function () {

@@ -383,7 +383,7 @@
             <p class="muted">The switchboard does not send agent messages to these tools.</p>
             <div class="extra">
               <h3>Images on this PC <small>ComfyUI</small> <span id="stack-images"></span></h3>
-              <p>ComfyUI makes pictures on your own computer. Open the ComfyUI app to use it.</p>
+              <p>ComfyUI makes pictures on your own computer. OSminiAI can start ComfyUI automatically when your ComfyUI folder is set up.</p>
               <dl><dt>Where</dt><dd>Stays on this PC when you use ComfyUI's local models</dd><dt>Cost</dt><dd>Free</dd></dl>
               <p class="next" id="stack-image-next"></p>
             </div>
@@ -1486,7 +1486,10 @@
           const notes = Array.isArray(hw.honesty_notes) ? hw.honesty_notes : [];
           warnEl.replaceChildren(...notes.map(note => {
             const li = document.createElement("li");
-            li.textContent = note;
+            const mentionsLocalMedia = /local\s+(?:images|video).*(?:not supported|needs?\s+at\s+least)/i.test(note);
+            li.textContent = mentionsLocalMedia
+              ? note + " You can still use Online images & video in AI setup for non-private work."
+              : note;
             return li;
           }));
           warnEl.hidden = notes.length === 0;
@@ -1520,10 +1523,12 @@
         head.style.justifyContent = "space-between";
         const h4 = document.createElement("h4");
         h4.textContent = title;
+        const isMediaCard = title === "Images" || title === "Video";
+        const notSupportedLocally = !rec || !rec.supported_locally || !rec.recommended;
         const statusPill = document.createElement("span");
-        if (!rec || !rec.supported_locally || !rec.recommended) {
+        if (notSupportedLocally) {
           statusPill.className = "pill off";
-          statusPill.textContent = "Not practical on this PC";
+          statusPill.textContent = isMediaCard ? "Not on this PC" : "Not practical on this PC";
         } else if (rec.installed) {
           statusPill.className = "pill";
           statusPill.textContent = rec.installed_match ? "Installed (" + rec.installed_match + ")" : "Installed";
@@ -1566,6 +1571,13 @@
           warn.className = "lm-warn";
           warn.textContent = rec.warning;
           card.append(warn);
+        }
+
+        if (isMediaCard && notSupportedLocally) {
+          const onlineNote = document.createElement("p");
+          onlineNote.className = "lm-note";
+          onlineNote.textContent = "For non-private work, you can use Online images & video in AI setup.";
+          card.append(onlineNote);
         }
 
         if (rec && rec.supported_locally && rec.recommended && rec.can_one_click_install) {
