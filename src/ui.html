@@ -1913,7 +1913,7 @@
         const box = $("agent-proposals"), list = $("agent-proposal-list");
         let data;
         try { data = await api("/api/agent-proposals"); } catch { return; }
-        const rows = data.proposals || [];
+        const rows = (data.proposals || []).filter(p => !p.proposer_id || p.proposer_id === pick.value);
         box.hidden = !rows.length;
         list.replaceChildren();
         const text = (parent, tag, value, cls) => {
@@ -1996,7 +1996,7 @@
         choices(provider.selectedIndex === 0 ? lanes[1] : "");
         $("bot-env").value = "";
       };
-      pick.onchange = run(async () => { $("bot-input").value = ""; await thread(); });
+      pick.onchange = run(async () => { $("bot-input").value = ""; await thread(); await proposals(); });
       pick.addEventListener("shell-refresh-thread", async event => {
         const url = current();
         try {

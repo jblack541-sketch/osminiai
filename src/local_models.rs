@@ -5654,7 +5654,11 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                 comfyui_dir_override.as_deref(),
             ));
         }
-        return match cloud_opts {
+        let allow_ambient_explicit = cloud_opts
+            .as_ref()
+            .map(|o| o.allow_ambient_sources)
+            .unwrap_or(!cfg!(test));
+        let cloud_resp = match cloud_opts {
             Some(opts) => {
                 crate::cloud_media::execute_cloud_media_with(
                     &home,
@@ -5683,6 +5687,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                 .await
             }
         };
+        return enrich_cloud_choice_if_needed(cloud_resp, &home, &prefs, &req, &hw, allow_ambient_explicit, comfyui_dir_override.as_deref());
     }
 
     let allow_ambient_sources = cloud_opts
@@ -5835,7 +5840,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                             comfyui_dir_override.as_deref(),
                         ));
                     }
-                    return match cloud_opts {
+                    let cloud_resp = match cloud_opts {
                         Some(opts) => {
                             crate::cloud_media::execute_cloud_media_with(
                                 &home,
@@ -5864,6 +5869,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                             .await
                         }
                     };
+                    return enrich_cloud_choice_if_needed(cloud_resp, &home, &prefs, &req, &hw, allow_ambient_sources, comfyui_dir_override.as_deref());
                 }
                 return (
                     StatusCode::OK,
@@ -5947,7 +5953,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                                 comfyui_dir_override.as_deref(),
                             ));
                         }
-                        return match cloud_opts {
+                        let cloud_resp = match cloud_opts {
                             Some(opts) => {
                                 crate::cloud_media::execute_cloud_media_with(
                                     &home,
@@ -5976,6 +5982,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                                 .await
                             }
                         };
+                        return enrich_cloud_choice_if_needed(cloud_resp, &home, &prefs, &req, &hw, allow_ambient_sources, comfyui_dir_override.as_deref());
                     }
                     return (
                         StatusCode::CONFLICT,
@@ -6082,7 +6089,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                         comfyui_dir_override.as_deref(),
                     ));
                 }
-                return match cloud_opts {
+                let cloud_resp = match cloud_opts {
                     Some(opts) => {
                         crate::cloud_media::execute_cloud_media_with(
                             &home,
@@ -6111,6 +6118,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                         .await
                     }
                 };
+                return enrich_cloud_choice_if_needed(cloud_resp, &home, &prefs, &req, &hw, allow_ambient_sources, comfyui_dir_override.as_deref());
             }
             if discovered_comfy_dir.is_some() {
                 let model_id = selected_catalog_model
@@ -6200,7 +6208,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                             comfyui_dir_override.as_deref(),
                         ));
                     }
-                    return match cloud_opts {
+                    let cloud_resp = match cloud_opts {
                         Some(opts) => {
                             crate::cloud_media::execute_cloud_media_with(
                                 &home,
@@ -6229,6 +6237,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                             .await
                         }
                     };
+                    return enrich_cloud_choice_if_needed(cloud_resp, &home, &prefs, &req, &hw, allow_ambient_sources, comfyui_dir_override.as_deref());
                 }
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -6297,7 +6306,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                         comfyui_dir_override.as_deref(),
                     ));
                 }
-                return match cloud_opts {
+                let cloud_resp = match cloud_opts {
                     Some(opts) => {
                         crate::cloud_media::execute_cloud_media_with(
                             &home,
@@ -6326,6 +6335,7 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                         .await
                     }
                 };
+                return enrich_cloud_choice_if_needed(cloud_resp, &home, &prefs, &req, &hw, allow_ambient_sources, comfyui_dir_override.as_deref());
             }
             return (
                 StatusCode::BAD_REQUEST,

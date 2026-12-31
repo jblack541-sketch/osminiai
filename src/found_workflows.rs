@@ -742,6 +742,39 @@ async fn convert_ui_workflow_file_if_needed(
     Some(dest)
 }
 
+
+fn enrich_cloud_choice_if_needed(
+    resp: (StatusCode, serde_json::Value),
+    home: &Path,
+    prefs: &LocalModelsPrefs,
+    req: &MediaGenerateRequest,
+    hw: &HardwareProfile,
+    allow_ambient_sources: bool,
+    comfyui_dir_override: Option<&Path>,
+) -> (StatusCode, serde_json::Value) {
+    if resp.1.get("needs_media_choice").and_then(|v| v.as_bool()) == Some(true) {
+        let mut full = media_choice_response(
+            home,
+            prefs,
+            req,
+            hw,
+            allow_ambient_sources,
+            comfyui_dir_override,
+        );
+        if let Some(msg) = resp.1.get("message").cloned() {
+            full.1["message"] = msg;
+        }
+        if let Some(ff) = resp.1.get("free_provider_failed").cloned() {
+            full.1["free_provider_failed"] = ff;
+        }
+        if let Some(fe) = resp.1.get("free_provider_error").cloned() {
+            full.1["free_provider_error"] = fe;
+        }
+        return remember_and_return_media_choice(full);
+    }
+    resp
+}
+
 #[cfg(test)]
 mod found_workflow_tests {
     use super::*;

@@ -98,7 +98,10 @@ pub(super) fn allowed(a: &Agent, name: &str) -> Option<bool> {
     }
     if READ.iter().any(|t| t.0 == name) {
         Some(false)
-    } else if matches!(a.tool_mode.as_str(), "ask" | "auto") && name == "media_generate" {
+    } else if name == "media_generate"
+        && (matches!(a.tool_mode.as_str(), "ask" | "auto")
+            || (a.tool_mode == "read-only" && !is_effective_private(a)))
+    {
         Some(false)
     } else if matches!(a.tool_mode.as_str(), "ask" | "auto") && WRITE.iter().any(|t| t.0 == name) {
         Some(true)

@@ -2561,6 +2561,26 @@ pub(crate) async fn execute_cloud_media_with(
                     // Single-use human approval already consumed; proceed to execute!
                 }
                 BoundApprovalCheck::None => {
+                    if let Some((failed_id, failed_err)) = &prior_free_error {
+                        if !req.paid_choice_confirmed {
+                            return (
+                                StatusCode::OK,
+                                json!({
+                                    "ok": false,
+                                    "status": "needs_media_choice",
+                                    "needs_media_choice": true,
+                                    "free_provider_failed": failed_id,
+                                    "free_provider_error": failed_err,
+                                    "fallback_provider": provider_id,
+                                    "estimated_cost_usd": estimated_cost,
+                                    "message": format!(
+                                        "Free provider {failed_id} failed ({failed_err}). Choose how to make this {}: use a ComfyUI workflow already on this PC, set it up on this PC, connect a free service, or use a paid online service ({provider_id}). Nothing paid happens until you choose it and approve it.",
+                                        req.category.as_str()
+                                    ),
+                                }),
+                            );
+                        }
+                    }
                     let summary = format!(
                         "Allow paid cloud {} via {} ({}, {})",
                         req.category.as_str(),
@@ -3584,12 +3604,33 @@ mod tests {
             ..Default::default()
         };
 
-        // Attempt 1: Cloudflare 429s -> falls through to xAI -> gates on ApprovalGate (202)!
-        let (st1, body1) = execute_cloud_media_with(
+        // Attempt 1: Cloudflare 429s -> falls through to xAI -> shows choice card first (0 approvals queued)!
+        let (st0, body0) = execute_cloud_media_with(
             tmp.path(),
             &approvals,
             &prefs,
             &req,
+            PrivacyLevel::Public,
+            workspace.clone(),
+            MediaJobRegistry::new(),
+            true,
+            opts.clone(),
+        )
+        .await;
+        assert_eq!(st0, StatusCode::OK, "body0={body0}");
+        assert_eq!(body0["status"], "needs_media_choice");
+        assert_eq!(body0["needs_media_choice"], true);
+        assert_eq!(body0["fallback_provider"], "xai");
+        assert!(approvals.pending().is_empty(), "must not queue paid approval before user picks paid");
+
+        // Attempt 2: User picks paid on the choice card (paid_choice_confirmed: true) -> gates on ApprovalGate (202)!
+        let mut req_paid = req.clone();
+        req_paid.paid_choice_confirmed = true;
+        let (st1, body1) = execute_cloud_media_with(
+            tmp.path(),
+            &approvals,
+            &prefs,
+            &req_paid,
             PrivacyLevel::Public,
             workspace.clone(),
             MediaJobRegistry::new(),

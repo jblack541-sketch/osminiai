@@ -1434,11 +1434,16 @@ fn local_capabilities(a: &Agent) -> &'static str {
     }
 }
 fn capabilities(a: &Agent, home: &Dir) -> String {
+    let media_hint = if tools::allowed(a, "media_generate").is_some() {
+        " When the user asks to create, draw, make, or generate a picture, image, or video, call media_generate directly with category \"image\" or \"video\" and a clear prompt instead of proposing a new agent."
+    } else {
+        ""
+    };
     let tools = if a.tool_mode == "off" {
         "Your tools are off, so you cannot use tools in this chat.".to_string()
     } else {
         format!(
-            "You can propose a new agent with the agent_propose tool (name, one-line description, instructions, optional model lane). Configured lanes: {}. A proposal only asks the owner: the new agent is created only if the owner approves that proposal in the Agents tab, and you cannot approve it. You cannot create, edit or delete agents, change access, set providers or keys, or add schedules.",
+            "You can propose a new agent with the agent_propose tool (name, one-line description, instructions, optional model lane). Configured lanes: {}. A proposal only asks the owner: the new agent is created only if the owner approves that proposal in the Agents tab, and you cannot approve it. You cannot create, edit or delete agents, change access, set providers or keys, or add schedules.{media_hint}",
             proposals::lanes_hint(home)
         )
     };
@@ -3855,6 +3860,14 @@ mod local_models_run_tests {
 
         assert_eq!(tools::allowed(&local_auto, "media_generate"), Some(false));
         assert!(tools::allowed(&local_ro, "media_generate").is_none());
+        let non_private_ro = Agent {
+            tool_mode: "read-only".into(),
+            private: false,
+            ..local_auto.clone()
+        };
+        assert_eq!(tools::allowed(&non_private_ro, "media_generate"), Some(false));
+        assert!(tools::allowed(&non_private_ro, "vfs_write").is_none());
+        assert!(tools::allowed(&non_private_ro, "native_run").is_none());
         let local_schemas = tools::schemas_for(&local_auto, true);
         let media_schema = local_schemas
             .iter()
