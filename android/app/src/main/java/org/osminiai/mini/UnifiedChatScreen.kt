@@ -331,19 +331,30 @@ fun UnifiedChatScreen(
     // scrollToItem alone pins the last item to the top, which pushes the item
     // just above it (for example a generated image) off the top of the screen.
     // After that, scroll by whatever still sticks out past the bottom edge.
+    // Re-run when item sizes change too: an image finishes loading after the
+    // item count is already final, grows the card, and can push the approval
+    // card below the composer.
     LaunchedEffect(selectedAgent?.id) {
-        snapshotFlow { listState.layoutInfo.totalItemsCount }
-            .collect { count ->
-                if (count > 0) {
-                    listState.scrollToItem(count - 1)
-                    val info = listState.layoutInfo
-                    val last = info.visibleItemsInfo.lastOrNull()
-                    if (last != null) {
-                        val overflow = (last.offset + last.size) - info.viewportEndOffset
-                        if (overflow > 0) listState.scrollBy(overflow.toFloat())
-                    }
+        snapshotFlow {
+            val info = listState.layoutInfo
+            buildString {
+                append(info.totalItemsCount)
+                info.visibleItemsInfo.forEach { item ->
+                    append('|').append(item.index).append(':').append(item.size)
                 }
             }
+        }.collect {
+            val count = listState.layoutInfo.totalItemsCount
+            if (count > 0) {
+                listState.scrollToItem(count - 1)
+                val info = listState.layoutInfo
+                val last = info.visibleItemsInfo.lastOrNull()
+                if (last != null) {
+                    val overflow = (last.offset + last.size) - info.viewportEndOffset
+                    if (overflow > 0) listState.scrollBy(overflow.toFloat())
+                }
+            }
+        }
     }
     val active = selectedAgent
     val activeName = active?.name ?: "Mini"
