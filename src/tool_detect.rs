@@ -160,9 +160,9 @@ fn known_locations(spec: &Spec) -> Vec<(PathBuf, &'static str)> {
                     out.push((loc.join("blender.exe"), "Windows uninstall list"));
                     out.push((loc, "Windows uninstall list"));
                 }
-                // Microsoft Store / winget Store install of Blender.
-                let windows_apps = pf.join("WindowsApps");
-                for d in subdirs_starting(&windows_apps, "blenderfoundation.blender") {
+                // Microsoft Store install of Blender. The WindowsApps folder itself
+                // cannot be listed by a normal user, so ask Windows for the package folder.
+                for d in store_package_locations("BlenderFoundation.Blender") {
                     out.push((d.join("Blender").join("blender.exe"), "Microsoft Store"));
                     out.push((d.join("blender.exe"), "Microsoft Store"));
                 }
@@ -332,6 +332,10 @@ fn run_capture(mut cmd: Command, timeout: Duration) -> Option<String> {
 }
 
 fn version_of(spec: &Spec, path: &Path) -> Option<String> {
+    // Chrome and Edge on Windows ignore --version and open a window. Never launch them.
+    if spec.name == "chrome" {
+        return None;
+    }
     let mut cmd = Command::new(path);
     cmd.args(spec.version_args);
     let text = run_capture(cmd, VERSION_TIMEOUT)?;
