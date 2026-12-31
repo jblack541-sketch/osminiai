@@ -12,6 +12,8 @@ pub mod config;
 pub mod dashboard;
 pub mod local_ai;
 pub mod local_models;
+pub mod comfy_launcher;
+pub mod cloud_media;
 pub mod recorder;
 pub mod demo;
 pub mod desktop;

@@ -72,8 +72,8 @@ const WRITE: &[(&str, &str, &str)] = &[
     ),
     (
         "media_generate",
-        "Generate an image or short video locally through ComfyUI and save it into the workspace",
-        "category prompt negative_prompt? width? height? steps? length? custom_workflow?",
+        "Create, draw, or generate a picture, image, or short video from a plain-language request (for example: 'make me a picture of a blue mug' or 'generate a video of ocean waves') and save it into the workspace. Automatically starts local ComfyUI if installed or falls back to configured cloud media providers for non-private requests.",
+        "category prompt negative_prompt? width? height? steps? length? duration_secs? custom_workflow? cloud_provider?",
     ),
 ];
 
@@ -97,6 +97,8 @@ pub(super) fn allowed(a: &Agent, name: &str) -> Option<bool> {
         return None;
     }
     if READ.iter().any(|t| t.0 == name) {
+        Some(false)
+    } else if matches!(a.tool_mode.as_str(), "ask" | "auto") && name == "media_generate" {
         Some(false)
     } else if matches!(a.tool_mode.as_str(), "ask" | "auto") && WRITE.iter().any(|t| t.0 == name) {
         Some(true)
@@ -126,7 +128,7 @@ pub(super) fn schemas_for(a: &Agent, is_local_run: bool) -> Vec<Value> {
                 "extract_text" => json!({"type":"boolean"}),
                 "category" => json!({"type":"string","enum":["image","video"]}),
                 "max_results" => json!({"type":"integer","minimum":1,"maximum":5}),
-                "width" | "height" | "steps" | "length" => {
+                "width" | "height" | "steps" | "length" | "duration_secs" => {
                     json!({"type":"integer","minimum":1})
                 }
                 "timeout_ms" | "limit" | "offset_line" | "limit_lines" => {
@@ -546,7 +548,13 @@ pub(super) async fn execute(
             let height = v["height"].as_u64().and_then(|n| u32::try_from(n).ok());
             let steps = v["steps"].as_u64().and_then(|n| u32::try_from(n).ok());
             let length = v["length"].as_u64().and_then(|n| u32::try_from(n).ok());
+            let duration_secs = v["duration_secs"].as_u64().and_then(|n| u32::try_from(n).ok());
             let custom_workflow = v["custom_workflow"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let cloud_provider = v["cloud_provider"]
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -562,6 +570,7 @@ pub(super) async fn execute(
                 width,
                 height,
                 length,
+                duration_secs,
                 steps,
                 seed: None,
                 private: effective_private,
@@ -575,6 +584,7 @@ pub(super) async fn execute(
                 paid_cloud_available: false,
                 hardware: None,
                 session: Some(id.to_string()),
+                agent_id: Some(agent.id.clone()),
                 custom_workflow,
                 custom_workflow_path: None,
                 prompt_node_id: None,
@@ -583,8 +593,9 @@ pub(super) async fn execute(
                 negative_input_key: None,
                 seed_node_id: None,
                 seed_input_key: None,
+                cloud_provider,
             };
-            crate::local_models::run_media_generate_sync(s, req, workspace).await?
+            crate::local_models::run_media_generate_async(s, req, workspace).await?
         }
         "http_fetch" => {
             let r = run!(

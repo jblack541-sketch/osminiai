@@ -8,7 +8,7 @@
 
 use crate::dashboard::{localhost_request, DashboardState};
 use crate::local_ai::LocalAiConfig;
-use axum::extract::{Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -28,6 +28,8 @@ use std::time::Duration;
 const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 const DEFAULT_COMFYUI_URL: &str = "http://127.0.0.1:8188";
 const PREFS_FILE_NAME: &str = "local-models.json";
+const MEDIA_JOBS_FILE_NAME: &str = "media-jobs.json";
+const MAX_PERSISTED_MEDIA_JOBS: usize = 100;
 const KV_CACHE_HONEST_NOTE: &str = "Q8 KV cache (OLLAMA_KV_CACHE_TYPE=q8_0) is an Ollama server environment setting applied automatically when OSminiAI starts Ollama; it cannot be forced onto an already-running external Ollama instance.";
 
 // ---------------------------------------------------------------------------
@@ -1501,6 +1503,7 @@ pub fn recommend_for_hardware(
 pub enum RouteOverride {
     #[default]
     Auto,
+    #[serde(alias = "local_only")]
     ForceLocal,
     ForceCloud,
 }
@@ -1993,6 +1996,11 @@ pub struct LocalModelsPrefs {
     pub comfyui_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_workflows: Vec<CustomComfyWorkflow>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::cloud_media::CloudMediaConfig::is_empty"
+    )]
+    pub cloud_media: crate::cloud_media::CloudMediaConfig,
 }
 
 pub fn load_prefs(home: &Path) -> LocalModelsPrefs {
@@ -2275,8 +2283,8 @@ pub struct InstallResponse {
 }
 
 /// Discover a local ComfyUI installation directory.
-/// Checks saved `prefs.comfyui_dir` first, then `OSMINIAI_COMFYUI_DIR`, then
-/// common Windows/Unix installation directories.
+/// Checks saved `prefs.comfyui_dir` first, then `OSMINIAI_COMFYUI_DIR` and common
+/// Windows/Unix installation directories (skipped during tests for CI isolation).
 pub fn discover_comfyui_dir(home: &Path) -> Option<PathBuf> {
     if let Some(saved) = load_prefs(home).comfyui_dir {
         let trimmed = saved.trim();
@@ -2287,46 +2295,33 @@ pub fn discover_comfyui_dir(home: &Path) -> Option<PathBuf> {
             }
         }
     }
-    if let Some(env_dir) = std::env::var_os("OSMINIAI_COMFYUI_DIR") {
-        if !env_dir.is_empty() {
-            let candidate = PathBuf::from(env_dir);
-            if candidate.is_dir() {
-                return Some(candidate);
+    let mut candidates = vec![home.join("tools").join("comfyui"), home.join("comfyui")];
+    if !cfg!(test) {
+        if let Some(env_dir) = std::env::var_os("OSMINIAI_COMFYUI_DIR") {
+            if !env_dir.is_empty() {
+                let candidate = PathBuf::from(env_dir);
+                if candidate.is_dir() {
+                    return Some(candidate);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            candidates.push(PathBuf::from(r"C:\AI\ComfyUI"));
+            candidates.push(PathBuf::from(r"C:\AI\ComfyUI_windows_portable\ComfyUI"));
+            if let Some(user_home) = std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()) {
+                let uh = PathBuf::from(user_home);
+                candidates.push(uh.join("Documents").join("ComfyUI"));
+                candidates.push(uh.join("ComfyUI"));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(user_home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+                candidates.push(PathBuf::from(user_home).join("ComfyUI"));
             }
         }
     }
-    #[cfg(windows)]
-    let candidates = {
-        let mut list = vec![
-            PathBuf::from(r"C:\AI\ComfyUI"),
-            PathBuf::from(r"C:\AI\ComfyUI_windows_portable\ComfyUI"),
-        ];
-        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            list.push(
-                PathBuf::from(local_app)
-                    .join("Programs")
-                    .join("@comfyorgcomfyui-electron")
-                    .join("resources")
-                    .join("ComfyUI"),
-            );
-        }
-        if let Some(user_home) = std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()) {
-            let uh = PathBuf::from(user_home);
-            list.push(uh.join("Documents").join("ComfyUI"));
-            list.push(uh.join("ComfyUI"));
-        }
-        list.push(home.join("tools").join("comfyui"));
-        list.push(home.join("comfyui"));
-        list
-    };
-    #[cfg(not(windows))]
-    let candidates = {
-        let mut list = vec![home.join("tools").join("comfyui"), home.join("comfyui")];
-        if let Some(user_home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            list.push(PathBuf::from(user_home).join("ComfyUI"));
-        }
-        list
-    };
     candidates.into_iter().find(|p| p.is_dir())
 }
 
@@ -4327,6 +4322,12 @@ pub struct MediaJobStatus {
     pub error: Option<String>,
     pub unloaded_ollama: Vec<String>,
     pub freed_comfyui: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub updated_ms: u64,
 }
 
 impl MediaJobStatus {
@@ -4344,6 +4345,60 @@ impl MediaJobStatus {
             error: None,
             unloaded_ollama: Vec::new(),
             freed_comfyui: false,
+            agent_id: None,
+            session: None,
+            updated_ms: 0,
+        }
+    }
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+static MEDIA_JOBS_PERSIST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+pub fn load_persisted_media_jobs(home: &Path) -> Vec<MediaJobStatus> {
+    let _guard = MEDIA_JOBS_PERSIST_LOCK.lock();
+    let path = home.join(MEDIA_JOBS_FILE_NAME);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<MediaJobStatus>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn upsert_persisted_media_job(home: &Path, status: &MediaJobStatus) {
+    if status.job_id.trim().is_empty() {
+        return;
+    }
+    let _guard = MEDIA_JOBS_PERSIST_LOCK.lock();
+    if fs::create_dir_all(home).is_err() {
+        return;
+    }
+    let path = home.join(MEDIA_JOBS_FILE_NAME);
+    let mut jobs: Vec<MediaJobStatus> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Vec<MediaJobStatus>>(&raw).ok())
+        .unwrap_or_default();
+
+    if let Some(existing) = jobs.iter_mut().find(|j| j.job_id == status.job_id) {
+        *existing = status.clone();
+    } else {
+        jobs.push(status.clone());
+    }
+    if jobs.len() > MAX_PERSISTED_MEDIA_JOBS {
+        let drop_n = jobs.len() - MAX_PERSISTED_MEDIA_JOBS;
+        jobs.drain(..drop_n);
+    }
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(home) {
+        use std::io::Write as _;
+        if let Ok(json) = serde_json::to_string_pretty(&jobs) {
+            if tmp.write_all(json.as_bytes()).is_ok() && tmp.write_all(b"\n").is_ok() {
+                let _ = tmp.persist(&path);
+            }
         }
     }
 }
@@ -4356,6 +4411,9 @@ struct ActiveMediaJob {
     job_id: String,
     comfyui_base: String,
     prompt_id: Option<String>,
+    home: Option<PathBuf>,
+    agent_id: Option<String>,
+    suppress_agent_notify: bool,
     cancel_tx: tokio::sync::watch::Sender<bool>,
     abort_handle: Option<tokio::task::AbortHandle>,
 }
@@ -4387,7 +4445,27 @@ impl MediaJobRegistry {
         is_active_media_status(&self.inner.lock().status.status)
     }
 
-    fn try_begin(
+    pub(crate) fn set_phase_if_idle(&self, category: ModelCategory, phase: &str) {
+        let mut inner = self.inner.lock();
+        if !is_active_media_status(&inner.status.status) {
+            inner.status = MediaJobStatus {
+                category: category.as_str().to_string(),
+                status: "starting".to_string(),
+                phase: phase.to_string(),
+                updated_ms: now_epoch_ms(),
+                ..MediaJobStatus::idle()
+            };
+        }
+    }
+
+    pub(crate) fn clear_starting_if_not_active(&self) {
+        let mut inner = self.inner.lock();
+        if inner.status.status == "starting" {
+            inner.status = MediaJobStatus::idle();
+        }
+    }
+
+    pub(crate) fn try_begin(
         &self,
         category: ModelCategory,
         model_id: String,
@@ -4415,15 +4493,61 @@ impl MediaJobRegistry {
             error: None,
             unloaded_ollama: Vec::new(),
             freed_comfyui: false,
+            agent_id: None,
+            session: None,
+            updated_ms: now_epoch_ms(),
         };
         inner.active = Some(ActiveMediaJob {
             job_id: job_id.clone(),
             comfyui_base,
             prompt_id: None,
+            home: None,
+            agent_id: None,
+            suppress_agent_notify: false,
             cancel_tx,
             abort_handle: None,
         });
         Ok((job_id, cancel_rx))
+    }
+
+    pub(crate) fn set_job_context(
+        &self,
+        job_id: &str,
+        home: PathBuf,
+        agent_id: Option<String>,
+        session: Option<String>,
+    ) {
+        let snapshot = {
+            let mut inner = self.inner.lock();
+            if inner.status.job_id == job_id {
+                inner.status.agent_id = agent_id.clone();
+                inner.status.session = session;
+                inner.status.updated_ms = now_epoch_ms();
+            }
+            if let Some(ref mut active) = inner.active {
+                if active.job_id == job_id {
+                    active.home = Some(home.clone());
+                    active.agent_id = agent_id;
+                }
+            }
+            if inner.status.job_id == job_id {
+                Some(inner.status.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(st) = snapshot {
+            upsert_persisted_media_job(&home, &st);
+        }
+    }
+
+    pub(crate) fn set_suppress_agent_notify(&self, job_id: &str, suppress: bool) {
+        let mut inner = self.inner.lock();
+        if let Some(ref mut active) = inner.active {
+            if active.job_id == job_id {
+                active.suppress_agent_notify = suppress;
+            }
+        }
     }
 
     fn set_unloaded_ollama(&self, job_id: &str, unloaded: Vec<String>) {
@@ -4438,6 +4562,7 @@ impl MediaJobRegistry {
         if inner.status.job_id == job_id && inner.status.status != "cancelled" {
             inner.status.prompt_id = Some(prompt_id.clone());
             inner.status.phase = "Queued in ComfyUI".to_string();
+            inner.status.updated_ms = now_epoch_ms();
         }
         if let Some(ref mut active) = inner.active {
             if active.job_id == job_id {
@@ -4446,7 +4571,7 @@ impl MediaJobRegistry {
         }
     }
 
-    fn set_abort_handle(&self, job_id: &str, handle: tokio::task::AbortHandle) {
+    pub(crate) fn set_abort_handle(&self, job_id: &str, handle: tokio::task::AbortHandle) {
         let mut inner = self.inner.lock();
         if let Some(ref mut active) = inner.active {
             if active.job_id == job_id {
@@ -4455,11 +4580,12 @@ impl MediaJobRegistry {
         }
     }
 
-    fn set_state(&self, job_id: &str, status: &str, phase: &str) {
+    pub(crate) fn set_state(&self, job_id: &str, status: &str, phase: &str) {
         let mut inner = self.inner.lock();
         if inner.status.job_id == job_id && inner.status.status != "cancelled" {
             inner.status.status = status.to_string();
             inner.status.phase = phase.to_string();
+            inner.status.updated_ms = now_epoch_ms();
         }
     }
 
@@ -4470,42 +4596,81 @@ impl MediaJobRegistry {
         }
     }
 
-    fn finish_completed(
+    pub(crate) fn finish_completed(
         &self,
         job_id: &str,
         workspace_path: String,
         output_filename: String,
         output_bytes: u64,
     ) {
-        let mut inner = self.inner.lock();
-        if inner.active.as_ref().is_some_and(|a| a.job_id == job_id) {
-            inner.active = None;
+        let (home_opt, agent_opt, final_status) = {
+            let mut inner = self.inner.lock();
+            let active_meta = if inner.active.as_ref().is_some_and(|a| a.job_id == job_id) {
+                inner.active.take()
+            } else {
+                None
+            };
+            if inner.status.job_id != job_id || inner.status.status == "cancelled" {
+                return;
+            }
+            inner.status.status = "completed".to_string();
+            inner.status.phase = "Completed".to_string();
+            inner.status.workspace_path = Some(workspace_path);
+            inner.status.output_filename = Some(output_filename);
+            inner.status.output_bytes = Some(output_bytes);
+            inner.status.error = None;
+            inner.status.updated_ms = now_epoch_ms();
+            let home_opt = active_meta.as_ref().and_then(|a| a.home.clone());
+            let agent_opt = active_meta
+                .as_ref()
+                .and_then(|a| a.agent_id.clone())
+                .or_else(|| inner.status.agent_id.clone());
+            (home_opt, agent_opt, inner.status.clone())
+        };
+        if let Some(ref home) = home_opt {
+            upsert_persisted_media_job(home, &final_status);
+            if let Some(ref agent_id) = agent_opt {
+                crate::bots::append_agent_media_result(home, agent_id, &final_status);
+            }
         }
-        if inner.status.job_id != job_id || inner.status.status == "cancelled" {
-            return;
-        }
-        inner.status.status = "completed".to_string();
-        inner.status.phase = "Completed".to_string();
-        inner.status.workspace_path = Some(workspace_path);
-        inner.status.output_filename = Some(output_filename);
-        inner.status.output_bytes = Some(output_bytes);
-        inner.status.error = None;
     }
 
-    fn finish_failed(&self, job_id: &str, error: String) {
-        let mut inner = self.inner.lock();
-        if inner.active.as_ref().is_some_and(|a| a.job_id == job_id) {
-            inner.active = None;
+    pub(crate) fn finish_failed(&self, job_id: &str, error: String) {
+        let (home_opt, agent_opt, suppress_notify, final_status) = {
+            let mut inner = self.inner.lock();
+            let active_meta = if inner.active.as_ref().is_some_and(|a| a.job_id == job_id) {
+                inner.active.take()
+            } else {
+                None
+            };
+            if inner.status.job_id != job_id || inner.status.status == "cancelled" {
+                return;
+            }
+            inner.status.status = "failed".to_string();
+            inner.status.phase = "Failed".to_string();
+            inner.status.error = Some(error);
+            inner.status.updated_ms = now_epoch_ms();
+            let home_opt = active_meta.as_ref().and_then(|a| a.home.clone());
+            let agent_opt = active_meta
+                .as_ref()
+                .and_then(|a| a.agent_id.clone())
+                .or_else(|| inner.status.agent_id.clone());
+            let suppress = active_meta
+                .as_ref()
+                .is_some_and(|a| a.suppress_agent_notify);
+            (home_opt, agent_opt, suppress, inner.status.clone())
+        };
+        if let Some(ref home) = home_opt {
+            upsert_persisted_media_job(home, &final_status);
+            if !suppress_notify {
+                if let Some(ref agent_id) = agent_opt {
+                    crate::bots::append_agent_media_result(home, agent_id, &final_status);
+                }
+            }
         }
-        if inner.status.job_id != job_id || inner.status.status == "cancelled" {
-            return;
-        }
-        inner.status.status = "failed".to_string();
-        inner.status.phase = "Failed".to_string();
-        inner.status.error = Some(error);
     }
 
-    fn clear_active(&self, job_id: &str) {
+    pub(crate) fn clear_active(&self, job_id: &str) {
         let mut inner = self.inner.lock();
         if inner.active.as_ref().is_some_and(|a| a.job_id == job_id) {
             inner.active = None;
@@ -4526,34 +4691,46 @@ impl MediaJobRegistry {
                     inner.status.status = "cancelled".to_string();
                     inner.status.phase = "Cancelled".to_string();
                     inner.status.error = None;
+                    inner.status.updated_ms = now_epoch_ms();
                 }
-                Some((active.job_id, active.comfyui_base, active.prompt_id))
+                Some((
+                    active.job_id,
+                    active.comfyui_base,
+                    active.prompt_id,
+                    active.home,
+                    inner.status.clone(),
+                ))
             } else {
                 None
             }
         };
 
-        if let Some((job_id, comfyui_base, prompt_id)) = active_info {
-            if let Ok(client) = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(3))
-                .build()
-            {
-                let _ = client
-                    .post(format!("{comfyui_base}/interrupt"))
-                    .json(&json!({}))
-                    .send()
-                    .await;
-                if let Some(pid) = prompt_id.filter(|s| !s.is_empty()) {
+        if let Some((job_id, comfyui_base, prompt_id, home_opt, snap)) = active_info {
+            if let Some(ref home) = home_opt {
+                upsert_persisted_media_job(home, &snap);
+            }
+            if !comfyui_base.is_empty() {
+                if let Ok(client) = reqwest::Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                {
                     let _ = client
-                        .post(format!("{comfyui_base}/queue"))
-                        .json(&json!({ "delete": [pid] }))
+                        .post(format!("{comfyui_base}/interrupt"))
+                        .json(&json!({}))
                         .send()
                         .await;
+                    if let Some(pid) = prompt_id.filter(|s| !s.is_empty()) {
+                        let _ = client
+                            .post(format!("{comfyui_base}/queue"))
+                            .json(&json!({ "delete": [pid] }))
+                            .send()
+                            .await;
+                    }
                 }
-            }
-            if free_comfyui_memory(&comfyui_base).await {
-                self.set_freed_comfyui(&job_id, true);
+                if free_comfyui_memory(&comfyui_base).await {
+                    self.set_freed_comfyui(&job_id, true);
+                }
             }
             return (true, self.status());
         }
@@ -4563,6 +4740,14 @@ impl MediaJobRegistry {
 }
 
 static MEDIA_JOBS: LazyLock<Arc<MediaJobRegistry>> = LazyLock::new(MediaJobRegistry::new);
+
+pub(crate) fn shared_media_registry() -> Arc<MediaJobRegistry> {
+    Arc::clone(&MEDIA_JOBS)
+}
+
+pub(crate) fn is_media_job_busy() -> bool {
+    MEDIA_JOBS.is_busy()
+}
 
 async fn check_comfyui_reachable(comfyui_base: &str) -> bool {
     let Ok(client) = reqwest::Client::builder()
@@ -4755,10 +4940,17 @@ async fn run_media_poll_and_fetch(
     );
     let queue_url = format!("{comfyui_base}/queue");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1200);
+    let mut consecutive_history_errors: u32 = 0;
 
     loop {
         if *cancel_rx.borrow() {
             return MediaMonitorOutcome::Cancelled;
+        }
+        if crate::comfy_launcher::managed_comfyui_exited() {
+            return MediaMonitorOutcome::Failed(
+                "ComfyUI exited unexpectedly while generating; check logs/comfyui-managed.log"
+                    .to_string(),
+            );
         }
         if tokio::time::Instant::now() >= deadline {
             return MediaMonitorOutcome::Failed(
@@ -4776,8 +4968,9 @@ async fn run_media_poll_and_fetch(
             res = client.get(&history_url).send() => res,
         };
 
-        if let Ok(resp) = hist_res {
-            if resp.status().is_success() {
+        match hist_res {
+            Ok(resp) if resp.status().is_success() => {
+                consecutive_history_errors = 0;
                 let body: serde_json::Value = resp.json().await.unwrap_or_default();
                 if let Some(entry) = body.get(prompt_id) {
                     if let Some(raw_err) = extract_comfyui_history_error(entry) {
@@ -4856,6 +5049,16 @@ async fn run_media_poll_and_fetch(
                     }
                 }
             }
+            Ok(_) | Err(_) => {
+                consecutive_history_errors += 1;
+                if crate::comfy_launcher::managed_comfyui_exited() || consecutive_history_errors >= 3
+                {
+                    return MediaMonitorOutcome::Failed(
+                        "ComfyUI exited unexpectedly while generating; check logs/comfyui-managed.log"
+                            .to_string(),
+                    );
+                }
+            }
         }
 
         // Check /queue while waiting to reflect queued vs running accurately.
@@ -4909,6 +5112,7 @@ async fn monitor_media_job(
     if free_comfyui_memory(&comfyui_base).await {
         registry.set_freed_comfyui(&job_id, true);
     }
+    crate::comfy_launcher::touch_managed_comfyui();
 
     match outcome {
         MediaMonitorOutcome::Completed {
@@ -4942,6 +5146,8 @@ pub struct MediaGenerateRequest {
     #[serde(default)]
     pub length: Option<u32>,
     #[serde(default)]
+    pub duration_secs: Option<u32>,
+    #[serde(default)]
     pub steps: Option<u32>,
     #[serde(default)]
     pub seed: Option<u64>,
@@ -4960,6 +5166,8 @@ pub struct MediaGenerateRequest {
     #[serde(default)]
     pub session: Option<String>,
     #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
     pub custom_workflow: Option<String>,
     #[serde(default)]
     pub custom_workflow_path: Option<String>,
@@ -4975,6 +5183,8 @@ pub struct MediaGenerateRequest {
     pub seed_node_id: Option<String>,
     #[serde(default)]
     pub seed_input_key: Option<String>,
+    #[serde(default)]
+    pub cloud_provider: Option<String>,
 }
 
 fn resolve_custom_workflow_input(
@@ -5086,6 +5296,48 @@ fn resolve_session_workspace(state: &DashboardState, session: Option<&str>) -> P
         .unwrap_or_else(|_| state.kernel.config().home.join("workspace"))
 }
 
+fn auto_pick_custom_workflow(
+    prefs: &LocalModelsPrefs,
+    category: ModelCategory,
+    home: &Path,
+    comfyui_dir_override: Option<&Path>,
+) -> Option<(String, PathBuf, CustomWorkflowMapping)> {
+    // Check if any catalog ComfyUI model for this category is installed.
+    let comfy_dir = comfyui_dir_override
+        .map(Path::to_path_buf)
+        .or_else(|| discover_comfyui_dir(home));
+    let any_catalog_installed = comfy_dir.as_deref().is_some_and(|dir| {
+        catalog().iter().any(|m| {
+            m.category == category
+                && m.runtime == ModelRuntime::Comfyui
+                && comfyui_model_installed(dir, m)
+        })
+    });
+    if any_catalog_installed {
+        return None;
+    }
+
+    // No catalog model for `category` is installed: pick the first saved CustomComfyWorkflow
+    // matching `category` whose file exists.
+    let saved = prefs
+        .custom_workflows
+        .iter()
+        .find(|w| w.category == category && Path::new(&w.workflow_path).is_file())?;
+    let mapping = CustomWorkflowMapping {
+        prompt_node_id: saved.prompt_node_id.clone(),
+        prompt_input_key: saved.prompt_input_key.clone(),
+        negative_node_id: saved.negative_node_id.clone(),
+        negative_input_key: saved.negative_input_key.clone(),
+        seed_node_id: saved.seed_node_id.clone(),
+        seed_input_key: saved.seed_input_key.clone(),
+    };
+    Some((
+        format!("custom:{}", saved.name),
+        PathBuf::from(&saved.workflow_path),
+        mapping,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_media_generate_with(
     state: &DashboardState,
@@ -5097,6 +5349,34 @@ pub(crate) async fn execute_media_generate_with(
     registry: Arc<MediaJobRegistry>,
     poll_interval: Duration,
     wait_for_completion: bool,
+) -> (StatusCode, serde_json::Value) {
+    execute_media_generate_with_cloud_opts(
+        state,
+        req,
+        ollama_base,
+        comfyui_base,
+        workspace,
+        comfyui_dir_override,
+        registry,
+        poll_interval,
+        wait_for_completion,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_media_generate_with_cloud_opts(
+    state: &DashboardState,
+    req: MediaGenerateRequest,
+    ollama_base: &str,
+    comfyui_base: &str,
+    workspace: PathBuf,
+    comfyui_dir_override: Option<PathBuf>,
+    registry: Arc<MediaJobRegistry>,
+    poll_interval: Duration,
+    wait_for_completion: bool,
+    cloud_opts: Option<crate::cloud_media::CloudMediaTestOptions>,
 ) -> (StatusCode, serde_json::Value) {
     if !matches!(req.category, ModelCategory::Image | ModelCategory::Video) {
         return (
@@ -5119,7 +5399,18 @@ pub(crate) async fn execute_media_generate_with(
 
     let home = state.kernel.config().home.clone();
     let prefs = load_prefs(&home);
-    let custom_wf = match resolve_custom_workflow_input(&prefs, &req) {
+    let has_explicit_custom_wf = req
+        .custom_workflow
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        || req
+            .custom_workflow_path
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+
+    let mut custom_wf = match resolve_custom_workflow_input(&prefs, &req) {
         Ok(v) => v,
         Err(msg) => {
             return (
@@ -5133,9 +5424,9 @@ pub(crate) async fn execute_media_generate_with(
     };
 
     let hw = match req.hardware {
-        Some(h) => HardwareProfile::from_specs(
-            h.gpu_name,
-            h.gpu_vendor,
+        Some(ref h) => HardwareProfile::from_specs(
+            h.gpu_name.clone(),
+            h.gpu_vendor.clone(),
             h.vram_mb,
             h.ram_mb,
             h.free_disk_mb,
@@ -5148,12 +5439,125 @@ pub(crate) async fn execute_media_generate_with(
         }
     };
 
-    let privacy = if req.private || req.privacy == Some(PrivacyLevel::Private) {
+    // Privacy check: treat explicit private flags OR prompts containing obvious secrets/SSNs
+    // (even from non-private agents) as strictly private so they NEVER leave this PC.
+    let sensitive_prompt_kind = crate::cloud_media::prompt_contains_sensitive_data(&req.prompt);
+    let contains_stored_secret =
+        crate::cloud_media::prompt_contains_stored_secret(&home, &req.prompt);
+    let privacy = if req.private
+        || req.privacy == Some(PrivacyLevel::Private)
+        || sensitive_prompt_kind.is_some()
+        || contains_stored_secret
+    {
         PrivacyLevel::Private
     } else {
         req.privacy.unwrap_or(PrivacyLevel::Public)
     };
+    let privacy_block_reason = if let Some(kind) = sensitive_prompt_kind {
+        format!(
+            "This prompt appears to contain sensitive data ({kind}), so OSminiAI blocked it from cloud media providers."
+        )
+    } else if contains_stored_secret {
+        "This prompt contains a saved OSminiAI secret, so OSminiAI blocked it from cloud media providers."
+            .to_string()
+    } else {
+        blocked_privacy_message(req.category)
+    };
+
     let override_mode = req.override_mode.unwrap_or(prefs.override_mode);
+    let explicit_cloud_provider = req
+        .cloud_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Explicit cloud provider request:
+    // - ForceLocal MUST NEVER call cloud.
+    // - Private / sensitive prompts MUST NEVER call cloud.
+    if explicit_cloud_provider.is_some() {
+        if override_mode == RouteOverride::ForceLocal {
+            return (
+                StatusCode::CONFLICT,
+                json!({
+                    "ok": false,
+                    "status": "local_only_override",
+                    "error": "Cloud media is disabled while 'Prefer this PC' (local-only) mode is enabled. Switch to Auto or Prefer online to use cloud media.",
+                }),
+            );
+        }
+        if privacy == PrivacyLevel::Private {
+            return (
+                StatusCode::CONFLICT,
+                json!({
+                    "ok": false,
+                    "status": "blocked_privacy",
+                    "error": privacy_block_reason,
+                }),
+            );
+        }
+        return match cloud_opts {
+            Some(opts) => {
+                crate::cloud_media::execute_cloud_media_with(
+                    &home,
+                    &state.kernel.approvals(),
+                    &prefs,
+                    &req,
+                    privacy,
+                    workspace,
+                    registry,
+                    wait_for_completion,
+                    opts,
+                )
+                .await
+            }
+            None => {
+                crate::cloud_media::execute_cloud_media(
+                    &home,
+                    &state.kernel.approvals(),
+                    &prefs,
+                    &req,
+                    privacy,
+                    workspace,
+                    registry,
+                    wait_for_completion,
+                )
+                .await
+            }
+        };
+    }
+
+    let allow_ambient_sources = cloud_opts
+        .as_ref()
+        .map(|o| o.allow_ambient_sources)
+        .unwrap_or(!cfg!(test));
+    let cloud_avail = crate::cloud_media::cloud_availability_for(
+        &home,
+        &prefs,
+        req.category,
+        allow_ambient_sources,
+    );
+    let can_fallback_to_cloud =
+        cloud_avail.any() && override_mode != RouteOverride::ForceLocal && !has_explicit_custom_wf;
+
+    // Auto-pick saved CustomComfyWorkflow when no explicit custom workflow or model_id is passed
+    // and no catalog ComfyUI model for this category is installed.
+    let has_explicit_model_id = req
+        .model_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    if custom_wf.is_none() && !has_explicit_model_id && override_mode != RouteOverride::ForceCloud {
+        let prefs_c = prefs.clone();
+        let home_c = home.clone();
+        let override_c = comfyui_dir_override.clone();
+        let cat = req.category;
+        custom_wf = tokio::task::spawn_blocking(move || {
+            auto_pick_custom_workflow(&prefs_c, cat, &home_c, override_c.as_deref())
+        })
+        .await
+        .unwrap_or(None);
+    }
 
     let decision = route_job(
         &hw,
@@ -5163,8 +5567,8 @@ pub(crate) async fn execute_media_generate_with(
             override_mode,
             complexity: JobComplexity::Standard,
             paid_cloud_approved: false,
-            free_cloud_available: req.free_cloud_available,
-            paid_cloud_available: req.paid_cloud_available,
+            free_cloud_available: req.free_cloud_available || cloud_avail.free,
+            paid_cloud_available: req.paid_cloud_available || cloud_avail.paid,
             installed_ollama: Vec::new(),
         },
     );
@@ -5172,19 +5576,35 @@ pub(crate) async fn execute_media_generate_with(
     if custom_wf.is_none() {
         match decision.target {
             RouteTarget::BlockedPrivacy => {
+                let err = if sensitive_prompt_kind.is_some() || contains_stored_secret {
+                    privacy_block_reason.clone()
+                } else {
+                    decision.reason.clone()
+                };
                 return (
                     StatusCode::CONFLICT,
                     json!({
                         "ok": false,
                         "status": "blocked_privacy",
                         "route": decision,
-                        "error": decision.reason,
+                        "error": err,
                     }),
                 );
             }
             RouteTarget::FreeCloud
             | RouteTarget::NeedsPaidApproval
             | RouteTarget::PaidCloud => {
+                if override_mode == RouteOverride::ForceLocal {
+                    return (
+                        StatusCode::CONFLICT,
+                        json!({
+                            "ok": false,
+                            "status": "local_only_override",
+                            "route": decision,
+                            "error": decision.reason,
+                        }),
+                    );
+                }
                 if privacy == PrivacyLevel::Private {
                     return (
                         StatusCode::CONFLICT,
@@ -5192,9 +5612,40 @@ pub(crate) async fn execute_media_generate_with(
                             "ok": false,
                             "status": "blocked_privacy",
                             "route": decision,
-                            "error": blocked_privacy_message(req.category),
+                            "error": privacy_block_reason,
                         }),
                     );
+                }
+                if cloud_avail.any() {
+                    return match cloud_opts {
+                        Some(opts) => {
+                            crate::cloud_media::execute_cloud_media_with(
+                                &home,
+                                &state.kernel.approvals(),
+                                &prefs,
+                                &req,
+                                privacy,
+                                workspace,
+                                registry,
+                                wait_for_completion,
+                                opts,
+                            )
+                            .await
+                        }
+                        None => {
+                            crate::cloud_media::execute_cloud_media(
+                                &home,
+                                &state.kernel.approvals(),
+                                &prefs,
+                                &req,
+                                privacy,
+                                workspace,
+                                registry,
+                                wait_for_completion,
+                            )
+                            .await
+                        }
+                    };
                 }
                 return (
                     StatusCode::OK,
@@ -5248,6 +5699,48 @@ pub(crate) async fn execute_media_generate_with(
             None => match decision.model.clone() {
                 Some(m) => Some(m),
                 None => {
+                    if can_fallback_to_cloud {
+                        if privacy == PrivacyLevel::Private {
+                            return (
+                                StatusCode::CONFLICT,
+                                json!({
+                                    "ok": false,
+                                    "status": "blocked_privacy",
+                                    "route": decision,
+                                    "error": privacy_block_reason,
+                                }),
+                            );
+                        }
+                        return match cloud_opts {
+                            Some(opts) => {
+                                crate::cloud_media::execute_cloud_media_with(
+                                    &home,
+                                    &state.kernel.approvals(),
+                                    &prefs,
+                                    &req,
+                                    privacy,
+                                    workspace,
+                                    registry,
+                                    wait_for_completion,
+                                    opts,
+                                )
+                                .await
+                            }
+                            None => {
+                                crate::cloud_media::execute_cloud_media(
+                                    &home,
+                                    &state.kernel.approvals(),
+                                    &prefs,
+                                    &req,
+                                    privacy,
+                                    workspace,
+                                    registry,
+                                    wait_for_completion,
+                                )
+                                .await
+                            }
+                        };
+                    }
                     return (
                         StatusCode::CONFLICT,
                         json!({
@@ -5262,7 +5755,7 @@ pub(crate) async fn execute_media_generate_with(
         }
     };
 
-    let Ok(validated_comfyui) = validate_loopback_ollama_url(comfyui_base) else {
+    let Ok(mut validated_comfyui) = validate_loopback_ollama_url(comfyui_base) else {
         return (
             StatusCode::BAD_REQUEST,
             json!({
@@ -5285,19 +5778,196 @@ pub(crate) async fn execute_media_generate_with(
         );
     }
 
-    // Step 1: Check ComfyUI is reachable FIRST (3s timeout) WITHOUT unloading Ollama!
-    if !check_comfyui_reachable(&validated_comfyui).await {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({
-                "ok": false,
-                "status": "comfyui_not_running",
-                "error": format!(
-                    "ComfyUI is not running at {validated_comfyui}. Start ComfyUI on this PC, then try again."
-                ),
-                "route": decision,
-            }),
-        );
+    // Check catalog model / ComfyUI folder availability ONCE before deciding whether to auto-launch ComfyUI.
+    let (discovered_comfy_dir, catalog_model_installed) = if let Some(ref model) =
+        selected_catalog_model
+    {
+        let model_clone = model.clone();
+        let home_for_dir = home.clone();
+        let override_for_dir = comfyui_dir_override.clone();
+        tokio::task::spawn_blocking(move || {
+            let comfy_dir = override_for_dir.or_else(|| discover_comfyui_dir(&home_for_dir));
+            let installed = comfy_dir
+                .as_deref()
+                .is_some_and(|dir| comfyui_model_installed(dir, &model_clone));
+            (comfy_dir, installed)
+        })
+        .await
+        .unwrap_or((None, false))
+    } else {
+        (None, true)
+    };
+
+    // Step 1: Check ComfyUI is reachable FIRST WITHOUT unloading Ollama.
+    // Also detect ComfyUI Desktop running on its official port 8000 when using default 8188.
+    let mut comfy_already_running = check_comfyui_reachable(&validated_comfyui).await;
+    if !comfy_already_running
+        && validated_comfyui == DEFAULT_COMFYUI_URL
+        && crate::comfy_launcher::probe_comfyui_desktop_ready(
+            crate::comfy_launcher::COMFYUI_DESKTOP_URL,
+        )
+        .await
+    {
+        validated_comfyui = crate::comfy_launcher::COMFYUI_DESKTOP_URL.to_string();
+        comfy_already_running = true;
+    }
+
+    // If down, DO NOT auto-launch ComfyUI unless a catalog model for `req.category` is installed
+    // OR we have a saved/explicit `CustomComfyWorkflow`!
+    if !comfy_already_running {
+        if custom_wf.is_none() && !catalog_model_installed {
+            if can_fallback_to_cloud {
+                if privacy == PrivacyLevel::Private {
+                    return (
+                        StatusCode::CONFLICT,
+                        json!({
+                            "ok": false,
+                            "status": "blocked_privacy",
+                            "error": privacy_block_reason,
+                            "route": decision,
+                        }),
+                    );
+                }
+                return match cloud_opts {
+                    Some(opts) => {
+                        crate::cloud_media::execute_cloud_media_with(
+                            &home,
+                            &state.kernel.approvals(),
+                            &prefs,
+                            &req,
+                            privacy,
+                            workspace,
+                            registry,
+                            wait_for_completion,
+                            opts,
+                        )
+                        .await
+                    }
+                    None => {
+                        crate::cloud_media::execute_cloud_media(
+                            &home,
+                            &state.kernel.approvals(),
+                            &prefs,
+                            &req,
+                            privacy,
+                            workspace,
+                            registry,
+                            wait_for_completion,
+                        )
+                        .await
+                    }
+                };
+            }
+            if discovered_comfy_dir.is_some() {
+                let model_id = selected_catalog_model
+                    .as_ref()
+                    .map(|m| m.id.clone())
+                    .unwrap_or_default();
+                return (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "ok": false,
+                        "status": "model_not_installed",
+                        "model_id": model_id,
+                        "error": COMFYUI_MODEL_MISSING_MSG,
+                        "route": decision,
+                    }),
+                );
+            }
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({
+                    "ok": false,
+                    "status": "comfyui_not_running",
+                    "error": format!(
+                        "ComfyUI is not running at {validated_comfyui} and no local ComfyUI installation with models was found. Start ComfyUI on this PC, then try again."
+                    ),
+                    "route": decision,
+                }),
+            );
+        }
+
+        let saved_dir_str = comfyui_dir_override
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .or_else(|| prefs.comfyui_dir.clone());
+        let reg_for_start = Arc::clone(&registry);
+        let cat_for_start = req.category;
+        let start_result = crate::comfy_launcher::ensure_comfyui_running(
+            &validated_comfyui,
+            &home,
+            saved_dir_str.as_deref(),
+            hw.vram_mb,
+            Duration::from_secs(60),
+            move || {
+                reg_for_start.set_phase_if_idle(cat_for_start, "Starting ComfyUI");
+            },
+        )
+        .await;
+
+        match start_result {
+            Ok(outcome) => {
+                validated_comfyui = outcome.effective_url(&validated_comfyui).to_string();
+            }
+            Err(start_err) => {
+                registry.clear_starting_if_not_active();
+                if can_fallback_to_cloud {
+                    if privacy == PrivacyLevel::Private {
+                        return (
+                            StatusCode::CONFLICT,
+                            json!({
+                                "ok": false,
+                                "status": "blocked_privacy",
+                                "error": format!(
+                                    "This job is private, so OSminiAI will never send it online, and local ComfyUI could not be started: {start_err}"
+                                ),
+                                "route": decision,
+                            }),
+                        );
+                    }
+                    return match cloud_opts {
+                        Some(opts) => {
+                            crate::cloud_media::execute_cloud_media_with(
+                                &home,
+                                &state.kernel.approvals(),
+                                &prefs,
+                                &req,
+                                privacy,
+                                workspace,
+                                registry,
+                                wait_for_completion,
+                                opts,
+                            )
+                            .await
+                        }
+                        None => {
+                            crate::cloud_media::execute_cloud_media(
+                                &home,
+                                &state.kernel.approvals(),
+                                &prefs,
+                                &req,
+                                privacy,
+                                workspace,
+                                registry,
+                                wait_for_completion,
+                            )
+                            .await
+                        }
+                    };
+                }
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({
+                        "ok": false,
+                        "status": "comfyui_not_running",
+                        "error": format!(
+                            "ComfyUI is not running at {validated_comfyui} ({start_err}). Start ComfyUI on this PC, then try again."
+                        ),
+                        "route": decision,
+                    }),
+                );
+            }
+        }
     }
 
     // Step 2: Check no Ollama run is mid-job WITHOUT unloading Ollama!
@@ -5314,20 +5984,52 @@ pub(crate) async fn execute_media_generate_with(
     }
 
     // Step 3: Check catalog model files are installed (including extra_model_paths.yaml!)
-    // unless using a user-supplied custom workflow.
+    // unless using a user-supplied or auto-picked custom workflow.
     if let Some(ref model) = selected_catalog_model {
-        let model_clone = model.clone();
-        let home_for_dir = home.clone();
-        let installed = tokio::task::spawn_blocking(move || {
-            let comfy_dir = comfyui_dir_override.or_else(|| discover_comfyui_dir(&home_for_dir));
-            comfy_dir
-                .as_deref()
-                .is_some_and(|dir| comfyui_model_installed(dir, &model_clone))
-        })
-        .await
-        .unwrap_or(false);
-
-        if !installed {
+        if !catalog_model_installed {
+            if can_fallback_to_cloud {
+                if privacy == PrivacyLevel::Private {
+                    return (
+                        StatusCode::CONFLICT,
+                        json!({
+                            "ok": false,
+                            "status": "blocked_privacy",
+                            "model_id": model.id,
+                            "error": "This job is private, so OSminiAI will never send it online, and the local ComfyUI model is not installed yet.",
+                            "route": decision,
+                        }),
+                    );
+                }
+                return match cloud_opts {
+                    Some(opts) => {
+                        crate::cloud_media::execute_cloud_media_with(
+                            &home,
+                            &state.kernel.approvals(),
+                            &prefs,
+                            &req,
+                            privacy,
+                            workspace,
+                            registry,
+                            wait_for_completion,
+                            opts,
+                        )
+                        .await
+                    }
+                    None => {
+                        crate::cloud_media::execute_cloud_media(
+                            &home,
+                            &state.kernel.approvals(),
+                            &prefs,
+                            &req,
+                            privacy,
+                            workspace,
+                            registry,
+                            wait_for_completion,
+                        )
+                        .await
+                    }
+                };
+            }
             return (
                 StatusCode::BAD_REQUEST,
                 json!({
@@ -5431,6 +6133,12 @@ pub(crate) async fn execute_media_generate_with(
                 );
             }
         };
+    registry.set_job_context(
+        &job_id,
+        home.clone(),
+        req.agent_id.clone(),
+        req.session.clone(),
+    );
 
     // Step 5: Unload Ollama VRAM so ComfyUI has the GPU cleanly.
     let unloaded_ollama = unload_ollama_models(ollama_base).await;
@@ -5542,6 +6250,7 @@ pub(crate) async fn execute_media_generate_with(
     };
 
     registry.set_prompt_id(&job_id, prompt_id.clone());
+    crate::comfy_launcher::touch_managed_comfyui();
 
     if wait_for_completion {
         monitor_media_job(
@@ -5604,12 +6313,19 @@ pub(crate) async fn execute_media_generate_with(
     registry.set_abort_handle(&job_id, handle.abort_handle());
 
     let current_job = registry.status();
+    let started_msg = format!(
+        "Started generating {} ({}, job {}). The finished file will be attached automatically when ready.",
+        req.category.as_str(),
+        selected_model_id,
+        current_job.job_id
+    );
     (
         StatusCode::OK,
         json!({
             "ok": true,
             "status": current_job.status,
             "job_id": current_job.job_id,
+            "message": started_msg,
             "prompt_id": prompt_id,
             "model_id": selected_model_id,
             "unloaded_ollama_models": unloaded_ollama,
@@ -5642,9 +6358,46 @@ pub(crate) async fn submit_media_generate_with(
     .await
 }
 
-/// Synchronous (awaited-to-completion) entry point for OSminiAI's in-app
-/// `media_generate` agent tool. Honors all privacy, routing, Ollama-busy,
-/// VRAM-unload, workspace copy, and ComfyUI `/free` cleanup rules.
+/// Non-blocking entry point for OSminiAI's in-app `media_generate` agent tool.
+/// Submits the local or cloud job in the background and returns promptly with
+/// `{ok: true, job_id, status, message}` (or `{needs_paid_approval: true, approval_id, ...}`
+/// when paid cloud approval is required). When the job finishes, `MediaJobRegistry`
+/// appends the finished file (or error) to `agent_id`'s persisted chat history.
+pub async fn run_media_generate_async(
+    state: &DashboardState,
+    req: MediaGenerateRequest,
+    workspace: PathBuf,
+) -> Result<serde_json::Value, String> {
+    let home = state.kernel.config().home.clone();
+    let ollama_base = configured_ollama_base(&home);
+    let (status, body) = execute_media_generate_with(
+        state,
+        req,
+        &ollama_base,
+        DEFAULT_COMFYUI_URL,
+        workspace,
+        None,
+        Arc::clone(&MEDIA_JOBS),
+        Duration::from_secs(1),
+        false,
+    )
+    .await;
+    if status.is_success() && (body["ok"] == true || body["needs_paid_approval"] == true) {
+        Ok(body)
+    } else {
+        let msg = body["error"]
+            .as_str()
+            .or_else(|| body["message"].as_str())
+            .unwrap_or("Local media generation failed.")
+            .to_string();
+        Err(msg)
+    }
+}
+
+/// Synchronous (awaited-to-completion) entry point for OSminiAI's `media_generate`.
+/// Honors all privacy, routing, Ollama-busy, VRAM-unload, workspace copy, and
+/// ComfyUI `/free` cleanup rules.
+#[allow(dead_code)]
 pub async fn run_media_generate_sync(
     state: &DashboardState,
     req: MediaGenerateRequest,
@@ -5664,7 +6417,7 @@ pub async fn run_media_generate_sync(
         true,
     )
     .await;
-    if status.is_success() && body["ok"] == true {
+    if status.is_success() && (body["ok"] == true || body["needs_paid_approval"] == true) {
         Ok(body)
     } else {
         let msg = body["error"]
@@ -5673,6 +6426,39 @@ pub async fn run_media_generate_sync(
             .unwrap_or("Local media generation failed.")
             .to_string();
         Err(msg)
+    }
+}
+
+pub async fn api_cloud_media_providers(
+    State(state): State<DashboardState>,
+) -> Json<crate::cloud_media::CloudMediaProvidersResponse> {
+    let home = state.kernel.config().home.clone();
+    let prefs = load_prefs(&home);
+    Json(crate::cloud_media::providers_response(&home, &prefs))
+}
+
+pub async fn api_cloud_media_config(
+    State(state): State<DashboardState>,
+    Json(update): Json<crate::cloud_media::CloudMediaConfigUpdate>,
+) -> Response {
+    let home = state.kernel.config().home.clone();
+    match crate::cloud_media::update_cloud_media_config(&home, update) {
+        Ok(resp) => Json(json!({
+            "ok": true,
+            "providers": resp.providers,
+            "free_video_available": resp.free_video_available,
+            "free_video_note": resp.free_video_note,
+            "modal_gpu_note": resp.modal_gpu_note,
+        }))
+        .into_response(),
+        Err((status, msg)) => (
+            status,
+            Json(json!({
+                "ok": false,
+                "error": msg,
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -5689,6 +6475,136 @@ pub async fn api_media_generate(
 
 pub async fn api_media_status() -> Json<MediaJobStatus> {
     Json(MEDIA_JOBS.status())
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct MediaJobsQuery {
+    pub agent_id: Option<String>,
+}
+
+pub async fn api_media_jobs(
+    State(state): State<DashboardState>,
+    Query(query): Query<MediaJobsQuery>,
+) -> Json<serde_json::Value> {
+    let home = state.kernel.config().home.clone();
+    let mut jobs = load_persisted_media_jobs(&home);
+    // Merge live in-memory job if it matches an active job_id in the list or has no entry yet
+    // and belongs to this home (avoid leaking unrelated live jobs when home differs).
+    let live = MEDIA_JOBS.status();
+    if !live.job_id.is_empty() {
+        if let Some(existing) = jobs.iter_mut().find(|j| j.job_id == live.job_id) {
+            *existing = live;
+        }
+    }
+    if let Some(filter_agent) = query
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        jobs.retain(|j| j.agent_id.as_deref() == Some(filter_agent));
+    }
+    // Return most recent jobs first.
+    jobs.reverse();
+    Json(json!({ "jobs": jobs }))
+}
+
+pub async fn api_comfyui_status(State(state): State<DashboardState>) -> Json<serde_json::Value> {
+    let home = state.kernel.config().home.clone();
+    let prefs = load_prefs(&home);
+    let saved_dir = prefs.comfyui_dir.clone();
+    let home_c = home.clone();
+    let saved_c = saved_dir.clone();
+    let (detected_dir, layout) = tokio::task::spawn_blocking(move || {
+        if let Some(valid) =
+            crate::comfy_launcher::discover_validated_comfyui(&home_c, saved_c.as_deref())
+        {
+            let layout_str = match valid.layout {
+                crate::comfy_launcher::ComfyLayout::WindowsPortable => "windows_portable",
+                crate::comfy_launcher::ComfyLayout::GitVenv => "git_venv",
+            };
+            (
+                Some(valid.root.to_string_lossy().to_string()),
+                Some(layout_str.to_string()),
+            )
+        } else {
+            let fallback_dir =
+                discover_comfyui_dir(&home_c).map(|p| p.to_string_lossy().to_string());
+            (fallback_dir, None)
+        }
+    })
+    .await
+    .unwrap_or((None, None));
+
+    let running_url = crate::comfy_launcher::probe_running_comfyui_url(DEFAULT_COMFYUI_URL).await;
+    let running = running_url.is_some();
+    let started_by_us = running && crate::comfy_launcher::is_managed_comfyui_running();
+
+    Json(json!({
+        "saved_dir": saved_dir,
+        "detected_dir": detected_dir,
+        "layout": layout,
+        "running": running,
+        "running_url": running_url,
+        "started_by_us": started_by_us,
+    }))
+}
+
+pub async fn api_list_custom_workflows(
+    State(state): State<DashboardState>,
+) -> Json<serde_json::Value> {
+    let home = state.kernel.config().home.clone();
+    let prefs = load_prefs(&home);
+    Json(json!({ "workflows": prefs.custom_workflows }))
+}
+
+pub async fn api_delete_custom_workflow(
+    State(state): State<DashboardState>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Custom workflow name cannot be empty."
+            })),
+        )
+            .into_response();
+    }
+    let home = state.kernel.config().home.clone();
+    let mut prefs = load_prefs(&home);
+    let before = prefs.custom_workflows.len();
+    prefs
+        .custom_workflows
+        .retain(|w| !w.name.eq_ignore_ascii_case(trimmed));
+    if prefs.custom_workflows.len() == before {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "ok": false,
+                "error": format!("Custom workflow '{trimmed}' not found.")
+            })),
+        )
+            .into_response();
+    }
+    match save_prefs(&home, &prefs) {
+        Ok(()) => Json(json!({
+            "ok": true,
+            "removed": trimmed,
+            "workflows": prefs.custom_workflows,
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "error": format!("Could not remove custom workflow: {err}")
+            })),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn api_media_cancel() -> Json<serde_json::Value> {
@@ -6118,6 +7034,7 @@ mod tests {
             width: None,
             height: None,
             length: None,
+            duration_secs: None,
             steps: None,
             seed: None,
             private: false,
@@ -6127,6 +7044,7 @@ mod tests {
             paid_cloud_available: false,
             hardware: None,
             session: None,
+            agent_id: None,
             custom_workflow: None,
             custom_workflow_path: None,
             prompt_node_id: None,
@@ -6135,6 +7053,7 @@ mod tests {
             negative_input_key: None,
             seed_node_id: None,
             seed_input_key: None,
+            cloud_provider: None,
         }
     }
 
@@ -7936,5 +8855,482 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn missing_comfyui_falls_back_to_free_cloud_and_blocks_private_jobs() {
+        let _lock = MEDIA_OLLAMA_TEST_MUTEX.lock().await;
+        use axum::{routing::post as ax_post, Json as AxJson, Router as AxRouter};
+        use base64::Engine as _;
+
+        let valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRcloud-fallback-png";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(valid_png);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let b64_c = b64.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = AxRouter::new().route(
+            "/client/v4/accounts/{acct}/ai/run/@cf/black-forest-labs/flux-1-schnell",
+            ax_post(move || {
+                let h = Arc::clone(&hits_c);
+                let data = b64_c.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    AxJson(json!({ "success": true, "result": { "image": data } }))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::companion::team::tests::state(tmp.path()).await;
+        let workspace = tmp.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+
+        crate::cloud_media::update_cloud_media_config(
+            &state.kernel.config().home,
+            crate::cloud_media::CloudMediaConfigUpdate {
+                cloudflare_account_id: Some("acct-fallback".to_string()),
+                cloudflare_api_token: Some("tok-fallback-secret".to_string()),
+                cloudflare_free_plan_confirmed: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let cloud_opts = crate::cloud_media::CloudMediaTestOptions {
+            cloudflare_base: Some(format!("http://{addr}")),
+            allow_loopback_for_test: true,
+            allow_ambient_sources: false,
+            ..Default::default()
+        };
+
+        let hw_8gb = HardwareOverrideInput {
+            gpu_name: Some("RTX 3050".to_string()),
+            gpu_vendor: "nvidia".to_string(),
+            vram_mb: 8192,
+            ram_mb: 16384,
+            free_disk_mb: 51200,
+        };
+
+        // 1. Private job MUST be hard-blocked from cloud even if ComfyUI is missing & cloud keys are configured.
+        let mut priv_req = base_media_req(ModelCategory::Image, "confidential prototype");
+        priv_req.private = true;
+        priv_req.privacy = Some(PrivacyLevel::Private);
+        priv_req.hardware = Some(hw_8gb.clone());
+        let (p_st, p_body) = execute_media_generate_with_cloud_opts(
+            &state,
+            priv_req,
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            workspace.clone(),
+            None,
+            MediaJobRegistry::new(),
+            Duration::from_millis(15),
+            true,
+            Some(cloud_opts.clone()),
+        )
+        .await;
+        assert_eq!(p_st, StatusCode::CONFLICT, "body={p_body}");
+        assert_eq!(p_body["status"], "blocked_privacy");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "private job must NEVER call cloud");
+
+        // 2. Non-private job with ForceLocal MUST NEVER fall through to cloud!
+        let mut local_only_req = base_media_req(ModelCategory::Image, "a local mug");
+        local_only_req.override_mode = Some(RouteOverride::ForceLocal);
+        local_only_req.hardware = Some(hw_8gb.clone());
+        let (lo_st, lo_body) = execute_media_generate_with_cloud_opts(
+            &state,
+            local_only_req,
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            workspace.clone(),
+            None,
+            MediaJobRegistry::new(),
+            Duration::from_millis(15),
+            true,
+            Some(cloud_opts.clone()),
+        )
+        .await;
+        assert_eq!(lo_st, StatusCode::SERVICE_UNAVAILABLE, "body={lo_body}");
+        assert_eq!(lo_body["status"], "comfyui_not_running");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "ForceLocal must NEVER call cloud");
+
+        // 3. Explicit custom_workflow failing locally MUST NEVER silently fall through to cloud!
+        let wf_path = tmp.path().join("explicit_local_only.json");
+        fs::write(
+            &wf_path,
+            r#"{"6":{"class_type":"CLIPTextEncode","inputs":{"text":"old"}}}"#,
+        )
+        .unwrap();
+        let mut explicit_wf_req = base_media_req(ModelCategory::Image, "custom local art");
+        explicit_wf_req.custom_workflow_path = Some(wf_path.to_string_lossy().to_string());
+        explicit_wf_req.hardware = Some(hw_8gb.clone());
+        let (wf_st, wf_body) = execute_media_generate_with_cloud_opts(
+            &state,
+            explicit_wf_req,
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            workspace.clone(),
+            None,
+            MediaJobRegistry::new(),
+            Duration::from_millis(15),
+            true,
+            Some(cloud_opts.clone()),
+        )
+        .await;
+        assert_eq!(wf_st, StatusCode::SERVICE_UNAVAILABLE, "body={wf_body}");
+        assert_eq!(wf_body["status"], "comfyui_not_running");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "explicit custom_workflow must NEVER fall through to cloud"
+        );
+
+        // 4. Sensitive prompt from a non-private request is blocked from cloud!
+        let mut sens_req = base_media_req(
+            ModelCategory::Image,
+            "banner with token ghp_1234567890abcdef1234567890abcdef1234",
+        );
+        sens_req.private = false;
+        sens_req.privacy = Some(PrivacyLevel::Public);
+        sens_req.hardware = Some(hw_8gb.clone());
+        let (sens_st, sens_body) = execute_media_generate_with_cloud_opts(
+            &state,
+            sens_req,
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            workspace.clone(),
+            None,
+            MediaJobRegistry::new(),
+            Duration::from_millis(15),
+            true,
+            Some(cloud_opts.clone()),
+        )
+        .await;
+        assert_eq!(sens_st, StatusCode::CONFLICT, "body={sens_body}");
+        assert_eq!(sens_body["status"], "blocked_privacy");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "sensitive prompt must NEVER call cloud"
+        );
+
+        // 5. Does NOT auto-launch ComfyUI when ComfyUI exists on disk but has NO installed models!
+        let fake_comfy = tempfile::tempdir().unwrap();
+        fs::create_dir_all(fake_comfy.path().join("venv/bin")).unwrap();
+        // Put a script that would create a marker file if executed — proves ensure_comfyui_running is NEVER called.
+        let marker = tmp.path().join("comfy_launched_marker");
+        let py_stub = fake_comfy.path().join("venv/bin/python3");
+        fs::write(
+            &py_stub,
+            format!("#!/bin/sh\ntouch {}\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&py_stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(fake_comfy.path().join("main.py"), b"# comfy").unwrap();
+
+        let mut no_model_req = base_media_req(ModelCategory::Image, "a local-only chair");
+        no_model_req.override_mode = Some(RouteOverride::ForceLocal);
+        no_model_req.hardware = Some(hw_8gb.clone());
+        let (nm_st, nm_body) = execute_media_generate_with_cloud_opts(
+            &state,
+            no_model_req,
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            workspace.clone(),
+            Some(fake_comfy.path().to_path_buf()),
+            MediaJobRegistry::new(),
+            Duration::from_millis(15),
+            true,
+            Some(cloud_opts.clone()),
+        )
+        .await;
+        assert_eq!(nm_st, StatusCode::BAD_REQUEST, "body={nm_body}");
+        assert_eq!(nm_body["status"], "model_not_installed");
+        assert!(
+            !marker.exists(),
+            "ComfyUI must NOT be auto-launched when no catalog model or custom workflow exists"
+        );
+
+        // 6. Non-private job automatically falls back from missing ComfyUI -> confirmed-free Cloudflare image.
+        let mut pub_req = base_media_req(ModelCategory::Image, "a blue ceramic mug");
+        pub_req.private = false;
+        pub_req.privacy = Some(PrivacyLevel::Public);
+        pub_req.hardware = Some(hw_8gb);
+        let (f_st, f_body) = execute_media_generate_with_cloud_opts(
+            &state,
+            pub_req,
+            "http://127.0.0.1:9",
+            "http://127.0.0.1:9",
+            workspace.clone(),
+            None,
+            MediaJobRegistry::new(),
+            Duration::from_millis(15),
+            true,
+            Some(cloud_opts),
+        )
+        .await;
+        assert_eq!(f_st, StatusCode::OK, "body={f_body}");
+        assert_eq!(f_body["ok"], true);
+        assert_eq!(f_body["provider"], "cloudflare_workers_ai");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let rel = f_body["workspace_path"].as_str().unwrap();
+        assert_eq!(fs::read(workspace.join(rel)).unwrap(), valid_png);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn auto_picks_saved_custom_workflow_when_no_catalog_model_installed() {
+        let _lock = MEDIA_OLLAMA_TEST_MUTEX.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::companion::team::tests::state(tmp.path()).await;
+        let empty_comfy_dir = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let raw_custom = json!({
+            "6": { "class_type": "CLIPTextEncode", "inputs": { "text": "old positive", "clip": ["2", 0] } },
+            "25": { "class_type": "RandomNoise", "inputs": { "noise_seed": 123 } },
+            "30": { "class_type": "KSampler", "inputs": { "positive": ["6", 0], "seed": 456 } }
+        });
+        let wf_path = tmp.path().join("auto_picked_t2i.json");
+        fs::write(&wf_path, serde_json::to_string_pretty(&raw_custom).unwrap()).unwrap();
+
+        let mut prefs = load_prefs(&state.kernel.config().home);
+        prefs.custom_workflows.push(CustomComfyWorkflow {
+            name: "my-auto-t2i".to_string(),
+            category: ModelCategory::Image,
+            workflow_path: wf_path.to_string_lossy().to_string(),
+            prompt_node_id: None,
+            prompt_input_key: None,
+            negative_node_id: None,
+            negative_input_key: None,
+            seed_node_id: None,
+            seed_input_key: None,
+        });
+        save_prefs(&state.kernel.config().home, &prefs).unwrap();
+
+        let (ollama_url, _, _) = spawn_counting_mock_ollama().await;
+        let (comfy_url, comfy_log) =
+            spawn_mock_comfyui(MockComfyMode::Success, b"\x89PNG\r\n\x1a\nauto-wf-img".to_vec())
+                .await;
+
+        // Pass NO `custom_workflow` and NO `model_id` — must auto-pick `my-auto-t2i`!
+        let mut req = base_media_req(ModelCategory::Image, "a cozy cabin in the snow");
+        req.seed = Some(13579);
+        let (st, body) = execute_media_generate_with(
+            &state,
+            req,
+            &ollama_url,
+            &comfy_url,
+            workspace.clone(),
+            Some(empty_comfy_dir.path().to_path_buf()),
+            MediaJobRegistry::new(),
+            Duration::from_millis(15),
+            true,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "body={body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["model_id"], "custom:my-auto-t2i");
+        let sent_wf = &comfy_log.lock().unwrap().prompt_bodies[0]["prompt"];
+        assert_eq!(sent_wf["6"]["inputs"]["text"], "a cozy cabin in the snow");
+        assert_eq!(sent_wf["25"]["inputs"]["noise_seed"], 13579);
+    }
+
+    #[tokio::test]
+    async fn poll_comfyui_history_fails_fast_on_three_consecutive_errors_and_managed_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        // 1. Bind a closed loopback port (simulating ComfyUI crashed mid-job).
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let dead_comfy = format!("http://{closed_addr}");
+
+        let reg = MediaJobRegistry::new();
+        let (job_id, mut cancel_rx) = reg
+            .try_begin(ModelCategory::Image, "test-model".to_string(), dead_comfy.clone())
+            .unwrap();
+        let started = std::time::Instant::now();
+        let outcome = run_media_poll_and_fetch(
+            &reg,
+            &job_id,
+            ModelCategory::Image,
+            &dead_comfy,
+            "prompt-crashed-1",
+            &ws,
+            Duration::from_millis(10),
+            &mut cancel_rx,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "should fail fast after 3 consecutive errors, not wait for timeout"
+        );
+        match outcome {
+            MediaMonitorOutcome::Failed(msg) => {
+                assert!(
+                    msg.contains("ComfyUI exited unexpectedly") && msg.contains("comfyui-managed.log"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            _ => panic!("expected Failed outcome when ComfyUI stops responding"),
+        }
+
+        // 2. Managed child exiting immediately triggers immediate fail-fast on first poll.
+        #[cfg(not(windows))]
+        {
+            let mut exited_child = Command::new("sh").args(["-c", "exit 1"]).spawn().unwrap();
+            let _ = exited_child.wait();
+            // Spawn a fresh process that exits right away so try_wait returns Ok(Some(_)).
+            let quick_child = Command::new("sh").args(["-c", "exit 1"]).spawn().unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            crate::comfy_launcher::set_managed_child_for_test(quick_child, dead_comfy.clone());
+            assert!(crate::comfy_launcher::managed_comfyui_exited());
+
+            let reg2 = MediaJobRegistry::new();
+            let (job_id2, mut cancel_rx2) = reg2
+                .try_begin(ModelCategory::Image, "test-model".to_string(), dead_comfy.clone())
+                .unwrap();
+            let outcome2 = run_media_poll_and_fetch(
+                &reg2,
+                &job_id2,
+                ModelCategory::Image,
+                &dead_comfy,
+                "prompt-crashed-2",
+                &ws,
+                Duration::from_secs(30),
+                &mut cancel_rx2,
+            )
+            .await;
+            crate::comfy_launcher::stop_managed_comfyui();
+            match outcome2 {
+                MediaMonitorOutcome::Failed(msg) => {
+                    assert!(msg.contains("ComfyUI exited unexpectedly"));
+                }
+                _ => panic!("expected immediate Failed outcome when managed ComfyUI exited"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_workflows_list_delete_comfyui_status_and_persisted_media_jobs_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = crate::companion::team::tests::state(tmp.path()).await;
+        let home = state.kernel.config().home.clone();
+
+        // 1. Custom workflow list & delete endpoints
+        let wf_path = tmp.path().join("wf.json");
+        fs::write(
+            &wf_path,
+            r#"{"1":{"class_type":"CLIPTextEncode","inputs":{"text":"hi"}}}"#,
+        )
+        .unwrap();
+        let save_res = api_save_custom_workflow(
+            State(state.clone()),
+            Json(CustomComfyWorkflow {
+                name: "portrait-wf".to_string(),
+                category: ModelCategory::Image,
+                workflow_path: wf_path.to_string_lossy().to_string(),
+                prompt_node_id: None,
+                prompt_input_key: None,
+                negative_node_id: None,
+                negative_input_key: None,
+                seed_node_id: None,
+                seed_input_key: None,
+            }),
+        )
+        .await;
+        assert_eq!(save_res.status(), StatusCode::OK);
+
+        let listed = api_list_custom_workflows(State(state.clone())).await.0;
+        assert_eq!(listed["workflows"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["workflows"][0]["name"], "portrait-wf");
+
+        let del_res = api_delete_custom_workflow(
+            State(state.clone()),
+            AxumPath("portrait-wf".to_string()),
+        )
+        .await;
+        assert_eq!(del_res.status(), StatusCode::OK);
+        let listed_after = api_list_custom_workflows(State(state.clone())).await.0;
+        assert!(listed_after["workflows"].as_array().unwrap().is_empty());
+
+        let del_missing = api_delete_custom_workflow(
+            State(state.clone()),
+            AxumPath("does-not-exist".to_string()),
+        )
+        .await;
+        assert_eq!(del_missing.status(), StatusCode::NOT_FOUND);
+
+        // 2. ComfyUI status endpoint returns expected JSON schema
+        let status_json = api_comfyui_status(State(state.clone())).await.0;
+        assert!(status_json.get("saved_dir").is_some());
+        assert!(status_json.get("detected_dir").is_some());
+        assert!(status_json.get("layout").is_some());
+        assert!(status_json["running"].is_boolean());
+        assert!(status_json.get("running_url").is_some());
+        assert!(status_json["started_by_us"].is_boolean());
+
+        // 3. Persist media jobs across restarts, capped at 100, filterable by agent_id
+        for i in 0..105 {
+            let aid = if i % 2 == 0 {
+                Some("agent-alpha".to_string())
+            } else {
+                Some("agent-beta".to_string())
+            };
+            upsert_persisted_media_job(
+                &home,
+                &MediaJobStatus {
+                    job_id: format!("media-{i:04}"),
+                    category: "image".to_string(),
+                    model_id: "test-model".to_string(),
+                    status: "completed".to_string(),
+                    phase: "Completed".to_string(),
+                    prompt_id: None,
+                    workspace_path: Some(format!("media/out_{i}.png")),
+                    output_filename: Some(format!("out_{i}.png")),
+                    output_bytes: Some(128),
+                    error: None,
+                    unloaded_ollama: Vec::new(),
+                    freed_comfyui: false,
+                    agent_id: aid,
+                    session: Some("default".to_string()),
+                    updated_ms: 1000 + i as u64,
+                },
+            );
+        }
+        let all_disk = load_persisted_media_jobs(&home);
+        assert_eq!(all_disk.len(), 100, "persisted media jobs must be capped at 100");
+        assert_eq!(all_disk.first().unwrap().job_id, "media-0005");
+        assert_eq!(all_disk.last().unwrap().job_id, "media-0104");
+
+        let alpha_resp = api_media_jobs(
+            State(state.clone()),
+            Query(MediaJobsQuery {
+                agent_id: Some("agent-alpha".to_string()),
+            }),
+        )
+        .await
+        .0;
+        let alpha_jobs = alpha_resp["jobs"].as_array().unwrap();
+        assert!(!alpha_jobs.is_empty());
+        assert!(alpha_jobs
+            .iter()
+            .all(|j| j["agent_id"].as_str() == Some("agent-alpha")));
+        assert_eq!(alpha_jobs[0]["job_id"], "media-0104");
     }
 }

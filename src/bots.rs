@@ -373,6 +373,100 @@ async fn clear(State(s): State<DashboardState>, Path(id): Path<String>) -> Resul
     })
 }
 
+/// Append a server-side assistant message to an agent's persisted chat history when a
+/// background local or cloud media generation job finishes (completed or failed).
+pub fn append_agent_media_result(
+    home: &Dir,
+    agent_id: &str,
+    status: &crate::local_models::MediaJobStatus,
+) {
+    let trimmed_agent = agent_id.trim();
+    if trimmed_agent.is_empty() || status.job_id.trim().is_empty() {
+        return;
+    }
+    let msg = match status.status.as_str() {
+        "completed" => {
+            let path = status
+                .workspace_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let content = match path {
+                Some(p) => format!(
+                    "Finished generating {} ({}) and saved it to {}.",
+                    status.category, status.model_id, p
+                ),
+                None => format!(
+                    "Finished generating {} ({}).",
+                    status.category, status.model_id
+                ),
+            };
+            let mut m = json!({
+                "role": "assistant",
+                "content": content,
+                "media_job_id": status.job_id,
+            });
+            if let Some(p) = path {
+                m["files"] = json!([p]);
+            }
+            m
+        }
+        "failed" => {
+            let err = status
+                .error
+                .as_deref()
+                .unwrap_or("Media generation failed.");
+            json!({
+                "role": "assistant",
+                "content": format!("Media generation failed ({}): {}", status.model_id, err),
+                "media_job_id": status.job_id,
+            })
+        }
+        _ => return,
+    };
+
+    let _ = db(home, true, |rows| {
+        let Some(rec) = rows.iter_mut().find(|r| r.agent.id == trimmed_agent) else {
+            return Ok(());
+        };
+        if rec
+            .messages
+            .iter()
+            .any(|m| m["media_job_id"].as_str() == Some(status.job_id.as_str()))
+        {
+            return Ok(());
+        }
+        rec.messages.push(msg);
+        Ok(())
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn create_test_agent_for_media(home: &Dir) -> String {
+    db(home, true, |rows| {
+        let r = record(Agent {
+            name: "Media Test Agent".into(),
+            model: "ornith-1.5:9b".into(),
+            base_url: OLLAMA.into(),
+            tool_mode: "ask".into(),
+            private: false,
+            ..Agent::default()
+        });
+        let id = r.agent.id.clone();
+        rows.push(r);
+        Ok(id)
+    })
+    .unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn agent_messages_for_test(home: &Dir, agent_id: &str) -> Vec<Value> {
+    db(home, false, |rows| {
+        Ok(find(rows, agent_id)?.messages.clone())
+    })
+    .unwrap_or_default()
+}
+
 fn safe(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     ![
@@ -1311,7 +1405,7 @@ fn local_capabilities(a: &Agent) -> &'static str {
     if a.tool_mode == "off" {
         "Your tools are off. Plan in short steps and keep replies concise."
     } else {
-        "Check recorded skills first (skill_run) when a skill fits. Use project_search for targeted snippets instead of reading whole files. Prefer browser page maps over full screenshots. Plan in short steps and keep replies concise. Only say something is done if a tool result shows it."
+        "Check recorded skills first (skill_run) when a skill fits. Use project_search for targeted snippets instead of reading whole files. Prefer browser page maps over full screenshots. When the user asks to create, draw, make, or generate a picture, image, or video, call media_generate directly with category \"image\" or \"video\" and a clear prompt. Plan in short steps and keep replies concise. Only say something is done if a tool result shows it."
     }
 }
 fn capabilities(a: &Agent, home: &Dir) -> String {
@@ -1773,10 +1867,22 @@ async fn drive<F: std::future::Future<Output = Response>>(
     let extracted_files = extract_files_from_tool_steps(&t.steps);
     db(home, true, |rows| {
         let current = find(rows, &a.id)?;
-        if current.agent != *a || current.messages != r.messages {
+        let prefix_len = r.messages.len();
+        let trailing_media: Vec<Value> = if current.messages.len() >= prefix_len
+            && current.messages[..prefix_len] == r.messages[..]
+            && current.messages[prefix_len..]
+                .iter()
+                .all(|m| m.get("media_job_id").is_some())
+        {
+            current.messages[prefix_len..].to_vec()
+        } else {
+            return Err(conflict());
+        };
+        if current.agent != *a {
             return Err(conflict());
         }
         if pending.is_none() {
+            current.messages.truncate(prefix_len);
             let mut assistant_msg = json!({
                 "role": "assistant",
                 "content": reply,
@@ -1787,6 +1893,7 @@ async fn drive<F: std::future::Future<Output = Response>>(
                 assistant_msg["files"] = json!(extracted_files);
             }
             current.messages.extend([t.user, assistant_msg]);
+            current.messages.extend(trailing_media);
         }
         current.pending_approval = pending;
         Ok(Json(
@@ -3712,14 +3819,32 @@ mod local_models_run_tests {
             ..local_auto.clone()
         };
 
-        assert_eq!(tools::allowed(&local_auto, "media_generate"), Some(true));
+        assert_eq!(tools::allowed(&local_auto, "media_generate"), Some(false));
         assert!(tools::allowed(&local_ro, "media_generate").is_none());
         let local_schemas = tools::schemas_for(&local_auto, true);
+        let media_schema = local_schemas
+            .iter()
+            .find(|t| t["function"]["name"] == "media_generate")
+            .expect("media_generate must be in LOCAL_CORE_TOOLS schemas for auto agents");
+        let desc = media_schema["function"]["description"]
+            .as_str()
+            .unwrap_or("");
         assert!(
-            local_schemas
-                .iter()
-                .any(|t| t["function"]["name"] == "media_generate"),
-            "media_generate must be in LOCAL_CORE_TOOLS schemas for auto agents"
+            desc.contains("picture") && desc.contains("video"),
+            "media_generate description must include plain-language guidance: {desc}"
+        );
+        let props = &media_schema["function"]["parameters"]["properties"];
+        assert!(props.get("cloud_provider").is_some());
+        assert!(
+            props.get("approval_token").is_none(),
+            "media_generate schema must NOT expose approval_token (no agent self-approval)"
+        );
+        let cap_prompt = local_capabilities(&local_auto);
+        assert!(
+            cap_prompt.contains("media_generate")
+                && cap_prompt.contains("picture")
+                && cap_prompt.contains("video"),
+            "local_capabilities prompt must guide small local models to call media_generate: {cap_prompt}"
         );
 
         let mut saw_active_during_send = false;
@@ -3748,6 +3873,375 @@ mod local_models_run_tests {
             saw_active_during_send,
             "OllamaRunGuard must increment ACTIVE_OLLAMA_RUNS during Ollama inference"
         );
+    }
+
+    #[tokio::test]
+    async fn ask_tool_mode_exposes_media_generate_without_double_ask_and_keeps_other_writes_gated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::companion::team::tests::state(tmp.path()).await;
+        let home = s.kernel.config().home.clone();
+
+        // Configure paid xAI so media_generate in ask mode hits ApprovalGate ONCE (no double-ask).
+        crate::cloud_media::update_cloud_media_config(
+            &home,
+            crate::cloud_media::CloudMediaConfigUpdate {
+                xai_api_key: Some("xai-ask-mode-test-key".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let ask_agent = create(
+            State(s.clone()),
+            Json(Agent {
+                name: "Ask Media Bot".into(),
+                base_url: OLLAMA.into(),
+                model: "ornith-1.5:9b".into(),
+                tool_mode: "ask".into(),
+                private: false,
+                ..Agent::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        // Default Agent::default() must remain read-only (never silently widen permissions).
+        assert_eq!(Agent::default().tool_mode, "read-only");
+
+        // tool_mode == "ask" exposes media_generate as Some(false) (no separate tool-write prompt),
+        // while keeping vfs_write and native_run gated as Some(true).
+        assert_eq!(tools::allowed(&ask_agent, "media_generate"), Some(false));
+        assert_eq!(tools::allowed(&ask_agent, "vfs_write"), Some(true));
+        assert_eq!(tools::allowed(&ask_agent, "native_run"), Some(true));
+        let local_schemas = tools::schemas_for(&ask_agent, true);
+        let media_schema = local_schemas
+            .iter()
+            .find(|t| t["function"]["name"] == "media_generate")
+            .expect("tool_mode == 'ask' must expose media_generate in LOCAL_CORE_TOOLS schemas");
+        assert!(
+            media_schema["function"]["parameters"]["properties"]
+                .get("approval_token")
+                .is_none()
+        );
+
+        // 1. Plain-language media_generate in "ask" mode does NOT pause for a separate tool-write
+        // prompt; instead it calls media_generate directly and queues ONLY the single ApprovalGate
+        // entry for paid cloud media (no double-ask!).
+        let mut turn = 0usize;
+        let res = converse_with_env(
+            s.clone(),
+            ask_agent.id.clone(),
+            Ask {
+                message: "make me a picture of a red apple on a table".into(),
+                session: None,
+            },
+            Some(rtx_3050_env(false, false, vec!["ornith-1.5:9b"])),
+            |_| {
+                turn += 1;
+                if turn == 1 {
+                    std::future::ready(Ok(json!({
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "call-img-1",
+                                "function": {
+                                    "name": "media_generate",
+                                    "arguments": {
+                                        "category": "image",
+                                        "prompt": "a red apple on a wooden table",
+                                        "cloud_provider": "xai"
+                                    }
+                                }
+                            }]
+                        }
+                    })))
+                } else {
+                    std::future::ready(Ok(json!({
+                        "message": {
+                            "role": "assistant",
+                            "content": "Waiting for your approval in Approvals."
+                        }
+                    })))
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+
+        assert!(
+            res["pending_approval"].is_null(),
+            "tool_mode == 'ask' must NOT double-ask with a separate tool pending_approval on media_generate: {res}"
+        );
+        let pending = s.kernel.approvals().pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, "paid_cloud_media");
+
+        // 2. Other write tools (e.g. vfs_write) STILL pause for user tool approval in "ask" mode!
+        let res_write = converse_with_env(
+            s.clone(),
+            ask_agent.id.clone(),
+            Ask {
+                message: "write hello.txt".into(),
+                session: None,
+            },
+            Some(rtx_3050_env(false, false, vec!["ornith-1.5:9b"])),
+            |_| {
+                std::future::ready(Ok(json!({
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call-write-1",
+                            "function": {
+                                "name": "vfs_write",
+                                "arguments": {
+                                    "path": "hello.txt",
+                                    "content": "hi"
+                                }
+                            }
+                        }]
+                    }
+                })))
+            },
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(
+            res_write["pending_approval"].is_object(),
+            "vfs_write must remain gated in ask mode: {res_write}"
+        );
+        assert_eq!(res_write["pending_approval"]["tool"], "vfs_write");
+    }
+
+    #[tokio::test]
+    async fn agent_calling_media_generate_cannot_self_approve_paid_cloud() {
+        use axum::{routing::post as ax_post, Json as AxJson, Router as AxRouter};
+        use base64::Engine as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::companion::team::tests::state(tmp.path()).await;
+        let home = s.kernel.config().home.clone();
+        let session_id = s.kernel.default_session().to_string();
+
+        // Configure paid xAI provider in secret store.
+        crate::cloud_media::update_cloud_media_config(
+            &home,
+            crate::cloud_media::CloudMediaConfigUpdate {
+                xai_api_key: Some("xai-agent-test-key".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let agent = create(
+            State(s.clone()),
+            Json(Agent {
+                name: "Auto Media Bot".into(),
+                base_url: OLLAMA.into(),
+                model: "ornith-1.5:9b".into(),
+                tool_mode: "auto".into(),
+                private: false,
+                ..Agent::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        // 1. Agent calls tools::execute("media_generate") directly (even attempting to pass a bogus approval_token).
+        let first_raw = tools::execute(
+            &s,
+            &session_id,
+            &agent.id,
+            "media_generate",
+            &json!({
+                "category": "image",
+                "prompt": "a red apple on a table",
+                "cloud_provider": "xai",
+                "approval_token": "cma_forged_self_approval"
+            }),
+            &agent,
+        )
+        .await
+        .expect("pending approval returns structured JSON result");
+        let first_json: Value = serde_json::from_str(&first_raw).unwrap();
+        assert_eq!(first_json["ok"], false);
+        assert_eq!(first_json["status"], "pending");
+        assert_eq!(first_json["needs_paid_approval"], true);
+        assert!(first_json.get("approval_token").is_none());
+        let appr_id = first_json["approval_id"].as_str().unwrap().to_string();
+
+        // Verify a real ApprovalGate entry is queued with kind == "paid_cloud_media".
+        let pending = s.kernel.approvals().pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, appr_id);
+        assert_eq!(pending[0].kind, "paid_cloud_media");
+
+        // 2. Agent retries (attempting to self-approve) — stays pending with SAME approval_id!
+        let second_raw = tools::execute(
+            &s,
+            &session_id,
+            &agent.id,
+            "media_generate",
+            &json!({
+                "category": "image",
+                "prompt": "a red apple on a table",
+                "cloud_provider": "xai",
+                "approval_token": appr_id
+            }),
+            &agent,
+        )
+        .await
+        .unwrap();
+        let second_json: Value = serde_json::from_str(&second_raw).unwrap();
+        assert_eq!(second_json["status"], "pending");
+        assert_eq!(second_json["approval_id"], appr_id);
+        assert_eq!(s.kernel.approvals().pending().len(), 1);
+
+        // 3. Human denies -> agent gets 403 error.
+        s.kernel
+            .approvals()
+            .decide(&appr_id, crate::approvals::ApprovalDecision::Deny)
+            .unwrap();
+        let denied_err = tools::execute(
+            &s,
+            &session_id,
+            &agent.id,
+            "media_generate",
+            &json!({
+                "category": "image",
+                "prompt": "a red apple on a table",
+                "cloud_provider": "xai"
+            }),
+            &agent,
+        )
+        .await
+        .unwrap_err();
+        assert!(denied_err.contains("denied"), "expected denial error: {denied_err}");
+
+        // 4. End-to-end human Allow -> executes ONCE against mock server -> second call requires FRESH human approval!
+        let valid_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRagent-approved-png";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(valid_png);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = AxRouter::new().route(
+            "/v1/images/generations",
+            ax_post(move || {
+                let h = Arc::clone(&hits_c);
+                let data = b64.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    AxJson(json!({ "data": [{ "b64_json": data }] }))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let ws = s.kernel.session(&session_id).unwrap().vfs.workspace().to_path_buf();
+        let prefs = crate::local_models::load_prefs(&home);
+        let req = crate::local_models::MediaGenerateRequest {
+            category: crate::local_models::ModelCategory::Image,
+            prompt: "a red apple on a table".to_string(),
+            negative_prompt: String::new(),
+            model_id: None,
+            width: None,
+            height: None,
+            length: None,
+            duration_secs: None,
+            steps: None,
+            seed: None,
+            private: false,
+            privacy: Some(crate::local_models::PrivacyLevel::Public),
+            override_mode: None,
+            free_cloud_available: false,
+            paid_cloud_available: false,
+            hardware: None,
+            session: Some(session_id.clone()),
+            agent_id: None,
+            custom_workflow: None,
+            custom_workflow_path: None,
+            prompt_node_id: None,
+            prompt_input_key: None,
+            negative_node_id: None,
+            negative_input_key: None,
+            seed_node_id: None,
+            seed_input_key: None,
+            cloud_provider: Some("xai".to_string()),
+        };
+        let cloud_opts = crate::cloud_media::CloudMediaTestOptions {
+            xai_base: Some(format!("http://{addr}")),
+            allow_loopback_for_test: true,
+            allow_ambient_sources: false,
+            ..Default::default()
+        };
+
+        let (st_pend, body_pend) = crate::cloud_media::execute_cloud_media_with(
+            &home,
+            &s.kernel.approvals(),
+            &prefs,
+            &req,
+            crate::local_models::PrivacyLevel::Public,
+            ws.clone(),
+            crate::local_models::MediaJobRegistry::new(),
+            true,
+            cloud_opts.clone(),
+        )
+        .await;
+        assert_eq!(st_pend, StatusCode::ACCEPTED);
+        let allow_id = body_pend["approval_id"].as_str().unwrap().to_string();
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        s.kernel
+            .approvals()
+            .decide(&allow_id, crate::approvals::ApprovalDecision::Allow)
+            .unwrap();
+
+        let (st_ok, body_ok) = crate::cloud_media::execute_cloud_media_with(
+            &home,
+            &s.kernel.approvals(),
+            &prefs,
+            &req,
+            crate::local_models::PrivacyLevel::Public,
+            ws.clone(),
+            crate::local_models::MediaJobRegistry::new(),
+            true,
+            cloud_opts.clone(),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK, "body={body_ok}");
+        assert_eq!(body_ok["ok"], true);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Consumed approval cannot be reused: second call requires a fresh human approval.
+        let (st_again, body_again) = crate::cloud_media::execute_cloud_media_with(
+            &home,
+            &s.kernel.approvals(),
+            &prefs,
+            &req,
+            crate::local_models::PrivacyLevel::Public,
+            ws,
+            crate::local_models::MediaJobRegistry::new(),
+            true,
+            cloud_opts,
+        )
+        .await;
+        assert_eq!(st_again, StatusCode::ACCEPTED);
+        assert_eq!(body_again["needs_paid_approval"], true);
+        assert_ne!(body_again["approval_id"], allow_id);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
     }
 
     #[tokio::test]

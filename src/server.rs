@@ -242,12 +242,20 @@ pub fn router_with_signin(
             post(crate::local_models::api_set_comfyui_dir),
         )
         .route(
+            "/api/local-models/comfyui/status",
+            get(crate::local_models::api_comfyui_status),
+        )
+        .route(
             "/api/local-models/media/generate",
             post(crate::local_models::api_media_generate),
         )
         .route(
             "/api/local-models/media/status",
             get(crate::local_models::api_media_status),
+        )
+        .route(
+            "/api/local-models/media/jobs",
+            get(crate::local_models::api_media_jobs),
         )
         .route(
             "/api/local-models/media/cancel",
@@ -258,8 +266,24 @@ pub fn router_with_signin(
             post(crate::local_models::api_save_custom_workflow),
         )
         .route(
+            "/api/local-models/media/custom-workflows",
+            get(crate::local_models::api_list_custom_workflows),
+        )
+        .route(
+            "/api/local-models/media/custom-workflow/{name}",
+            axum::routing::delete(crate::local_models::api_delete_custom_workflow),
+        )
+        .route(
             "/api/local-models/workflows/sample",
             get(crate::local_models::api_sample_workflows),
+        )
+        .route(
+            "/api/local-models/cloud-media/providers",
+            get(crate::local_models::api_cloud_media_providers),
+        )
+        .route(
+            "/api/local-models/cloud-media/config",
+            post(crate::local_models::api_cloud_media_config),
         )
         .route("/v1/browser/page-map", post(dashboard::browser_page_map))
         .with_state(dashboard_state);
@@ -396,6 +420,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
         shutdown_signin.close_all().await;
         shutdown_kernel.processes().stop_all();
         crate::modal_jobs::cancel_all_for_shutdown();
+        crate::comfy_launcher::stop_managed_comfyui();
     };
     let result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown)
