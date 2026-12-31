@@ -1168,6 +1168,15 @@
         return "";
       }
 
+      function friendlyMediaResultText(text) {
+        let s = String(text == null ? "" : text);
+        if (!/generating|Media generation failed/i.test(s)) return s;
+        s = s.replace(/\(custom:([^,)]+)(, job [^)]+)?\)/g, (_, name) => "(" + (String(name).trim() || "your ComfyUI workflow") + ")");
+        s = s.replace(/\bcustom:([^\s,)]+)/g, (_, name) => String(name).trim() || "your ComfyUI workflow");
+        s = s.replace(/, job [A-Za-z0-9_-]+/g, "");
+        return s;
+      }
+
       function describeToolStep(step) {
         const tool = String(step.tool || "");
         const output = String(step.output_preview == null ? "" : step.output_preview);
@@ -1204,7 +1213,16 @@
           case "media_generate": {
             const kind = toolField({args_summary: step.args_summary}, ["category"]) === "video" ? "video" : "image";
             const article = kind === "video" ? "a video" : "an image";
-            past = "Made " + article; verb = "make " + article; break;
+            past = "Made " + article; verb = "make " + article;
+            {
+              const out = String(step.output_preview == null ? "" : step.output_preview);
+              if (/"needs_paid_approval"\s*:\s*true/.test(out) || /waiting for your approval|requires your approval/i.test(out)) {
+                past = "Asked to make " + article;
+              } else if (/"job_id"\s*:/.test(out) || /Started generating/i.test(out) || /"status"\s*:\s*"(starting|queued|running)"/.test(out)) {
+                past = "Started " + article;
+              }
+            }
+            break;
           }
           case "web_search": {
             const q = short(toolField({args_summary: step.args_summary}, ["query"]));
@@ -1284,7 +1302,7 @@
           try { output = JSON.stringify(JSON.parse(output), null, 2); } catch (_) {}
           let args = step.args_summary == null ? "" : String(step.args_summary);
           try { args = JSON.stringify(JSON.parse(args), null, 2); } catch (_) {}
-          preview.textContent = String(step.tool || "") + "\n\nInput:\n" + args + "\n\nResult:\n" + output;
+          preview.textContent = String(step.tool || "") + "\n\nInput:\n" + args + "\n\nResult:\n" + friendlyMediaResultText(output);
           detail.append(summary, preview);
           row.append(detail);
         }
@@ -1823,7 +1841,7 @@
         for (const m of history) {
           const row = document.createElement("article"), body = document.createElement("p");
           body.className = "chat-message-text";
-          body.textContent = m.content;
+          body.textContent = friendlyMediaResultText(m.content);
           row.append(pill(m.role==="user"?"You":a.name,m.role==="assistant"));
           actions(row,completeToolSteps(a.id,m));
           const parts = m.role === "user" ? splitChatAttachments(m.content) : null;

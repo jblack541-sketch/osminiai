@@ -2578,6 +2578,19 @@
             ? "Paid media approval"
             : (isPaid ? "Paid cloud approval" : "Approval needed");
           var titleText = item.summary || (isPaidMedia ? "Approve paid online media" : "Action requires your approval");
+          if (isPaidMedia) {
+            var mediaDetail = (item.detail && typeof item.detail === "object") ? item.detail : {};
+            var mediaKind = String(mediaDetail.category || "") === "video" ? "video" : "image";
+            var mediaDur = Number(mediaDetail.duration_secs);
+            var mediaWhat = mediaKind === "video"
+              ? ("a " + (Number.isFinite(mediaDur) && mediaDur > 0 ? mediaDur + "-second " : "") + "video")
+              : "an image";
+            var mediaWho = friendlyCloudMediaProvider(mediaDetail.provider || "");
+            var mediaCost = (typeof mediaDetail.estimated_cost_usd === "number")
+              ? (", about $" + (Math.round(mediaDetail.estimated_cost_usd * 100) / 100 === mediaDetail.estimated_cost_usd ? mediaDetail.estimated_cost_usd.toFixed(2) : mediaDetail.estimated_cost_usd.toFixed(4).replace(/0+$/, "")))
+              : "";
+            titleText = "Make " + mediaWhat + " online with " + (mediaWho || "an online service") + mediaCost;
+          }
 
           inlineApprovalsEl.appendChild(
             el("div", { class: "shell-inline-approval" + (isPaidMedia ? " is-paid-media" : ""), "data-approval-id": item.id }, [
