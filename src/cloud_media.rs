@@ -2410,6 +2410,7 @@ pub(crate) async fn execute_cloud_media_with(
     wait_for_completion: bool,
     opts: CloudMediaTestOptions,
 ) -> (StatusCode, Value) {
+    crate::local_models::release_reserved_local_media_job(&registry);
     // Hard security invariant 1: Private jobs NEVER go to any cloud provider.
     if privacy == PrivacyLevel::Private || req.private {
         return (

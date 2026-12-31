@@ -3883,6 +3883,18 @@ pub async fn unload_ollama_models(ollama_base: &str) -> Vec<String> {
             }
         }
     }
+    // Wait until Ollama reports no loaded models, so generation does not share the GPU.
+    for _ in 0..20 {
+        let Ok(resp) = client.get(&ps_url).send().await else {
+            break;
+        };
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        let still = body["models"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
+        if !still {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     unloaded
 }
 
@@ -4465,6 +4477,29 @@ impl MediaJobRegistry {
         }
     }
 
+    /// True when a local ComfyUI media job is queued or running.
+    pub(crate) fn local_job_active(&self) -> bool {
+        let inner = self.inner.lock();
+        is_active_media_status(&inner.status.status)
+            && inner
+                .active
+                .as_ref()
+                .is_some_and(|a| !a.comfyui_base.trim().is_empty())
+    }
+
+    /// Drop a reserved job that has not been submitted to ComfyUI yet.
+    pub(crate) fn release_unsubmitted(&self, job_id: &str) {
+        let mut inner = self.inner.lock();
+        let unsubmitted = inner
+            .active
+            .as_ref()
+            .is_some_and(|a| a.job_id == job_id && a.prompt_id.is_none());
+        if unsubmitted && inner.status.job_id == job_id {
+            inner.active = None;
+            inner.status = MediaJobStatus::idle();
+        }
+    }
+
     pub(crate) fn try_begin(
         &self,
         category: ModelCategory,
@@ -4472,6 +4507,22 @@ impl MediaJobRegistry {
         comfyui_base: String,
     ) -> Result<(String, tokio::sync::watch::Receiver<bool>), String> {
         let mut inner = self.inner.lock();
+        if let Some(reserved) = AGENT_RESERVED_JOB.try_with(|v| v.borrow().clone()).ok().flatten() {
+            if inner.status.job_id == reserved
+                && is_active_media_status(&inner.status.status)
+                && inner
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.job_id == reserved && a.prompt_id.is_none())
+            {
+                inner.status.model_id = model_id.clone();
+                inner.status.category = category.as_str().to_string();
+                if let Some(active) = inner.active.as_mut() {
+                    active.comfyui_base = comfyui_base;
+                    return Ok((reserved, active.cancel_tx.subscribe()));
+                }
+            }
+        }
         if is_active_media_status(&inner.status.status) {
             return Err(
                 "Another image or video generation is already running. Wait for it to finish or cancel it first."
@@ -4741,6 +4792,75 @@ impl MediaJobRegistry {
 
 static MEDIA_JOBS: LazyLock<Arc<MediaJobRegistry>> = LazyLock::new(MediaJobRegistry::new);
 
+tokio::task_local! {
+    static AGENT_RESERVED_JOB: std::cell::RefCell<Option<String>>;
+    static AGENT_MEDIA_SIGNAL: tokio::sync::mpsc::UnboundedSender<AgentMediaSignal>;
+}
+
+#[derive(Debug)]
+enum AgentMediaSignal {
+    LocalStarted { job_id: String },
+}
+
+
+fn reserve_agent_local_job(
+    registry: &MediaJobRegistry,
+    home: &Path,
+    req: &MediaGenerateRequest,
+    category: ModelCategory,
+    comfyui_base: &str,
+) {
+    if AGENT_RESERVED_JOB.try_with(|v| v.borrow().is_some()).unwrap_or(false) {
+        return;
+    }
+    let Ok((job_id, _)) = registry.try_begin(
+        category,
+        "local".to_string(),
+        comfyui_base.to_string(),
+    ) else {
+        return;
+    };
+    registry.set_job_context(
+        &job_id,
+        home.to_path_buf(),
+        req.agent_id.clone(),
+        req.session.clone(),
+    );
+    let _ = AGENT_RESERVED_JOB.try_with(|slot| {
+        *slot.borrow_mut() = Some(job_id.clone());
+    });
+    signal_local_media_started(&job_id);
+}
+
+fn signal_local_media_started(job_id: &str) {
+    let _ = AGENT_MEDIA_SIGNAL.try_with(|tx| {
+        let _ = tx.send(AgentMediaSignal::LocalStarted {
+            job_id: job_id.to_string(),
+        });
+    });
+}
+
+
+pub(crate) fn release_reserved_local_media_job(registry: &MediaJobRegistry) {
+    let reserved = AGENT_RESERVED_JOB
+        .try_with(|v| v.borrow().clone())
+        .ok()
+        .flatten();
+    if let Some(job_id) = reserved {
+        registry.release_unsubmitted(&job_id);
+    }
+}
+
+fn agent_defer_requested() -> bool {
+    AGENT_MEDIA_SIGNAL.try_with(|_| ()).is_ok()
+}
+
+/// True when a local ComfyUI image/video job is still running.
+pub fn local_media_generation_active() -> bool {
+    MEDIA_JOBS.local_job_active()
+}
+
+
 pub(crate) fn shared_media_registry() -> Arc<MediaJobRegistry> {
     Arc::clone(&MEDIA_JOBS)
 }
@@ -4948,7 +5068,7 @@ async fn run_media_poll_and_fetch(
         }
         if crate::comfy_launcher::managed_comfyui_exited() {
             return MediaMonitorOutcome::Failed(
-                "ComfyUI exited unexpectedly while generating; check logs/comfyui-managed.log"
+                "ComfyUI stopped unexpectedly while making the image or video. It may have run out of graphics memory."
                     .to_string(),
             );
         }
@@ -5054,7 +5174,7 @@ async fn run_media_poll_and_fetch(
                 if crate::comfy_launcher::managed_comfyui_exited() || consecutive_history_errors >= 3
                 {
                     return MediaMonitorOutcome::Failed(
-                        "ComfyUI exited unexpectedly while generating; check logs/comfyui-managed.log"
+                        "ComfyUI stopped unexpectedly while making the image or video. It may have run out of graphics memory."
                             .to_string(),
                     );
                 }
@@ -5887,6 +6007,9 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
             );
         }
 
+        if agent_defer_requested() {
+            reserve_agent_local_job(&registry, &home, &req, req.category, &validated_comfyui);
+        }
         let saved_dir_str = comfyui_dir_override
             .as_ref()
             .map(|p| p.to_string_lossy().to_string())
@@ -5968,6 +6091,10 @@ pub(crate) async fn execute_media_generate_with_cloud_opts(
                 );
             }
         }
+    }
+
+    if agent_defer_requested() {
+        reserve_agent_local_job(&registry, &home, &req, req.category, &validated_comfyui);
     }
 
     // Step 2: Check no Ollama run is mid-job WITHOUT unloading Ollama!
@@ -6370,27 +6497,72 @@ pub async fn run_media_generate_async(
 ) -> Result<serde_json::Value, String> {
     let home = state.kernel.config().home.clone();
     let ollama_base = configured_ollama_base(&home);
-    let (status, body) = execute_media_generate_with(
-        state,
-        req,
-        &ollama_base,
-        DEFAULT_COMFYUI_URL,
-        workspace,
-        None,
-        Arc::clone(&MEDIA_JOBS),
-        Duration::from_secs(1),
-        false,
-    )
-    .await;
-    if status.is_success() && (body["ok"] == true || body["needs_paid_approval"] == true) {
-        Ok(body)
-    } else {
-        let msg = body["error"]
-            .as_str()
-            .or_else(|| body["message"].as_str())
-            .unwrap_or("Local media generation failed.")
-            .to_string();
-        Err(msg)
+    let (signal_tx, mut signal_rx) = tokio::sync::mpsc::unbounded_channel();
+    let state_bg = state.clone();
+    let req_bg = req.clone();
+    let ollama_bg = ollama_base.clone();
+    let workspace_bg = workspace.clone();
+    let bg = tokio::spawn(async move {
+        AGENT_RESERVED_JOB
+            .scope(std::cell::RefCell::new(None), async move {
+                AGENT_MEDIA_SIGNAL
+                    .scope(signal_tx, async move {
+                        let result = execute_media_generate_with(
+                            &state_bg,
+                            req_bg,
+                            &ollama_bg,
+                            DEFAULT_COMFYUI_URL,
+                            workspace_bg,
+                            None,
+                            Arc::clone(&MEDIA_JOBS),
+                            Duration::from_secs(1),
+                            false,
+                        )
+                        .await;
+                        let reserved = AGENT_RESERVED_JOB
+                            .try_with(|v| v.borrow().clone())
+                            .ok()
+                            .flatten();
+                        if let Some(job_id) = reserved {
+                            let failed = !(result.0.is_success()
+                                && (result.1["ok"] == true || result.1["needs_paid_approval"] == true));
+                            if failed {
+                                let msg = result.1["error"]
+                                    .as_str()
+                                    .or_else(|| result.1["message"].as_str())
+                                    .unwrap_or("The image or video could not be started.")
+                                    .to_string();
+                                MEDIA_JOBS.finish_failed(&job_id, msg);
+                            }
+                        }
+                        result
+                    })
+                    .await
+            })
+            .await
+    });
+
+    tokio::select! {
+        Some(AgentMediaSignal::LocalStarted { job_id }) = signal_rx.recv() => {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "status": "queued",
+                "job_id": job_id,
+                "message": "Started making it. The finished file will be attached here when it is ready.",
+            }));
+        }
+        joined = bg => {
+            let (status, body) = joined.map_err(|e| format!("Media job stopped unexpectedly: {e}"))?;
+            if status.is_success() && (body["ok"] == true || body["needs_paid_approval"] == true) {
+                return Ok(body);
+            }
+            let msg = body["error"]
+                .as_str()
+                .or_else(|| body["message"].as_str())
+                .unwrap_or("Local media generation failed.")
+                .to_string();
+            return Err(msg);
+        }
     }
 }
 
@@ -9183,7 +9355,7 @@ mod tests {
         match outcome {
             MediaMonitorOutcome::Failed(msg) => {
                 assert!(
-                    msg.contains("ComfyUI exited unexpectedly") && msg.contains("comfyui-managed.log"),
+                    msg.contains("ComfyUI stopped unexpectedly") && msg.contains("graphics memory"),
                     "unexpected error message: {msg}"
                 );
             }
@@ -9219,7 +9391,7 @@ mod tests {
             crate::comfy_launcher::stop_managed_comfyui();
             match outcome2 {
                 MediaMonitorOutcome::Failed(msg) => {
-                    assert!(msg.contains("ComfyUI exited unexpectedly"));
+                    assert!(msg.contains("ComfyUI stopped unexpectedly"));
                 }
                 _ => panic!("expected immediate Failed outcome when managed ComfyUI exited"),
             }
