@@ -3266,6 +3266,8 @@
             pcComfyPill.className = "pill off";
             pcComfyPill.textContent = "Auto-start ready";
             comfyDirStatus.textContent = "Not running · auto-start ready (" + layoutLabel + ")";
+            pillComfy.className = "pill off";
+            pillComfy.textContent = "Images on this PC (ComfyUI) · auto-start ready";
           } else {
             pcComfyPill.className = "pill off";
             pcComfyPill.textContent = "Not running";
@@ -4538,6 +4540,9 @@
               pcComfyPill.className = "pill";
               pcComfyPill.textContent = "Running";
             }
+          } else if (s.comfyui === false && shellState.comfyStatus && shellState.comfyStatus.layout) {
+            pillComfy.className = "pill off";
+            pillComfy.textContent = "Images on this PC (ComfyUI) · auto-start ready";
           } else if (s.comfyui === false) {
             pillComfy.className = "pill off";
             pillComfy.textContent = "Images on this PC (ComfyUI) · not found";
