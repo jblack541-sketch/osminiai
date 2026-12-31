@@ -9545,9 +9545,17 @@ mod tests {
             &mut cancel_rx,
         )
         .await;
+        // Windows loopback TCP SYN retries take ~2s per refused connection (~6s for 3 attempts),
+        // still far below the 300s/600s media generation timeout.
+        let fail_fast_limit = if cfg!(windows) {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(5)
+        };
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "should fail fast after 3 consecutive errors, not wait for timeout"
+            started.elapsed() < fail_fast_limit,
+            "should fail fast after 3 consecutive errors, not wait for timeout (elapsed={:?})",
+            started.elapsed()
         );
         match outcome {
             MediaMonitorOutcome::Failed(msg) => {
