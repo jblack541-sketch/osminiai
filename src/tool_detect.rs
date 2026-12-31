@@ -160,6 +160,12 @@ fn known_locations(spec: &Spec) -> Vec<(PathBuf, &'static str)> {
                     out.push((loc.join("blender.exe"), "Windows uninstall list"));
                     out.push((loc, "Windows uninstall list"));
                 }
+                // Microsoft Store / winget Store install of Blender.
+                let windows_apps = pf.join("WindowsApps");
+                for d in subdirs_starting(&windows_apps, "blenderfoundation.blender") {
+                    out.push((d.join("Blender").join("blender.exe"), "Microsoft Store"));
+                    out.push((d.join("blender.exe"), "Microsoft Store"));
+                }
             }
             "python" => {
                 if let Some(l) = &local {
