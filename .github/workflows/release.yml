@@ -533,8 +533,8 @@ jobs:
           "$BT/aapt2" dump badging "$OUT" > "$RUNNER_TEMP/badging.txt"
           PKG_LINE="$(awk '/^package:/ { print; exit }' "$RUNNER_TEMP/badging.txt")"
           echo "$PKG_LINE"
-          APK_PKG="$(printf '%s\n' "$PKG_LINE" | sed -n "s/.*name='\([^']*\)'.*/\1/p")"
-          APK_VER="$(printf '%s\n' "$PKG_LINE" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
+          APK_PKG="$(printf '%s\n' "$PKG_LINE" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          APK_VER="$(printf '%s\n' "$PKG_LINE" | sed -n "s/.*[[:space:]]versionName='\([^']*\)'.*/\1/p")"
           if [ "$APK_PKG" != "org.osminiai.mini" ]; then
             echo "Unexpected APK package name: '${APK_PKG}' (expected 'org.osminiai.mini')." >&2
             exit 1

@@ -26,7 +26,7 @@
 - Active Linux firewall (UFW) warning: when UFW is active on Linux and blocks the Team/Remote Agent Feed port, `osminiai doctor`, Team hub/server setup, and the Pair Phone panel warn you and show the rule needed to allow it.
 - Windows GPU detection improvements: model recommendations on Windows now detect AMD and Intel GPUs in addition to NVIDIA, read VRAM sizes above 4 GB accurately, and ignore software-only display adapters (such as Microsoft Basic Display Adapter and Basic Render Driver) so CPU-only machines are not misreported as having a hardware GPU.
 - Local AI background-summary reliability fix: background activity summaries now run one at a time and only in the long-lived server, preventing stalls and HTTP 500 errors on local AI backends such as Ollama.
-- Local image generation with ComfyUI on Linux CPU: works through OSminiAI's skill engine and workspace files (VFS) using Apache-2.0/MIT models, with live status detection and generated PNG images saved straight into the workspace.
+- ComfyUI on Linux CPU: OSminiAI ships no image-generation skill. We verified that a user-made skill can drive a ComfyUI the user runs on Linux CPU, through OSminiAI's skill engine and workspace files, using Apache-2.0/MIT models.
 
 ## v1.9.17
 
