@@ -83,7 +83,7 @@ jobs:
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           disable-animations: true
           script: |
-            python3 scripts/android-emulator-e2e.py --bin target/debug/osminiai --android-dir android --out-dir out/mini-e2e
+            python3 scripts/android-emulator-e2e.py --bin target/debug/osminiai --work-dir "$RUNNER_TEMP/mini-e2e-work" --android-dir android --out-dir out/mini-e2e
 
       - name: Upload emulator E2E screenshots and report
         if: always()
