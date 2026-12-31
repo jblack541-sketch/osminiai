@@ -467,12 +467,48 @@ pub async fn skills_run(
     }
 }
 
-pub async fn tools_catalog(State(state): State<DashboardState>) -> Json<Value> {
-    Json(json!({ "ok": true, "tools": state.kernel.tools_catalog() }))
+#[derive(serde::Deserialize, Default)]
+pub struct ToolsCatalogQuery {
+    #[serde(default)]
+    pub rescan: Option<String>,
+}
+
+pub async fn tools_catalog(
+    State(state): State<DashboardState>,
+    Query(query): Query<ToolsCatalogQuery>,
+) -> Json<Value> {
+    let rescan = matches!(query.rescan.as_deref(), Some("1") | Some("true"));
+    let home = state.kernel.config().home.clone();
+    let tools = tokio::task::spawn_blocking(move || crate::tools::catalog_status_with(&home, rescan))
+        .await
+        .unwrap_or_default();
+    let programs = tokio::task::spawn_blocking(move || crate::tool_detect::detect_all(false))
+        .await
+        .unwrap_or_default();
+    Json(json!({ "ok": true, "tools": tools, "programs": programs }))
 }
 
 pub async fn tools_list(State(state): State<DashboardState>) -> Json<Value> {
     Json(json!({ "ok": true, "tools": state.kernel.tools_list() }))
+}
+
+pub async fn tools_use_detected(
+    State(state): State<DashboardState>,
+    Json(body): Json<Value>,
+) -> Response {
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+    let home = state.kernel.config().home.clone();
+    let result = tokio::task::spawn_blocking(move || crate::tools::use_detected_tool(&home, &name))
+        .await
+        .unwrap_or_else(|e| Err(crate::error::OsMiniError::Invalid(e.to_string())));
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn tools_install(

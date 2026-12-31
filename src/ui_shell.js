@@ -4678,9 +4678,9 @@
           if (s.ollama === true) {
             pillOllama.className = "pill";
             pillOllama.textContent = "Private chat (Ollama) · running";
-          } else if (s.ollama === false) {
+          } else if (s.ollama === false && s.installed && s.installed.ollama) {
             pillOllama.className = "pill off";
-            pillOllama.textContent = "Private chat (Ollama) · off";
+            pillOllama.textContent = "Private chat (Ollama) · found on this PC, not running";
           } else {
             pillOllama.className = "pill off";
             pillOllama.textContent = "Private chat (Ollama) · unknown";

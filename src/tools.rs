@@ -483,11 +483,23 @@ pub fn save_policy(home: &Path, policy: &ToolsPolicy) -> Result<()> {
 }
 
 pub fn catalog_status(home: &Path) -> Vec<Value> {
+    catalog_status_with(home, false)
+}
+
+pub fn catalog_status_with(home: &Path, rescan: bool) -> Vec<Value> {
     let installed = list_installed(home);
+    let detected = crate::tool_detect::detect_all(rescan);
     load_catalog(home)
         .into_iter()
         .map(|entry| {
-            let is_installed = installed.iter().any(|tool| tool.name == entry.name);
+            let portable = installed.iter().find(|tool| tool.name == entry.name);
+            let is_installed = portable.is_some();
+            let found = detected.iter().find(|d| d.name == entry.name && d.found);
+            // A portable copy inside OSminiAI's own tools folder is reported as installed.
+            let found = found.filter(|d| {
+                let tools_root = home.join("tools");
+                !d.path.as_deref().map(|p| Path::new(p).starts_with(&tools_root)).unwrap_or(false)
+            });
             json!({
                 "name": entry.name,
                 "description": entry.description,
@@ -499,10 +511,50 @@ pub fn catalog_status(home: &Path) -> Vec<Value> {
                 "brew_pkg": entry.brew_pkg,
                 "apt_pkg": entry.apt_pkg,
                 "installed": is_installed,
+                "portable_path": portable.map(|t| t.binary.clone()),
+                "found_on_pc": found.is_some(),
+                "found_path": found.and_then(|d| d.path.clone()),
+                "found_version": found.and_then(|d| d.version.clone()),
+                "found_source": found.and_then(|d| d.source.clone()),
                 "os": current_os(),
             })
         })
         .collect()
+}
+
+/// Remember the copy of a catalog tool that is already on this computer, so
+/// adapters and recipes use it. Does not download or install anything.
+pub fn use_detected_tool(home: &Path, name: &str) -> Result<Value> {
+    validate_tool_name(name)?;
+    let catalog = load_catalog(home);
+    let entry = catalog
+        .iter()
+        .find(|e| e.name == name)
+        .ok_or_else(|| OsMiniError::NotFound(format!("catalog tool {name}")))?;
+    let path = crate::tool_detect::detected_path(name)
+        .ok_or_else(|| OsMiniError::NotFound(format!("{name} was not found on this PC")))?;
+    let adapter = entry.adapter.clone().unwrap_or_else(|| name.to_string());
+    if adapter == "blender" || adapter == "browser" {
+        crate::adapters::discover::set_adapter_override(home, &adapter, &path)?;
+    } else {
+        let mut cfg = load_adapter_config(home);
+        cfg.overrides.insert(name.to_string(), path.display().to_string());
+        cfg.custom.retain(|item| item.name != name);
+        cfg.custom.push(CustomAdapterConfig {
+            name: name.to_string(),
+            binary: path.display().to_string(),
+            candidates: vec![name.to_string()],
+            allowed_flags: entry.allowed_flags.clone(),
+            timeout_ms: Some(30_000),
+        });
+        save_adapter_config(home, &cfg)?;
+    }
+    Ok(json!({
+        "ok": true,
+        "name": name,
+        "path": path.display().to_string(),
+        "message": format!("Using {name} already on this PC: {}", path.display()),
+    }))
 }
 
 pub fn list_installed(home: &Path) -> Vec<InstalledTool> {

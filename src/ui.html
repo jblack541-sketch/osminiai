@@ -952,6 +952,8 @@
         </div>
         <div class="card table-wrap" style="margin-bottom:14px">
           <h2>Catalog</h2>
+          <p class="muted">OSminiAI looks for copies of these tools already on this computer. A found copy is used as it is. Installing a portable copy is optional.</p>
+          <p><button type="button" id="tool-rescan" class="ghost">Rescan this PC</button></p>
           <table>
             <thead><tr><th>Tool</th><th>Status</th><th></th></tr></thead>
             <tbody id="catalog-tool-rows"></tbody>
@@ -1380,8 +1382,13 @@
           "OSminiAI didn't find a finished setup that it can start.";
 
         $("stack-local").replaceChildren(state(s.ollama));
+        const ollamaFound = s.installed && s.installed.ollama;
+        if (s.ollama === false && ollamaFound) {
+          $("stack-local").replaceChildren(badge("Found on this PC · not running", "warn"));
+        }
         $("stack-images").replaceChildren(state(s.comfyui));
         $("stack-local-next").textContent =
+          s.ollama === false && ollamaFound ? "Ollama is installed on this PC (" + (ollamaFound.path || "") + ") but it isn't running. Open the Ollama app and click Refresh." :
           s.ollama === false ? "Ollama didn't answer, so private chat can't reply. Open the Ollama app and click Refresh. If you haven't installed it, use the setup message." :
           s.ollama && !s.models?.length ? "Ollama is running, but no chat models were found. Use the setup message to add one." :
           s.ollama == null ? "Couldn't check Ollama. Click Refresh." : "";
@@ -3940,8 +3947,16 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
       });
     }
 
+    document.addEventListener("click", (event) => {
+      if (event.target && event.target.id === "tool-rescan") {
+        window.__toolRescan = true;
+        loadTools();
+      }
+    });
+
     async function loadTools() {
-      const [catalog, installed] = await Promise.all([api("/v1/tools/catalog"), api("/v1/tools")]);
+      const [catalog, installed] = await Promise.all([api("/v1/tools/catalog" + (window.__toolRescan ? "?rescan=1" : "")), api("/v1/tools")]);
+      window.__toolRescan = false;
       const installedBody = $("installed-tool-rows");
       installedBody.replaceChildren();
       (installed.tools || []).forEach((tool) => {
@@ -3963,7 +3978,17 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
       catalogBody.replaceChildren();
       (catalog.tools || []).forEach((tool) => {
         const tr = document.createElement("tr");
-        const status = tool.installed ? "<span class='pill'>Installed</span>" : "<span class='pill off'>Not installed</span>";
+        let status;
+        if (tool.installed) {
+          status = "<span class='pill'>Portable copy installed</span>";
+        } else if (tool.found_on_pc) {
+          status = "<span class='pill'>Found on this PC</span>"
+            + "<div class='muted'>" + escapeHtml(tool.found_version || "Version not reported") + "</div>"
+            + "<div class='muted'>" + escapeHtml(tool.found_path || "") + "</div>"
+            + "<div class='muted'>Used by default" + (tool.found_source ? " · " + escapeHtml(tool.found_source) : "") + "</div>";
+        } else {
+          status = "<span class='pill off'>Not installed</span>";
+        }
         tr.innerHTML = "<td>" + escapeHtml(tool.name) + "<div class='muted'>" + escapeHtml(tool.description || "") + "</div></td><td>" + status + "</td><td></td>";
         const actions = tr.lastChild;
         const preview = document.createElement("button");
@@ -3971,9 +3996,17 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
         preview.textContent = "Dry Run";
         preview.addEventListener("click", () => installCatalogTool(tool.name, true));
         const install = document.createElement("button");
-        install.className = "primary";
-        install.textContent = tool.installed ? "Reinstall" : "Install";
+        const foundOnly = !tool.installed && tool.found_on_pc;
+        install.className = foundOnly ? "ghost" : "primary";
+        install.textContent = tool.installed ? "Reinstall" : foundOnly ? "Install portable copy" : "Install";
         install.addEventListener("click", () => installCatalogTool(tool.name, false));
+        if (foundOnly) {
+          const use = document.createElement("button");
+          use.className = "primary";
+          use.textContent = "Use this";
+          use.addEventListener("click", () => useDetectedTool(tool.name));
+          actions.append(use);
+        }
         actions.append(preview, install);
         if (tool.installed) {
           const remove = document.createElement("button");
@@ -3984,6 +4017,21 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
         }
         catalogBody.appendChild(tr);
       });
+    }
+
+    async function useDetectedTool(name) {
+      $("tool-status").textContent = "Using the copy already on this PC…";
+      try {
+        const data = await api("/v1/tools/use-detected", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ name })
+        });
+        $("tool-status").textContent = data.message || ("Using " + name + " already on this PC");
+        await Promise.all([loadTools(), loadAdapters()]);
+      } catch (err) {
+        $("tool-status").textContent = err.message;
+      }
     }
 
     async function installCatalogTool(name, dryRun) {

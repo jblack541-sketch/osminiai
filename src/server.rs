@@ -187,6 +187,7 @@ pub fn router_with_signin(
         .route("/v1/tools/catalog", get(dashboard::tools_catalog))
         .route("/v1/tools", get(dashboard::tools_list))
         .route("/v1/tools/install", post(dashboard::tools_install))
+        .route("/v1/tools/use-detected", post(dashboard::tools_use_detected))
         .route(
             "/v1/tools/{name}",
             axum::routing::delete(dashboard::tools_remove),

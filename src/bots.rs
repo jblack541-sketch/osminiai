@@ -135,6 +135,18 @@ async fn status(State(s): State<DashboardState>) -> Result<Json<Value>> {
         online(&c, "http://127.0.0.1:8188/system_stats")
     );
     let mut data = report(router, tags, comfy);
+    let detected = tokio::task::spawn_blocking(|| crate::tool_detect::detect_all(false))
+        .await
+        .unwrap_or_default();
+    let pick = |name: &str| detected.iter().find(|d| d.name == name && d.found).cloned();
+    data["installed"] = json!({
+        "ollama": pick("ollama"),
+        "git": pick("git"),
+        "python": pick("python"),
+        "node": pick("node"),
+        "blender": pick("blender"),
+        "ffmpeg": pick("ffmpeg"),
+    });
     data["configured"] = json!(stack::launcher(&s.kernel.config().home).is_some());
     data["saved"] = stack::saved(
         stack::directories(&s.kernel.config().home).chain([Dir::new("free-ai-stack").to_owned()]),

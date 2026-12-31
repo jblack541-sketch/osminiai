@@ -40,6 +40,7 @@ pub mod server;
 pub mod servers;
 pub mod agent_guides;
 pub mod skills;
+pub mod tool_detect;
 pub mod tools;
 pub mod updater;
 pub mod usage_log;

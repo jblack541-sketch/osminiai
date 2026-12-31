@@ -256,6 +256,25 @@ impl AdapterRegistry {
                 .discover(&self.file_config),
             );
         }
+        // Catalog tools found on this PC but never installed as a portable copy.
+        for detected in crate::tool_detect::detect_all(false) {
+            if !detected.found || matches!(detected.name.as_str(), "blender" | "chrome") {
+                continue;
+            }
+            if self.file_config.custom.iter().any(|c| c.name == detected.name) {
+                continue;
+            }
+            if !crate::tools::builtin_catalog().iter().any(|e| e.name == detected.name) {
+                continue;
+            }
+            out.push(AdapterInfo {
+                id: format!("custom:{}", detected.name),
+                name: format!("Custom {}", detected.name),
+                available: true,
+                binary: detected.path.clone(),
+                tools: vec!["headless_custom_run".into()],
+            });
+        }
         out
     }
 
@@ -1335,6 +1354,7 @@ impl AdapterRegistry {
             .iter()
             .find(|c| c.name == name)
             .cloned()
+            .or_else(|| detected_catalog_adapter(&name))
             .ok_or_else(|| OsMiniError::NotFound(format!("custom adapter {name}")))?;
         let binary = discover_custom(&self.file_config, &cfg)
             .ok_or_else(|| OsMiniError::NotFound(format!("binary for custom adapter {name}")))?;
@@ -1788,6 +1808,25 @@ fn discover_blender(cfg: &AdapterFileConfig) -> Option<PathBuf> {
         &extra,
         &blender_standard_locations(),
     )
+    .or_else(|| crate::tool_detect::detected_path("blender"))
+}
+
+
+/// A catalog tool that is installed on this computer but has no portable copy
+/// registered yet. Uses the catalog's allowed flags, so recipes can call it.
+fn detected_catalog_adapter(name: &str) -> Option<discover::CustomAdapterConfig> {
+    let entry = crate::tools::builtin_catalog().into_iter().find(|e| e.name == name)?;
+    if matches!(entry.adapter.as_deref(), Some("blender") | Some("browser")) {
+        return None;
+    }
+    let path = crate::tool_detect::detected_path(name)?;
+    Some(discover::CustomAdapterConfig {
+        name: name.to_string(),
+        binary: path.display().to_string(),
+        candidates: vec![name.to_string()],
+        allowed_flags: entry.allowed_flags,
+        timeout_ms: Some(30_000),
+    })
 }
 
 fn discover_custom(cfg: &AdapterFileConfig, custom: &CustomAdapterConfig) -> Option<PathBuf> {
@@ -1808,7 +1847,11 @@ fn discover_custom(cfg: &AdapterFileConfig, custom: &CustomAdapterConfig) -> Opt
     } else {
         None
     };
-    find_binary(&names, override_ref, &extra, &[])
+    if let Some(found) = find_binary(&names, override_ref, &extra, &[]) {
+        return Some(found);
+    }
+    // No portable copy: use a copy already installed on this computer.
+    crate::tool_detect::detected_path(&custom.name)
 }
 
 fn resolve_browser_target(
