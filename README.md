@@ -64,9 +64,16 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.9.18:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.18/osminiai-v1.9.18-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.18/osminiai-v1.9.18-win64.zip) · [Linux ARM64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.18/osminiai-v1.9.18-linux-arm64.tar.gz) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.18/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.9.19:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.19/osminiai-v1.9.19-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.19/osminiai-v1.9.19-win64.zip) · [Linux ARM64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.19/osminiai-v1.9.19-linux-arm64.tar.gz) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.19/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
-## What's new in v1.9.18
+## What's new in v1.9.19
+
+- **Redesigned Agents and AI layout.** Chat is now the main view with an agent sidebar, inline approvals, an Agent details drawer, and a dedicated **AI setup** page (**This PC**, **Free cloud AI**, **Rented GPU jobs**, **Servers & other computers**).
+- **Plain-language images & video with local-first routing.** Ask any normal agent (including the built-in Workspace Assistant) for an image. OSminiAI checks installed local models, saved workflows, ComfyUI workflows already on this PC (read-only), and free online services first, and shows an in-chat choice card before any paid approval.
+- **ComfyUI workflow discovery & auto-start.** Finds saved workflows in `user/default/workflows` and nearby setup/workflow folders, auto-starts Windows Portable / Git+venv ComfyUI when closed, converts standard editor-format workflows via `/object_info`, and hands off GPU memory cleanly on small cards.
+- **Current limits (up front):** Online image/video services are tested against stand-ins only; online video is paid only; ComfyUI Desktop is used if already open (not auto-started); local chat pauses during local image/video work on <=12 GB GPUs; catalog image/video models are not yet tested on real hardware; no macOS build yet.
+
+## Earlier in v1.9.18
 
 - **Linux desktop app (x86_64 and ARM64).** Linux downloads now include `osminiai-desktop` for a native dashboard window, floating Mini companion with speech bubble, system tray menu, Start menu / autostart entries (`osminiai setup --shortcut --autostart`), and polished dark-mode dropdowns. Updating from v1.9.17 automatically brings `osminiai-desktop` onto graphical Linux desktops (and still falls back cleanly when no display is running).
 - **Linux Mini voice.** Mini can speak replies aloud on Linux (x86_64 and ARM64) using local Kokoro ONNX voice setup (`kokoro-v1.0.int8.onnx` with pinned ONNX Runtime, set up automatically or with `osminiai setup --voice`), playing synthesized WAV audio via `aplay` and falling back to system speech (`espeak-ng`, `espeak`, or `spd-say`) when needed.
@@ -223,7 +230,7 @@ This release also raises the auto-updater archive size limit from 64 MiB to 512 
 
 ## Quick start
 
-1. Download the v1.9.18 build for your computer from the links above and unpack it.
+1. Download the v1.9.19 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `OSminiAI-Desktop.exe` for a native desktop window with no console and no browser tab. If you double-click `osminiai.exe` and `OSminiAI-Desktop.exe` is beside it, OSminiAI opens that desktop window and exits. Desktop Mini still appears with a system tray icon.
    - **Linux (x86_64 and ARM64):** run `./osminiai-desktop` (or launch OSminiAI from your application menu after `osminiai setup --shortcut`) for the native desktop window, floating Desktop Mini, and system tray icon. Or run `./osminiai` / `osminiai ui` (which opens the dashboard window or falls back cleanly to your browser when no desktop display is running).
@@ -241,7 +248,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.9.18 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.9.19 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Agents and Team
 

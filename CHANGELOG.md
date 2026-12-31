@@ -5,6 +5,25 @@
 - Mini phone: **general files** (#24). The phone can pick any document with the system file picker, send it to a bot, list every file in Team and download or share it (PDF, text, zip, Office files and pictures). The PC refuses programs and scripts, files whose content does not match their extension, empty files and uploads over 8 MB.
 - Mini phone: **approvals and agents** (#25). New owner-only `/api/phone/*` endpoints list waiting approvals (including paid cloud GPU jobs with cost and the monthly limit), approve or deny them, list launchable agents and runs, and start or stop an agent. They accept only the paired phone's token; agents, the bot token, the Remote Agent Feed token and unpaired callers get 403. Every decision needs an explicit `confirm` string (`approve:<id>`, `deny:<id>`, `start:<agent>`, `stop:<run>`) sent after the owner taps Confirm on the phone, otherwise 428. Paid approvals keep the monthly spend guard: an over-limit job is refused and billing is checked again before it starts. Raw `command` launches are never accepted from the phone.
 
+## v1.9.19
+
+**Know these limits up front:**
+- Online image and video services have only been tested against stand-ins (not live cloud APIs).
+- Online video is paid only (no reliable free online video provider without a card).
+- ComfyUI Desktop is not auto-started (used if already open; auto-start covers Windows Portable and Git + venv).
+- Local chat pauses while making local images or video on small graphics cards (12 GB VRAM or less).
+- Catalog image and video models have not been tested on real hardware yet (PC testing used existing ComfyUI workflows).
+- No macOS build yet; Linux ComfyUI auto-start is unit-tested only; editor-format workflows with subgraphs, Reroute/PrimitiveNode, or muted/bypassed nodes need Export (API) in ComfyUI; Linux Wayland input remains experimental; Android Mini does not include the desktop AI setup screens.
+
+**What's new:**
+- Redesigned Agents and AI layout: chat-first workspace, agent sidebar, inline approvals, Agent details drawer, and a dedicated AI setup page (This PC, Free cloud AI, Rented GPU jobs, Servers & other computers).
+- Plain-language image and video generation through normal agents (including the built-in Workspace Assistant) without widening other file/system write permissions. Routing order: local installed model -> saved custom workflow -> ComfyUI workflows already on this PC -> free online -> in-chat choice card before any paid approval (including when a free online provider fails).
+- Read-only ComfyUI workflow discovery (`user/default/workflows`, configured ComfyUI folder, and nearby setup/workflow folders): auto-uses API-format text-to-image workflows and converts standard editor-format workflows via the running ComfyUI's `/object_info` (never modifies user files).
+- Automatic ComfyUI start ("auto-start ready" status pill) and GPU memory handoff on small GPUs.
+- Online images & video settings for Cloudflare Workers AI, xAI, fal.ai, OpenRouter, Google Gemini, and OpenAI-compatible endpoints behind the choice card and human approval gate.
+- Clearer fresh-setup labels ("App running", "No AI connected yet") and agent proposals scoped to the proposing agent.
+- Android Mini companion 1.9.19 (`versionCode` 19), signed with the same pinned release key as 1.9.18.
+
 ## v1.9.18
 
 > **Already have Mini on your phone? Uninstall the old app once, install 1.9.18, then scan the pairing code again. This is a one-time step.** Mini 1.9.18 is signed with a new signing key, so older Mini versions cannot update in place.
