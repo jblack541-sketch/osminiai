@@ -413,6 +413,8 @@ pub(crate) struct Team {
     owner: Arc<Mutex<Option<fs::File>>>,
     focus: Arc<Mutex<Option<(std::time::Instant, Value)>>>,
     pub(super) voice: Arc<voice::State>,
+    kernel: Arc<std::sync::OnceLock<crate::Kernel>>,
+    waking: Arc<Mutex<HashMap<String, (String, u64)>>>,
     active: Arc<Mutex<HashSet<String>>>,
     wake_limits: Arc<Mutex<HashMap<String, wake::RateLimit>>>,
     changed: watch::Sender<()>,
@@ -449,6 +451,8 @@ impl Team {
             owner: Default::default(),
             focus: Default::default(),
             voice: Default::default(),
+            kernel: Default::default(),
+            waking: Default::default(),
             active: Default::default(),
             wake_limits: Default::default(),
             changed: watch::channel(()).0,
@@ -619,6 +623,19 @@ impl Team {
             }
         }
     }
+    pub(crate) fn attach_kernel(&self, kernel: crate::Kernel) {
+        let _ = self.kernel.set(kernel);
+    }
+
+    fn record(&self, bot: &str, message: &str, state: &str, mid: &str) {
+        if let Some(kernel) = self.kernel.get() {
+            kernel.record(
+                "team", None, format!("{bot}: {}", cap(message, 140).replace(['\r', '\n'], " ")),
+                json!({"bot":bot, "state":state, "message_id":mid}),
+            );
+        }
+    }
+
     fn add(&self, p: Post) -> Result<Value> {
         self.add_post(p, false)
     }
@@ -720,8 +737,8 @@ impl Team {
             let files = self.store_files(decoded, &store)?;
             log.posts.push(Update {
                 id: mid.clone(),
-                bot: p.bot,
-                doing,
+                bot: p.bot.clone(),
+                doing: doing.clone(),
                 using_osminiai: p.using_osminiai,
                 usage: p.usage,
                 at,
@@ -750,6 +767,11 @@ impl Team {
             Ok(receipt(&mid, at, false))
         });
         self.clean_files();
+        if let Ok(receipt) = &result {
+            if receipt["duplicate"] == false {
+                self.record(&p.bot, &doing, "post", receipt["message_id"].as_str().unwrap_or_default());
+            }
+        }
         result
     }
 }
@@ -1425,6 +1447,36 @@ pub(crate) mod tests {
         };
         assert_eq!(team.add(post), Err(StatusCode::PAYLOAD_TOO_LARGE));
         assert!(!team.dir().exists());
+    }
+    #[tokio::test]
+    async fn team_activity_and_live_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path()).await;
+        let team = s.companion.team();
+        team.attach_kernel(s.kernel.clone());
+        let wake = wake::WakeRun::start(team, "Bee", "m1");
+        let card = &team.watch_bots()[0];
+        assert_eq!(card["status"], "working");
+        assert_eq!(card["task"], "Waking up");
+        drop(wake);
+        let payload = json!({"bot":"Bee","doing":"Checking files","dedupe_key":"same"});
+        for _ in 0..2 {
+            let _ = post(
+                State(s.clone()),
+                Json(serde_json::from_value(payload.clone()).unwrap()),
+            )
+            .await
+            .unwrap();
+        }
+        let events: Vec<_> = crate::dashboard::activity_events(s)
+            .await
+            .into_iter()
+            .filter(|e| e.kind == "team")
+            .collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].detail["state"], "working");
+        assert_eq!(events[1].detail["state"], "error");
+        assert_eq!(events[2].message, "Bee: Checking files");
     }
     #[tokio::test]
     async fn inbox_delivery_and_reply() {
@@ -2127,28 +2179,43 @@ impl Team {
                 names.push(p.bot.clone());
             }
         }
+        let waking = self.waking.lock().clone();
+        for (bot, _) in waking.values() {
+            if !names.contains(bot) {
+                names.push(bot.clone());
+            }
+        }
         let now = crate::watch::now_ms();
         names
             .into_iter()
             .map(|name| {
                 let posts: Vec<&Update> = log.posts.iter().filter(|p| p.bot == name).collect();
                 let last = posts.last().copied();
-                let recent = last.is_some_and(|p| now.saturating_sub(p.at) < 10 * 60 * 1000);
+                let started = waking.values().filter(|(bot, _)| bot == &name).map(|(_, at)| *at).max();
+                let posted = last.map(|p| p.at.saturating_mul(1000)).unwrap_or(0);
+                let recent = now.saturating_sub(posted) < 10 * 60 * 1000;
                 let needs_you = last.is_some_and(|p| p.needs_you);
                 let status = if needs_you {
                     "waiting"
-                } else if recent {
+                } else if started.is_some() || recent {
                     "working"
                 } else {
                     "idle"
                 };
-                let steps: Vec<Value> = posts
+                let mut steps: Vec<Value> = posts
                     .iter()
                     .rev()
                     .take(12)
                     .rev()
-                    .map(|p| json!({"text": p.doing, "ok": true, "at_ms": p.at}))
+                    .map(|p| json!({"text": p.doing, "ok": true, "at_ms": p.at.saturating_mul(1000)}))
                     .collect();
+                let mut task = last.map(|p| p.doing.as_str()).unwrap_or_default();
+                if let Some(at) = started {
+                    steps.push(json!({"text":"Waking up", "ok":true, "at_ms":at}));
+                    if !needs_you {
+                        task = "Waking up";
+                    }
+                }
                 let approvals: Vec<Value> = if needs_you {
                     let p = last.unwrap();
                     vec![json!({
@@ -2164,14 +2231,14 @@ impl Team {
                     "kind": "team",
                     "name": name,
                     "status": status,
-                    "task": last.map(|p| p.doing.clone()).unwrap_or_default(),
+                    "task": task,
                     "steps": steps,
                     "error": null,
                     "approvals": approvals,
                     "screen": null,
                     "can_stop": false,
                     "can_open_chat": false,
-                    "updated_ms": last.map(|p| p.at).unwrap_or(0),
+                    "updated_ms": posted.max(started.unwrap_or(0)),
                 })
             })
             .collect()

@@ -1424,10 +1424,7 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
             });
         }
     }
-    let watch_flag = crate::watch::turn_started(&id, &q.message);
-    let watch_id = id.clone();
-    let _watch_busy = crate::watch::BusyMark::enter(&id);
-    let result = drive(
+    drive(
         &s,
         &r,
         Turn {
@@ -1442,13 +1439,8 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
         },
         None,
         send,
-        watch_flag,
     )
-    .await;
-    if let Err((_, Json(body))) = &result {
-        crate::watch::turn_failed(&watch_id, body["error"].as_str().unwrap_or("The agent could not finish."));
-    }
-    result
+    .await
 }
 fn local_capabilities(a: &Agent) -> &'static str {
     if a.tool_mode == "off" {
@@ -1620,14 +1612,83 @@ async fn resume<F: std::future::Future<Output = Response>>(
         }
         Ok((r.clone(), p.turn))
     })?;
-    let watch_flag = crate::watch::turn_started(&id, t.user["content"].as_str().unwrap_or(""));
-    let _watch_busy = crate::watch::BusyMark::enter(&id);
-    let result = drive(&s, &r, t, Some(q.approve), send, watch_flag).await;
-    if let Err((_, Json(body))) = &result {
-        crate::watch::turn_failed(&id, body["error"].as_str().unwrap_or("The agent could not finish."));
-    }
-    result
+    drive(&s, &r, t, Some(q.approve), send).await
 }
+
+async fn drive<F: std::future::Future<Output = Response>>(
+    s: &DashboardState,
+    r: &Record,
+    t: Turn,
+    decision: Option<bool>,
+    send: impl FnMut(reqwest::RequestBuilder) -> F,
+) -> Result<Json<Value>> {
+    let a = &r.agent;
+    let task = t.user["content"].as_str().unwrap_or("");
+    let flag = crate::watch::turn_started(&a.id, task);
+    let _busy = crate::watch::BusyMark::enter(&a.id);
+    let private = t.target.effective_private || is_effective_private(a);
+    let session = t.session.clone();
+    let record = |state: &str, message: &str, tool: Option<&str>| {
+        let mut detail = json!({"agent_id":a.id, "agent":a.name, "state":state});
+        if let Some(tool) = tool {
+            detail["tool"] = json!(tool);
+        }
+        s.kernel.record(
+            "agent",
+            Some(&session),
+            format!("{}: {message}", a.name),
+            detail,
+        );
+    };
+    let start = if private {
+        "Working".to_string()
+    } else {
+        format!(
+            "Working on {}",
+            clip(task.trim(), 120).replace(['\r', '\n'], " ")
+        )
+    };
+    record("working", &start, None);
+    let result = run_turn(s, r, t, decision, send, flag).await;
+    let failed = |error: &str| {
+        crate::watch::turn_failed(&a.id, error);
+        let message = if private {
+            "Failed".into()
+        } else {
+            format!("Failed: {}", clip(error, 140).replace(['\r', '\n'], " "))
+        };
+        record("error", &message, None);
+    };
+    match &result {
+        Err((_, Json(body))) => failed(
+            body["error"]
+                .as_str()
+                .unwrap_or("The agent could not finish."),
+        ),
+        Ok((Json(body), TurnOutcome::Failed)) => failed(body["reply"].as_str().unwrap_or_default()),
+        Ok((_, TurnOutcome::Stopped)) => {
+            crate::watch::turn_stopped(&a.id);
+            record("stopped", "Stopped", None);
+        }
+        Ok((Json(body), _)) if !body["pending_approval"].is_null() => {
+            record(
+                "waiting",
+                "Waiting for your approval",
+                body["pending_approval"]["tool"].as_str(),
+            );
+        }
+        Ok(_) => record("done", "Finished", None),
+    }
+    result.map(|(body, _)| body)
+}
+
+// Some failures are saved as assistant replies to preserve completed tool steps.
+enum TurnOutcome {
+    Normal,
+    Stopped,
+    Failed,
+}
+
 fn is_malformed_tool_call(c: &Value) -> bool {
     let name = c["function"]["name"].as_str().map(str::trim).unwrap_or("");
     if name.is_empty() {
@@ -1640,14 +1701,14 @@ fn is_malformed_tool_call(c: &Value) -> bool {
     }
 }
 
-async fn drive<F: std::future::Future<Output = Response>>(
+async fn run_turn<F: std::future::Future<Output = Response>>(
     s: &DashboardState,
     r: &Record,
     mut t: Turn,
     mut decision: Option<bool>,
     mut send: impl FnMut(reqwest::RequestBuilder) -> F,
     watch_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> Result<Json<Value>> {
+) -> Result<(Json<Value>, TurnOutcome)> {
     let home = &s.kernel.config().home;
     let a = &r.agent;
     let key = a.key(home);
@@ -1677,10 +1738,10 @@ async fn drive<F: std::future::Future<Output = Response>>(
     let mut finalizing = false;
     let mut local_retried = false;
     let mut escalated_to_cloud = false;
-    let mut stopped = false;
+    let mut outcome = TurnOutcome::Normal;
     let reply = loop {
         if crate::watch::is_cancelled(&watch_flag) {
-            stopped = true;
+            outcome = TurnOutcome::Stopped;
             break "Stopped.".into();
         }
         if let Some(call) = t.queue.front().cloned() {
@@ -1747,6 +1808,15 @@ async fn drive<F: std::future::Future<Output = Response>>(
                 }
             }
             crate::watch::step_done(&a.id, &step);
+            let description = if effective_private {
+                if ok { "Completed a step".into() } else { "Step failed".into() }
+            } else {
+                clip(&secrets.text(&crate::watch::describe_step(&step)), 140)
+            };
+            s.kernel.record(
+                "agent_step", Some(&t.session), format!("{}: {description}", a.name),
+                json!({"agent_id":a.id, "agent":a.name, "ok":ok, "tool":name}),
+            );
             t.steps.push(step);
             if approved == Some(false) {
                 break "Action denied. No further tools ran.".into();
@@ -1839,7 +1909,7 @@ async fn drive<F: std::future::Future<Output = Response>>(
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             } => {
-                stopped = true;
+                outcome = TurnOutcome::Stopped;
                 break "Stopped.".into();
             }
             v = send(req) => v,
@@ -1867,12 +1937,14 @@ async fn drive<F: std::future::Future<Output = Response>>(
                     if t.steps.is_empty() {
                         return Err(error(StatusCode::BAD_GATEWAY, PRIVATE_CLOUD_BLOCK_MSG));
                     }
+                    outcome = TurnOutcome::Failed;
                     break PRIVATE_CLOUD_BLOCK_MSG.into();
                 }
                 let e = upstream(a, code, &secrets.text(&msg));
                 if t.steps.is_empty() {
                     return Err(e);
                 }
+                outcome = TurnOutcome::Failed;
                 break e.1 .0["error"].as_str().unwrap_or_default().into();
             }
         };
@@ -1903,6 +1975,7 @@ async fn drive<F: std::future::Future<Output = Response>>(
                     escalated_to_cloud = true;
                     continue;
                 }
+                outcome = TurnOutcome::Failed;
                 if effective_private {
                     break "This agent is marked private, so OSminiAI will not send your message online. The local model returned an empty or invalid reply after retrying.".into();
                 }
@@ -1914,7 +1987,10 @@ async fn drive<F: std::future::Future<Output = Response>>(
             break match text {
                 Some(text) => text.into(),
                 None if finalizing => limit_message(&t.steps),
-                None => "Model returned no text. Retry or switch lanes.".into(),
+                None => {
+                    outcome = TurnOutcome::Failed;
+                    "Model returned no text. Retry or switch lanes.".into()
+                }
             };
         };
         if finalizing || t.steps.len() >= TOOL_LIMIT {
@@ -1943,9 +2019,6 @@ async fn drive<F: std::future::Future<Output = Response>>(
         t.turns
             .push(json!({"role":"assistant","content":m["content"],"tool_calls":normalized}));
     };
-    if stopped {
-        crate::watch::turn_stopped(&a.id);
-    }
     if pending.is_none() && active_local_run && !escalated_to_cloud {
         save_local_note(
             home,
@@ -1993,6 +2066,7 @@ async fn drive<F: std::future::Future<Output = Response>>(
             json!({"reply":reply,"context":t.attached,"tool_steps":t.steps,"files":extracted_files,"pending_approval":current.pending_approval.as_ref().map(PendingApproval::public),"escalated_to_cloud":escalated_to_cloud}),
         ))
     })
+    .map(|body| (body, outcome))
 }
 
 fn clean_workspace_file_path(raw: &str) -> Option<String> {
@@ -2526,6 +2600,33 @@ mod tests {
         .id
     }
     #[tokio::test]
+    async fn agent_activity_tracks_steps_and_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = crate::companion::team::tests::state(tmp.path()).await;
+        let id = setup(&s, "auto").await;
+        let mut responses = [calls(vec![("vfs_list", json!({}))]), done()].into_iter();
+        let _ = converse(s.clone(), id.clone(), ask(), |_| {
+            std::future::ready(responses.next().unwrap())
+        })
+        .await
+        .unwrap();
+        assert!(converse(s.clone(), id.clone(), ask(), |_| {
+            std::future::ready(Err((500, "offline".into())))
+        })
+        .await
+        .is_err());
+        let events: Vec<_> = crate::dashboard::activity_events(s)
+            .await
+            .into_iter()
+            .filter(|e| e.detail["agent_id"] == id)
+            .collect();
+        assert_eq!(events[0].detail["state"], "working");
+        assert_eq!(events[1].kind, "agent_step");
+        assert_eq!(events[1].detail["tool"], "vfs_list");
+        assert_eq!(events[2].detail["state"], "done");
+        assert_eq!(events[4].detail["state"], "error");
+    }
+    #[tokio::test]
     async fn gated_tool_history() {
         let tmp = tempfile::tempdir().unwrap();
         let s = crate::companion::team::tests::state(tmp.path()).await;
@@ -2593,6 +2694,9 @@ mod tests {
             .0;
             let saved = pending(State(s.clone()), Path(id.clone())).await.unwrap().0;
             assert_eq!(saved["pending_approval"], paused["pending_approval"]);
+            let waiting = s.kernel.activity_recent(1).pop().unwrap();
+            assert_eq!(waiting.detail["state"], "waiting");
+            assert_eq!(waiting.detail["tool"], "vfs_write");
             assert!(s
                 .kernel
                 .vfs_read(s.kernel.default_session(), "note")

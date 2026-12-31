@@ -191,6 +191,7 @@
   // ---------- Data ----------
   async function refresh() {
     if (!state.open) return;
+    if (state.details) renderDetails();
     try {
       var data = await getJson("/api/watch");
       state.cards = data.agents || [];
@@ -388,19 +389,24 @@
 
   // ---------- Details (raw activity log for power users) ----------
   function toggleDetails() { state.details = !state.details; renderDetails(); }
+  var detailsBusy = false, detailsSignature;
   async function renderDetails() {
     var btn = $("watch-details-toggle");
     if (!detailsBox) return;
     detailsBox.hidden = !state.details;
     if (btn) { btn.setAttribute("aria-expanded", state.details ? "true" : "false"); btn.classList.toggle("active", state.details); }
-    if (!state.details) return;
-    detailsBox.replaceChildren(h("h3", { text: "Details: raw activity log" }), h("p", { class: "watch-muted", text: "Every event OSminiAI recorded, with its technical name. The cards above say the same things in plain words." }));
-    var feed = h("div", { class: "watch-raw-feed", id: "watch-raw-feed" });
-    detailsBox.appendChild(feed);
+    if (!state.open || !state.details || detailsBusy) return;
+    detailsBusy = true;
     try {
       var sel = $("session");
       var s = sel && sel.value ? "session=" + encodeURIComponent(sel.value) + "&" : "";
       var data = await getJson("/v1/activity?" + s + "limit=80");
+      if (!state.open || !state.details) return;
+      var signature = JSON.stringify([data.events, data.tasks, data.memory]);
+      if (signature === detailsSignature) return;
+      detailsBox.replaceChildren(h("h3", { text: "Details: raw activity log" }), h("p", { class: "watch-muted", text: "Every event OSminiAI recorded, with its technical name. The cards above say the same things in plain words." }));
+      var feed = h("div", { class: "watch-raw-feed", id: "watch-raw-feed" });
+      detailsBox.appendChild(feed);
       (data.events || []).slice().reverse().forEach(function (event) {
         feed.appendChild(h("div", { class: "watch-raw-row" }, [
           h("span", { class: "watch-raw-kind", text: event.kind }),
@@ -415,8 +421,11 @@
       var mem = (data.memory || []).map(function (m) { return (m.key || m.name || "") + (m.value ? " = " + (typeof m.value === "string" ? m.value : JSON.stringify(m.value)) : ""); });
       extra.appendChild(h("div", {}, [h("strong", { text: "Shared memory: " }), mem.length ? mem.join("; ") : "none"]));
       detailsBox.appendChild(extra);
+      detailsSignature = signature;
     } catch (e) {
-      feed.appendChild(h("div", { class: "watch-error", text: e.message }));
+      if (!detailsSignature) detailsBox.replaceChildren(h("div", { class: "watch-error", text: e.message }));
+    } finally {
+      detailsBusy = false;
     }
   }
 

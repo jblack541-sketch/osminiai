@@ -334,6 +334,24 @@ pub async fn activity(
     }
 }
 
+#[cfg(test)]
+pub(crate) async fn activity_events(state: DashboardState) -> Vec<crate::activity::ActivityEvent> {
+    let response = activity(
+        State(state),
+        Query(ActivityQuery {
+            session: None,
+            limit: Some(50),
+        }),
+    )
+    .await;
+    assert!(response.status().is_success());
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let mut data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    serde_json::from_value(data["events"].take()).unwrap()
+}
+
 pub async fn events_sse(
     State(state): State<DashboardState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {

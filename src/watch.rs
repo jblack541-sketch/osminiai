@@ -734,21 +734,24 @@ async fn stop_agent(
         return Err(err(StatusCode::CONFLICT, "This agent is busy with something that can't be stopped here."));
     }
     // Waiting on you: clear the pending approval so the agent stops waiting.
-    let cleared = clear_pending(&home, &id);
-    if cleared {
+    if let Some(name) = clear_pending(&home, &id) {
         step_done(&id, &json!({"tool":"stopped","ok":true}));
         turn_stopped(&id);
+        s.kernel.record(
+            "agent", None, format!("{name}: Stopped"),
+            json!({"agent_id":id, "agent":name, "state":"stopped"}),
+        );
         return Ok(Json(json!({"ok": true, "stopped": true})));
     }
     Err(err(StatusCode::CONFLICT, "This agent is not working right now."))
 }
 
-fn clear_pending(home: &std::path::Path, id: &str) -> bool {
+fn clear_pending(home: &std::path::Path, id: &str) -> Option<String> {
     let path = home.join("agents").join("agents.json");
-    let Ok(data) = std::fs::read(&path) else { return false };
-    let Ok(mut rows) = serde_json::from_slice::<Value>(&data) else { return false };
-    let Some(list) = rows.as_array_mut() else { return false };
-    let mut cleared = false;
+    let data = std::fs::read(&path).ok()?;
+    let mut rows = serde_json::from_slice::<Value>(&data).ok()?;
+    let list = rows.as_array_mut()?;
+    let mut cleared = None;
     for r in list.iter_mut() {
         if r["agent"]["id"] == id && r.get("pending_approval").is_some_and(|p| !p.is_null()) {
             let user = r["pending_approval"]["turn"]["user"].clone();
@@ -759,18 +762,14 @@ fn clear_pending(home: &std::path::Path, id: &str) -> bool {
                 }
                 msgs.push(json!({"role":"assistant","content":"Stopped. The waiting action did not run.","tool_steps":[]}));
             }
-            cleared = true;
+            cleared = Some(r["agent"]["name"].as_str().unwrap_or("Agent").to_owned());
         }
     }
-    if cleared {
-        if let Ok(out) = serde_json::to_vec(&rows) {
-            let tmp = path.with_extension("watch-tmp");
-            if std::fs::write(&tmp, out).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
-        }
-    }
-    cleared
+    let name = cleared?;
+    let tmp = path.with_extension("watch-tmp");
+    std::fs::write(&tmp, serde_json::to_vec(&rows).ok()?).ok()?;
+    std::fs::rename(&tmp, &path).ok()?;
+    Some(name)
 }
 
 #[cfg(test)]

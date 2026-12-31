@@ -5,6 +5,15 @@
 - Mini phone: **general files** (#24). The phone can pick any document with the system file picker, send it to a bot, list every file in Team and download or share it (PDF, text, zip, Office files and pictures). The PC refuses programs and scripts, files whose content does not match their extension, empty files and uploads over 8 MB.
 - Mini phone: **approvals and agents** (#25). New owner-only `/api/phone/*` endpoints list waiting approvals (including paid cloud GPU jobs with cost and the monthly limit), approve or deny them, list launchable agents and runs, and start or stop an agent. They accept only the paired phone's token; agents, the bot token, the Remote Agent Feed token and unpaired callers get 403. Every decision needs an explicit `confirm` string (`approve:<id>`, `deny:<id>`, `start:<agent>`, `stop:<run>`) sent after the owner taps Confirm on the phone, otherwise 428. Paid approvals keep the monthly spend guard: an over-limit job is refused and billing is checked again before it starts. Raw `command` launches are never accepted from the phone.
 
+## v1.9.22
+
+**What's new:**
+- Activity and Watch show live progress from built-in agents and external Team bots. Team wake runs show **Working** immediately. The sidebar Activity tab and Watch Details log refresh automatically without flicker.
+- Windows desktop repair retries on the next launch after an interruption. The CLI launched as `OSminiAI-Desktop.exe` without arguments opens no command window.
+- Watch sets up the default agent on fresh installs without a visit to Agents.
+- Windows `osminiai doctor` skips Linux-only `.so` libraries.
+- Android Mini companion 1.9.22 (`versionCode` 22) is signed with the same release key.
+
 ## v1.9.21
 
 **What's new:**

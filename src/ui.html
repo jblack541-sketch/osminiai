@@ -4547,7 +4547,10 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
 
     if (window.EventSource) {
       const source = new EventSource("/v1/events");
-      source.addEventListener("activity", () => { loadActivity().catch(() => {}); });
+      source.addEventListener("activity", () => {
+        window.dispatchEvent(new Event("osminiai-activity"));
+        loadActivity().catch(() => {});
+      });
       source.onerror = () => {};
     }
     setInterval(() => { loadAiSuite().catch(() => {}); }, 2000);

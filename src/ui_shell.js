@@ -4257,6 +4257,7 @@
       function setDetailsOpen(open) {
         shellState.detailsOpen = !!open;
         syncChrome();
+        if (open) refreshSideActivity();
       }
 
       function syncChrome() {
@@ -5065,12 +5066,36 @@
         }
       }
 
-      async function loadSideActivity() {
-        activityListBox.replaceChildren(el("div", { class: "shell-empty-hint", text: "Loading activity…" }));
+      var activityBusy = false, activityTimer, activitySignature;
+      function sideActivityVisible() {
+        return shellState.detailsOpen && shellState.activeSideTab === "activity" && !document.hidden;
+      }
+      function refreshSideActivity() {
+        if (sideActivityVisible()) loadSideActivity(true);
+      }
+      window.addEventListener("osminiai-activity", function () {
+        if (!sideActivityVisible()) return;
+        clearTimeout(activityTimer);
+        activityTimer = setTimeout(refreshSideActivity, 150);
+      });
+      document.addEventListener("visibilitychange", refreshSideActivity);
+      setInterval(refreshSideActivity, 3000);
+
+      async function loadSideActivity(silent) {
+        if (activityBusy) return;
+        activityBusy = true;
+        if (!silent && !activityListBox.firstChild) {
+          activityListBox.appendChild(el("div", { class: "shell-empty-hint", text: "Loading activity…" }));
+        }
         try {
           var sParam = "session=" + encodeURIComponent(currentSessionId());
           var data = await fetchFirstOk(["/v1/activity?" + sParam + "&limit=20", "/api/activity?" + sParam]);
           var events = (data && Array.isArray(data.events)) ? data.events.slice().reverse() : (Array.isArray(data) ? data : []);
+          var signature = JSON.stringify(events.slice(0, 15).map(function (ev) {
+            return [ev.id, formatRelTime(ev.timestamp_ms)];
+          }));
+          if (signature === activitySignature) return;
+          activitySignature = signature;
           activityListBox.replaceChildren();
           if (!events.length) {
             activityListBox.appendChild(el("div", { class: "shell-empty-hint", text: "No recent activity yet." }));
@@ -5088,7 +5113,9 @@
             );
           });
         } catch (_) {
-          activityListBox.replaceChildren(el("div", { class: "shell-empty-hint", text: "Could not load activity." }));
+          if (!activitySignature) activityListBox.replaceChildren(el("div", { class: "shell-empty-hint", text: "Could not load activity." }));
+        } finally {
+          activityBusy = false;
         }
       }
 

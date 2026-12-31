@@ -694,14 +694,50 @@ impl Action {
         }
     }
     async fn fire(&self, team: &Team, bot: &str, mid: &str, text: &str) -> bool {
-        self.allowed(&team.home, bot)
+        let mut run = WakeRun::start(team, bot, mid);
+        run.ok = self.allowed(&team.home, bot)
             && matches!(
                 tokio::time::timeout(Duration::from_secs(8), self.execute(team, bot, mid, text))
                     .await,
                 Ok(Some(()))
-            )
+            );
+        run.ok
     }
 }
+
+// Dispatch also tracks sleeping retries. Only show the actual wake attempt in Watch.
+pub(super) struct WakeRun<'a> {
+    team: &'a Team,
+    bot: &'a str,
+    mid: &'a str,
+    ok: bool,
+}
+impl<'a> WakeRun<'a> {
+    pub(super) fn start(team: &'a Team, bot: &'a str, mid: &'a str) -> Self {
+        team.waking
+            .lock()
+            .insert(mid.into(), (bot.into(), crate::watch::now_ms()));
+        team.record(bot, "Waking up", "working", mid);
+        Self {
+            team,
+            bot,
+            mid,
+            ok: false,
+        }
+    }
+}
+impl Drop for WakeRun<'_> {
+    fn drop(&mut self) {
+        self.team.waking.lock().remove(self.mid);
+        let (message, state) = if self.ok {
+            ("Wake finished", "done")
+        } else {
+            ("Wake failed", "error")
+        };
+        self.team.record(self.bot, message, state, self.mid);
+    }
+}
+
 impl Settings {
     fn result(&mut self, status: &str) {
         self.last = Some(status.into());

@@ -64,9 +64,17 @@ OSminiAI is a tiny, safe workspace for running AI assistants on Windows or Linux
 
 It is one small program (a single `osminiai` binary, written in Rust) that you download and run on your own computer. No account is needed.
 
-**Download OSminiAI v1.9.21:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.21/osminiai-v1.9.21-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.21/osminiai-v1.9.21-win64.zip) · [Linux ARM64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.21/osminiai-v1.9.21-linux-arm64.tar.gz) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.21/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
+**Download OSminiAI v1.9.22:** [Linux x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.22/osminiai-v1.9.22-linux-x86_64.tar.gz) · [Windows x86_64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.22/osminiai-v1.9.22-win64.zip) · [Linux ARM64](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.22/osminiai-v1.9.22-linux-arm64.tar.gz) · [SHA256SUMS.txt](https://github.com/jblack541-sketch/osminiai/releases/download/v1.9.22/SHA256SUMS.txt) · [all releases](https://github.com/jblack541-sketch/osminiai/releases) · [osminiai.org](https://osminiai.org/#download)
 
-## What's new in v1.9.21
+## What's new in v1.9.22
+
+- **Live progress in Activity and Watch.** Built-in agents and external Team bots now report progress to the Activity feed and Watch screen as they work. When Team wakes a bot, its run shows **Working** right away. The sidebar Activity tab and the Watch Details log refresh automatically without flickering.
+- **Windows desktop repair and startup.** If a repair stops halfway through, OSminiAI tries again the next time you open it. Starting the command-line program as `OSminiAI-Desktop.exe` with no arguments no longer opens a black command window.
+- **Watch on a fresh install.** Watch now sets up the default agent automatically, so you can see it without visiting Agents first.
+- **Clearer Windows diagnostics.** On Windows, `osminiai doctor` no longer reports Linux-only `.so` files as missing.
+- **Android Mini companion 1.9.22 (`versionCode` 22).** Signed with the same release key as the previous version.
+
+### Earlier in v1.9.21
 
 - **Automatic tool detection.** OSminiAI detects tools already installed on your computer (Blender, ffmpeg, Node, Python, Git, ImageMagick, yt-dlp, Ollama, LM Studio, ComfyUI) and shows them in the Catalog.
 - **Watch screen.** Follow what agents are doing right now, request an approved desktop screenshot, and use **Stop** (takes effect after the current step).
@@ -236,7 +244,7 @@ This release also raises the auto-updater archive size limit from 64 MiB to 512 
 
 ## Quick start
 
-1. Download the v1.9.21 build for your computer from the links above and unpack it.
+1. Download the v1.9.22 build for your computer from the links above and unpack it.
 2. Open the visual dashboard:
    - **Windows:** double-click `OSminiAI-Desktop.exe` for a native desktop window with no console and no browser tab. If you double-click `osminiai.exe` and `OSminiAI-Desktop.exe` is beside it, OSminiAI opens that desktop window and exits. Desktop Mini still appears with a system tray icon.
    - **Linux (x86_64 and ARM64):** run `./osminiai-desktop` (or launch OSminiAI from your application menu after `osminiai setup --shortcut`) for the native desktop window, floating Desktop Mini, and system tray icon. Or run `./osminiai` / `osminiai ui` (which opens the dashboard window or falls back cleanly to your browser when no desktop display is running).
@@ -254,7 +262,7 @@ On Windows PowerShell:
 
 4. To connect an AI app, start the MCP server with `osminiai mcp` (see [MCP](#mcp) below). Command-line tools such as `osminiai serve`, `osminiai vfs`, and `osminiai skills` stay available.
 
-The v1.9.21 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
+The v1.9.22 downloads are not digitally signed yet, so your computer may show a warning. You can check your download against `SHA256SUMS.txt`.
 
 ## Agents and Team
 

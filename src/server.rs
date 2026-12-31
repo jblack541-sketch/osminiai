@@ -71,6 +71,7 @@ pub fn router_with_signin(
     updater: UpdateHub,
     signin: crate::signin_stream::SignInManager,
 ) -> Router {
+    hub.team().attach_kernel(kernel.clone());
     updater.attach_companion(hub.clone());
     let mcp = McpServer::new(kernel.clone()).with_companion(hub.clone());
     let state = AppState {
