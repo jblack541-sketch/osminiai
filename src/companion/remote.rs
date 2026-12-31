@@ -392,6 +392,24 @@ fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
         .route("/api/phone/agents", get(super::team::phone::agents))
         .route("/api/phone/agents/start", post(super::team::phone::start_agent))
         .route("/api/phone/agents/{id}/stop", post(super::team::phone::stop_agent))
+        .route("/api/phone/chat/agents", get(super::team::phone_chat::list_agents))
+        .route(
+            "/api/phone/chat/builtin/{id}/messages",
+            get(super::team::phone_chat::builtin_messages),
+        )
+        .route(
+            "/api/phone/chat/builtin/{id}/approve",
+            post(super::team::phone_chat::builtin_approve),
+        )
+        .route(
+            "/api/phone/chat/media",
+            get(super::team::phone_chat::media_file),
+        )
+        .route(
+            "/api/phone/chat/media/generate",
+            post(super::team::phone_chat::media_generate),
+        )
+        .route("/api/phone/watch", get(super::team::phone_chat::watch))
         .route("/mcp", post(crate::remote_mcp::handle))
         .route("/api/companion/status", post(status).delete(status))
         .route(
@@ -408,6 +426,11 @@ fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
             "/api/phone/files",
             get(super::team::phone::files)
                 .post(super::team::phone::upload)
+                .layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
+        )
+        .route(
+            "/api/phone/chat/builtin/{id}/send",
+            post(super::team::phone_chat::builtin_send)
                 .layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
         )
         .route(

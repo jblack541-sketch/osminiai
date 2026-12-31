@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -395,6 +396,163 @@ class OwnerEmulatorE2eTest {
 
                 val snap = helperGet("/screencap?name=files-download.png")
                 assertTrue("files download screenshot must succeed", snap.optBoolean("ok", false))
+            }
+        } finally {
+            Intents.release()
+        }
+    }
+
+    @Test
+    fun test08_redesignedUnifiedHomeBuiltinChatPhotoImageAndWatch() {
+        ensurePaired()
+        // 1. Unified Agent List Home & Watch Tab
+        ActivityScenario.launch(MainActivity::class.java).use {
+            composeRule.waitUntil(25_000) {
+                composeRule.onAllNodesWithText("Helper Bot").fetchSemanticsNodes().isNotEmpty() &&
+                    composeRule.onAllNodesWithText("e2e-bot").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithText("Helper Bot").assertIsDisplayed()
+            composeRule.onNodeWithText("e2e-bot").assertIsDisplayed()
+            composeRule.waitForIdle()
+            assertTrue(helperGet("/screencap?name=home-agents.png").getBoolean("ok"))
+
+            // Switch to Watch tab
+            composeRule.onNodeWithTag("nav_watch").performClick()
+            composeRule.waitUntil(15_000) {
+                composeRule.onAllNodesWithText("What agents are doing").fetchSemanticsNodes().isNotEmpty() &&
+                    composeRule.onAllNodesWithText("Helper Bot").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.waitForIdle()
+            assertTrue(helperGet("/screencap?name=watch-tab.png").getBoolean("ok"))
+        }
+
+        // 2. Open built-in Helper Bot chat, send text, receive mocked LLM reply, send photo, see image card & inline approval
+        val unified = runBlocking {
+            TeamApi(PairingConfig(phoneUrl, phoneToken, worked = true)).fetchUnifiedAgents()
+        }
+        val helperAgent = unified.agents.first { it.name == "Helper Bot" && it.isBuiltin }
+
+        // Prepare a landscape test image for the photo picker
+        val fixture = android.graphics.Bitmap.createBitmap(480, 240, android.graphics.Bitmap.Config.ARGB_8888)
+        fixture.eraseColor(android.graphics.Color.rgb(34, 92, 117))
+        val canvas = android.graphics.Canvas(fixture)
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        paint.color = android.graphics.Color.rgb(255, 211, 105)
+        canvas.drawCircle(365f, 65f, 35f, paint)
+        paint.color = android.graphics.Color.rgb(45, 150, 120)
+        canvas.drawRect(0f, 160f, 480f, 240f, paint)
+        paint.color = android.graphics.Color.WHITE
+        paint.textSize = 38f
+        canvas.drawText("Phone photo", 30f, 125f, paint)
+        val photoBytes = java.io.ByteArrayOutputStream()
+        fixture.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, photoBytes)
+        fixture.recycle()
+        val pngBytes = photoBytes.toByteArray()
+        val sharedDir = File(targetContext.cacheDir, "shared").apply { mkdirs() }
+        val photoFile = File(sharedDir, "phone-shot.png")
+        photoFile.writeBytes(pngBytes)
+        val photoUri = FileProvider.getUriForFile(targetContext, "${targetContext.packageName}.files", photoFile)
+
+        val chatIntent = Intent(targetContext, MiniChatActivity::class.java)
+            .putExtra(MiniChatActivity.EXTRA_AGENT_ID, helperAgent.id)
+            .putExtra(MiniChatActivity.EXTRA_AGENT_KIND, UnifiedAgent.KIND_BUILTIN)
+            .putExtra(MiniChatActivity.EXTRA_AGENT_NAME, helperAgent.name)
+
+        Intents.init()
+        try {
+            val pickResult = Intent()
+                .setData(photoUri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            Intents.intending(IntentMatchers.hasAction(Intent.ACTION_OPEN_DOCUMENT))
+                .respondWith(Instrumentation.ActivityResult(Activity.RESULT_OK, pickResult))
+
+            ActivityScenario.launch<MiniChatActivity>(chatIntent).use {
+                composeRule.waitUntil(25_000) {
+                    composeRule.onAllNodesWithTag("chat_input").fetchSemanticsNodes().isNotEmpty()
+                }
+                // Send text message to built-in agent and verify mocked LLM reply
+                composeRule.onNodeWithTag("chat_input").performTextInput("Hello from Mini phone")
+                Espresso.closeSoftKeyboard()
+                composeRule.onNodeWithTag("chat_send_button").assertIsEnabled().performClick()
+                composeRule.waitUntil(25_000) {
+                    composeRule.onAllNodesWithText("Mock reply from Helper Bot", substring = true)
+                        .fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.waitForIdle()
+                assertTrue(helperGet("/screencap?name=builtin-chat-reply.png").getBoolean("ok"))
+
+                // Attach a photo via + menu -> Photo and send
+                composeRule.onNodeWithTag("composer_plus_button").performClick()
+                composeRule.waitUntil(10_000) {
+                    composeRule.onAllNodesWithTag("plus_menu_photo").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.onNodeWithTag("plus_menu_photo").performClick()
+                composeRule.waitUntil(15_000) {
+                    composeRule.onAllNodesWithText("phone-shot.png").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.onNodeWithTag("chat_input").performTextInput("Check this photo")
+                Espresso.closeSoftKeyboard()
+                composeRule.onNodeWithTag("chat_send_button").assertIsEnabled().performClick()
+                composeRule.waitUntil(25_000) {
+                    composeRule.onAllNodesWithText("Mock reply from Helper Bot: got 'Check this photo", substring = true)
+                        .fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.waitForIdle()
+                assertTrue(helperGet("/screencap?name=builtin-chat-photo.png").getBoolean("ok"))
+
+                // Seed a generated image card & a pending approval, then approve inline
+                assertTrue(helperPost("/seed-builtin-media").getBoolean("ok"))
+                val trigger = helperPost("/trigger-approval")
+                assertTrue(trigger.getBoolean("ok"))
+                val approvalId = trigger.getString("id")
+
+                // Ask the chat to reload now, the same way the header Refresh button does,
+                // so the seeded image and the new approval are not waiting on the next poll.
+                composeRule.onNodeWithContentDescription("Refresh").performClick()
+                try {
+                    composeRule.waitUntil(25_000) {
+                        composeRule.onAllNodesWithText("generated-art.png").fetchSemanticsNodes().isNotEmpty() &&
+                            composeRule.onAllNodesWithTag("inline_allow_button").fetchSemanticsNodes().isNotEmpty()
+                    }
+                } catch (t: Throwable) {
+                    helperGet("/screencap?name=builtin-chat-missing-image-approval.png")
+                    throw t
+                }
+                composeRule.waitUntil(15_000) {
+                    composeRule.onAllNodesWithContentDescription("generated-art.png").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.waitForIdle()
+                composeRule.onNodeWithText("generated-art.png").assertIsDisplayed()
+                composeRule.onNodeWithContentDescription("generated-art.png").assertIsDisplayed()
+                composeRule.onNodeWithTag("inline_allow_button").assertIsDisplayed()
+                composeRule.onNodeWithTag("inline_deny_button").assertIsDisplayed()
+                assertTrue(helperGet("/screencap?name=builtin-chat-image-approval.png").getBoolean("ok"))
+
+                // Tap inline Allow and confirm
+                composeRule.onNodeWithTag("inline_allow_button").performClick()
+                composeRule.waitUntil(10_000) {
+                    composeRule.onAllNodesWithText("Yes, approve").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.onNodeWithText("Yes, approve").performClick()
+                val verified = helperGet("/verify-approval?id=${encode(approvalId)}")
+                assertTrue("inline approval must succeed on server", verified.optBoolean("ok", false))
+
+                // Deny a second inline approval and confirm the PC records the denial.
+                val triggerDeny = helperPost("/trigger-approval")
+                assertTrue(triggerDeny.getBoolean("ok"))
+                val denyId = triggerDeny.getString("id")
+                composeRule.waitUntil(25_000) {
+                    composeRule.onAllNodesWithTag("inline_deny_button").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.onNodeWithTag("inline_deny_button").assertIsDisplayed().performClick()
+                composeRule.waitUntil(10_000) {
+                    composeRule.onAllNodesWithText("Yes, deny").fetchSemanticsNodes().isNotEmpty()
+                }
+                composeRule.waitForIdle()
+                assertTrue(helperGet("/screencap?name=builtin-chat-deny.png").getBoolean("ok"))
+                composeRule.onNodeWithText("Yes, deny").performClick()
+                val denied = helperGet("/verify-approval-denied?id=${encode(denyId)}")
+                assertTrue("inline deny must be recorded on server", denied.optBoolean("ok", false))
             }
         } finally {
             Intents.release()

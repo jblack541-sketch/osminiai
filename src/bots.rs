@@ -2179,6 +2179,132 @@ fn extract_files_from_tool_steps(steps: &[Value]) -> Vec<String> {
     out
 }
 
+// ---- Phone companion helpers (used by companion::team::phone_chat) ----
+
+pub(crate) fn phone_agent_is_busy(id: &str) -> bool {
+    BUSY.lock().iter().any(|v| v == id)
+}
+
+pub(crate) fn phone_agent_is_private(home: &Dir, id: &str) -> Result<bool> {
+    db(home, false, |rows| Ok(is_effective_private(&find(rows, id)?.agent)))
+}
+
+pub(crate) fn phone_list_agents(home: &Dir, include_private: bool) -> Result<(Vec<Value>, usize)> {
+    db(home, false, |rows| {
+        let mut out = Vec::new();
+        let mut hidden = 0usize;
+        for r in rows.iter() {
+            let priv_flag = is_effective_private(&r.agent);
+            if priv_flag && !include_private {
+                hidden += 1;
+                continue;
+            }
+            let busy = phone_agent_is_busy(&r.agent.id);
+            let pending = r.pending_approval.as_ref().map(PendingApproval::public);
+            let last_line = r
+                .messages
+                .iter()
+                .rev()
+                .find_map(|m| m["content"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(|s| clip(s, 140))
+                .unwrap_or_default();
+            let status = if pending.is_some() {
+                "needs_you"
+            } else if busy {
+                "working"
+            } else {
+                "ready"
+            };
+            out.push(json!({
+                "id": r.agent.id,
+                "kind": "builtin",
+                "name": r.agent.name,
+                "description": r.agent.description,
+                "model": r.agent.model,
+                "tool_mode": r.agent.tool_mode,
+                "private": priv_flag,
+                "busy": busy,
+                "status": status,
+                "needs_you": pending.is_some(),
+                "pending_approval": pending,
+                "last_line": last_line,
+                "message_count": r.messages.len(),
+            }));
+        }
+        Ok((out, hidden))
+    })
+}
+
+pub(crate) fn phone_agent_snapshot(home: &Dir, id: &str) -> Result<Value> {
+    db(home, false, |rows| {
+        let r = find(rows, id)?;
+        let priv_flag = is_effective_private(&r.agent);
+        let busy = phone_agent_is_busy(&r.agent.id);
+        Ok(json!({
+            "agent": {
+                "id": r.agent.id,
+                "kind": "builtin",
+                "name": r.agent.name,
+                "description": r.agent.description,
+                "model": r.agent.model,
+                "tool_mode": r.agent.tool_mode,
+                "private": priv_flag,
+                "busy": busy,
+            },
+            "messages": r.messages,
+            "pending_approval": r.pending_approval.as_ref().map(PendingApproval::public),
+        }))
+    })
+}
+
+pub(crate) async fn phone_agent_chat(
+    s: DashboardState,
+    id: String,
+    message: String,
+    attached_files: Vec<String>,
+) -> Result<Json<Value>> {
+    let home = s.kernel.config().home.clone();
+    let before_len = db(&home, false, |rows| Ok(find(rows, &id)?.messages.len()))?;
+    let res = chat(
+        State(s),
+        Path(id.clone()),
+        Json(Ask {
+            message,
+            session: None,
+        }),
+    )
+    .await?;
+    if !attached_files.is_empty() {
+        let _ = db(&home, true, |rows| {
+            let r = find(rows, &id)?;
+            if let Some(m) = r.messages.get_mut(before_len) {
+                if m["role"].as_str() == Some("user") {
+                    m["files"] = json!(attached_files);
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(res)
+}
+
+pub(crate) async fn phone_agent_approve(
+    s: DashboardState,
+    id: String,
+    approval_id: String,
+    approve_choice: bool,
+) -> Result<Json<Value>> {
+    approve(
+        State(s),
+        Path(id),
+        Json(Decision {
+            approval_id,
+            approve: approve_choice,
+        }),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
