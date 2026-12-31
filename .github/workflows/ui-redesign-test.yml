@@ -18,6 +18,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Check detached top bar buttons
+        run: node scripts/test-shell-pills.mjs
+
       - name: Run full Rust test suite with -D warnings
         run: RUSTFLAGS="-D warnings" cargo test --locked --all-targets
 

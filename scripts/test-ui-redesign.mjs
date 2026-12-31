@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Comprehensive live browser verification for the OSminiAI Stage 1 UI redesign.
 // Usage: node scripts/test-ui-redesign.mjs <path-to-osminiai-bin> <output-dir>
+// Requires Node 22+ and Chrome/Chromium on PATH or CHROME_BIN pointing to headless_shell.
 import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
 import fs from "node:fs";
@@ -144,7 +145,7 @@ if (teamRes.ok) pass("Seeded Connected agent 'Claude Code' in Team");
 else bad("Failed to seed Connected agent: HTTP " + teamRes.status);
 
 // 3. Launch headless Chrome via CDP
-const chromeBin = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"].find(c =>
+const chromeBin = process.env.CHROME_BIN || ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"].find(c =>
   (process.env.PATH || "").split(":").some(d => { try { fs.accessSync(path.join(d, c), fs.constants.X_OK); return true; } catch { return false; } })
 );
 if (!chromeBin) {
@@ -211,6 +212,21 @@ try {
 
   await send("Page.navigate", { url: `http://127.0.0.1:${UI_PORT}/ui` });
   await sleep(2200);
+
+  const updatesOpened = await ev(`(() => {
+    const version = document.querySelector("#shell-topbar #version-pill");
+    const popover = document.getElementById("updates-popover");
+    if (!document.body.classList.contains("shell-ready") ||
+        !document.querySelector("#shell-your-agents, .shell-sidebar") ||
+        !version?.getClientRects().length || !popover?.hidden) return false;
+    version.click();
+    const opened = !popover.hidden && popover.getClientRects().length > 0 &&
+      getComputedStyle(popover).visibility === "visible";
+    version.click();
+    return opened && popover.hidden;
+  })()`);
+  if (!updatesOpened) throw new Error("Desktop shell or Updates popover failed: " + consoleErrors.join("\n"));
+  pass("Desktop sidebar loaded and top bar version opens and closes Updates");
 
   // Check initial shell + populated connected agent + Overview panel + nav icons
   const init = await ev(`({

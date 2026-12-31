@@ -457,14 +457,16 @@
       if (sessionSelect) wsWrap.appendChild(sessionSelect);
 
       var topbarRight = el("div", { class: "shell-topbar-right" }, [wsWrap]);
-      ["live", "version-pill", "update-pill"].forEach(function (id) {
-        var pill = $(id);
+      // Keep references while the top bar is outside the document.
+      var versionPillEl = $("version-pill");
+      var updatePillEl = $("update-pill");
+      [$("live"), versionPillEl, updatePillEl].forEach(function (pill) {
         if (pill) topbarRight.appendChild(pill);
       });
       topbarRight.appendChild(detailsToggleBtn);
 
       var updates = $("updates-popover");
-      var triggers = [$("version-pill"), $("update-pill")];
+      var triggers = [versionPillEl, updatePillEl].filter(Boolean);
       var opener;
       function toggleUpdates(open) {
         updates.hidden = !open;
@@ -500,7 +502,6 @@
       ]);
 
       // Hide #update-pill unless an update is actually available or active/failed
-      var updatePillEl = $("update-pill");
       function syncUpdatePillVisibility() {
         if (!updatePillEl) return;
         var txt = (updatePillEl.textContent || "").trim().toLowerCase();
@@ -5711,8 +5712,8 @@
           syncServersInfo();
         }
       }, 3000);
-    } catch (_) {
-      // Never throw unhandled errors on startup
+    } catch (error) {
+      console.error("Desktop shell initialization failed", error);
     }
   }
 
