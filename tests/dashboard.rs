@@ -87,7 +87,8 @@ async fn ui_serves_html_dashboard() {
     assert!(body.contains(">Tools<"));
     assert!(body.contains("escapeHtml"));
     assert!(body.contains("Auto-update"));
-    assert!(body.contains("Check / Install Update"));
+    assert!(body.contains("Check for updates"));
+    assert!(body.contains("Install update &amp; restart"));
     assert!(body.contains("/api/update/status"));
     assert!(body.contains("Record as Skill"));
     assert!(body.contains("Ask before risky actions"));
@@ -221,6 +222,33 @@ async fn dashboard_api_covers_sessions_vfs_snapshots_activity_demo_adapters() {
     assert_eq!(status, 200);
     let snaps: Value = serde_json::from_str(&body).unwrap();
     assert!(!snaps["snapshots"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn events_stream_ends_when_companion_requests_shutdown() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use osminiai::companion::CompanionHub;
+    use osminiai::updater::UpdateHub;
+    use tower::ServiceExt;
+
+    let (dir, kernel) = boot().await;
+    let home = dir.path().to_path_buf();
+    let (hub, _) = CompanionHub::new(home.clone(), false);
+    let app = osminiai::server::router_with(kernel, hub.clone(), UpdateHub::new(home, false));
+    let request = Request::get("/v1/events").body(Body::empty()).unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let body = to_bytes(response.into_body(), usize::MAX);
+    tokio::pin!(body);
+    assert!(tokio::time::timeout(Duration::from_millis(25), &mut body)
+        .await
+        .is_err());
+    hub.request_shutdown();
+    tokio::time::timeout(Duration::from_millis(500), body)
+        .await
+        .expect("shutdown must wake a pending SSE read")
+        .unwrap();
 }
 
 #[tokio::test]
@@ -481,7 +509,7 @@ async fn companion_and_shutdown_endpoints_are_localhost_controls() {
 }
 
 #[tokio::test]
-async fn shutdown_endpoint_stops_ui_server() {
+async fn shutdown_endpoint_stops_ui_server_with_open_events_stream() {
     let dir = tempdir().unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -599,6 +627,9 @@ async fn shutdown_endpoint_stops_ui_server() {
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("stale discovery file"));
 
+    let events = reqwest::get(format!("{good}/v1/events")).await.unwrap();
+    assert_eq!(events.headers()["content-type"], "text/event-stream");
+    let started = std::time::Instant::now();
     let stopped = reqwest::Client::new()
         .post(format!("http://127.0.0.1:{port}/api/shutdown"))
         .send()
@@ -606,6 +637,10 @@ async fn shutdown_endpoint_stops_ui_server() {
         .unwrap();
     assert_eq!(stopped.status().as_u16(), 200);
 
+    tokio::time::timeout(Duration::from_secs(1), events.bytes())
+        .await
+        .expect("activity stream stayed open during shutdown")
+        .unwrap();
     let mut exited = false;
     for _ in 0..40 {
         if child.try_wait().unwrap().is_some() {
@@ -618,6 +653,7 @@ async fn shutdown_endpoint_stops_ui_server() {
         let _ = child.kill().await;
     }
     assert!(exited, "shutdown endpoint did not stop osminiai");
+    assert!(started.elapsed() < Duration::from_millis(2400));
     assert!(!workspace.exists());
     assert!(user.exists(), "another process owns this file");
 }

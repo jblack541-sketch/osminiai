@@ -192,10 +192,20 @@
       <label class="muted" for="session">Workspace</label>
       <select id="session"></select>
       <span id="live" class="pill">Connecting…</span>
-      <span id="version-pill" class="pill off">Version</span>
-      <span id="update-pill" class="pill off shell-update-hidden" hidden>Updates</span>
+      <button id="version-pill" class="pill off" title="Check for updates" aria-controls="updates-popover" aria-expanded="false">Version</button>
+      <button id="update-pill" class="pill off shell-update-hidden" aria-controls="updates-popover" aria-expanded="false" hidden>Updates</button>
     </div>
   </header>
+  <div id="updates-popover" role="dialog" aria-label="Updates" tabindex="-1" hidden>
+          <h2>Updates</h2>
+          <strong id="pop-update-version"></strong>
+          <p id="pop-update-status" class="muted" role="status"></p>
+          <div class="row">
+            <button id="pop-check-update">Check for updates</button>
+            <button class="primary" id="pop-install-update" hidden>Install update &amp; restart</button>
+            <label class="check"><input type="checkbox" id="pop-auto-update"> Auto-update</label>
+          </div>
+  </div>
   <div class="layout">
     <nav>
       <button data-panel="overview" class="active">Overview</button>
@@ -570,10 +580,12 @@
         <div class="card" style="margin-top:14px">
           <h2>Updates</h2>
           <p class="muted">OSminiAI can check for a newer version, confirm the download is authentic, and install it for you. Command-line tools such as MCP stay on the version you started.</p>
+          <strong id="update-version"></strong>
+          <p id="update-status" class="muted" role="status"></p>
           <div class="row">
+            <button id="check-update">Check for updates</button>
+            <button class="primary" id="install-update" hidden>Install update &amp; restart</button>
             <label class="check"><input type="checkbox" id="auto-update"> Auto-update</label>
-            <button class="primary" id="check-update">Check / Install Update</button>
-            <span id="update-status" class="muted"></span>
           </div>
         </div>
         <div class="card" style="margin-top:14px">
@@ -2204,47 +2216,31 @@ $("bot-input").addEventListener("keydown", event => {
     }
 
     let updateRequestSeq = 0, updateAppliedSeq = 0;
+    const updateViews = ["", "pop-"];
+    let pendingUpdate = false;
     async function loadUpdate() {
       const seq = ++updateRequestSeq;
       const data = await api("/api/update/status");
       if (seq < updateAppliedSeq) return;
       updateAppliedSeq = seq;
-      $("version-pill").textContent = "v" + (data.current_version || "");
-      $("version-pill").className = "pill off";
+      const version = "v" + data.current_version;
+      $("version-pill").textContent = version;
       const pill = $("update-pill");
-      const status = $("update-status");
-      const button = $("check-update");
-      $("auto-update").checked = !!data.auto_update;
-      status.textContent = data.message || "";
-      if (data.phase === "checking" || data.phase === "downloading" || data.phase === "verifying" || data.phase === "installing" || data.phase === "restarting") {
-        pill.textContent = data.message || "Updating…";
-        pill.className = "pill warn";
-        button.disabled = true;
-        button.textContent = "Working…";
-      } else if (data.update_available) {
-        pill.textContent = "Update v" + (data.latest_version || "") + " available";
-        pill.className = "pill warn";
-        button.disabled = false;
-        button.textContent = "Update Now";
-      } else if (data.phase === "failed") {
-        pill.textContent = "Update check failed";
-        pill.className = "pill bad";
-        button.disabled = false;
-        button.textContent = "Check / Install Update";
-      } else if (data.phase === "up_to_date") {
-        pill.textContent = "Up to date";
-        pill.className = "pill";
-        button.disabled = false;
-        button.textContent = "Check / Install Update";
-      } else {
-        pill.textContent = "Updates";
-        pill.className = "pill off";
-        button.disabled = false;
-        button.textContent = "Check / Install Update";
-      }
-      // Derive visibility from the server state on every poll, including the first one after a refresh.
-      const showUpdate = ["downloading", "verifying", "installing", "restarting", "failed"].includes(data.phase)
-        || (!!data.update_available && data.phase !== "checking");
+      const busy = ["checking", "downloading", "verifying", "installing", "restarting"].includes(data.phase);
+      const failed = data.phase === "failed";
+      const showUpdate = busy || failed || !!data.update_available;
+      const latest = data.latest_version ? " · Latest v" + data.latest_version : "";
+      updateViews.forEach(prefix => {
+        $(prefix + "update-version").textContent = "OSminiAI " + version + latest;
+        $(prefix + "update-status").textContent = data.error || data.message || "Ready to check";
+        $(prefix + "auto-update").checked = !!data.auto_update;
+        $(prefix + "check-update").disabled = busy || pendingUpdate;
+        $(prefix + "install-update").disabled = busy || pendingUpdate;
+        $(prefix + "install-update").hidden = !data.update_available;
+      });
+      pill.className = "pill " + (failed ? "bad" : "warn");
+      pill.textContent = failed ? "Update failed" : busy ? data.message || "Updating…"
+        : data.update_available ? "Update v" + data.latest_version + " available" : "Updates";
       pill.dataset.updateVisible = showUpdate ? "true" : "false";
       pill.hidden = !showUpdate;
       pill.classList.toggle("shell-update-hidden", !showUpdate);
@@ -4287,40 +4283,37 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
         toast(err.message);
       }
     });
-    $("auto-update").addEventListener("change", async (ev) => {
-      try {
-        await api("/api/update/config", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ auto_update: ev.target.checked })
-        });
-        await loadUpdate();
-      } catch (err) {
-        toast(err.message);
-      }
-    });
-    $("check-update").addEventListener("click", async () => {
-      const button = $("check-update");
-      button.disabled = true;
-      try {
-        const current = await api("/api/update/status");
-        if (current.update_available) {
-          $("update-status").textContent = "Installing the new version…";
-          await api("/api/update/install", { method: "POST" });
-        } else {
-          $("update-status").textContent = "Checking for updates…";
-          const checked = await api("/api/update/check", { method: "POST" });
-          if (checked.update_available) {
-            $("update-status").textContent = "Installing the new version…";
-            await api("/api/update/install", { method: "POST" });
-          }
+    async function runUpdate(endpoint, options = {}) {
+      pendingUpdate = true;
+      updateAppliedSeq = ++updateRequestSeq;
+      updateViews.forEach(prefix => {
+        $(prefix + "check-update").disabled = true;
+        $(prefix + "install-update").disabled = true;
+        $(prefix + "auto-update").disabled = true;
+        if (endpoint !== "/api/update/config") {
+          $(prefix + "update-status").textContent = endpoint === "/api/update/check" ? "Checking for updates…" : "Downloading…";
         }
-        await loadUpdate();
+      });
+      try {
+        await api(endpoint, { method: "POST", ...options });
       } catch (err) {
-        $("update-status").textContent = err.message;
+        updateViews.forEach(prefix => $(prefix + "update-status").textContent = err.message);
         toast(err.message);
-        button.disabled = false;
+      } finally {
+        pendingUpdate = false;
+        updateViews.forEach(prefix => $(prefix + "auto-update").disabled = false);
+        await loadUpdate().catch(() => {
+          updateViews.forEach(prefix => $(prefix + "check-update").disabled = false);
+        });
       }
+    }
+    updateViews.forEach(prefix => {
+      $(prefix + "check-update").onclick = () => runUpdate("/api/update/check");
+      $(prefix + "install-update").onclick = () => runUpdate("/api/update/install");
+      $(prefix + "auto-update").onchange = ev => runUpdate("/api/update/config", {
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ auto_update: ev.target.checked })
+      });
     });
     $("stop-osminiai").addEventListener("click", async () => {
       if (!confirm("Stop OSminiAI on this computer?")) return;

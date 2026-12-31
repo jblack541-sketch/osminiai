@@ -9,7 +9,7 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
-use futures_util::stream::{self, Stream};
+use futures_util::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -369,6 +369,10 @@ pub async fn events_sse(
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
+    });
+    let mut shutdown = state.companion.subscribe_shutdown();
+    let stream = stream.take_until(async move {
+        let _ = shutdown.wait_for(|stopped| *stopped).await;
     });
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }

@@ -2,6 +2,7 @@
 # $path is the job file written by the updater.
 $ErrorActionPreference = 'Stop'
 $job = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path))
+[IO.File]::Delete($path)
 $log = [IO.Path]::Combine([IO.Path]::GetDirectoryName($job.exe), 'osminiai-update.log')
 function LogMessage($message) {
     try {
@@ -39,6 +40,11 @@ try {
             $start.FileName = $job.exe
             $start.Arguments = [string]$job.arguments
             if ($job.cwd) { $start.WorkingDirectory = [string]$job.cwd }
+            if ($job.env) {
+                foreach ($entry in $job.env.PSObject.Properties) {
+                    $start.EnvironmentVariables[$entry.Name] = [string]$entry.Value
+                }
+            }
             $started = [Diagnostics.Process]::Start($start)
             Start-Sleep -Milliseconds 1500
             if ($started -and -not $started.HasExited) {

@@ -57,6 +57,7 @@ mod windows_desktop {
     use osminiai::kernel::Kernel;
     use osminiai::server::{serve_with, ServeOptions};
     use std::sync::mpsc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
     use tao::dpi::{LogicalSize, PhysicalPosition};
@@ -104,6 +105,9 @@ mod windows_desktop {
         let owner_script = osminiai::desktop_owner_setup();
         let (ready_tx, ready_rx) = mpsc::channel();
         let home_for_server = home.clone();
+        let server_stopped = Arc::new(AtomicBool::new(false));
+        let stopped = server_stopped.clone();
+        let server_proxy = proxy.clone();
         std::thread::Builder::new()
             .name("osminiai-desktop-server".into())
             .spawn(move || {
@@ -149,6 +153,9 @@ mod windows_desktop {
                     )
                     .await;
                     shutdown.shutdown_warm_browser().await;
+                    drop(shutdown);
+                    stopped.store(true, Ordering::Release);
+                    let _ = server_proxy.send_event(UserEvent::Quit);
                     if let Err(err) = result {
                         eprintln!("OSminiAI-Desktop server stopped: {err}");
                     }
@@ -211,7 +218,7 @@ mod windows_desktop {
             // A busy computer can make one check slow. Quitting on that closed the
             // app, and any sign-in with it, so only give up after many in a row.
             let mut failed = 0;
-            loop {
+            while !server_stopped.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(250));
                 let Ok(client) = client.as_ref() else { break };
                 match client
@@ -222,6 +229,9 @@ mod windows_desktop {
                     _ => failed += 1,
                 }
                 if failed >= 20 {
+                    if server_stopped.load(Ordering::Acquire) {
+                        break;
+                    }
                     super::note("stopped: the local server no longer answers");
                     let _ = quit_proxy.send_event(UserEvent::Quit);
                     break;

@@ -25,8 +25,8 @@ android {
         applicationId = "org.osminiai.mini"
         minSdk = 26
         targetSdk = 35
-        versionCode = 22
-        versionName = "1.9.22"
+        versionCode = 23
+        versionName = "1.9.23"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

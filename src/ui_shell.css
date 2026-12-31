@@ -2177,8 +2177,6 @@ body.shell-ready.view-chat #bot-submit {
     grid-template-columns: minmax(0, 1fr);
   }
   #shell-topbar .shell-ws-wrap label,
-  #shell-topbar #version-pill,
-  #shell-topbar #update-pill,
   #shell-topbar-sub {
     display: none;
   }
@@ -3183,3 +3181,31 @@ body.shell-ready.view-chat #bot-thread article p {
   font-size: 12px !important;
   flex-shrink: 0;
 }
+
+#shell-topbar #version-pill, #shell-topbar #update-pill {
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 24vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#version-pill::after { content: " ▾"; }
+#shell-topbar #version-pill:hover, #version-pill[aria-expanded="true"],
+#shell-topbar #update-pill:hover { border-color: var(--emerald); color: var(--text); }
+#updates-popover {
+  position: fixed;
+  right: 12px;
+  z-index: 1000;
+  width: min(350px, calc(100vw - 24px));
+  max-height: calc(100vh - 80px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 18px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+}
+#updates-popover h2 { margin: 0 0 10px; }
+#updates-popover .row { flex-direction: column; align-items: stretch; }
+#updates-popover[hidden], button[id$="install-update"][hidden] { display: none !important; }

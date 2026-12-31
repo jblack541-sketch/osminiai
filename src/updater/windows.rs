@@ -350,29 +350,12 @@ impl Batch {
                 })
             })
             .collect::<Vec<_>>();
-        let arguments = std::env::args_os()
-            .skip(1)
-            .map(|arg| {
-                let mut quoted = String::from("\"");
-                let mut slashes = 0;
-                for c in arg.to_string_lossy().chars() {
-                    if c == '\\' {
-                        slashes += 1;
-                        continue;
-                    }
-                    quoted.push_str(&"\\".repeat(if c == '"' { 2 * slashes + 1 } else { slashes }));
-                    quoted.push(c);
-                    slashes = 0;
-                }
-                quoted.push_str(&"\\".repeat(2 * slashes));
-                quoted.push('"');
-                quoted
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
         let exe = std::env::current_exe()?;
-        let cwd = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-        let job = json!({"repairFailure":self.repair_failure,"files":files,"parent":std::process::id(),"exe":exe,"restart":relaunch,"arguments":arguments,"cwd":cwd});
+        let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+        let mut job = relaunch_job(&exe, &args, |key| std::env::var(key).ok());
+        job["repairFailure"] = json!(self.repair_failure);
+        job["files"] = json!(files);
+        job["restart"] = json!(relaunch);
         let shell =
             PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
                 .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");

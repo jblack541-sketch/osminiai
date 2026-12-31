@@ -335,6 +335,9 @@ pub fn run(note: fn(&str)) -> osminiai::Result<()> {
     let owner_script = osminiai::desktop_owner_setup();
     let (ready_tx, ready_rx) = mpsc::channel();
     let home_for_server = home.clone();
+    let server_stopped = Arc::new(AtomicBool::new(false));
+    let stopped = server_stopped.clone();
+    let server_proxy = proxy.clone();
     std::thread::Builder::new()
         .name("osminiai-desktop-server".into())
         .spawn(move || {
@@ -380,6 +383,9 @@ pub fn run(note: fn(&str)) -> osminiai::Result<()> {
                 )
                 .await;
                 shutdown.shutdown_warm_browser().await;
+                drop(shutdown);
+                stopped.store(true, Ordering::Release);
+                let _ = server_proxy.send_event(UserEvent::Quit);
                 if let Err(err) = result {
                     eprintln!("osminiai-desktop server stopped: {err}");
                 }
@@ -594,7 +600,7 @@ pub fn run(note: fn(&str)) -> osminiai::Result<()> {
             .timeout(Duration::from_secs(5))
             .build();
         let mut failed = 0;
-        loop {
+        while !server_stopped.load(Ordering::Acquire) {
             std::thread::sleep(Duration::from_millis(250));
             let Ok(client) = client.as_ref() else { break };
             match client
@@ -605,6 +611,9 @@ pub fn run(note: fn(&str)) -> osminiai::Result<()> {
                 _ => failed += 1,
             }
             if failed >= 20 {
+                if server_stopped.load(Ordering::Acquire) {
+                    break;
+                }
                 note("stopped: the local server no longer answers");
                 let _ = quit_proxy.send_event(UserEvent::Quit);
                 break;

@@ -162,6 +162,11 @@ try {
                 $start.UseShellExecute = $false
                 $start.FileName = $job.exe
                 $start.Arguments = $job.arguments
+                if ($job.env) {
+                    foreach ($entry in $job.env.PSObject.Properties) {
+                        $start.EnvironmentVariables[$entry.Name] = [string]$entry.Value
+                    }
+                }
                 if ($job.cwd) { $start.WorkingDirectory = $job.cwd } else { $start.WorkingDirectory = [IO.Path]::GetDirectoryName($job.exe) }
                 $process = [Diagnostics.Process]::Start($start)
                 Start-Sleep -Milliseconds 1500

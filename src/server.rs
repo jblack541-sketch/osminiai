@@ -398,6 +398,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
     let idle_timeout_secs = opts.idle_timeout_secs;
     let shutdown_kernel = kernel;
     let shutdown_signin = signin;
+    let (draining, drain_started) = tokio::sync::oneshot::channel();
     let shutdown = async move {
         loop {
             if *shutdown_rx.borrow() {
@@ -428,11 +429,23 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
         shutdown_kernel.processes().stop_all();
         crate::modal_jobs::cancel_all_for_shutdown();
         crate::comfy_launcher::stop_managed_comfyui();
+        let _ = draining.send(());
     };
-    let result = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|e| crate::error::OsMiniError::Other(e.to_string()));
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+            .with_graceful_shutdown(shutdown),
+    );
+    tokio::pin!(server);
+    // Allow the install response to flush without waiting indefinitely for clients.
+    let result = tokio::select! {
+        result = &mut server => result,
+        _ = drain_started => {
+            tokio::time::timeout(std::time::Duration::from_secs(2), server)
+                .await
+                .unwrap_or(Ok(()))
+        }
+    }
+    .map_err(|e| crate::error::OsMiniError::Other(e.to_string()));
     hub.request_shutdown();
     crate::companion::launch::shutdown(&hub);
     hub.remote().stop().await;

@@ -463,6 +463,37 @@
       });
       topbarRight.appendChild(detailsToggleBtn);
 
+      var updates = $("updates-popover");
+      var triggers = [$("version-pill"), $("update-pill")];
+      var opener;
+      function toggleUpdates(open) {
+        updates.hidden = !open;
+        triggers.forEach(function (button) {
+          button.setAttribute("aria-expanded", String(open));
+        });
+        if (open) {
+          updates.style.top = topbar.getBoundingClientRect().bottom + 6 + "px";
+          updates.focus();
+        }
+      }
+      triggers.forEach(function (button) {
+        button.addEventListener("click", function () {
+          opener = button;
+          toggleUpdates(updates.hidden);
+        });
+      });
+      document.addEventListener("click", function (event) {
+        if (!updates.hidden && !updates.contains(event.target) && !triggers.includes(event.target)) {
+          toggleUpdates(false);
+        }
+      });
+      document.addEventListener("keydown", function (event) {
+        if (!updates.hidden && event.key === "Escape") {
+          toggleUpdates(false);
+          (opener.hidden ? triggers[0] : opener).focus();
+        }
+      });
+
       var topbar = el("div", { id: "shell-topbar" }, [
         el("div", { class: "shell-topbar-left" }, [mobileMenuBtn, topbarAvatar, topbarTitle, topbarSub]),
         topbarRight

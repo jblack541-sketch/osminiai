@@ -126,6 +126,7 @@ pub struct ReleaseInfo {
     pub asset_url: String,
     pub checksums_url: String,
     pub newer: bool,
+    local_api: Option<reqwest::Url>,
 }
 
 #[derive(Clone)]
@@ -655,7 +656,8 @@ pub fn verify_archive_sha256(bytes: &[u8], expected: &str) -> Result<()> {
 }
 
 pub async fn fetch_latest_release(api_url: &str) -> Result<ReleaseInfo> {
-    let client = check_client()?;
+    let local_api = local_update_api(api_url);
+    let client = update_client(api_url, local_api.as_ref(), CHECK_TIMEOUT_SECS)?;
     let response = client
         .get(api_url)
         .header("Accept", "application/vnd.github+json")
@@ -669,7 +671,9 @@ pub async fn fetch_latest_release(api_url: &str) -> Result<ReleaseInfo> {
         )));
     }
     let release: Value = response.json().await?;
-    resolve_release(&release)
+    let mut info = resolve_release(&release)?;
+    info.local_api = local_api;
+    Ok(info)
 }
 
 pub fn resolve_release(release: &Value) -> Result<ReleaseInfo> {
@@ -712,6 +716,7 @@ pub fn resolve_release(release: &Value) -> Result<ReleaseInfo> {
         OsMiniError::NotFound("the latest release does not include SHA256SUMS.txt".into())
     })?;
     Ok(ReleaseInfo {
+        local_api: None,
         newer: is_newer_version(&version, current_version()),
         version,
         tag: tag.to_string(),
@@ -738,7 +743,7 @@ where
         UpdatePhase::Downloading,
         format!("Downloading OSminiAI v{}...", info.version),
     );
-    let checksums = download_bytes(&info.checksums_url).await?;
+    let checksums = download_bytes(&info.checksums_url, info.local_api.as_ref()).await?;
     let checksums_text = String::from_utf8_lossy(&checksums);
     let expected = parse_sha256sums(&checksums_text, &info.asset_name).ok_or_else(|| {
         OsMiniError::Invalid(format!(
@@ -746,7 +751,7 @@ where
             info.asset_name
         ))
     })?;
-    let archive_bytes = download_bytes(&info.asset_url).await?;
+    let archive_bytes = download_bytes(&info.asset_url, info.local_api.as_ref()).await?;
     progress(
         UpdatePhase::Verifying,
         "Checking the download is authentic...".into(),
@@ -758,9 +763,8 @@ where
     Ok(DownloadedArchive { archive_path })
 }
 
-async fn download_bytes(url: &str) -> Result<Vec<u8>> {
-    check_download_url(url)?;
-    let client = download_client()?;
+async fn download_bytes(url: &str, local_api: Option<&reqwest::Url>) -> Result<Vec<u8>> {
+    let client = update_client(url, local_api, DOWNLOAD_TIMEOUT_SECS)?;
     let response = client.get(url).send().await?;
     if !response.status().is_success() {
         return Err(OsMiniError::Other(format!(
@@ -784,35 +788,28 @@ async fn download_bytes(url: &str) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 
-fn check_download_url(url: &str) -> Result<()> {
-    if url.starts_with("https://") {
-        return Ok(());
-    }
-    if url.starts_with("http://127.0.0.1")
-        || url.starts_with("http://localhost")
-        || url.starts_with("http://[::1]")
-    {
-        return Ok(());
-    }
-    Err(OsMiniError::Invalid(format!(
-        "refusing to download an update from {url}"
-    )))
+fn local_update_api(api: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(api).ok()?;
+    (url.scheme() == "http"
+        && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
+    .then_some(url)
 }
 
-fn check_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+fn update_client(url: &str, local_api: Option<&reqwest::Url>, timeout: u64) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder()
         .user_agent(format!("OSminiAI/{}", current_version()))
-        .timeout(Duration::from_secs(CHECK_TIMEOUT_SECS))
-        .connect_timeout(Duration::from_secs(CHECK_CONNECT_TIMEOUT_SECS))
-        .build()?)
-}
-
-fn download_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent(format!("OSminiAI/{}", current_version()))
-        .timeout(Duration::from_secs(DOWNLOAD_TIMEOUT_SECS))
-        .connect_timeout(Duration::from_secs(CHECK_CONNECT_TIMEOUT_SECS))
-        .build()?)
+        .timeout(Duration::from_secs(timeout))
+        .connect_timeout(Duration::from_secs(CHECK_CONNECT_TIMEOUT_SECS));
+    // Only an explicitly selected loopback API can authorize HTTP on its own origin.
+    if let (Some(api), Some(target)) = (local_api, local_update_api(url)) {
+        if api.origin() == target.origin() {
+            return Ok(builder.no_proxy().redirect(reqwest::redirect::Policy::none()).build()?);
+        }
+    }
+    if !url.starts_with("https://") {
+        return Err(OsMiniError::Invalid(format!("refusing insecure update URL {url}")));
+    }
+    Ok(builder.https_only(true).build()?)
 }
 
 pub fn extract_osminiai_binary(archive: &Path, dest: &Path) -> Result<PathBuf> {
@@ -1420,21 +1417,58 @@ pub fn spawn_relaunch(args: &[OsString]) -> Result<()> {
     }
 }
 
-#[cfg(windows)]
-fn spawn_relaunch_windows(exe: &Path, args: &[OsString]) -> Result<()> {
-    use std::os::windows::process::CommandExt;
+#[cfg(any(windows, test))]
+fn relaunch_job(exe: &Path, args: &[OsString], lookup: impl Fn(&str) -> Option<String>) -> Value {
     let arguments = args
         .iter()
-        .map(|arg| format!("\"{}\"", arg.to_string_lossy().replace('"', "\\\"")))
+        .map(|arg| {
+            let mut quoted = String::from("\"");
+            let mut slashes = 0;
+            for c in arg.to_string_lossy().chars() {
+                if c == '\\' {
+                    slashes += 1;
+                    continue;
+                }
+                quoted.push_str(&"\\".repeat(if c == '"' { 2 * slashes + 1 } else { slashes }));
+                quoted.push(c);
+                slashes = 0;
+            }
+            quoted.push_str(&"\\".repeat(2 * slashes));
+            quoted.push('"');
+            quoted
+        })
         .collect::<Vec<_>>()
         .join(" ");
     let cwd = exe.parent().unwrap_or_else(|| Path::new("."));
-    let job = serde_json::json!({
+    let mut job = serde_json::json!({
         "parent": std::process::id(),
         "exe": exe,
         "arguments": arguments,
         "cwd": cwd,
     });
+    for key in ["OSMINIAI_HOME", "OSMINIAI_UPDATE_API"] {
+        if let Some(value) = lookup(key) {
+            job["env"][key] = Value::String(value);
+        }
+    }
+    job
+}
+
+#[cfg(windows)]
+fn spawn_relaunch_windows(exe: &Path, args: &[OsString]) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let log = |message: &str| {
+        if let Ok(mut file) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(exe.with_file_name("osminiai-update.log"))
+        {
+            let _ = writeln!(file, "relaunch pid={} {message}", std::process::id());
+        }
+    };
+    let job = relaunch_job(exe, args, |key| std::env::var(key).ok());
     let path = std::env::temp_dir().join(format!("osminiai-relaunch-{}.json", std::process::id()));
     fs::write(&path, job.to_string())?;
     let script = format!(
@@ -1464,23 +1498,66 @@ fn spawn_relaunch_windows(exe: &Path, args: &[OsString]) -> Result<()> {
                 .collect::<Vec<_>>(),
         )
     };
-    std::process::Command::new(shell)
-        .creation_flags(0x08000000)
-        .env("OSMINIAI_WORKER", &encoded)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-EncodedCommand",
-            &launcher,
-        ])
-        .spawn()
-        .map_err(|err| {
-            OsMiniError::Other(format!(
-                "OSminiAI installed the update but could not restart automatically ({err}). Start OSminiAI again."
-            ))
-        })?;
+    const NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED: u32 = 0x0000_0008;
+    const BREAKAWAY: u32 = 0x0100_0000;
+    let command = |script: &str, flags| {
+        let mut cmd = Command::new(&shell);
+        cmd.creation_flags(flags)
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd
+    };
+    let error_path = path.with_extension("error");
+    let launch = || -> std::io::Result<()> {
+        let mut child = command(&launcher, NO_WINDOW)
+            .env("OSMINIAI_WORKER", &encoded)
+            .env("OSMINIAI_LAUNCH_ERROR", &error_path)
+            .spawn()?;
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                if status.success() {
+                    return Ok(());
+                }
+                let reason = fs::read_to_string(&error_path).unwrap_or_else(|_| status.to_string());
+                return Err(std::io::Error::other(reason));
+            }
+            if start.elapsed() >= Duration::from_secs(8) {
+                let _ = child.kill();
+                return Err(std::io::Error::other("WMI launch timed out"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let result = launch();
+    let _ = fs::remove_file(error_path);
+    match result {
+        Ok(()) => log("scheduled via WMI"),
+        Err(err) => {
+            log(&format!("WMI failed ({err}), trying detached launch"));
+            let direct = |flags| command(&encoded, NO_WINDOW | DETACHED | flags).spawn();
+            let child = direct(BREAKAWAY).or_else(|err| {
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    direct(0)
+                } else {
+                    Err(err)
+                }
+            });
+            match child {
+                Ok(worker) => log(&format!("scheduled detached worker {}", worker.id())),
+                Err(err) => {
+                    let _ = fs::remove_file(path);
+                    log(&format!("detached launch failed: {err}"));
+                    return Err(OsMiniError::Other(format!(
+                        "Update installed. Start OSminiAI again because restart failed ({err})."
+                    )));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1557,6 +1634,32 @@ pub fn write_tar_gz_with_binary(path: &Path, binary_name: &str, bytes: &[u8]) ->
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn relaunch_job_forwards_only_update_environment() {
+        let exe = Path::new("app/desktop.exe");
+        let job = relaunch_job(exe, &["two words".into()], |key| Some(key.to_owned()));
+        assert_eq!(job["parent"], std::process::id());
+        assert_eq!(job["exe"], "app/desktop.exe");
+        assert_eq!(job["cwd"], "app");
+        assert_eq!(job["arguments"], r#""two words""#);
+        assert_eq!(job["env"], serde_json::json!({
+            "OSMINIAI_HOME": "OSMINIAI_HOME",
+            "OSMINIAI_UPDATE_API": "OSMINIAI_UPDATE_API"
+        }));
+        assert!(relaunch_job(exe, &[], |_| None).get("env").is_none());
+    }
+
+    #[test]
+    fn http_downloads_require_the_configured_loopback_origin() {
+        let api = local_update_api("http://127.0.0.1:8888/latest").unwrap();
+        let asset = "http://127.0.0.1:8888/asset";
+        assert!(update_client(asset, Some(&api), 1).is_ok());
+        assert!(update_client(asset, None, 1).is_err());
+        assert!(update_client("http://127.0.0.1:8889/asset", Some(&api), 1).is_err());
+        assert!(local_update_api("http://127.0.0.1.example.org/latest").is_none());
+        assert!(local_update_api("http://localhost@example.org/latest").is_none());
+    }
 
     #[test]
     fn bundled_vrooom_files_are_program_files() {

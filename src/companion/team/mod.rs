@@ -927,6 +927,7 @@ async fn deliver(s: DashboardState, headers: Option<axum::http::HeaderMap>, q: I
         team.changed.send_replace(());
         return Ok(Json(json!([])));
     }
+    let mut shutdown = s.companion.subscribe_shutdown();
     let mut changed = team.changed.subscribe();
     let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.min(120));
     loop {
@@ -976,12 +977,14 @@ async fn deliver(s: DashboardState, headers: Option<axum::http::HeaderMap>, q: I
         }
         // Wake periodically for expired leases and for writes by other servers.
         let tick = (tokio::time::Instant::now() + Duration::from_secs(2)).min(until);
-        if tokio::time::timeout_at(tick, changed.changed())
-            .await
-            .is_err()
-            && tick >= until
-        {
-            return Ok(Json(json!([])));
+        tokio::select! {
+            _ = shutdown.wait_for(|stopped| *stopped) => return Ok(Json(json!([]))),
+            _ = changed.changed() => {},
+            _ = tokio::time::sleep_until(tick) => {
+                if tick >= until {
+                    return Ok(Json(json!([])));
+                }
+            }
         }
     }
 }

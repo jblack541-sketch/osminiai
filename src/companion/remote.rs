@@ -48,11 +48,16 @@ impl ListenerState {
     async fn stop(&mut self) {
         self.helper = Default::default();
         if let Some(mapping) = self.mapping.take() {
-            mapping.stop().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), mapping.stop()).await;
         }
-        if let Some(server) = self.running.take() {
+        if let Some(mut server) = self.running.take() {
             let _ = server.stop.send(true);
-            let _ = server.task.await;
+            if tokio::time::timeout(Duration::from_millis(1500), &mut server.task)
+                .await
+                .is_err()
+            {
+                server.task.abort();
+            }
         }
     }
 }
