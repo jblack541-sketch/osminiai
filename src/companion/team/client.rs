@@ -1,3 +1,7 @@
+mod doctor;
+mod health;
+pub const EXIT_STUCK: i32 = 5;
+
 use super::{context, web, Post, Upload, MAX};
 use crate::{companion::discovery, host, transfer, usage_log, OsMiniError as E, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -42,6 +46,12 @@ pub enum ContextAction {
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
+    /// Diagnose the hub connection and retry queued posts
+    Doctor {
+        /// Ask the local dashboard to re-enable an already enabled, unhealthy tailnet helper
+        #[arg(long)]
+        fix: bool,
+    },
     /// Read or configure the Team context box (available in v1.9.15)
     #[command(args_conflicts_with_subcommands = true)]
     Context {
@@ -549,6 +559,21 @@ impl Connection {
         let row = json!({"time":chrono::Utc::now(),"route":route,"attempt":f.attempts,"transient":f.transient,"error":f.message,"host":self.origin()});
         file.write_all(format!("{row}\n").as_bytes())
     }
+    fn sanitize(&self, failure: &mut Failure) {
+        if !self.token.is_empty() {
+            failure.message = failure.message.replace(&self.token, "[redacted]")
+        }
+        let lower = failure.message.to_ascii_lowercase();
+        if let Some(i) = ["authorization", "bearer ", "\"token\"", "access_token"]
+            .iter()
+            .filter_map(|s| lower.find(s))
+            .min()
+        {
+            failure.message.truncate(i);
+            failure.message.push_str("[redacted]")
+        }
+        failure.message = failure.message.chars().take(200).collect();
+    }
     fn validate(&self) -> Result<()> {
         if (!self.dashboard && self.token.trim().is_empty())
             || web(&self.url)
@@ -611,19 +636,7 @@ impl Connection {
                 Err(f) => f,
             };
             failure.attempts = attempt;
-            if !self.token.is_empty() {
-                failure.message = failure.message.replace(&self.token, "[redacted]")
-            }
-            let lower = failure.message.to_ascii_lowercase();
-            if let Some(i) = ["authorization", "bearer ", "\"token\"", "access_token"]
-                .iter()
-                .filter_map(|s| lower.find(s))
-                .min()
-            {
-                failure.message.truncate(i);
-                failure.message.push_str("[redacted]")
-            }
-            failure.message = failure.message.chars().take(200).collect();
+            self.sanitize(&mut failure);
             let _ = self.log(route, &failure);
             let left = limit.saturating_sub(start.elapsed());
             if !failure.transient || left.is_zero() {
@@ -1355,7 +1368,13 @@ pub enum InboxAction {
         confirm_permanent: bool,
     },
 }
-async fn manage(home: &Path, c: &Connection, action: InboxAction, yes: bool) -> Result<()> {
+async fn manage(
+    home: &Path,
+    c: &Connection,
+    action: InboxAction,
+    yes: bool,
+    machine: bool,
+) -> Result<()> {
     use std::io::Write;
     let mut output = None;
     let (op, body) = match action {
@@ -1422,7 +1441,14 @@ async fn manage(home: &Path, c: &Connection, action: InboxAction, yes: bool) -> 
     } else {
         None
     };
-    let mut response = c.request(&format!("inbox/{op}"), &body, 60).await?;
+    let bot = body["bot"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| c.known_bot());
+    let result = c
+        .call(&format!("inbox/{op}"), Some(body), 60, budget())
+        .await;
+    let (mut response, sent) = c.connected(result, machine, bot.as_deref()).await?;
     if let Some((mut tmp, path)) = destination {
         let items = response["items"].take();
         let rows = items
@@ -1432,9 +1458,15 @@ async fn manage(home: &Path, c: &Connection, action: InboxAction, yes: bool) -> 
             writeln!(tmp, "{row}")?
         }
         tmp.persist(&path).map_err(|e| e.error)?;
-        response = json!({"count":rows.len(),"path":path});
+        response["count"] = json!(rows.len());
+        response["path"] = json!(path);
+        response.as_object_mut().unwrap().remove("items");
     }
+    let stuck = c.inspect(&mut response, machine, sent)?;
     println!("{response}");
+    if stuck {
+        std::process::exit(EXIT_STUCK)
+    }
     Ok(())
 }
 fn host_connection(home: &Path) -> Connection {
@@ -1653,8 +1685,13 @@ impl Connection {
     async fn submit(&self, post: Post, explicit_home: bool) -> Result<Value> {
         let failure = match self.deliver(&post, budget()).await {
             Ok(v) => return Ok(v),
-            Err(f) if f.transient => f,
-            Err(f) => return Err(f.into()),
+            Err(f) => {
+                self.note(Some(&f));
+                if !f.transient {
+                    return Err(f.into());
+                }
+                f
+            }
         };
         let host = self.origin();
         let result = edit_queue(&self.home, |items| {
@@ -1691,13 +1728,17 @@ impl Connection {
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
         let mut sent = 0;
-        for entry in read_queue(&self.home)? {
-            if entry.host != self.origin() {
-                continue;
-            }
+        let origin = self.origin();
+        for entry in read_queue(&self.home)?
+            .into_iter()
+            .filter(|i| i.host == origin)
+            .take(if quick { 20 } else { usize::MAX })
+        {
             let result = self
                 .deliver(&entry.post, if quick { Duration::ZERO } else { budget() })
                 .await;
+            self.note(result.as_ref().err());
+            let failed = result.is_err();
             edit_queue(&self.home, |items| {
                 if let Some(i) = items.iter().position(|item| item.id == entry.id) {
                     match result {
@@ -1712,10 +1753,13 @@ impl Connection {
                     }
                 }
             })?;
+            if failed && quick {
+                break;
+            }
         }
         Ok(sent)
     }
-    async fn watch(&self) -> Result<()> {
+    async fn watch(&self, sent: &mut usize) -> Result<()> {
         let lock = lockfile(&self.home, "team-outbox.lock")?;
         match lock.try_lock() {
             Ok(()) => (),
@@ -1723,8 +1767,11 @@ impl Connection {
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
         }
         loop {
-            self.flush(true).await?;
-            if read_queue(&self.home)?.is_empty() {
+            *sent += self.flush(true).await?;
+            if let Some(bot) = self.known_bot() {
+                let _ = health::maybe_send_heartbeat(&self.home, self, &bot).await;
+            }
+            if self.snapshot()?.queued_count == 0 {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_secs(15)).await;
@@ -1840,6 +1887,9 @@ pub async fn run(
     }
     .join("connection.json");
     match action {
+        Action::Doctor { fix } => {
+            return doctor::run(&connection(&home, &path), fix, machine).await
+        }
         Action::Context {
             action: Some(action),
             ..
@@ -1858,7 +1908,8 @@ pub async fn run(
             let query = [("since", since), ("q", search)];
             let v = c
                 .call_with_query("context", None, 0, budget(), &query)
-                .await?;
+                .await;
+            let v = c.complete(v, machine, c.known_bot().as_deref()).await?;
             if v.get("preview").is_some() {
                 return Err(E::msg("Expected a Team bot connection"));
             }
@@ -2161,14 +2212,6 @@ pub async fn run(
         }
         action => {
             let c = connection(&home, &path);
-            if !matches!(action, Action::Outbox { .. })
-                && home
-                    .join("team-outbox.json")
-                    .metadata()
-                    .is_ok_and(|m| m.len() > 2)
-            {
-                let _ = tokio::time::timeout(Duration::from_secs(2), c.flush(true)).await;
-            }
             match action {
                 Action::Outbox { action } => match action {
                     OutboxAction::List => {
@@ -2176,30 +2219,41 @@ pub async fn run(
                         let age = items.first().map_or(0, |i| {
                             (chrono::Utc::now() - i.queued_at).num_seconds().max(0)
                         });
+                        let mut v = json!({"count":items.len(),"oldest_age_secs":age});
+                        let stuck = c.inspect(&mut v, machine, 0)?;
                         if machine {
-                            println!(
-                                "{}",
-                                json!({"count":items.len(),"oldest_age_secs":age,"items":items})
-                            )
+                            v["items"] = json!(items);
+                            println!("{v}")
                         } else {
                             println!("{} queued", items.len());
                             for i in items {
                                 println!("{} {} {} {}", i.id, i.queued_at, i.host, i.last_error)
                             }
                         }
+                        if stuck {
+                            std::process::exit(EXIT_STUCK)
+                        }
                     }
-                    OutboxAction::Flush { watch: true } => {
-                        tokio::time::timeout(Duration::from_secs(900), c.watch())
-                            .await
-                            .unwrap_or(Ok(()))?
-                    }
-                    OutboxAction::Flush { watch: false } => {
-                        let sent = c.flush(false).await?;
-                        let remaining = read_queue(&home)?.len();
-                        if machine {
-                            println!("{}", json!({"sent":sent,"remaining":remaining}))
+                    OutboxAction::Flush { watch } => {
+                        let sent = if watch {
+                            let mut total = 0;
+                            tokio::time::timeout(Duration::from_secs(900), c.watch(&mut total))
+                                .await
+                                .unwrap_or(Ok(()))?;
+                            total
                         } else {
+                            c.flush(false).await?
+                        };
+                        let remaining = read_queue(&home)?.len();
+                        let mut v = json!({"sent":sent,"remaining":remaining});
+                        let stuck = c.inspect(&mut v, machine, sent)?;
+                        if machine {
+                            println!("{v}")
+                        } else if !watch {
                             println!("{sent} posted, {remaining} queued")
+                        }
+                        if stuck {
+                            std::process::exit(EXIT_STUCK)
                         }
                     }
                 },
@@ -2232,9 +2286,16 @@ pub async fn run(
                     }
                 }
                 Action::Status { message_id } => {
-                    let v = c
-                        .request("check", &json!({"message_id":message_id}), 0)
-                        .await?;
+                    let bot = c.known_bot();
+                    let result = c
+                        .call(
+                            "check",
+                            Some(json!({"message_id":message_id,"bot":bot})),
+                            0,
+                            budget(),
+                        )
+                        .await;
+                    let v = c.complete(result, machine, bot.as_deref()).await?;
                     if message_id.is_some() && !v["exists"].is_boolean() {
                         return Err(E::msg("Team status unsupported"));
                     }
@@ -2245,7 +2306,10 @@ pub async fn run(
                     set: None,
                     all: Some(mode),
                 } if mode == "list" => {
-                    let v = c.call("routes", None, 0, budget()).await?;
+                    let result = c.call("routes", None, 0, budget()).await;
+                    let v = c
+                        .complete(result, machine, c.known_bot().as_deref())
+                        .await?;
                     let bots = v["bots"]
                         .as_array()
                         .ok_or_else(|| E::msg("Team route list unsupported"))?;
@@ -2282,7 +2346,10 @@ pub async fn run(
                         }
                     } else {
                         let name = bot_name(bot, c.bot.clone())?;
-                        let r = c.request("check", &json!({"bot":name}), 0).await;
+                        let result = c
+                            .call("check", Some(json!({"bot":name})), 0, budget())
+                            .await;
+                        let r = c.complete(result, machine, Some(&name)).await;
                         let on = r.as_ref().is_ok_and(|v| v["route_outputs"] == true);
                         if machine {
                             let mut v =
@@ -2291,15 +2358,16 @@ pub async fn run(
                                 v["route_rule"] = json!(super::route_rule(&name));
                             }
                             if let Ok(resp) = &r {
+                                if let Some(n) = resp.get("outbox_flushed") {
+                                    v["outbox_flushed"] = n.clone();
+                                }
                                 if let Some(ws) = resp.get("wake_state").and_then(|s| s.as_str()) {
                                     v["wake_state"] = json!(ws);
                                     if let Some(setup) =
                                         resp.get("wake_setup").and_then(|s| s.as_str())
                                     {
                                         v["wake_setup"] = json!(setup);
-                                    } else if let Some(setup) =
-                                        super::wake::setup_hint(&name, ws)
-                                    {
+                                    } else if let Some(setup) = super::wake::setup_hint(&name, ws) {
                                         v["wake_setup"] = json!(setup);
                                     }
                                 }
@@ -2320,22 +2388,30 @@ pub async fn run(
                 Action::Inbox {
                     action: Some(action),
                     ..
-                } => return manage(&home, &c, action, yes).await,
+                } => return manage(&home, &c, action, yes, machine).await,
                 Action::Inbox { all: true, .. } => {
-                    let rows = c.request("inbox/active", &json!({}), 60).await?;
+                    let result = c.call("inbox/active", Some(json!({})), 60, budget()).await;
+                    let rows = c
+                        .complete(result, machine, c.known_bot().as_deref())
+                        .await?;
                     println!("{}", rows["items"]);
                 }
                 Action::Inbox { bot, wait, .. } => {
                     let bot = bot_name(bot, c.bot.clone())?;
-                    let rows = c
-                        .request("inbox", &json!({"bot":bot,"wait":wait}), wait)
-                        .await?;
-                    println!("{rows}");
                     let followup = if wait > 0 {
                         budget().min(Duration::from_secs(wait))
                     } else {
                         budget()
                     };
+                    let result = c
+                        .call(
+                            "inbox",
+                            Some(json!({"bot":bot,"wait":wait})),
+                            wait,
+                            followup,
+                        )
+                        .await;
+                    let (mut rows, sent) = c.connected(result, machine, Some(&bot)).await?;
                     if let Ok(v) = c.call("check", Some(json!({"bot":bot})), 0, followup).await {
                         eprintln!("route_outputs={}", v["route_outputs"])
                     }
@@ -2346,10 +2422,20 @@ pub async fn run(
                         .flatten()
                         .filter_map(|r| r["id"].as_str())
                         .collect();
-                    if !ack.is_empty() {
-                        c.call("inbox", Some(json!({"bot":bot,"ack":ack})), 0, followup)
-                            .await?;
+                    let ack_result = if ack.is_empty() {
+                        Ok(Value::Null)
+                    } else {
+                        c.call("inbox", Some(json!({"bot":bot,"ack":ack})), 0, followup).await
+                    };
+                    if let Err(f) = &ack_result {
+                        c.note(Some(f));
                     }
+                    let stuck = c.inspect(&mut rows, machine, sent)?;
+                    println!("{rows}");
+                    if stuck {
+                        std::process::exit(EXIT_STUCK)
+                    }
+                    ack_result?;
                 }
                 Action::Post {
                     bot,
@@ -2397,7 +2483,19 @@ pub async fn run(
                     });
                     attach(&mut p, link)?;
                     redact(&mut p, &crate::secrets::Store::load(&home)?)?;
-                    let v = c.submit(p, explicit_home).await?;
+                    let mut v = match c.submit(p, explicit_home).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            c.check_error(&e.to_string(), machine)?;
+                            return Err(e);
+                        }
+                    };
+                    let sent = if v["queued"] == true {
+                        0
+                    } else {
+                        c.recover().await
+                    };
+                    let stuck = c.inspect(&mut v, machine, sent)?;
                     if machine {
                         println!("{v}")
                     } else if v["queued"] == true {
@@ -2415,6 +2513,9 @@ pub async fn run(
                             v["host"].as_str().unwrap()
                         );
                         eprintln!("route_outputs={}", v["route_outputs"])
+                    }
+                    if stuck {
+                        std::process::exit(EXIT_STUCK)
                     }
                 }
                 _ => unreachable!(),

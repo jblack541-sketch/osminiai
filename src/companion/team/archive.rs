@@ -292,19 +292,20 @@ async fn read(team: Team, op: String, q: Value, headers: axum::http::HeaderMap) 
 }
 pub(crate) async fn active(
     State(s): State<DashboardState>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     headers: axum::http::HeaderMap,
 ) -> Reply {
-    read(
-        s.companion.team().clone(),
-        "active".into(),
-        json!({}),
-        headers,
-    )
-    .await
+    let team = s.companion.team();
+    let response = read(team.clone(), "active".into(), json!({}), headers).await?;
+    if let Some(bot) = query.get("bot") {
+        team.touch(bot).await?;
+    }
+    Ok(response)
 }
 pub(crate) async fn list(
     State(s): State<DashboardState>,
     Path(op): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
     headers: axum::http::HeaderMap,
 ) -> Reply {
     let q = match op.as_str() {
@@ -312,7 +313,12 @@ pub(crate) async fn list(
         "auto-clear" => Value::Null,
         _ => return Err(BAD),
     };
-    read(s.companion.team().clone(), op, q, headers).await
+    let team = s.companion.team();
+    let response = read(team.clone(), op, q, headers).await?;
+    if let Some(bot) = query.get("bot") {
+        team.touch(bot).await?;
+    }
+    Ok(response)
 }
 pub(crate) async fn action(
     State(s): State<DashboardState>,

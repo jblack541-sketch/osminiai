@@ -94,6 +94,7 @@ pub fn router_with_signin(
         .merge(crate::modal_jobs::routes())
         .merge(crate::servers::routes())
         .route("/api/team",get(team::view).post(team::settings))
+        .route("/api/team/heartbeat",post(team::heartbeat))
         .route("/api/team/check",post(team::check))
         .route("/api/team/context",get(team::context::owner))
         .route("/api/team/context-settings",post(team::context::configure))

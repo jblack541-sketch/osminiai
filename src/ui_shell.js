@@ -4493,9 +4493,14 @@
           Object.keys(t.bots).forEach(function (botName) {
             seen[botName] = true;
             var latestPost = (t.posts || []).filter(function (p) { return p.bot === botName; }).slice(-1)[0];
+            var health = (t && t.bot_health && t.bot_health[botName]) || null;
+            var stale = health && health.state === "stale";
+            var seconds = health && health.age_secs;
+            var age = seconds < 60 ? "just now" : seconds < 3600 ? Math.floor(seconds / 60) + "m ago" : Math.floor(seconds / 3600) + "h ago";
             connected.push({
               name: botName,
-              sub: latestPost ? (latestPost.needs_you ? "Needs you" : (latestPost.doing || "Connected")) : "External agent",
+              stale: stale,
+              sub: stale ? "Stale · last seen " + age : latestPost ? (latestPost.needs_you ? "Needs you" : (latestPost.doing || "Connected")) : health && health.state === "online" ? "Last seen " + age : "External agent",
               needs: !!(latestPost && latestPost.needs_you)
             });
           });
@@ -4537,7 +4542,7 @@
               el("span", { class: "shell-agent-name", text: c.name }),
               el("span", { class: "shell-agent-sub", text: c.sub })
             ]),
-            el("span", { class: "shell-status-dot" + (c.needs ? " warn" : ""), "aria-hidden": "true" })
+            el("span", { class: "shell-status-dot" + (c.needs || c.stale ? " warn" : ""), "aria-hidden": "true" })
           ]);
           connectedList.appendChild(item);
         });

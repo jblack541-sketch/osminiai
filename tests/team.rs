@@ -1341,3 +1341,240 @@ async fn join_and_connect_protect_existing_hub_and_support_replace() {
     h1.abort();
     h2.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn team_health_outage_doctor_and_recovery() {
+    use axum::{http::StatusCode, routing::post, Json, Router};
+    use serde_json::{json, Value};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], expected: i32| {
+        let out = team_command()
+            .env("OSMINIAI_USER_DIR", home.path())
+            .env("OSMINIAI_TEAM_RETRY_MS", "0")
+            .env("OSMINIAI_TEAM_STUCK_FAILURES", "2")
+            .env("OSMINIAI_BOT", "HealthBot")
+            .arg("--home")
+            .arg(home.path())
+            .arg("team")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(expected), "{args:?} {out:?}");
+        let v = serde_json::from_slice::<Value>(&out.stdout).unwrap();
+        if expected == 5 && args[0] != "doctor" {
+            assert!(String::from_utf8_lossy(&out.stderr).contains("osminiai team doctor"));
+            assert_eq!(v["health"]["stuck"], true);
+        }
+        v
+    };
+    assert_eq!(run(&["doctor"], 1)["checks"]["config"]["status"], "FAIL");
+    let offline = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    save_connection(
+        home.path(),
+        &format!("http://{}", offline.local_addr().unwrap()),
+    );
+    drop(offline);
+    let v = run(&["doctor"], 5);
+    assert_eq!(
+        v["checks"]["reachability_and_auth"]["kind"], "connection_refused",
+        "{v}"
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    save_connection(
+        home.path(),
+        &format!("http://{}", socket.local_addr().unwrap()),
+    );
+    let phase = Arc::new(AtomicUsize::new(0));
+    let posts = Arc::new(AtomicUsize::new(0));
+    let beats = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/api/team/check",
+            post({
+                let phase = phase.clone();
+                move |headers: axum::http::HeaderMap, Json(q): Json<Value>| async move {
+                    assert!(headers.contains_key("authorization"));
+                    assert_eq!(q["bot"], "HealthBot");
+                    if phase.load(Ordering::SeqCst) == 0 {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({"error":"rejected"})));
+                    }
+                    (StatusCode::OK, Json(json!({"ok":true})))
+                }
+            }),
+        )
+        .route(
+            "/api/team/heartbeat",
+            post({
+                let beats = beats.clone();
+                move |Json(q): Json<Value>| async move {
+                    assert_eq!(q, json!({"bot":"HealthBot","queued":0}));
+                    beats.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"ok":true}))
+                }
+            }),
+        )
+        .route(
+            "/api/team/post",
+            post({
+                let phase = phase.clone();
+                let posts = posts.clone();
+                move |Json(q): Json<Value>| async move {
+                    if phase.load(Ordering::SeqCst) == 0 {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error":"offline"})),
+                        );
+                    }
+                    assert_eq!(q["bot"], "HealthBot");
+                    posts.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, Json(json!({"ok":true})))
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    assert_eq!(run(&["post", "--doing", "one"], 0)["queued"], true);
+    let v = run(&["post", "--doing", "two"], 5);
+    assert_eq!(v["health"]["queued_count"], 2);
+    assert_eq!(v["health"]["last_error_kind"], "server_error");
+    run(&["outbox", "list"], 5);
+    run(&["outbox", "flush"], 5);
+    run(&["route"], 5);
+    run(&["inbox"], 5);
+    run(&["context"], 5);
+    run(&["status"], 5);
+    let v = run(&["doctor"], 1);
+    assert_eq!(v["checks"]["reachability_and_auth"]["kind"], "unauthorized");
+    phase.store(1, Ordering::SeqCst);
+    let v = run(&["status"], 0);
+    assert_eq!(v["outbox_flushed"], 2);
+    assert_eq!(posts.load(Ordering::SeqCst), 2);
+    run(&["status"], 0);
+    assert_eq!(beats.load(Ordering::SeqCst), 1);
+    assert_eq!(run(&["outbox", "list"], 0)["count"], 0);
+    phase.store(0, Ordering::SeqCst);
+    run(&["post", "--doing", "three"], 0);
+    phase.store(1, Ordering::SeqCst);
+    let v = run(&["doctor", "--fix"], 0);
+    assert_eq!(v["checks"]["reachability_and_auth"]["kind"], "ok");
+    assert_eq!(v["outbox_flushed"], 1);
+    assert_eq!(v["health"]["consecutive_failures"], 0);
+    assert_eq!(v["health"]["stuck"], false);
+    server.abort();
+}
+
+#[tokio::test]
+async fn team_host_last_seen() {
+    use serde_json::{json, Value};
+    let home = tempfile::tempdir().unwrap();
+    let mut config = osminiai::KernelConfig::new(home.path().to_owned());
+    config.memory_only = true;
+    std::fs::create_dir_all(home.path().join("team")).unwrap();
+    let history = json!({"bots":{},"messages":[],"posts":[
+        {"bot":"Historical","doing":"old","at":1,"links":[],"files":[]}
+    ]});
+    std::fs::write(home.path().join("team/history.json"), history.to_string()).unwrap();
+    let app = osminiai::server::router(osminiai::Kernel::boot(config).await.unwrap());
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let call = |path: &str, body: Option<Value>| {
+        let app = app.clone();
+        let request = Request::builder()
+            .uri(format!("/api/team{path}"))
+            .method(if body.is_some() { "POST" } else { "GET" })
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default()))
+            .unwrap();
+        async move {
+            let res = app.oneshot(request).await.unwrap();
+            assert_eq!(res.status(), 200);
+            serde_json::from_slice::<Value>(&to_bytes(res.into_body(), 1 << 20).await.unwrap())
+                .unwrap()
+        }
+    };
+    let saved = || {
+        serde_json::from_slice::<Value>(
+            &std::fs::read(home.path().join("team/history.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    for (path, q) in [
+        ("heartbeat", json!({"bot":"Beat","queued":1})),
+        ("inbox", json!({"bot":"Inbox"})),
+        ("check", json!({"bot":"Check"})),
+    ] {
+        let v = call(&format!("/{path}"), Some(q.clone())).await;
+        if path == "heartbeat" {
+            assert_eq!(v["ok"], true);
+            assert_eq!(v["bot"], "Beat");
+            assert!(v["server_time"].is_string());
+        }
+        assert!(saved()["last_seen"][q["bot"].as_str().unwrap()].is_string());
+    }
+    for path in ["inbox?bot=Get", "inbox/archive?bot=Archive"] {
+        call(&format!("/{path}"), None).await;
+    }
+    let before = saved();
+    call("/heartbeat", Some(json!({"bot":"Beat"}))).await;
+    assert_eq!(saved(), before);
+    let v = call("", None).await;
+    assert_eq!(v["bot_health"]["Historical"]["state"], "stale");
+    for name in ["Get", "Archive", "Beat", "Inbox", "Check"] {
+        assert_eq!(v["bot_health"][name]["state"], "online", "{name}");
+    }
+    assert_ne!(
+        v["bot_health"]["Beat"]["last_seen"],
+        before["last_seen"]["Beat"]
+    );
+}
+
+#[test]
+fn team_stuck_cli_without_listener() {
+    use serde_json::Value;
+    let home = tempfile::tempdir().unwrap();
+    save_connection(home.path(), "http://127.0.0.1:0");
+    for (command, code) in [
+        (vec!["post", "--doing", "first"], 0),
+        (vec!["post", "--doing", "second"], 5),
+        (vec!["status"], 5),
+        (vec!["route"], 5),
+        (vec!["inbox"], 5),
+        (vec!["context"], 5),
+        (vec!["outbox", "list"], 5),
+        (vec!["outbox", "flush"], 5),
+        (vec!["doctor"], 5),
+    ] {
+        let out = team_command()
+            .env("OSMINIAI_TEAM_RETRY_MS", "0")
+            .env("OSMINIAI_TEAM_STUCK_FAILURES", "2")
+            .env("OSMINIAI_USER_DIR", home.path())
+            .env("OSMINIAI_BOT", "Offline")
+            .arg("--home")
+            .arg(home.path())
+            .arg("team")
+            .args(&command)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{command:?} {out:?}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if command[0] == "post" {
+            assert_eq!(v["queued"], true);
+        }
+        if code == 5 {
+            assert_eq!(v["health"]["stuck"], true);
+            assert_eq!(v["health"]["queued_count"], 2);
+            if command[0] != "doctor" {
+                assert!(String::from_utf8_lossy(&out.stderr).contains("osminiai team doctor"));
+            }
+        }
+    }
+}

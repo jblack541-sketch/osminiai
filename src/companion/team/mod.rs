@@ -19,7 +19,8 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 pub(crate) use client::credentials_dir;
 pub(crate) use client::reachable;
-pub use client::{run, Action};
+pub use client::{run, Action, EXIT_STUCK};
+use chrono::{DateTime, Utc};
 /// The rule every bot follows while Route outputs to OSminiAI is on.
 pub const ROUTE_RULE: &str = "Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: \"queued\"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why.";
 pub const INSTRUCTIONS: &str = "When answering a Team message, reply only with `osminiai team post --reply-to <id>`, confirm it was posted or queued from the printed confirmation, then stop. Do not also send a copy in your own chat app. Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: \"queued\"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why. When Route outputs to OSminiAI is on and reachable, send all results, updates, questions and pictures to Team instead of your usual chat. Use --doing for text and --link for files. Forward questions and approval prompts with `osminiai team post --needs-you --question \"...\" --option A --option B` or `--approval --question \"...\" --link <url>`. Read answers from the Team chat box with team inbox.";
@@ -262,6 +263,8 @@ impl Message {
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Log {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    last_seen: BTreeMap<String, DateTime<Utc>>,
     #[serde(default)]
     archive: BTreeMap<String, (String, Option<String>)>,
     #[serde(default)]
@@ -317,6 +320,7 @@ impl Log {
                 .min_by_key(|(b, _)| last(b))
                 .map(|(b, _)| b.clone())
                 .ok_or(StatusCode::INSUFFICIENT_STORAGE)?;
+            self.last_seen.remove(&idle);
             self.routes.remove(&idle);
             self.route_notified.remove(&idle);
             self.bots.remove(&idle);
@@ -325,6 +329,7 @@ impl Log {
     }
     /// Forget a bot, its posts and its inbox. Runs are not affected.
     fn remove(&mut self, bot: &str) {
+        self.last_seen.remove(bot);
         self.routes.remove(bot);
         self.route_notified.remove(bot);
         self.receipts.retain(|_, r| r.0 != bot);
@@ -407,6 +412,7 @@ fn stamp(path: &std::path::Path) -> Stamp {
 // exclusive lock, and only the process holding owner.lock fires wakes.
 #[derive(Clone)]
 pub(crate) struct Team {
+    last_seen: Arc<Mutex<BTreeMap<String, DateTime<Utc>>>>,
     home: PathBuf,
     log: Arc<Mutex<Option<Log>>>,
     seen: Arc<Mutex<Stamp>>,
@@ -447,6 +453,7 @@ impl Team {
         Self {
             home,
             log: Arc::new(Mutex::new(log)),
+            last_seen: Default::default(),
             seen: Arc::new(Mutex::new(seen)),
             owner: Default::default(),
             focus: Default::default(),
@@ -457,6 +464,36 @@ impl Team {
             wake_limits: Default::default(),
             changed: watch::channel(()).0,
         }
+    }
+    // Keep polls newer than the durable timestamp in memory between writes.
+    fn prune_activity(&self, log: &Log) {
+        self.last_seen.lock().retain(|name, at| {
+            log.last_seen.get(name).is_some_and(|t| *t < *at)
+        });
+    }
+
+    async fn touch(&self, bot: &str) -> Result<()> {
+        if !valid_bot(bot) {
+            return Err(BAD);
+        }
+        self.refresh();
+        let at = Utc::now();
+        {
+            let guard = self.log.lock();
+            let log = guard.as_ref().ok_or(IO)?;
+            if log.last_seen.get(bot).is_some_and(|t| {
+                (at - *t).num_seconds() < 60 && *t <= at
+            }) {
+                self.last_seen.lock().insert(bot.to_owned(), at);
+                return Ok(());
+            }
+        }
+        let bot = bot.to_owned();
+        self.write(move |log| {
+            log.register(&bot)?;
+            log.last_seen.insert(bot, Utc::now());
+            Ok(())
+        }).await
     }
     fn history(&self) -> PathBuf {
         self.dir().join("history.json")
@@ -475,6 +512,7 @@ impl Team {
         else {
             return false;
         };
+        self.prune_activity(&log);
         *guard = Some(log);
         *seen = now;
         drop((guard, seen));
@@ -569,6 +607,7 @@ impl Team {
                 let _ = fs::remove_file(self.dir().join(fid));
             }
         }
+        self.prune_activity(&log);
         *guard = Some(log);
         self.changed.send_replace(());
         for mid in removed {
@@ -696,6 +735,7 @@ impl Team {
                 .and_then(|x| x.parse().ok())
                 .unwrap_or(600);
             log.receipts.retain(|_, r| at.saturating_sub(r.2) < window);
+            log.last_seen.insert(p.bot.clone(), Utc::now());
             let route = log.route(&p.bot);
             let receipt = |mid: &str, time: u64, duplicate: bool| {
                 let time = chrono::DateTime::from_timestamp(time as i64, 0).unwrap_or_default();
@@ -792,7 +832,16 @@ pub(crate) async fn post(State(s): State<DashboardState>, Json(p): Json<Post>) -
         .map_err(|_| IO)??;
     Ok(Json(v))
 }
+pub(crate) async fn heartbeat(State(s): State<DashboardState>, Json(q): Json<Value>) -> Reply {
+    let bot = q["bot"].as_str().ok_or(BAD)?;
+    s.companion.team().touch(bot).await?;
+    Ok(Json(json!({"ok":true,"bot":bot,"server_time":Utc::now().to_rfc3339()})))
+}
+
 pub(crate) async fn check(State(s): State<DashboardState>, Json(q): Json<Value>) -> Reply {
+    if let Some(bot) = q["bot"].as_str() {
+        s.companion.team().touch(bot).await?;
+    }
     let team = s.companion.team();
     team.refresh();
     let guard = team.log.lock();
@@ -907,6 +956,11 @@ async fn deliver(s: DashboardState, headers: Option<axum::http::HeaderMap>, q: I
         return Err(BAD);
     }
     let team = s.companion.team();
+    if let Some(headers) = &headers {
+        team.refresh();
+        authorized(team.log.lock().as_ref().ok_or(IO)?, headers)?;
+    }
+    team.touch(&q.bot).await?;
     if !q.ack.is_empty() {
         let (bot, ack) = (q.bot, q.ack);
         team.write(move |log| {
@@ -988,6 +1042,16 @@ async fn deliver(s: DashboardState, headers: Option<axum::http::HeaderMap>, q: I
         }
     }
 }
+fn bot_health(seen: Option<DateTime<Utc>>, now: DateTime<Utc>, threshold: u64) -> Value {
+    let age = seen.map(|t| (now - t).num_seconds().max(0) as u64);
+    let state = match age {
+        None => "unknown",
+        Some(a) if a >= threshold => "stale",
+        Some(_) => "online",
+    };
+    json!({"last_seen":seen,"age_secs":age,"stale_after_secs":threshold,"state":state})
+}
+
 pub(crate) async fn view(State(s): State<DashboardState>) -> Reply {
     let hub = &s.companion;
     hub.team().refresh();
@@ -1021,9 +1085,25 @@ pub(crate) async fn view(State(s): State<DashboardState>) -> Reply {
         )
         .collect();
     let store = secrets::Store::load(&hub.team().home).map_err(|_| IO)?;
+    let mut activity = log.last_seen.clone();
+    for (name, time) in hub.team().last_seen.lock().iter() {
+        let last = activity.entry(name.clone()).or_insert(*time);
+        *last = (*last).max(*time);
+    }
+    for post in &log.posts {
+        if let Some(time) = DateTime::from_timestamp(post.at as i64, 0) {
+            let last = activity.entry(post.bot.clone()).or_insert(time);
+            *last = (*last).max(time);
+        }
+    }
+    let threshold = std::env::var("OSMINIAI_TEAM_BOT_STALE_SECS").ok()
+        .and_then(|s| s.parse().ok()).unwrap_or(1800);
+    let now = Utc::now();
+    let mut health = serde_json::Map::new();
     let mut wake_status = serde_json::Map::new();
     if let Some(obj) = bots.as_object() {
         for name in obj.keys() {
+            health.insert(name.clone(), bot_health(activity.get(name).copied(), now, threshold));
             wake_status.insert(
                 name.clone(),
                 wake::view_status(&hub.team().home, &store, name, log.bots.get(name)),
@@ -1033,7 +1113,7 @@ pub(crate) async fn view(State(s): State<DashboardState>) -> Reply {
     let mut runs = json!(*hub.runs().lock());
     store.clean(&mut runs);
     Ok(Json(json!({
-        "all":log.all,"routes":log.routes,"token":log.token,"address":log.address,"bots":bots,"wake_status":wake_status,"reporters":reporters,"posts":log.posts,
+        "all":log.all,"routes":log.routes,"token":log.token,"address":log.address,"bots":bots,"bot_health":health,"wake_status":wake_status,"reporters":reporters,"posts":log.posts,
         "messages":log.messages,"runs":runs,"port":hub.remote().port()
     })))
 }
@@ -2088,6 +2168,8 @@ pub(crate) mod tests {
         let team = s.companion.team();
         *team.log.lock() = Some(serde_json::from_value(log).unwrap());
         let Json(data) = view(State(s.clone())).await.unwrap();
+        assert_eq!(data["bot_health"]["Post"]["state"], "stale");
+        assert_eq!(data["bot_health"]["Known"]["state"], "unknown");
         for name in ["Route", "Inbox", "Post"] {
             assert_eq!(data["bots"][name], json!({}));
         }

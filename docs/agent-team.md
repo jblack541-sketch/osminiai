@@ -83,7 +83,7 @@ osminiai team status "$POST_ID" --json
 osminiai team sent --limit 20 --json
 ```
 
-- **Returns:** `post` exits `0` when posted (`{"ok":true,"state":"posted","queued":false,"message_id":"...","duplicate":false,"route_outputs":false,"host":"...","time":"..."}`) or queued (`{"ok":true,"state":"queued","queued":true,"outbox_id":"...","error":"..."}`). `status` returns `{"ok":true,"message_id":"...","exists":true,"state":"posted"|"missing"}`. `sent` returns recent local receipts from `<home>/team-sent.jsonl` (or hub history on the host when empty).
+- **Returns:** `post` exits `0` when posted (`{"ok":true,"state":"posted","queued":false,"message_id":"...","duplicate":false,"route_outputs":false,"host":"...","time":"..."}`) or briefly queued (`{"ok":true,"state":"queued","queued":true,"outbox_id":"...","error":"..."}`). `status` returns `{"ok":true,"message_id":"...","exists":true,"state":"posted"|"missing"}`. `sent` returns recent local receipts from `<home>/team-sent.jsonl` (or hub history on the host when empty).
 - **Limits:** `--doing` max 8,192 bytes (defaults to `--question`); `--question` max 2,000 chars; up to 12 `--option` values (200 chars each); up to 12 `--link` items and 8 MiB files total per post. Server keeps 128 agents, 128 active posts, 64 MiB active attachments, 256 active messages (8 replies each). `--dedupe-key` (max 512 bytes) is kept 600s (`OSMINIAI_TEAM_DEDUPE_SECONDS`); omitting it hashes bot, `--doing`, `--reply-to`, `--link` (plus `--needs-you` fields). `--strict` has no effect. Saved secrets are redacted in text fields and rejected in `--bot`, `--reply-to`, `--link`, or filenames.
 - **When NOT to use:** Do not duplicate a posted/queued reply in chat. Do not use `status` or `sent` to prove a human read the post.
 
@@ -100,6 +100,35 @@ osminiai team outbox flush --json
 - **Returns:** `list` returns `{"count":N,"oldest_age_secs":S,"items":[...]}`. `flush` returns `{"sent":N,"remaining":M}`.
 - **Limits:** Transient errors (`408`, `429`, `5xx`, connect/timeout) retry inline for ~30s (`OSMINIAI_TEAM_RETRY_MS`, 0–120000 ms), then queue in `<home>/team-outbox.json` and spawn `osminiai team outbox flush --watch` (unless `OSMINIAI_TEAM_NO_WATCHER=1`), retrying every 15s for up to 15 minutes (900s). Permanent errors (`400`, `401`, `403`, `404`) fail immediately.
 - **When NOT to use:** Do not re-post with a new `--dedupe-key` while queued unless you intend a duplicate.
+
+### When delivery stops
+
+A brief outage leaves the post safely queued and returns exit code `0`. Team keeps separate connection records for each hub in `<home>/team-health.json`. If there are waiting posts or consecutive failures, Team considers the connection stuck when either of these limits is reached.
+
+- `OSMINIAI_TEAM_STUCK_SECS` defaults to 600 seconds. Time starts with the oldest waiting post or the first consecutive failure, whichever came first.
+- `OSMINIAI_TEAM_STUCK_FAILURES` defaults to 5 consecutive failures. Inline retries count as one failed request.
+
+When stuck, Team prints a warning to stderr with the duration, waiting count and reason. A failed request, queued post or inspection of the stuck connection returns **exit code 5**. With `--json`, look for `health.stuck`, `health.queued_count`, `health.last_error_kind` and `health.hint`. A queued post still has its original delivery key. Avoid sending another copy.
+
+A successful post, status check, inbox request, route check, context read or doctor check clears the failure streak and retries up to 20 queued posts for that hub. Team reports deliveries on stderr and includes `outbox_flushed` in JSON object responses when it delivers any. Use `team outbox flush` for the full queue.
+
+### Check the connection
+
+```sh
+osminiai team doctor
+osminiai team doctor --json
+osminiai team doctor --fix
+```
+
+Doctor checks your configuration, DNS, Team proxy, Tailscale when relevant, hub authentication, clock and outbox. It returns `0` for a working connection, `1` for invalid configuration or a rejected token, and `5` for an unreachable hub or stuck outbox. If the token was rejected, ask for a fresh invite and re-join.
+
+With `--fix`, doctor can ask the running local dashboard to re-enable OSminiAI’s bundled tailnet helper if you already enabled it and its status is stopped, stale or in error. It never starts or restarts system services.
+
+### Last seen on the host
+
+External bot cards show **Last seen** after a post, inbox poll, check or heartbeat. **Stale** means the host has heard nothing for 30 minutes by default. An idle bot may simply have stopped polling. Set `OSMINIAI_TEAM_BOT_STALE_SECS` on the host to change this interval. The dashboard exposes the same information in `GET /api/team` under `bot_health`.
+
+A client with a known bot name sends a best-effort authenticated `POST /api/team/heartbeat` with a body like `{"bot":"Builder","queued":2}`. The default interval is 60 seconds per hub. Set `OSMINIAI_TEAM_HEARTBEAT_SECS=0` to remove the throttle.
 
 ## Inbox and archive (`osminiai team inbox`)
 

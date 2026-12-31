@@ -375,6 +375,7 @@ fn router(state: DashboardState, rx: watch::Receiver<bool>) -> Router {
             "/api/team/inbox/{op}",
             axum::routing::get(super::team::archive::list).post(super::team::archive::action),
         )
+        .route("/api/team/heartbeat", post(super::team::heartbeat))
         .route("/api/team/check", post(super::team::check))
         .route(
             "/api/team/context",
@@ -475,6 +476,7 @@ impl Scope {
                 path,
                 "/api/team/post"
                     | "/api/team/inbox"
+                    | "/api/team/heartbeat"
                     | "/api/team/check"
                     | "/api/team/context"
                     | "/api/team/routes"
@@ -806,7 +808,7 @@ async fn remote_routes_without_sockets() {
             }
         }
     }
-    for path in ["/api/team/inbox", "/api/team/post", "/api/team/check"] {
+    for path in ["/api/team/inbox", "/api/team/post", "/api/team/check", "/api/team/heartbeat"] {
         for (credential, expected) in [(&auth, 401), (&limited, 200)] {
             let body = json!({"bot":uuid::Uuid::new_v4().to_string(),"doing":"hello"}).to_string();
             let req = request(Method::POST, path, credential, &body);
@@ -846,6 +848,11 @@ async fn remote_routes_without_sockets() {
     let req = request(Method::POST, "/api/team/post", &limited, &bad.to_string());
     assert_eq!(remote.clone().oneshot(req).await.unwrap().status(), 400);
     let Json(view) = super::team::view(State(state.clone())).await.unwrap();
+    let persisted: Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("team/history.json")).unwrap(),
+    ).unwrap();
+    assert!(persisted["last_seen"]["Routed"].is_string());
+    assert_eq!(view["bot_health"]["Routed"]["state"], "online");
     let post = view["posts"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(post["needs_you_kind"], "question");
     assert_eq!(post["options"], json!(["A", "B"]));
@@ -1062,6 +1069,7 @@ fn token_scopes() {
         "/api/team/inbox",
         "/api/team/inbox/clear",
         "/api/team/check",
+        "/api/team/heartbeat",
         "/api/team/routes",
         "/api/team/wake-self",
     ] {
@@ -1327,6 +1335,7 @@ async fn phone_token_is_scoped() {
         (Method::GET, "/api/team/inbox"),
         (Method::POST, "/api/team/inbox/clear"),
         (Method::POST, "/api/team/check"),
+        (Method::POST, "/api/team/heartbeat"),
         (Method::GET, "/api/companion"),
         (Method::POST, "/api/companion/status"),
         (Method::POST, "/api/team/phone-invite"),
