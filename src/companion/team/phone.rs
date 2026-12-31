@@ -12,13 +12,13 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use subtle::ConstantTimeEq;
 
-type Denied = (StatusCode, Json<Value>);
-type Out = std::result::Result<Json<Value>, Denied>;
+pub(super) type Denied = (StatusCode, Json<Value>);
+pub(super) type Out = std::result::Result<Json<Value>, Denied>;
 
 pub(crate) const PHONE_CONTROL_DISABLED_MSG: &str =
     "Phone approvals and agent controls are not enabled on your computer. Enable them on your computer with `osminiai host phone-control allow` or in Host settings.";
 
-fn refuse(code: StatusCode, message: &str) -> Denied {
+pub(super) fn refuse(code: StatusCode, message: &str) -> Denied {
     (code, Json(json!({"ok": false, "error": message})))
 }
 
@@ -79,7 +79,7 @@ pub(crate) fn owner_control_check(
     }
 }
 
-fn owner(s: &DashboardState, headers: &HeaderMap) -> std::result::Result<(), Denied> {
+pub(super) fn owner(s: &DashboardState, headers: &HeaderMap) -> std::result::Result<(), Denied> {
     owner_check(
         s.companion.team().phone_token(),
         headers,
@@ -87,7 +87,7 @@ fn owner(s: &DashboardState, headers: &HeaderMap) -> std::result::Result<(), Den
     )
 }
 
-fn owner_control(s: &DashboardState, headers: &HeaderMap) -> std::result::Result<(), Denied> {
+pub(super) fn owner_control(s: &DashboardState, headers: &HeaderMap) -> std::result::Result<(), Denied> {
     owner_control_check(
         s.companion.team().phone_token(),
         headers,
@@ -96,7 +96,7 @@ fn owner_control(s: &DashboardState, headers: &HeaderMap) -> std::result::Result
     )
 }
 
-fn confirmed(given: &str, action: &str, id: &str) -> std::result::Result<(), Denied> {
+pub(super) fn confirmed(given: &str, action: &str, id: &str) -> std::result::Result<(), Denied> {
     if given == format!("{action}:{id}") {
         Ok(())
     } else {

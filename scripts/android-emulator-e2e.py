@@ -35,6 +35,11 @@ ALLOWED_SCREENSHOTS = {
     "approvals-tab.png",
     "agents-tab.png",
     "team-chat.png",
+    "home-agents.png",
+    "watch-tab.png",
+    "builtin-chat-reply.png",
+    "builtin-chat-photo.png",
+    "builtin-chat-image-approval.png",
 }
 REQUIRED_SCREENSHOTS = sorted(ALLOWED_SCREENSHOTS)
 REQUIRED_TESTS = {
@@ -45,6 +50,7 @@ REQUIRED_TESTS = {
     "agents_explicit_confirmation": "test04_ownerAgentsTabStartsAndStopsAgentWithConfirmation",
     "team_chat_send_receive": "test05_teamChatSendsAndReceives",
     "notifications_new_message_diff": "test06_newTeamMessageDiffDetection",
+    "mini_redesign_builtin_chat": "test08_redesignedUnifiedHomeBuiltinChatPhotoImageAndWatch",
 }
 
 
@@ -108,11 +114,12 @@ def emulator_info():
 
 
 class HelperState:
-    def __init__(self, out_dir: Path, phone_local_url: str, phone_token: str, bot_token: str):
+    def __init__(self, out_dir: Path, phone_local_url: str, phone_token: str, bot_token: str, home_dir: Path):
         self.out_dir = out_dir
         self.phone_local_url = phone_local_url
         self.phone_token = phone_token
         self.bot_token = bot_token
+        self.home_dir = home_dir
         self.screenshots = {}
         self.verifications = {}
         self.seeded_download_file = None
@@ -353,6 +360,35 @@ def make_helper_handler(state: HelperState):
                 if code != 200 or not isinstance(body, dict) or not body.get("ok"):
                     return self.send_json(500, {"ok": False, "error": f"Team post failed ({code}): {body}"})
                 return self.send_json(200, {"ok": True, "text": text})
+            if parsed.path == "/seed-builtin-media":
+                import struct, zlib
+                def make_png(w, h, rgb):
+                    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+                    def chunk(tag, data):
+                        return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
+                    return (
+                        b"\x89PNG\r\n\x1a\n"
+                        + chunk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                        + chunk(b"IDAT", zlib.compress(raw))
+                        + chunk(b"IEND", b"")
+                    )
+                uploads = state.home_dir / "phone-chat-uploads"
+                uploads.mkdir(parents=True, exist_ok=True)
+                img_path = uploads / "generated-art.png"
+                img_path.write_bytes(make_png(120, 80, (155, 107, 255)))
+                agents_file = state.home_dir / "agents" / "agents.json"
+                rows = json.loads(agents_file.read_text(encoding="utf-8"))
+                for row in rows:
+                    if row.get("agent", {}).get("name") == "Helper Bot":
+                        row.setdefault("messages", []).append({
+                            "role": "assistant",
+                            "content": "Here is your generated image.",
+                            "files": [str(img_path)],
+                        })
+                        break
+                agents_file.write_text(json.dumps(rows), encoding="utf-8")
+                return self.send_json(200, {"ok": True, "name": "generated-art.png", "path": str(img_path)})
+
             if parsed.path == "/trigger-approval":
                 marker = "emulator-approval-test.txt"
                 code, body = http_call("POST", LOCAL_URL + "/api/approvals", {"enabled": True, "timeout_ms": 120000})
@@ -525,7 +561,51 @@ def main():
         print(f"::add-mask::{invite_code}", flush=True)
 
         # 4. Start helper HTTP server for screencap & server-side verification.
-        helper_state = HelperState(out_dir, phone_local_url, token, bot_token)
+        # Start lightweight mock OpenAI-compatible LLM server for built-in agent E2E chat.
+        class MockLlmHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    payload = json.loads(raw.decode("utf-8"))
+                except Exception:
+                    payload = {}
+                msgs = payload.get("messages") or []
+                last_user = ""
+                for m in reversed(msgs):
+                    if m.get("role") == "user":
+                        last_user = str(m.get("content") or "")
+                        break
+                reply_text = f"Mock reply from Helper Bot: got '{last_user[:80]}'"
+                resp = json.dumps({
+                    "id": "chatcmpl-mock",
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": reply_text}, "finish_reason": "stop"}],
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        mock_llm_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockLlmHandler)
+        mock_llm_port = mock_llm_server.server_address[1]
+        threading.Thread(target=mock_llm_server.serve_forever, daemon=True).start()
+
+        code, body = http_call("POST", LOCAL_URL + "/api/agents", {
+            "name": "Helper Bot",
+            "description": "Built-in assistant for E2E chat",
+            "model": "mock-mini-chat",
+            "base_url": f"http://127.0.0.1:{mock_llm_port}/v1",
+            "tool_mode": "off",
+            "private": False,
+        })
+        if code != 200:
+            raise SystemExit(f"failed to seed Helper Bot ({code}): {body}")
+
+        helper_state = HelperState(out_dir, phone_local_url, token, bot_token, home)
         helper_server = http.server.ThreadingHTTPServer(("127.0.0.1", HELPER_PORT), make_helper_handler(helper_state))
         helper_thread = threading.Thread(target=helper_server.serve_forever, daemon=True)
         helper_thread.start()

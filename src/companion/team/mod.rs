@@ -4,6 +4,7 @@ pub(crate) mod archive;
 mod client;
 pub(crate) mod context;
 pub(crate) mod phone;
+pub(crate) mod phone_chat;
 pub mod voice;
 pub(crate) mod wake;
 use super::{discovery::now, launch};
