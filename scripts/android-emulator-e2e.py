@@ -40,6 +40,7 @@ ALLOWED_SCREENSHOTS = {
     "builtin-chat-reply.png",
     "builtin-chat-photo.png",
     "builtin-chat-image-approval.png",
+    "builtin-chat-deny.png",
 }
 REQUIRED_SCREENSHOTS = sorted(ALLOWED_SCREENSHOTS)
 REQUIRED_TESTS = {
