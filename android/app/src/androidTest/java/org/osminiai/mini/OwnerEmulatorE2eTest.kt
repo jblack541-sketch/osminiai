@@ -493,9 +493,17 @@ class OwnerEmulatorE2eTest {
                 assertTrue(trigger.getBoolean("ok"))
                 val approvalId = trigger.getString("id")
 
-                composeRule.waitUntil(25_000) {
-                    composeRule.onAllNodesWithText("generated-art.png").fetchSemanticsNodes().isNotEmpty() &&
-                        composeRule.onAllNodesWithTag("inline_allow_button").fetchSemanticsNodes().isNotEmpty()
+                // Ask the chat to reload now, the same way the header Refresh button does,
+                // so the seeded image and the new approval are not waiting on the next poll.
+                composeRule.onNodeWithContentDescription("Refresh").performClick()
+                try {
+                    composeRule.waitUntil(25_000) {
+                        composeRule.onAllNodesWithText("generated-art.png").fetchSemanticsNodes().isNotEmpty() &&
+                            composeRule.onAllNodesWithTag("inline_allow_button").fetchSemanticsNodes().isNotEmpty()
+                    }
+                } catch (t: Throwable) {
+                    helperGet("/screencap?name=builtin-chat-missing-image-approval.png")
+                    throw t
                 }
                 composeRule.waitForIdle()
                 assertTrue(helperGet("/screencap?name=builtin-chat-image-approval.png").getBoolean("ok"))

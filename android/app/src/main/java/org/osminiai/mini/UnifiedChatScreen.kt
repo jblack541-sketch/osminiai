@@ -327,9 +327,22 @@ fun UnifiedChatScreen(
     }
 
     // Keep the newest message and any inline approval or choice card in view.
+    // scrollToItem alone pins the last item to the top, which pushes the item
+    // just above it (for example a generated image) off the top of the screen.
+    // After that, scroll by whatever still sticks out past the bottom edge.
     LaunchedEffect(selectedAgent?.id) {
         snapshotFlow { listState.layoutInfo.totalItemsCount }
-            .collect { count -> if (count > 0) listState.scrollToItem(count - 1) }
+            .collect { count ->
+                if (count > 0) {
+                    listState.scrollToItem(count - 1)
+                    val info = listState.layoutInfo
+                    val last = info.visibleItemsInfo.lastOrNull()
+                    if (last != null) {
+                        val overflow = (last.offset + last.size) - info.viewportEndOffset
+                        if (overflow > 0) listState.scrollBy(overflow.toFloat())
+                    }
+                }
+            }
     }
     val active = selectedAgent
     val activeName = active?.name ?: "Mini"

@@ -41,8 +41,9 @@ ALLOWED_SCREENSHOTS = {
     "builtin-chat-photo.png",
     "builtin-chat-image-approval.png",
     "builtin-chat-deny.png",
+    "builtin-chat-missing-image-approval.png",
 }
-REQUIRED_SCREENSHOTS = sorted(ALLOWED_SCREENSHOTS)
+REQUIRED_SCREENSHOTS = sorted(name for name in ALLOWED_SCREENSHOTS if name != "builtin-chat-missing-image-approval.png")
 REQUIRED_TESTS = {
     "pairing": "test01_pairAndConnectToRealServer",
     "files": "test02_ownerFilesTabUploadsAndListsGeneralFile",
