@@ -364,14 +364,6 @@ async fn act(k: &Kernel, s: &mut AgentTaskState, msg: &Value) -> Result<()> {
                 .clone(),
         ))
     }
-    let mut summary = msg["content"].as_str().unwrap_or("").trim().chars().take(600).collect::<String>();
-    if !calls.is_empty() {
-        let names = calls.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ");
-        if !summary.is_empty() { summary.push(' '); }
-        summary.push_str(&format!("[tools: {names}]"));
-    }
-    if summary.is_empty() { summary = "[assistant step]".into(); }
-    s.turns.push(ChatMessage::new("assistant", summary));
     if calls.is_empty() {
         s.turns.push(ChatMessage::new(
             "user",
@@ -407,12 +399,22 @@ async fn act(k: &Kernel, s: &mut AgentTaskState, msg: &Value) -> Result<()> {
                 step.done = true
             }
         }
+        let status = if output.is_ok() {
+            "Completed"
+        } else {
+            "Failed"
+        };
+        let verify = if output.is_ok() && name == "vfs_write" {
+            " Verify the file before considering another write."
+        } else {
+            ""
+        };
         let result = output
             .map(|v| v.to_string())
             .unwrap_or_else(|e| format!("Error: {e}"));
         s.turns.push(ChatMessage::new(
             "user",
-            format!("Tool result {name}: {result}"),
+            format!("{status} {name} {target}.{verify} Result: {result}"),
         ));
         s.last_tool_results.push(ToolResultRecord {
             tool: name.into(),
@@ -475,6 +477,11 @@ async fn drive(
         Some(ps) => ps,
         None => Settings::read(home)?.resolve().await,
     };
+    if s.progress {
+        if let Some(tip) = key_tip(&ps) {
+            eprintln!("{tip}");
+        }
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(90))
         .build()
@@ -483,6 +490,7 @@ async fn drive(
     let mut blocked = vec![false; ps.len()];
     let mut reason = "reached its limit".to_string();
     let limit = s.step_count.saturating_add(s.max_steps);
+    let mut empty_retry = None;
     let mut summarized = false;
     while s.step_count < limit && s.status == Status::Running {
         if cancel_path(home, &s.run_id).exists() {
@@ -543,8 +551,16 @@ async fn drive(
         } else {
             p.context_window
         };
-        let reserve = if p.context_window <= 4_000 { 2048 } else { (window / 8).clamp(1024, 4096) };
-        let mut messages = build_handoff_packet(s, window, 12, reserve);
+        let retrying = empty_retry == Some(i);
+        let reserve = if p.context_window <= 4_000 {
+            2048
+        } else {
+            let limit = if retrying { 8192 } else { 4096 };
+            limit.min(p.context_window / 2)
+        };
+        // Compact checks limit input independently of the reasoning budget.
+        let input_reserve = if s.pending_check { window / 8 } else { reserve };
+        let mut messages = build_handoff_packet(s, window, 12, input_reserve);
         let kind = if s.pending_check {
             TaskKind::Fast
         } else if !summarized && (needs_resummarize(&messages, window) || s.turns.len() > 12) {
@@ -562,6 +578,17 @@ async fn drive(
                 "user",
                 "Summarize progress, decisions and remaining work. Do not act.",
             ))
+        }
+        let correction = match kind {
+            TaskKind::Fast => "Reply with only one JSON object containing nonempty goal and next strings. Identify the next unfinished action. Do not act.",
+            TaskKind::Summarize => "Return a nonempty text summary of completed work and the next unfinished action. Do not act.",
+            _ => "Use native tool_calls or one JSON object with action and arguments. No prose or tool markers. Continue with the next unfinished action. Do not repeat completed work. If done, return finish with an answer.",
+        };
+        if retrying {
+            messages.push(ChatMessage::new(
+                "user",
+                format!("Previous reply was empty or invalid. {correction}"),
+            ));
         }
         let model = p
             .select(
@@ -596,6 +623,8 @@ async fn drive(
             // Only normal steps carry schemas. The compact retry cannot retry again.
             if result.0 != 413
                 || body.get("tools").is_none()
+                || p.daily_request_limit
+                    .is_some_and(|limit| stats[&p.id].requests + 1 >= limit)
                 || s.max_calls_per_provider.is_some_and(|cap| calls[i] >= cap)
             {
                 break result;
@@ -608,6 +637,9 @@ async fn drive(
                 p.name
             ));
             messages = build_handoff_packet(s, compact_window, 12, compact_window / 8);
+            if retrying {
+                messages.push(ChatMessage::new("user", correction));
+            }
             body = json!({"model":model,"messages":messages,"max_tokens":reserve});
         };
         let refused = is_refusal_response(code, &v);
@@ -637,6 +669,8 @@ async fn drive(
                 }
             }
         };
+        let soft_failure =
+            !refused && (200..300).contains(&code) && !valid && empty_retry != Some(i);
         let failed = refused || !(200..300).contains(&code) || !valid;
         update(&path, &p.id, |h| {
             h.tokens = h
@@ -648,13 +682,21 @@ async fn drive(
                         0
                     }
                 }));
-            if failed && !refused {
+            if failed && !refused && !soft_failure {
                 h.cooldown(code, retry)
             }
         })?;
         if cancel_path(home, &s.run_id).exists() {
             return Ok(());
         }
+        // Re-enter selection so the retry observes persisted quotas and call caps.
+        if soft_failure {
+            empty_retry = Some(i);
+            reason = "sent an empty or unreadable reply".into();
+            s.event(format!("{} {reason}", p.name));
+            continue;
+        }
+        empty_retry = None;
         if failed {
             blocked[i] = true;
             reason = if refused {
@@ -680,13 +722,15 @@ async fn drive(
         match kind {
             TaskKind::Fast => {
                 let obj = parse(text);
-                let check = check_drift(
-                    &s.goal,
-                    expected.as_deref(),
-                    obj["goal"].as_str().unwrap_or(text),
-                    obj["next"].as_str().unwrap_or(text),
-                );
-                s.event(format!("Anti-drift check: {}", check.reason));
+                let goal = obj["goal"].as_str().unwrap_or(text);
+                let next = obj["next"].as_str().unwrap_or(text);
+                let check = check_drift(&s.goal, expected.as_deref(), goal, next);
+                s.event(format!(
+                    "Anti-drift check: {} | goal: {:?} | next: {:?}",
+                    check.reason,
+                    goal.chars().take(200).collect::<String>(),
+                    next.chars().take(200).collect::<String>()
+                ));
                 if !check.ok {
                     s.turns.push(ChatMessage::new(
                         "user",
@@ -716,7 +760,9 @@ async fn drive(
         s.save(home)?
     }
     if s.status == Status::Running && !cancel_path(home, &s.run_id).exists() {
-        return Err(OsMiniError::Message("Reached maximum steps before finishing".into()));
+        return Err(OsMiniError::Message(
+            "Reached maximum steps before finishing".into(),
+        ));
     }
     Ok(())
 }

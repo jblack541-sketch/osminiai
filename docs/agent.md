@@ -13,13 +13,17 @@ Open **Free Model Chain & Keys**. For each step, the agent tries eligible provid
 3. DL.new
 4. Gemini
 5. Cloudflare
-6. Requesty
+6. Requesty (`google/gemma-4-31b-it`)
 7. Groq
 8. OpenRouter models marked `:free`
-9. Vaaya
+9. Vaaya (`vaaya/free`)
 10. Wireseal is optional and starts disabled.
-11. Pollinations
-12. Local Ollama, then LM Studio, when a model is detected.
+11. Local Ollama, then LM Studio, when a model is detected.
+12. Pollinations
+
+OpenRouter models ending in `:free` on the official OpenRouter endpoint need no paid-use approval. Other custom remote models and endpoints require approval, including saved overrides.
+
+An HTTP 402 puts the provider on cooldown until midnight UTC. The agent retries an empty or unreadable reply once if limits permit.
 
 Use **Get free key ↗** beside a provider to open its own site in a new tab. Sign in there, create a key and paste it into the password field. Cloudflare also needs your Account ID. Choose **Save**, then check **Enabled**. Use **Clear** to remove credentials or turn off **Enabled** to skip a provider without deleting its key.
 
@@ -64,3 +68,5 @@ Replace `RUN_ID` with the ID shown by `status`. Use `--max-steps 20` to set the 
 Writes stay in the VFS during the run. After successful completion, `osminiai agent run --out-dir <dest>` exports the entire default workspace, including pre-existing files. Use `osminiai agent export <dest>` to copy the current workspace independently, including after a resume. Choose an empty directory. Matching files are replaced and unrelated files remain. Export rejects parent traversal and destination symlinks.
 
 Progress goes to standard error. The summary and answer go to standard output. Add `--json` to any command for machine-readable output.
+
+Both `agent run` and `agent resume` print the job result and exit with code 0 for Completed or 1 for Failed or Cancelled. Successful status and list queries exit with code 0 regardless of job status.

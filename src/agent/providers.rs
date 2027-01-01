@@ -72,7 +72,7 @@ pub fn defaults() -> Vec<Provider> {
             "requesty",
             "Requesty",
             "https://router.requesty.ai/v1",
-            "smart",
+            "google/gemma-4-31b-it",
             "https://www.requesty.ai/pricing",
             128,
             false,
@@ -98,8 +98,8 @@ pub fn defaults() -> Vec<Provider> {
         (
             "vaaya",
             "Vaaya",
-            "https://api.vaaya.ai/v1",
-            "deepseek-chat",
+            "https://vaaya.ai/api/llm/v1",
+            "vaaya/free",
             "https://vaaya.ai/free-llm-api",
             128,
             true,
@@ -111,15 +111,6 @@ pub fn defaults() -> Vec<Provider> {
             "deepseek-v4.1-flash",
             "https://wireseal.dev/free/deepseek-api",
             128,
-            true,
-        ),
-        (
-            "pollinations",
-            "Pollinations",
-            "https://text.pollinations.ai/openai",
-            "openai",
-            "https://pollinations.ai",
-            4,
             true,
         ),
         (
@@ -138,6 +129,15 @@ pub fn defaults() -> Vec<Provider> {
             "",
             "",
             32,
+            true,
+        ),
+        (
+            "pollinations",
+            "Pollinations",
+            "https://text.pollinations.ai/openai",
+            "openai",
+            "https://pollinations.ai",
+            4,
             true,
         ),
     ]
@@ -186,6 +186,17 @@ pub struct Settings {
     pub allow_paid: bool,
     pub providers: std::collections::BTreeMap<String, Value>,
 }
+pub(super) fn key_tip(ps: &[Provider]) -> Option<&'static str> {
+    let mut no_key = false;
+    for p in ps.iter().filter(|p| p.enabled) {
+        if !p.key.is_empty() && (!p.requires_account_id || !p.account_id.is_empty()) {
+            return None;
+        }
+        no_key |= !p.requires_key;
+    }
+    no_key.then_some("Add one free key (OpenRouter, Gemini or Groq) so jobs don't stop when the free no-key model is busy")
+}
+
 impl Settings {
     pub fn read(home: &Path) -> Result<Self> {
         load(&home.join("agent_providers.json"))
@@ -194,6 +205,15 @@ impl Settings {
         let mut ps = defaults();
         for p in &mut ps {
             if let Some(v) = self.providers.get(&p.id) {
+                if !p.is_local {
+                    let official = v["base_url"].as_str().is_none_or(|url| {
+                        url.is_empty() || url.trim_end_matches('/') == p.base_url
+                    });
+                    p.free &= official && v["model"].as_str().is_none_or(|model| {
+                        model.is_empty() || model == p.model
+                            || (p.id == "openrouter" && model.ends_with(":free"))
+                    });
+                }
                 for (field, out) in [
                     ("api_key", &mut p.key),
                     ("account_id", &mut p.account_id),
@@ -246,7 +266,9 @@ impl Settings {
     }
     pub async fn public(&self) -> Value {
         let mut list = vec![];
-        for p in self.resolve().await {
+        let ps = self.resolve().await;
+        let tip = key_tip(&ps);
+        for p in ps {
             let mut v = json!(p);
             v["configured_enabled"] = json!(self
                 .providers
@@ -261,7 +283,7 @@ impl Settings {
                 .collect::<String>()));
             list.push(v)
         }
-        json!({"allow_paid":self.allow_paid,"providers":list})
+        json!({"key_tip":tip,"allow_paid":self.allow_paid,"providers":list})
     }
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -288,11 +310,13 @@ impl Health {
         }
     }
     pub fn cooldown(&mut self, status: u16, retry: Option<u64>) {
-        self.cooldown_until_ms = now().saturating_add(
-            retry
-                .unwrap_or(if status == 402 { 3600 } else { 60 })
-                .saturating_mul(1000),
-        )
+        let time = now();
+        let day_ms = 86_400_000;
+        self.cooldown_until_ms = if status == 402 {
+            (time / day_ms + 1) * day_ms
+        } else {
+            time.saturating_add(retry.unwrap_or(60).saturating_mul(1000))
+        };
     }
 }
 impl Provider {
@@ -342,6 +366,7 @@ pub fn is_refusal_response(status: u16, v: &Value) -> bool {
         ]
         .iter()
         .any(|x| v.to_string().to_lowercase().contains(x))
+        || c["message"]["refusal"].as_str().is_some_and(|r| !r.is_empty())
         || c["finish_reason"] == "content_filter"
         || s.len() < 600
             && [

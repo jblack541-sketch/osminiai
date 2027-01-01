@@ -102,6 +102,17 @@ fn drift() {
     )
 }
 #[test]
+fn drift_long_goal() {
+    let goal = "Build a playable HTML5 canvas Snake game with keyboard controls, score counter and restart button. Do these steps in order:\n1. List workspace files.\n2. Write index.html.\n3. Read index.html.\n4. Test in the browser.";
+    let summary = "Create a Snake game";
+    assert!(check_drift(goal, Some("Read index.html"), summary, "Read index.html").ok);
+    assert!(!check_drift(goal, None, "List workspace files", "").ok);
+    assert!(!check_drift(goal, None, "Design a weather dashboard", "").ok);
+    assert!(!check_drift(goal, None, "Do not build a Snake game", "").ok);
+    assert!(!check_drift(goal, None, "Delete the Snake game", "").ok);
+    assert!(!check_drift(goal, Some("Read index.html"), summary, "Delete index.html").ok);
+}
+#[test]
 fn persistence() {
     let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let s = AgentTaskState::new("goal".into());
@@ -131,10 +142,16 @@ fn transport(snapshot: String, counts: Arc<[AtomicUsize; 4]>) -> ProviderTranspo
             (1, 0) => {
                 json!({"content":null,"tool_calls":[{"function":{"name":"vfs_write","arguments":json!({"path":"note.txt","content":"hello"}).to_string()}}]})
             }
-            (1, 1) => return (429, Some(60), Value::Null),
+            (1, 1) => {
+                assert!(packet.contains("Completed vfs_write note.txt"));
+                assert!(packet.contains("Verify the file"));
+                assert!(!packet.contains("[tools:") && !packet.contains("hello"));
+                return (429, Some(60), Value::Null);
+            }
             (2, 0) => json!({"content":"I cannot assist with that request."}),
             (3, 0) => {
                 assert!(packet.contains("Restate"));
+                assert_eq!(body["max_tokens"], 4096);
                 json!({"content":json!({"goal":"Write and verify note.txt","next":"Read note.txt"}).to_string()})
             }
             (3, 1) => json!({"content":json!({"action":"vfs_read","path":"note.txt"}).to_string()}),
@@ -253,4 +270,221 @@ async fn adapter_discovery_and_rollback() {
         json!(k.adapters_list())
     );
     assert_eq!(k.vfs_read(id, "file").unwrap(), b"before");
+}
+
+#[test]
+fn pollinations_last_and_credit_reset() {
+    let ps = defaults();
+    assert_eq!(ps.last().unwrap().id, "pollinations");
+    let mut h = Health::default();
+    h.cooldown(402, Some(1));
+    let day = 86_400_000;
+    assert_eq!(
+        h.cooldown_until_ms / day,
+        chrono::Utc::now().timestamp_millis() as u64 / day + 1
+    );
+    assert_eq!(h.cooldown_until_ms % day, 0);
+}
+
+#[test]
+fn cli_job_status_and_tip() {
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("agent_providers.json");
+    std::fs::write(
+        &settings,
+        r#"{"providers":{"ollama":{"enabled":false},"lmstudio":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    let cli = |args: &[&str], code| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_osminiai"))
+            .args([
+                "agent",
+                "--json",
+                "--no-mini",
+                "--no-update-check",
+                "--home",
+            ])
+            .arg(home.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{err}");
+        (
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            err,
+        )
+    };
+    let (state, err) = cli(&["run", "offline", "--max-steps", "0"], 1);
+    let tip = "Add one free key (OpenRouter, Gemini or Groq) so jobs don't stop when the free no-key model is busy";
+    assert_eq!(err.matches(tip).count(), 1);
+    assert_eq!(state["status"], "Failed");
+    let id = state["run_id"].as_str().unwrap();
+    assert_eq!(cli(&["status", id], 0).0["status"], "Failed");
+    cli(&["status"], 0);
+    std::fs::write(settings, r#"{"providers":{"groq":{"api_key":"dummy"},"ollama":{"enabled":false},"lmstudio":{"enabled":false}}}"#).unwrap();
+    assert!(!cli(&["resume", id], 1).1.contains(tip));
+    std::fs::write(home.path().join(format!("agent_runs/{id}.cancel")), "").unwrap();
+    assert_eq!(cli(&["resume", id], 1).0["status"], "Cancelled");
+}
+
+#[tokio::test]
+async fn empty_retry_limits_and_cooldown() {
+    for (empty, cap, quota, expected) in [
+        (1, None, None, 2),
+        (2, None, None, 2),
+        (1, Some(1), None, 1),
+        (1, None, Some(1), 1),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let k = Arc::new(
+            Kernel::boot(KernelConfig::new(home.path().into()))
+                .await
+                .unwrap(),
+        );
+        let mut p = mock(1);
+        p.daily_request_limit = quota;
+        let count = AtomicUsize::new(0);
+        let state = run_agent_job(
+            k,
+            RunConfig {
+                goal: "Finish test".into(),
+                max_calls_per_provider: cap,
+                providers: Some(vec![p, mock(2)]),
+                transport: Some(Arc::new(move |provider, body| {
+                    if provider.id == "mock1" && count.load(Ordering::SeqCst) == 1 {
+                        let packet = body["messages"].to_string();
+                        assert!(packet.contains("next unfinished action"));
+                        assert!(packet.contains("one JSON object"));
+                        assert_eq!(body["max_tokens"], 8192);
+                    }
+                    let content =
+                        if provider.id == "mock1" && count.fetch_add(1, Ordering::SeqCst) < empty {
+                            if empty == 2 {
+                                "[tools: finish]"
+                            } else {
+                                ""
+                            }
+                        } else if body["messages"].to_string().contains("Restate the goal") {
+                            r#"{"goal":"Finish test","next":"Finish test"}"#
+                        } else {
+                            r#"{"action":"finish","answer":"done"}"#
+                        };
+                    (
+                        200,
+                        None,
+                        json!({"choices":[{"message":{"content":content}}]}),
+                    )
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let health: Value = serde_json::from_slice(
+            &std::fs::read(home.path().join("agent_provider_health.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(health["mock1"]["requests"], expected);
+        assert_eq!(health["mock1"]["cooldown_until_ms"] != 0, empty == 2);
+        assert_eq!(state.switches.len(), usize::from(expected <= empty));
+        if cap.is_none() {
+            assert_eq!(state.status, Status::Completed, "{:?}", state.error);
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_remote_models_require_approval() {
+    let mut settings = Settings::default();
+    for id in ["ollama", "lmstudio"] {
+        settings
+            .providers
+            .insert(id.into(), json!({"enabled":false}));
+    }
+    for (id, model) in [("requesty", "smart"), ("vaaya", "deepseek-chat")] {
+        settings
+            .providers
+            .insert(id.into(), json!({"model":model,"api_key":"mock"}));
+    }
+    for p in settings.resolve().await {
+        if matches!(p.id.as_str(), "requesty" | "vaaya") {
+            let h = &mut Health::default();
+            assert!(p.select(h, TaskKind::Fast, 0, false, false).is_none());
+            assert!(p.select(h, TaskKind::Fast, 0, true, false).is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn openrouter_free_suffix_requires_official_endpoint() {
+    let mut settings = Settings::default();
+    for id in ["ollama", "lmstudio"] {
+        settings
+            .providers
+            .insert(id.into(), json!({"enabled":false}));
+    }
+    let official = "https://openrouter.ai/api/v1";
+    for (url, model, free) in [
+        (official, "vendor/game:free", true),
+        (official, "vendor/game", false),
+        ("https://example.org/api/v1", "vendor/game:free", false),
+    ] {
+        settings.providers.insert(
+            "openrouter".into(),
+            json!({"model":model,"api_key":"mock","base_url":url,"enabled":true}),
+        );
+        let p = settings
+            .resolve()
+            .await
+            .into_iter()
+            .find(|p| p.id == "openrouter")
+            .unwrap();
+        let selected = p.select(&mut Health::default(), TaskKind::Fast, 0, false, false);
+        assert_eq!(selected.as_deref(), free.then_some(model));
+    }
+}
+
+#[tokio::test]
+async fn large_read_reaches_next_request_intact() {
+    let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let k = Arc::new(
+        Kernel::boot(KernelConfig::new(home.path().into()))
+            .await
+            .unwrap(),
+    );
+    let file = format!("{}end", "game data ".repeat(1000));
+    k.vfs_write(k.default_session(), "game.txt", file.as_bytes())
+        .unwrap();
+    let requests = AtomicUsize::new(0);
+    let transport: ProviderTransport = Arc::new(move |_, body| {
+        let action = match requests.fetch_add(1, Ordering::SeqCst) {
+            0 => json!({"action":"vfs_read","path":"game.txt"}),
+            1 => {
+                assert!(body["messages"].as_array().unwrap().iter().any(|message| {
+                    let content = message["content"].as_str().unwrap_or_default();
+                    content.contains("Completed vfs_read game.txt") && content.contains(&file)
+                }));
+                json!({"action":"finish","answer":"done"})
+            }
+            _ => panic!("unexpected request"),
+        };
+        (
+            200,
+            None,
+            json!({"choices":[{"message":{"content":action.to_string()}}]}),
+        )
+    });
+    let state = run_agent_job(
+        k,
+        RunConfig {
+            goal: "Read game.txt".into(),
+            providers: Some(vec![mock(1)]),
+            transport: Some(transport),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.status, Status::Completed);
 }

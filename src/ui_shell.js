@@ -814,6 +814,17 @@
       const log = el("div", { class: "auto-log" });
       const recent = el("div", { class: "auto-recent" });
       const chain = el("div");
+      const keyTip = el("div", { hidden: true });
+      function updateKeyTip(data) {
+        keyTip.hidden = !data.key_tip;
+        if (keyTip.hidden) return;
+        const links = ["openrouter", "gemini", "groq"].map(id => {
+          const p = data.providers.find(item => item.id === id);
+          return el("a", { href: p.signup_url, target: "_blank", rel: "noopener noreferrer",
+            text: ({ openrouter: "OpenRouter", gemini: "Gemini", groq: "Groq" })[id] + " ↗" });
+        });
+        keyTip.replaceChildren(data.key_tip, row(...links));
+      }
       const paid = el("input", { type: "checkbox", disabled: true });
       const runBtn = el("button", { text: "Run", class: "auto-primary" });
       const cancelBtn = el("button", { text: "Cancel", disabled: true });
@@ -821,7 +832,7 @@
       const row = (...items) => el("div", { class: "auto-row" }, items);
       autoPanel.append(
         el("div", { class: "auto-card" }, [
-          el("h2", { text: "Run a job" }), job, row(runBtn, cancelBtn, resumeBtn),
+          el("h2", { text: "Run a job" }), job, row(runBtn, cancelBtn, resumeBtn), keyTip,
           el("h3", { text: "Live Log" }), runStatus, log
         ]),
         el("details", { class: "auto-card", open: true }, [el("summary", { text: "Recent runs" }), recent]),
@@ -926,6 +937,7 @@
           box.inert = true;
           try {
             const data = await agentRequest("providers/" + encodeURIComponent(p.id), fields);
+            updateKeyTip(data);
             const updated = data.providers.find(item => item.id === p.id);
             if (fields.enabled !== undefined) {
               status.textContent = providerStatus(updated);
@@ -962,6 +974,7 @@
           if (runs.length && token === generation) watchRun(selectedRun || runs[0].run_id);
         }).catch(report);
         agentRequest("providers").then(data => {
+          updateKeyTip(data);
           paid.checked = data.allow_paid;
           paid.disabled = false;
           chain.replaceChildren(...data.providers.map(providerRow));

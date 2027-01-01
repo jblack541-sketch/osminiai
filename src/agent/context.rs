@@ -175,7 +175,12 @@ pub fn build_handoff_packet(
         format!("Rolling summary: {}", s.rolling_summary),
     ];
     m.push(ChatMessage::new("user", fields.join("\n")));
-    m.extend_from_slice(&s.turns[s.turns.len().saturating_sub(recent)..]);
+    for turn in &s.turns[s.turns.len().saturating_sub(recent)..] {
+        // Older runs stored synthetic assistant markers alongside tool results.
+        if turn.role != "assistant" || !turn.content.contains("[tools:") {
+            m.push(turn.clone());
+        }
+    }
     while size(&m) > budget && m.len() > 3 {
         m.remove(3);
     }
@@ -218,14 +223,54 @@ pub fn check_drift(
             .map(String::from)
             .collect()
     }
-    fn overlap(a: &str, b: &str) -> f32 {
+    fn overlap(a: &str, b: &str, allow_summary: bool) -> f32 {
         let w = words(a);
         if w.is_empty() {
             return f32::from(a.trim() == b.trim());
         }
-        w.intersection(&words(b)).count() as f32 / w.len() as f32
+        let other = words(b);
+        let negated = |s: &str| {
+            s.to_lowercase()
+                .split_whitespace()
+                .any(|word| matches!(word, "not" | "never" | "don't" | "don’t"))
+        };
+        if negated(a) != negated(b) {
+            return 0.;
+        }
+        // A shared filename can otherwise outweigh a conflicting action.
+        let action = |s: &str| match s.to_lowercase().split_whitespace().next() {
+            Some("delete" | "remove" | "erase") => Some("delete"),
+            Some("create" | "build" | "write" | "make") => Some("write"),
+            Some("read" | "inspect" | "view") => Some("read"),
+            Some("enable") => Some("enable"),
+            Some("disable") => Some("disable"),
+            _ => None,
+        };
+        if let (Some(left), Some(right)) = (action(a), action(b)) {
+            if left != right {
+                return 0.;
+            }
+        }
+        let shared = w.intersection(&other).count();
+        // Require more than a single keyword before rewarding brevity.
+        let denominator = if allow_summary && shared >= 2 {
+            w.len().min(other.len())
+        } else {
+            w.len()
+        };
+        shared as f32 / denominator as f32
     }
-    let score = overlap(goal, restated).min(expected.map_or(1., |e| overlap(e, next)));
+    // Ignore numbered instructions without splitting filenames like index.html.
+    let main = ["\n1. ", "\n1) ", " 1. ", " 1) "]
+        .iter()
+        .filter_map(|marker| goal.find(marker))
+        .min()
+        .map_or(goal, |end| {
+            let intro = &goal[..end];
+            intro.split_once(". ").map_or(intro, |(first, _)| first)
+        });
+    let main = if words(main).len() >= 2 { main } else { goal };
+    let score = overlap(main, restated, true).min(expected.map_or(1., |e| overlap(e, next, false)));
     let ok = score >= 0.4;
     DriftCheckResult {
         score,

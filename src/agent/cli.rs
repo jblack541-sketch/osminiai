@@ -25,6 +25,7 @@ pub enum AgentCmd {
 }
 pub async fn handle(k: Kernel, action: AgentCmd, json: bool) -> Result<()> {
     let home = &k.config().home;
+    let job = matches!(action, AgentCmd::Run { .. } | AgentCmd::Resume { .. });
     let value = match action {
         AgentCmd::Export { dest_dir } => {
             json!(export_workspace(&k, k.default_session(), &dest_dir)?)
@@ -105,6 +106,10 @@ pub async fn handle(k: Kernel, action: AgentCmd, json: bool) -> Result<()> {
                 }
             }
         }
+    }
+    // Returning Err would make main print a second JSON object.
+    if job && value["status"] != json!(context::Status::Completed) {
+        std::process::exit(1);
     }
     Ok(())
 }

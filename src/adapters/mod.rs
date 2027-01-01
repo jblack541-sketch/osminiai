@@ -2605,7 +2605,7 @@ pub fn adapter_tool_schemas() -> Vec<Value> {
                 "auto":{"type":"boolean"}, "no_auto":{"type":"boolean"},
                 "tab":{"type":"string"}, "reuse_tab":{"type":"boolean"},
                 "force_reload":{"type":"boolean"}, "daemon":{"type":"boolean"}
-            }, "anyOf":[{"required":["steps"]},{"required":["url"]}]}
+            }, "anyOf":[{"required":["steps"]},{"required":["url"]},{"required":["html_path"]}]}
         }),
         json!({
             "name": "visual_diff",
@@ -2709,6 +2709,7 @@ fn add_browser_qa_schema_fields(schemas: &mut [Value]) {
         }
         if name == "headless_browser_interact" {
             for key in [
+                "html_path",
                 "state_in",
                 "state_out",
                 "hook_js",
