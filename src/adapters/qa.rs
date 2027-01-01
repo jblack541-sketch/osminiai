@@ -19,17 +19,24 @@ pub fn steps(args: &Value) -> Result<Vec<cdp::BrowserStep>> {
     }
     if raw.is_null() {
         raw = json!([]);
-        if let Some(url) = args["url"].as_str() {
-            raw = json!([{"action":"navigate","url":url}]);
-        }
     }
     let list = raw
         .as_array_mut()
         .ok_or_else(|| OsMiniError::Invalid("expected steps array".into()))?;
+    if !list.iter().any(|step| step["action"] == "navigate") {
+        if let Some(url) = args["url"].as_str() {
+            list.insert(0, json!({"action":"navigate","url":url}));
+        } else if let Some(path) = args["html_path"].as_str() {
+            list.insert(0, json!({"action":"navigate","html_path":path}));
+        }
+    }
     if let Some(path) = screenshot_path(args) {
         list.push(json!({"action":"screenshot","screenshot_path":path}));
     }
     for step in list {
+        if step["action"] == "press_key" {
+            step["action"] = json!("press");
+        }
         if step["action"] == "screenshot" {
             if let Some(path) = screenshot_path(step).map(String::from) {
                 if let Some(rel) = path.strip_prefix("vfs://") {
@@ -147,6 +154,18 @@ pub async fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn initial_navigation() {
+        for field in ["url", "html_path"] {
+            let parsed = steps(&json!({(field): "target", "steps":[{"action":"click","selector":"button"}]})).unwrap();
+            assert_eq!(parsed[0].action, "navigate");
+            assert_eq!(parsed[1].action, "click");
+        }
+        let explicit = steps(&json!({"url":"hint","steps":[{"action":"navigate","html_path":"file"}]})).unwrap();
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].html_path.as_deref(), Some("file"));
+    }
+
     #[test]
     fn storage_and_enabled_scripts() {
         let script = r#"

@@ -1,0 +1,639 @@
+use osminiai::{
+    agent::{context::*, providers::*, *},
+    Kernel, KernelConfig,
+};
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+#[test]
+fn free_and_context() {
+    let mut p = defaults().remove(0);
+    let h = &mut Health::default();
+    assert!(p.select(h, TaskKind::Plan, 128001, false, false).is_none());
+    p.free = false;
+    assert!(p.select(h, TaskKind::Plan, 0, false, false).is_none());
+    assert!(p.select(h, TaskKind::Plan, 0, true, false).is_some());
+}
+#[test]
+fn cooldown_and_rollover() {
+    let p = defaults().remove(0);
+    let h = &mut Health::default();
+    h.cooldown(429, Some(90));
+    assert!(h.cooldown_until_ms >= chrono::Utc::now().timestamp_millis() as u64 + 89000);
+    assert!(p.select(h, TaskKind::Plan, 0, false, false).is_none());
+    h.cooldown_until_ms = 0;
+    h.requests = 50;
+    h.tokens = 999;
+    let mut p = p;
+    p.daily_request_limit = Some(50);
+    assert!(p.select(h, TaskKind::Plan, 0, false, false).is_none());
+    h.day = "2000-01-01".into();
+    assert!(p.select(h, TaskKind::Plan, 0, false, false).is_some());
+    assert_eq!((h.requests, h.tokens), (0, 0))
+}
+#[test]
+fn variants_and_refusal() {
+    let mut p = defaults().remove(3);
+    let h = &mut Health::default();
+    p.key = "token".into();
+    for kind in [TaskKind::Fast, TaskKind::Summarize] {
+        assert_eq!(p.select(h, kind, 0, false, false), p.fast_model)
+    }
+    assert_eq!(
+        p.select(h, TaskKind::Code, 0, false, false),
+        Some(p.model.clone())
+    );
+    assert!(is_refusal_response(
+        400,
+        &json!({"error":{"code":"content_filter"}})
+    ));
+    assert!(is_refusal_response(
+        200,
+        &json!({"choices":[{"finish_reason":"content_filter"}]})
+    ));
+    assert!(p.select(h, TaskKind::Code, 0, false, true).is_none());
+}
+#[test]
+fn handoff() {
+    let mut s = AgentTaskState::new("Write report".into());
+    s.turns = vec![
+        ChatMessage::new("assistant", "older".repeat(500)),
+        ChatMessage::new("user", "latest"),
+    ];
+    let m = build_handoff_packet(&s, 250, 10, 40);
+    assert!(size(&m) <= 210);
+    assert_eq!(m[0].role, "system");
+    assert!(m[1].content.contains(&s.goal));
+    assert_eq!(m.last().unwrap().content, "latest");
+    assert_eq!(m.len(), 4);
+    s.rolling_summary = "long".repeat(500);
+    s.last_tool_results.push(ToolResultRecord {
+        tool: "read".into(),
+        result: "中".repeat(3000),
+    });
+    let m = build_handoff_packet(&s, 180, 10, 30);
+    assert!(size(&m) <= 150);
+    assert!(m[1].content.contains(&s.goal));
+    assert_eq!(m[0].role, "system");
+    assert!(needs_resummarize(&m, 100))
+}
+#[test]
+fn drift() {
+    assert!(
+        check_drift(
+            "Write the report",
+            Some("Read notes"),
+            "Write report",
+            "Read the notes"
+        )
+        .ok
+    );
+    assert!(!check_drift("Write report", None, "Bake bread", "").ok);
+    assert!(
+        !check_drift(
+            "Write report",
+            Some("Read notes"),
+            "Write report",
+            "Delete data"
+        )
+        .ok
+    )
+}
+#[test]
+fn drift_long_goal() {
+    let goal = "Build a playable HTML5 canvas Snake game with keyboard controls, score counter and restart button. Do these steps in order:\n1. List workspace files.\n2. Write index.html.\n3. Read index.html.\n4. Test in the browser.";
+    let summary = "Create a Snake game";
+    assert!(check_drift(goal, Some("Read index.html"), summary, "Read index.html").ok);
+    assert!(!check_drift(goal, None, "List workspace files", "").ok);
+    assert!(!check_drift(goal, None, "Design a weather dashboard", "").ok);
+    assert!(!check_drift(goal, None, "Do not build a Snake game", "").ok);
+    assert!(!check_drift(goal, None, "Delete the Snake game", "").ok);
+    assert!(!check_drift(goal, Some("Read index.html"), summary, "Delete index.html").ok);
+}
+#[test]
+fn persistence() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let s = AgentTaskState::new("goal".into());
+    s.save(dir.path()).unwrap();
+    assert_eq!(
+        json!(s),
+        json!(AgentTaskState::load(dir.path(), &s.run_id).unwrap())
+    )
+}
+fn mock(index: usize) -> Provider {
+    let mut p = defaults().remove(0);
+    p.name = format!("Mock {index}");
+    p.id = format!("mock{index}");
+    p.allows_explicit = index == 3;
+    p
+}
+
+fn transport(snapshot: String, counts: Arc<[AtomicUsize; 4]>) -> ProviderTransport {
+    Arc::new(move |provider, body| {
+        let index: usize = provider.id.strip_prefix("mock").unwrap().parse().unwrap();
+        let n = counts[index - 1].fetch_add(1, Ordering::SeqCst);
+        let packet = body["messages"].to_string();
+        if index == 3 {
+            assert!(packet.contains("note.txt") && packet.contains("written"));
+        }
+        let msg = match (index, n) {
+            (1, 0) => {
+                json!({"content":null,"tool_calls":[{"function":{"name":"vfs_write","arguments":json!({"path":"note.txt","content":"hello"}).to_string()}}]})
+            }
+            (1, 1) => {
+                assert!(packet.contains("Completed vfs_write note.txt"));
+                assert!(packet.contains("Verify the file"));
+                assert!(!packet.contains("[tools:") && !packet.contains("hello"));
+                return (429, Some(60), Value::Null);
+            }
+            (2, 0) => json!({"content":"I cannot assist with that request."}),
+            (3, 0) => {
+                assert!(packet.contains("Restate"));
+                assert_eq!(body["max_tokens"], 4096);
+                json!({"content":json!({"goal":"Write and verify note.txt","next":"Read note.txt"}).to_string()})
+            }
+            (3, 1) => json!({"content":json!({"action":"vfs_read","path":"note.txt"}).to_string()}),
+            (3, 2) => {
+                assert!(packet.contains("hello"));
+                json!({"content":"```json\n{\"action\":\"finish\",\"answer\":\"verified\"}\n```"})
+            }
+            (4, 0) => json!({"tool_calls":[
+                {"function":{"name":"adapters_list","arguments":"{}"}},
+                {"function":{"name":"snapshot_rollback","arguments":json!({"id":snapshot}).to_string()}}
+            ]}),
+            (4, 1) => json!({"content":json!({"action":"finish","answer":"done"}).to_string()}),
+            _ => panic!("unexpected request"),
+        };
+        (200, None, json!({"choices":[{"message":msg}]}))
+    })
+}
+#[tokio::test]
+async fn seamless_switch() {
+    let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let k = Arc::new(
+        Kernel::boot(KernelConfig::new(home.path().into()))
+            .await
+            .unwrap(),
+    );
+    let counts = Arc::new(<[AtomicUsize; 4]>::default());
+    let goal = "Write and verify note.txt";
+    let s = run_agent_job(
+        k.clone(),
+        RunConfig {
+            goal: goal.into(),
+            out_dir: Some(home.path().join("output").display().to_string()),
+            providers: Some(vec![mock(1), mock(2), mock(3)]),
+            transport: Some(transport(String::new(), counts.clone())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(s.status, Status::Completed, "{s:?}");
+    assert_eq!(s.goal, goal);
+    let dest = home.path().join("output");
+    assert!(!dest.exists());
+    assert_eq!(
+        export_workspace(&k, k.default_session(), &dest).unwrap(),
+        ["note.txt"]
+    );
+    let activity = k.activity_recent(50);
+    for (tool, provider) in [
+        ("vfs_write", "mock1"),
+        ("vfs_read", "mock3"),
+        ("finish", "mock3"),
+    ] {
+        assert!(activity.iter().any(|e| e.kind == "agent_tool"
+            && e.detail == json!({"tool":tool,"provider":provider,"run_id":s.run_id,"ok":true})));
+    }
+    assert_eq!(
+        std::fs::read(home.path().join("output/note.txt")).unwrap(),
+        b"hello"
+    );
+    assert!(s.explicit_content_needed);
+    assert_eq!(s.step_count, 3);
+    assert_eq!(
+        counts.each_ref().map(|n| n.load(Ordering::SeqCst)),
+        [2, 1, 3, 0]
+    );
+    assert_eq!(
+        k.vfs_read(k.default_session(), "note.txt").unwrap(),
+        b"hello"
+    );
+    assert_eq!(k.snapshot_list(k.default_session()).unwrap().len(), 1);
+    assert_eq!(s.switches.len(), 2);
+    let events = k.activity_recent(100);
+    assert_eq!(
+        events.iter().filter(|e| e.kind == "agent_switch").count(),
+        2
+    );
+    for sw in &s.switches {
+        assert!(sw.message.contains("context carried over"));
+        assert!(events.iter().any(|e| e.message == sw.message));
+        assert!(s.events.iter().any(|e| e.message == sw.message))
+    }
+    assert_eq!(
+        json!(s),
+        json!(AgentTaskState::load(home.path(), &s.run_id).unwrap())
+    )
+}
+
+#[tokio::test]
+async fn adapter_discovery_and_rollback() {
+    let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let k = Arc::new(
+        Kernel::boot(KernelConfig::new(home.path().into()))
+            .await
+            .unwrap(),
+    );
+    let id = k.default_session();
+    k.vfs_write(id, "file", b"before").unwrap();
+    let snapshot = k.snapshot_create(id, None).unwrap();
+    k.vfs_write(id, "file", b"after").unwrap();
+
+    let state = run_agent_job(
+        k.clone(),
+        RunConfig {
+            goal: "List adapters and restore snapshot".into(),
+            providers: Some(vec![mock(4)]),
+            transport: Some(transport(snapshot.id, Default::default())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.status, Status::Completed);
+    assert_eq!(
+        serde_json::from_str::<Value>(&state.last_tool_results[0].result).unwrap(),
+        json!(k.adapters_list())
+    );
+    assert_eq!(k.vfs_read(id, "file").unwrap(), b"before");
+}
+
+#[test]
+fn pollinations_last_and_credit_reset() {
+    let ps = defaults();
+    assert_eq!(ps.last().unwrap().id, "pollinations");
+    let mut h = Health::default();
+    h.cooldown(402, Some(1));
+    let day = 86_400_000;
+    assert_eq!(
+        h.cooldown_until_ms / day,
+        chrono::Utc::now().timestamp_millis() as u64 / day + 1
+    );
+    assert_eq!(h.cooldown_until_ms % day, 0);
+}
+
+#[test]
+fn cli_job_status_and_tip() {
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join("agent_providers.json");
+    std::fs::write(
+        &settings,
+        r#"{"providers":{"ollama":{"enabled":false},"lmstudio":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    let cli = |args: &[&str], code| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_osminiai"))
+            .args([
+                "agent",
+                "--json",
+                "--no-mini",
+                "--no-update-check",
+                "--home",
+            ])
+            .arg(home.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{err}");
+        (
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            err,
+        )
+    };
+    let (state, err) = cli(&["run", "offline", "--max-steps", "0"], 1);
+    let tip = "Add one free key (OpenRouter, Gemini or Groq) so jobs don't stop when the free no-key model is busy";
+    assert_eq!(err.matches(tip).count(), 1);
+    assert_eq!(state["status"], "Failed");
+    let id = state["run_id"].as_str().unwrap();
+    assert_eq!(cli(&["status", id], 0).0["status"], "Failed");
+    cli(&["status"], 0);
+    std::fs::write(settings, r#"{"providers":{"groq":{"api_key":"dummy"},"ollama":{"enabled":false},"lmstudio":{"enabled":false}}}"#).unwrap();
+    assert!(!cli(&["resume", id], 1).1.contains(tip));
+    std::fs::write(home.path().join(format!("agent_runs/{id}.cancel")), "").unwrap();
+    assert_eq!(cli(&["resume", id], 1).0["status"], "Cancelled");
+}
+
+#[tokio::test]
+async fn empty_retry_limits_and_cooldown() {
+    for (empty, cap, quota, expected) in [
+        (1, None, None, 2),
+        (2, None, None, 2),
+        (1, Some(1), None, 1),
+        (1, None, Some(1), 1),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let k = Arc::new(
+            Kernel::boot(KernelConfig::new(home.path().into()))
+                .await
+                .unwrap(),
+        );
+        let mut p = mock(1);
+        p.daily_request_limit = quota;
+        let count = AtomicUsize::new(0);
+        let state = run_agent_job(
+            k,
+            RunConfig {
+                goal: "Finish test".into(),
+                max_calls_per_provider: cap,
+                providers: Some(vec![p, mock(2)]),
+                transport: Some(Arc::new(move |provider, body| {
+                    if provider.id == "mock1" && count.load(Ordering::SeqCst) == 1 {
+                        let packet = body["messages"].to_string();
+                        assert!(packet.contains("next unfinished action"));
+                        assert!(packet.contains("one JSON object"));
+                        assert_eq!(body["max_tokens"], 8192);
+                    }
+                    let content =
+                        if provider.id == "mock1" && count.fetch_add(1, Ordering::SeqCst) < empty {
+                            if empty == 2 {
+                                "[tools: finish]"
+                            } else {
+                                ""
+                            }
+                        } else if body["messages"].to_string().contains("Restate the goal") {
+                            r#"{"goal":"Finish test","next":"Finish test"}"#
+                        } else {
+                            r#"{"action":"finish","answer":"done"}"#
+                        };
+                    (
+                        200,
+                        None,
+                        json!({"choices":[{"message":{"content":content}}]}),
+                    )
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let health: Value = serde_json::from_slice(
+            &std::fs::read(home.path().join("agent_provider_health.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(health["mock1"]["requests"], expected);
+        assert_eq!(health["mock1"]["cooldown_until_ms"] != 0, empty == 2);
+        assert_eq!(state.switches.len(), usize::from(expected <= empty));
+        assert_eq!(state.status, Status::Completed, "{:?}", state.error);
+        if cap.is_some() {
+            let saved = AgentTaskState::load(home.path(), &state.run_id).unwrap();
+            assert_eq!(saved.cap_provider.as_deref(), Some("mock1"));
+            assert_eq!(saved.capped_calls, 1);
+            assert_eq!(health["mock2"]["requests"], 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_remote_models_require_approval() {
+    let mut settings = Settings::default();
+    for id in ["ollama", "lmstudio"] {
+        settings
+            .providers
+            .insert(id.into(), json!({"enabled":false}));
+    }
+    for (id, model) in [("requesty", "smart"), ("vaaya", "deepseek-chat")] {
+        settings
+            .providers
+            .insert(id.into(), json!({"model":model,"api_key":"mock"}));
+    }
+    for p in settings.resolve().await {
+        if matches!(p.id.as_str(), "requesty" | "vaaya") {
+            let h = &mut Health::default();
+            assert!(p.select(h, TaskKind::Fast, 0, false, false).is_none());
+            assert!(p.select(h, TaskKind::Fast, 0, true, false).is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn openrouter_free_suffix_requires_official_endpoint() {
+    let mut settings = Settings::default();
+    for id in ["ollama", "lmstudio"] {
+        settings
+            .providers
+            .insert(id.into(), json!({"enabled":false}));
+    }
+    let official = "https://openrouter.ai/api/v1";
+    for (url, model, free) in [
+        (official, "vendor/game:free", true),
+        (official, "vendor/game", false),
+        ("https://example.org/api/v1", "vendor/game:free", false),
+    ] {
+        settings.providers.insert(
+            "openrouter".into(),
+            json!({"model":model,"api_key":"mock","base_url":url,"enabled":true}),
+        );
+        let p = settings
+            .resolve()
+            .await
+            .into_iter()
+            .find(|p| p.id == "openrouter")
+            .unwrap();
+        let selected = p.select(&mut Health::default(), TaskKind::Fast, 0, false, false);
+        assert_eq!(selected.as_deref(), free.then_some(model));
+    }
+}
+
+#[tokio::test]
+async fn large_read_reaches_next_request_intact() {
+    let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let k = Arc::new(
+        Kernel::boot(KernelConfig::new(home.path().into()))
+            .await
+            .unwrap(),
+    );
+    let file = format!("{}end", "game data ".repeat(1000));
+    k.vfs_write(k.default_session(), "game.txt", file.as_bytes())
+        .unwrap();
+    let requests = AtomicUsize::new(0);
+    let transport: ProviderTransport = Arc::new(move |_, body| {
+        let action = match requests.fetch_add(1, Ordering::SeqCst) {
+            0 => json!({"action":"vfs_read","path":"game.txt"}),
+            1 => {
+                assert!(body["messages"].as_array().unwrap().iter().any(|message| {
+                    let content = message["content"].as_str().unwrap_or_default();
+                    content.contains("Completed vfs_read game.txt") && content.contains(&file)
+                }));
+                json!({"action":"finish","answer":"done"})
+            }
+            _ => panic!("unexpected request"),
+        };
+        (
+            200,
+            None,
+            json!({"choices":[{"message":{"content":action.to_string()}}]}),
+        )
+    });
+    let state = run_agent_job(
+        k,
+        RunConfig {
+            goal: "Read game.txt".into(),
+            providers: Some(vec![mock(1)]),
+            transport: Some(transport),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.status, Status::Completed);
+}
+
+#[test]
+fn legacy_browser_handoff() {
+    let mut state = AgentTaskState::new("Check page".into());
+    let mut console = vec![json!({"level":"log","text":"noise"}); 30];
+    console.push(json!({"level":"error","text":"bad script"}));
+    let stdout = json!({"console":console,"page_errors":["page failed"],"screenshots":["page.png"],"page_state":{"title":"Dashboard","args":["page-args"]},"steps":[{"action":"click","ok":true}],"dom":"x".repeat(20000)});
+    let raw = json!({"adapter":"browser","args":["--launch-noise"],"stdout":stdout.to_string()})
+        .to_string();
+    state.turns.push(ChatMessage::new(
+        "user",
+        format!("Completed adapter_run . Result: {raw}"),
+    ));
+    state.last_tool_results.push(ToolResultRecord {
+        tool: "adapter_run".into(),
+        result: raw,
+    });
+    let packet = build_handoff_packet(&state, 32000, 12, 0);
+    assert_eq!(packet.len(), 4);
+    for msg in &packet[2..] {
+        assert!(!msg.content.contains("--launch-noise"));
+        assert!(msg.content.len() < 1500);
+        for expected in [
+            "bad script",
+            "page failed",
+            "page.png",
+            "Dashboard",
+            "page-args",
+            "click",
+        ] {
+            assert!(msg.content.contains(expected));
+        }
+    }
+}
+
+#[tokio::test]
+async fn adapter_feedback_and_raw_activity() {
+    let home = tempfile::tempdir().unwrap();
+    let k = Arc::new(
+        Kernel::boot(KernelConfig::new(home.path().into()))
+            .await
+            .unwrap(),
+    );
+    let state = run_agent_job(
+        k.clone(),
+        RunConfig {
+            goal: "Check tabs".into(),
+            providers: Some(vec![mock(1), mock(2)]),
+            max_calls_per_provider: Some(1),
+            cap_provider: Some("mock2".into()),
+            transport: Some(Arc::new(|p, body| {
+                assert_eq!(p.id, "mock1");
+                let msg = if body["messages"]
+                    .to_string()
+                    .contains("Completed adapter_run")
+                {
+                    json!({"content":r#"{"action":"finish","answer":"done"}"#})
+                } else {
+                    let calls = [
+                        json!({}),
+                        json!({"adapter":"browser"}),
+                        json!({"adapter":"missing","action":"bad"}),
+                        json!({"adapter":"browser","action":"bad"}),
+                        json!({"adapter":"browser","action":"list_tabs"}),
+                    ]
+                    .map(|args| json!({"function":{"name":"adapter_run","arguments":args}}));
+                    json!({"tool_calls":calls})
+                };
+                (200, None, json!({"choices":[{"message":msg}]}))
+            })),
+            max_steps: 2,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.status, Status::Completed);
+    let saved = AgentTaskState::load(home.path(), &state.run_id).unwrap();
+    assert_eq!(saved.cap_provider.as_deref(), Some("mock2"));
+    for error in &saved.adapter_results[..4] {
+        let text = error.as_str().unwrap();
+        assert!(
+            text.contains("headless_browser_interact")
+                && text.contains("blender")
+                && text.contains("Example")
+                && text.len() < 2600
+        );
+    }
+    let raw = &saved.adapter_results[4];
+    assert!(raw["stdout"].is_string());
+    assert!(k
+        .activity_recent(50)
+        .iter()
+        .any(|e| e.kind == "agent_tool" && e.detail["result"] == *raw));
+    assert!(saved
+        .turns
+        .iter()
+        .any(|m| m.content.contains(r#""stdout":{"tabs":"#) && !m.content.contains("duration_ms")));
+}
+
+#[tokio::test]
+async fn malformed_browser_calls_show_recovery_steps() {
+    let home = tempfile::tempdir().unwrap();
+    let k = Arc::new(
+        Kernel::boot(KernelConfig::new(home.path().into()))
+            .await
+            .unwrap(),
+    );
+    let state = run_agent_job(k, RunConfig {
+        goal: "Check malformed steps".into(),
+        providers: Some(vec![mock(1)]),
+        transport: Some(Arc::new(|_, body| {
+            let history = body["messages"].to_string();
+            let msg = if history.contains("missing field") {
+                json!({"content":r#"{"action":"finish","answer":"done"}"#})
+            } else if history.contains("unsupported browser step") {
+                json!({"tool_calls":[{"function":{"name":"adapter_run","arguments":{"adapter":"browser","action":"interact","args":{"steps":[{"key":"ArrowDown"}]}}}}]})
+            } else {
+                let args = json!({"html_path":"index.html","steps":[{"action":"press_key","key":"ArrowDown"},{"action":"bogus"}]});
+                json!({"content":json!({"action":"adapter_run","adapter":"browser","arguments":{"args":args.to_string()}}).to_string()})
+            };
+            (200,None,json!({"choices":[{"message":msg}]}))
+        })),
+        max_steps: 3,
+        ..Default::default()
+    }).await.unwrap();
+    assert_eq!(state.status, Status::Completed);
+    for (index, cause) in ["unsupported browser step 'bogus'", "missing field `action`"]
+        .iter()
+        .enumerate()
+    {
+        let error = state.adapter_results[index].as_str().unwrap();
+        for expected in [
+            *cause,
+            "headless_browser_interact",
+            "html_path",
+            "ArrowDown",
+            "wait",
+            "screenshot",
+            "eval_js",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+}

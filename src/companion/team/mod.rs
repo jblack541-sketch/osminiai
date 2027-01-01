@@ -18,7 +18,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 pub(crate) use client::credentials_dir;
-pub(crate) use client::reachable;
+pub(crate) use client::{agent_post, reachable};
 pub use client::{run, Action, EXIT_STUCK};
 use chrono::{DateTime, Utc};
 /// The rule every bot follows while Route outputs to OSminiAI is on.

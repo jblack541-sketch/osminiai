@@ -297,6 +297,7 @@
   var SETTINGS_PANELS = ["overview", "tools", "adapters", "team", "skills", "activity"];
   var PANEL_TITLES = {
     "bot-chat": "Chat",
+    "auto-agent": "Auto Agent",
     "free-stack": "AI setup",
     files: "Files & undo",
     snapshots: "Files & undo",
@@ -387,6 +388,9 @@
 
       var searchEmpty = el("div", { class: "shell-empty-hint", hidden: true, text: "No matching agents or runs." });
 
+      const autoBtn = el("button", { type: "button", class: "shell-footer-btn", "data-shell-nav": "auto-agent" }, [
+        el("span", { class: "shell-nav-ic", "aria-hidden": "true", text: "✧" }), "Auto Agent"
+      ]);
       var footerAiBtn = el("button", {
         type: "button",
         class: "shell-footer-btn",
@@ -423,7 +427,7 @@
         ]),
         el("div", { class: "shell-sidebar-top" }, [newAgentBtn, searchInput]),
         el("div", { class: "shell-sidebar-scroll" }, [yourAgentsSec, connectedSec, runsSec, searchEmpty]),
-        el("div", { class: "shell-sidebar-footer" }, [footerAiBtn, footerFilesBtn, footerSettingsBtn])
+        el("div", { class: "shell-sidebar-footer" }, [autoBtn, footerAiBtn, footerFilesBtn, footerSettingsBtn])
       ]);
 
       // ==================== 2. Build Main Column & Topbar ====================
@@ -801,6 +805,182 @@
       layout.appendChild(shellMain);
       workspace.appendChild(mainEl);
       workspace.appendChild(agentPanel);
+      // Auto Agent owns its controls and keeps direct references across navigation.
+      const autoPanel = el("section", { id: "shell-auto-agent", hidden: true });
+      workspace.appendChild(autoPanel);
+      const job = el("textarea", { placeholder: "Tell the agent what to do...", rows: 4, "aria-label": "Job description" });
+      const notice = el("div", { role: "alert" });
+      const runStatus = el("div", { role: "status" });
+      const log = el("div", { class: "auto-log" });
+      const recent = el("div", { class: "auto-recent" });
+      const chain = el("div");
+      const keyTip = el("div", { hidden: true });
+      function updateKeyTip(data) {
+        keyTip.hidden = !data.key_tip;
+        if (keyTip.hidden) return;
+        const links = ["openrouter", "gemini", "groq"].map(id => {
+          const p = data.providers.find(item => item.id === id);
+          return el("a", { href: p.signup_url, target: "_blank", rel: "noopener noreferrer",
+            text: ({ openrouter: "OpenRouter", gemini: "Gemini", groq: "Groq" })[id] + " ↗" });
+        });
+        keyTip.replaceChildren(data.key_tip, row(...links));
+      }
+      const paid = el("input", { type: "checkbox", disabled: true });
+      const runBtn = el("button", { text: "Run", class: "auto-primary" });
+      const cancelBtn = el("button", { text: "Cancel", disabled: true });
+      const resumeBtn = el("button", { text: "Resume", disabled: true });
+      const row = (...items) => el("div", { class: "auto-row" }, items);
+      autoPanel.append(
+        el("div", { class: "auto-card" }, [
+          el("h2", { text: "Run a job" }), job, row(runBtn, cancelBtn, resumeBtn), keyTip,
+          el("h3", { text: "Live Log" }), runStatus, log
+        ]),
+        el("details", { class: "auto-card", open: true }, [el("summary", { text: "Recent runs" }), recent]),
+        el("details", { class: "auto-card" }, [
+          el("summary", { text: "Free Model Chain & Keys" }),
+          el("label", {}, [paid, " Allow paid models (off by default)"]), chain
+        ]), notice
+      );
+
+      let selectedRun, pollTimer, generation = 0;
+      function agentRequest(path, body) {
+        return fetchJson("/api/agent/" + path, body === undefined ? undefined : {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+        });
+      }
+      function report(err) { notice.textContent = err.message; }
+      function showRun(state) {
+        selectedRun = state.run_id;
+        const running = state.status === "Running";
+        runStatus.textContent = [state.status, state.current_model, "Steps completed " + state.step_count, state.goal].filter(Boolean).join(" · ");
+        cancelBtn.disabled = !running;
+        resumeBtn.disabled = !["Cancelled", "Failed"].includes(state.status);
+        const follow = log.scrollHeight - log.scrollTop <= log.clientHeight + 12;
+        log.replaceChildren(...state.events.map(event => el("div", {
+          class: event.message.startsWith("Anti-drift check") ? "auto-check" : "",
+          text: event.message
+        })));
+        if (state.final_answer || state.error) log.append(el("strong", { text: state.final_answer || state.error }));
+        if (follow) log.scrollTop = log.scrollHeight;
+      }
+      async function listRuns() {
+        const runs = await agentRequest("runs");
+        recent.replaceChildren(...runs.slice(0, 12).map(r => el("button", {
+          text: r.status + " · " + r.goal, onclick: () => watchRun(r.run_id)
+        })));
+        if (!runs.length) recent.textContent = "No jobs yet.";
+        return runs;
+      }
+      function watchRun(id, resuming = false) {
+        clearTimeout(pollTimer);
+        const token = ++generation;
+        selectedRun = id;
+        let retries = resuming ? 4 : 0;
+        async function poll() {
+          if (token !== generation || autoPanel.hidden) return;
+          try {
+            const state = await agentRequest("runs/" + encodeURIComponent(id));
+            if (token !== generation || autoPanel.hidden) return;
+            if (state.status === "Running") retries = 0;
+            if (state.status === "Running" || retries-- <= 0) showRun(state);
+            if (state.status !== "Running" && retries < 0) {
+              listRuns().catch(report);
+              return;
+            }
+          } catch (err) { report(err); }
+          if (token === generation) pollTimer = setTimeout(poll, 1200);
+        }
+        poll();
+      }
+      async function changeRun(action) {
+        if (action === "run" && !job.value.trim()) return job.focus();
+        notice.textContent = "";
+        const token = ++generation;
+        runBtn.disabled = cancelBtn.disabled = resumeBtn.disabled = true;
+        try {
+          const data = action === "run"
+            ? await agentRequest("run", { goal: job.value.trim() })
+            : await agentRequest("runs/" + encodeURIComponent(selectedRun) + "/" + action, {});
+          if (token !== generation) return;
+          if (action !== "resume") showRun(data.state || data);
+          watchRun(data.run_id, action === "resume");
+          listRuns().catch(report);
+        } catch (err) {
+          report(err);
+          if (selectedRun && token === generation) watchRun(selectedRun);
+        } finally { runBtn.disabled = false; }
+      }
+      runBtn.onclick = () => changeRun("run");
+      resumeBtn.onclick = () => changeRun("resume");
+      cancelBtn.onclick = () => changeRun("cancel");
+
+      function providerStatus(p) {
+        const h = p.health || {};
+        if (!p.configured_enabled) return "Disabled";
+        if (p.is_local) return p.enabled ? "Local detected" : "No local model detected";
+        if (p.requires_key && !p.has_key) return "Needs key";
+        if (p.requires_account_id && !p.account_id) return "Needs Account ID";
+        if ((p.daily_request_limit != null && h.requests >= p.daily_request_limit) ||
+            (p.daily_token_limit != null && h.tokens >= p.daily_token_limit)) return "Daily limit";
+        return h.cooldown_until_ms > Date.now() ? "Cooling down" : "Ready";
+      }
+      function providerRow(p) {
+        const enabled = el("input", { type: "checkbox", checked: p.configured_enabled });
+        const status = el("span", { text: providerStatus(p) });
+        const box = el("div", { class: "auto-provider" }, [
+          row(el("strong", { text: p.name }), status, el("label", {}, [enabled, " Enabled"]))
+        ]);
+        const key = el("input", { type: "password", autocomplete: "off", placeholder: p.has_key ? "Replace saved key" : (p.requires_key ? "API key" : "Optional API key"), "aria-label": p.name + " API key" });
+        const account = el("input", { placeholder: "Account ID", value: p.account_id, "aria-label": "Cloudflare Account ID" });
+        async function saveProvider(fields) {
+          notice.textContent = "";
+          box.inert = true;
+          try {
+            const data = await agentRequest("providers/" + encodeURIComponent(p.id), fields);
+            updateKeyTip(data);
+            const updated = data.providers.find(item => item.id === p.id);
+            if (fields.enabled !== undefined) {
+              status.textContent = providerStatus(updated);
+            } else box.replaceWith(providerRow(updated));
+          } catch (err) {
+            if (fields.enabled !== undefined) enabled.checked = !fields.enabled;
+            report(err);
+          } finally { box.inert = false; }
+        }
+        enabled.onchange = () => saveProvider({ enabled: enabled.checked });
+        if (!p.is_local && p.signup_url) box.append(el("a", {
+          href: p.signup_url, target: "_blank", rel: "noopener noreferrer", text: "Get free key ↗"
+        }));
+        if (!p.is_local) box.append(row(key, p.requires_account_id && account,
+          el("button", { text: "Save", onclick: () => saveProvider({
+            api_key: key.value.trim() || undefined, account_id: p.requires_account_id ? account.value.trim() : undefined
+          }) }),
+          el("button", { text: "Clear", onclick: () => saveProvider({ api_key: null, account_id: null }) })
+        ));
+        return box;
+      }
+      paid.onchange = async () => {
+        paid.disabled = true;
+        try { await agentRequest("providers/settings", { allow_paid: paid.checked }); }
+        catch (err) { paid.checked = !paid.checked; report(err); }
+        finally { paid.disabled = false; }
+      };
+      autoBtn.onclick = () => {
+        shellState.panel = "auto-agent";
+        syncChrome();
+        notice.textContent = "";
+        const token = ++generation;
+        listRuns().then(runs => {
+          if (runs.length && token === generation) watchRun(selectedRun || runs[0].run_id);
+        }).catch(report);
+        agentRequest("providers").then(data => {
+          updateKeyTip(data);
+          paid.checked = data.allow_paid;
+          paid.disabled = false;
+          chain.replaceChildren(...data.providers.map(providerRow));
+        }).catch(report);
+      };
+
 
       // ==================== 5. Prepare Chat Home (#bot-chat) ====================
       var botChat = $("bot-chat");
@@ -4319,6 +4499,14 @@
           b.classList.toggle("active", b.getAttribute("data-sub-panel") === p);
         });
 
+        const isAuto = p === "auto-agent";
+        autoBtn.classList.toggle("active", isAuto);
+        mainEl.hidden = isAuto;
+        if (!isAuto && !autoPanel.hidden) {
+          clearTimeout(pollTimer);
+          generation++;
+        }
+        autoPanel.hidden = !isAuto;
         footerAiBtn.classList.toggle("active", isAi);
         footerFilesBtn.classList.toggle("active", isFiles);
         footerSettingsBtn.classList.toggle("active", isSettings);
@@ -5644,7 +5832,10 @@
           return;
         }
         if (clean === "team") {
-          clickLegacyPanel("team");
+          // Same-document navigation can fire both popstate and hashchange.
+          if (shellState.panel !== "team" || !document.querySelector("#team.panel.active")) {
+            clickLegacyPanel("team");
+          }
         } else if (clean === "agents") {
           clickLegacyPanel("team");
           var agentsEl = $("agents");
@@ -5683,6 +5874,9 @@
         }
       }
 
+      window.addEventListener("popstate", function () {
+        if (window.location.hash.toLowerCase() === "#team") routeHash(window.location.hash, false);
+      });
       window.addEventListener("hashchange", function () {
         routeHash(window.location.hash, false);
       });

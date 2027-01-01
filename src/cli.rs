@@ -50,6 +50,7 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    Agent { #[command(subcommand)] action: crate::agent::cli::AgentCmd, #[arg(long, global=true)] json: bool },
     /// Prepare the home and requested desktop integrations
     Setup {
         #[arg(long,requires="yes",conflicts_with_all=["voice","autostart","shortcut"])]
@@ -1034,6 +1035,10 @@ async fn dispatch(cli: Cli, home: PathBuf, code: &mut i32) -> osminiai::Result<(
                 no_update_check || cli.no_update_check,
             )
             .await
+        }
+        Commands::Agent { action, json } => {
+            let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
+            crate::agent::cli::handle(kernel, action, json).await
         }
         Commands::Vfs { action } => {
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
