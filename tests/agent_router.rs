@@ -730,7 +730,9 @@ async fn local_order_adapts_and_busy_gpu_prevents_fallback() {
                         } else {
                             18
                         }),
-                        vram_free_mb: Some(if scenario == "reuse" && sample > 0 {
+                        vram_free_mb: Some(if scenario == "switch" && sample > 0 {
+                            800
+                        } else if scenario == "reuse" && sample > 0 {
                             1700
                         } else {
                             7300
@@ -1177,7 +1179,7 @@ async fn ollama_native_across_jobs_and_context_fallback() {
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     for scenario in [
-        "first", "settling", "heavy", "disabled", "expired", "overflow", "alone",
+        "first", "settling", "plateau", "heavy", "disabled", "expired", "overflow", "alone",
     ] {
         if scenario == "disabled" || scenario == "expired" {
             let seconds = if scenario == "disabled" { 0 } else { 18 };
@@ -1188,7 +1190,10 @@ async fn ollama_native_across_jobs_and_context_fallback() {
             .unwrap();
         }
         if scenario == "expired" {
-            std::fs::write(dir.path().join("agent_local_end.json"), "1").unwrap();
+            let stamp = dir.path().join("agent_local_end.json");
+            let mut last: Value = serde_json::from_slice(&std::fs::read(&stamp).unwrap()).unwrap();
+            last["ended_ms"] = json!(1);
+            std::fs::write(stamp, last.to_string()).unwrap();
         }
         warm.store(scenario != "first", Ordering::SeqCst);
         let samples = Arc::new(AtomicUsize::new(0));
@@ -1213,15 +1218,15 @@ async fn ollama_native_across_jobs_and_context_fallback() {
                     context_tokens: None,
                 }]),
                 resource_probe: Some(Arc::new(move || {
-                    let i = count.fetch_add(1, Ordering::SeqCst);
+                    count.fetch_add(1, Ordering::SeqCst);
                     ResourceSnapshot {
+                        cpu_util_pct: Some(if scenario == "plateau" { 80 } else { 15 }),
                         gpu_util_pct: Some(
-                            if matches!(scenario, "settling" | "heavy" | "disabled" | "expired")
-                                && i == 0
-                            {
+                            if matches!(
+                                scenario,
+                                "settling" | "plateau" | "heavy" | "disabled" | "expired"
+                            ) {
                                 39
-                            } else if scenario == "settling" {
-                                30
                             } else {
                                 0
                             },
@@ -1233,9 +1238,8 @@ async fn ollama_native_across_jobs_and_context_fallback() {
                         },
                         vram_free_mb: Some(match scenario {
                             "first" => 7290,
-                            "settling" => 256,
                             "overflow" | "alone" => 544,
-                            _ => 965,
+                            _ => 1600,
                         }),
                         ..Default::default()
                     }
@@ -1268,14 +1272,17 @@ async fn ollama_native_across_jobs_and_context_fallback() {
         );
         assert_eq!(
             state.current_provider.unwrap(),
-            if matches!(scenario, "first" | "settling") {
+            if matches!(scenario, "first" | "settling" | "plateau") {
                 "ollama"
             } else {
                 "mock1"
             },
             "{scenario}"
         );
-        if matches!(scenario, "heavy" | "disabled" | "expired") {
+        if matches!(
+            scenario,
+            "settling" | "plateau" | "heavy" | "disabled" | "expired"
+        ) {
             assert_eq!(samples.load(Ordering::SeqCst), 1)
         }
     }

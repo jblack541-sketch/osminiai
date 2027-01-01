@@ -40,7 +40,9 @@ Auto Agent discovers installed Ollama and LM Studio models at the start of a job
 - **Prefer local always** puts local models first even when the PC is busy.
 - **Never** excludes local models. Unchecking **Use local models when my PC is idle** selects this option.
 
-After a successful local call, the agent saves the end time in `agent_local_end.json` in the OSminiAI home. Jobs and CLI processes sharing that home check for settling load for 18 seconds. Set `settling_seconds` to 0 to disable this check. When utilization exceeds a threshold, the agent takes up to four additional samples 750 ms apart. It accepts a falling reading within 10 percentage points of the threshold if it has dropped at least 8 points. Sustained high readings stay busy. Recognized heavy apps skip the wait. Windows checks accessible Python command lines for ComfyUI using native APIs. The dashboard shows raw readings.
+After a successful call to any local provider, the agent records the end time and any measured pre-call idle baseline in `agent_local_end.json` in the OSminiAI home. For 18 seconds by default, steps and jobs sharing that home immediately reuse idle CPU and GPU utilization for routing, even when readings plateau. Consecutive local calls preserve that baseline. Online calls and resource checks never restart the window. Busy fallback calls and old timestamp-only files supply no idle baseline. Set `settling_seconds` to 0 to disable the discount.
+
+Recognized heavy apps count as busy immediately. RAM and VRAM checks always use current readings. The agent records GPU memory after a live local call. If free VRAM then drops by more than 512 MiB after accounting for the local Ollama model via `/api/ps`, routing uses live GPU utilization. Unrecognized workloads without a corresponding memory change can be mistaken for residual load during the window. Windows checks accessible Python command lines for ComfyUI using native APIs. The dashboard shows raw readings.
 
 Coding steps favor coding models and larger models. Short tasks and summaries favor smaller ones. Without GPU readings, idle routing checks available RAM with 1024 MB reserved.
 

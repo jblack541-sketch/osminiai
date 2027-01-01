@@ -699,6 +699,58 @@ fn step_kind(s: &AgentTaskState, summarized: bool) -> StepKind {
     }
 }
 
+#[derive(Default, Serialize, Deserialize)]
+struct LocalEnd {
+    ended_ms: u64,
+    idle: Option<ResourceSnapshot>,
+    ollama_model: Option<String>,
+    model_mb: u64,
+}
+
+fn model_mb(loaded: &[LoadedModel], name: Option<&str>) -> u64 {
+    loaded
+        .iter()
+        .find(|m| Some(m.name.as_str()) == name)
+        .map_or(0, |m| m.size_vram / (1024 * 1024))
+}
+
+impl LocalEnd {
+    fn discount(
+        &self,
+        current: &mut ResourceSnapshot,
+        cfg: &LocalSettings,
+        loaded: &[LoadedModel],
+    ) {
+        let Some(idle) = &self.idle else { return };
+        if cfg.policy != LocalPolicy::Idle
+            || !current.heavy_apps.is_empty()
+            || !now()
+                .checked_sub(self.ended_ms)
+                .is_some_and(|age| age < cfg.settling_seconds.saturating_mul(1000))
+        {
+            return;
+        }
+        // Add back only our model on both sides of the comparison.
+        let extra = idle
+            .vram_free_mb
+            .zip(current.vram_free_mb)
+            .is_some_and(|(before, after)| {
+                before.saturating_add(self.model_mb)
+                    > after
+                        .saturating_add(model_mb(loaded, self.ollama_model.as_deref()))
+                        .saturating_add(512)
+            });
+        if !extra {
+            if let Some(n) = idle.gpu_util_pct.filter(|n| *n <= cfg.max_gpu_util_pct) {
+                current.gpu_util_pct = Some(n);
+            }
+        }
+        if let Some(n) = idle.cpu_util_pct.filter(|n| *n <= cfg.max_cpu_util_pct) {
+            current.cpu_util_pct = Some(n);
+        }
+    }
+}
+
 // Order references only. The original indices identify retries and blocked providers.
 fn route_local(
     eligible: &mut Vec<(usize, &Provider)>,
@@ -840,6 +892,7 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
         let mut routing_note = None;
         let mut free = None;
         let mut loaded = vec![];
+        let mut idle = None;
         if has_local && !overflow {
             let sample = || async {
                 Ok::<_, OsMiniError>(if settings.local.policy == LocalPolicy::Never {
@@ -855,63 +908,6 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
             };
             let mut snapshot = sample().await?;
             let cfg = &settings.local;
-            let ended = load::<u64>(&stamp).unwrap_or_default();
-            let recent = || {
-                now()
-                    .checked_sub(ended)
-                    .is_some_and(|ms| ms < cfg.settling_seconds.saturating_mul(1000))
-            };
-            // Only discount a measured decline. Sustained utilization stays busy.
-            let initial = snapshot.clone();
-            for _ in 0..4 {
-                if cfg.policy != LocalPolicy::Idle
-                    || !recent()
-                    || !snapshot.heavy_apps.is_empty()
-                    || snapshot
-                        .ram_free_mb
-                        .is_some_and(|n| n < cfg.min_free_ram_mb)
-                    || !(snapshot
-                        .gpu_util_pct
-                        .is_some_and(|n| n > cfg.max_gpu_util_pct)
-                        || snapshot
-                            .cpu_util_pct
-                            .is_some_and(|n| n > cfg.max_cpu_util_pct))
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(750)).await;
-                let next = sample().await?;
-                let settling =
-                    |start: Option<u32>, prev: Option<u32>, end: Option<u32>, threshold: u32| {
-                        if let (Some(a), Some(b)) = (start, end) {
-                            if recent()
-                                && a >= b + 8
-                                && b <= threshold + 10
-                                && prev.is_some_and(|n| b < n)
-                            {
-                                return Some(threshold);
-                            }
-                        }
-                        end.or(prev)
-                    };
-                snapshot = ResourceSnapshot {
-                    gpu_util_pct: settling(
-                        initial.gpu_util_pct,
-                        snapshot.gpu_util_pct,
-                        next.gpu_util_pct,
-                        cfg.max_gpu_util_pct,
-                    ),
-                    cpu_util_pct: settling(
-                        initial.cpu_util_pct,
-                        snapshot.cpu_util_pct,
-                        next.cpu_util_pct,
-                        cfg.max_cpu_util_pct,
-                    ),
-                    ram_free_mb: next.ram_free_mb.or(snapshot.ram_free_mb),
-                    vram_free_mb: next.vram_free_mb.or(snapshot.vram_free_mb),
-                    ..next
-                };
-            }
             free = snapshot.vram_free_mb;
             if cfg.policy != LocalPolicy::Never && snapshot.heavy_apps.is_empty() {
                 if let Some((_, p)) = eligible
@@ -920,6 +916,10 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
                 {
                     loaded = loaded_models(p).await.unwrap_or_default();
                 }
+            }
+            // Legacy timestamp-only files have no measured baseline.
+            if let Ok(last) = load::<LocalEnd>(&stamp) {
+                last.discount(&mut snapshot, cfg, &loaded);
             }
             let kind = step_kind(s, summarized);
             let decision = route_local(
@@ -931,6 +931,9 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
                 kind,
                 min,
             );
+            if cfg.policy == LocalPolicy::Idle && decision.prefer_local {
+                idle = Some(snapshot);
+            }
             chosen = decision.selected_model;
             routing_note = Some((
                 eligible.first().is_some_and(|(_, p)| p.is_local),
@@ -1184,7 +1187,39 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
             };
             let mut result = response.unwrap_or((0, None, Value::Null));
             if p.is_local && (200..300).contains(&result.0) && result.2.get("error").is_none() {
-                let _ = save(&stamp, &now());
+                let ollama_model = native.then(|| model.clone());
+                let mut baseline = idle.take();
+                let mut baseline_model_mb = model_mb(&loaded, ollama_model.as_deref());
+                // Ollama uses additional GPU memory that /api/ps does not report.
+                // Measure after the call so that overhead is not mistaken for another app.
+                if native && transport.is_none() {
+                    if let Some(base) = baseline.as_mut() {
+                        let names = settings.local.heavy_app_names.clone();
+                        let after = tokio::task::spawn_blocking(move || {
+                            crate::agent::resources::probe_with_names(&names)
+                        })
+                        .await
+                        .ok();
+                        let after_loaded = loaded_models(p).await.unwrap_or_default();
+                        let after_mb = model_mb(&after_loaded, ollama_model.as_deref());
+                        if let Some(after) = after {
+                            if after.vram_free_mb.is_some() && after_mb > 0 {
+                                base.vram_free_mb = after.vram_free_mb;
+                                base.vram_used_mb = after.vram_used_mb;
+                                baseline_model_mb = after_mb;
+                            }
+                        }
+                    }
+                }
+                let _ = save(
+                    &stamp,
+                    &LocalEnd {
+                        ended_ms: now(),
+                        idle: baseline,
+                        model_mb: baseline_model_mb,
+                        ollama_model,
+                    },
+                );
                 result.2 = ollama::normalize(result.2);
             }
             // Only normal steps carry schemas. The compact retry cannot retry again.
