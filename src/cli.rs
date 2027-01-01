@@ -20,6 +20,9 @@ use std::path::PathBuf;
     after_help = "Run osminiai with no command to open the local visual dashboard (same as `osminiai ui`)."
 )]
 pub(crate) struct Cli {
+    /// Print Auto Agent results as JSON (also accepted after agent).
+    #[arg(long = "json")]
+    agent_json: bool,
     /// Data directory (default: $OSMINIAI_HOME or ./.osminiai; `host` prefers the running app's home)
     #[arg(long, global = true)]
     home: Option<PathBuf>,
@@ -50,7 +53,12 @@ pub(crate) struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    Agent { #[command(subcommand)] action: crate::agent::cli::AgentCmd, #[arg(long, global=true)] json: bool },
+    Agent {
+        #[command(subcommand)]
+        action: crate::agent::cli::AgentCmd,
+        #[arg(long, global = true)]
+        json: bool,
+    },
     /// Prepare the home and requested desktop integrations
     Setup {
         #[arg(long,requires="yes",conflicts_with_all=["voice","autostart","shortcut"])]
@@ -1037,6 +1045,12 @@ async fn dispatch(cli: Cli, home: PathBuf, code: &mut i32) -> osminiai::Result<(
             .await
         }
         Commands::Agent { action, json } => {
+            let json = json || cli.agent_json;
+            if !cli.memory_only {
+                if let Some(url) = crate::companion::discovery::running_app_url_for_home(&home) {
+                    return crate::agent::cli::forward(&url, action, json).await;
+                }
+            }
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             crate::agent::cli::handle(kernel, action, json).await
         }
@@ -2181,6 +2195,11 @@ mod tests {
     use super::*;
     use clap::error::ErrorKind;
     use clap::Parser;
+
+    #[test]
+    fn command_tree() {
+        Cli::command().debug_assert();
+    }
 
     #[test]
     fn companion_arguments() {

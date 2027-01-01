@@ -18,8 +18,7 @@ Open **Free Model Chain & Keys**. For each step, the agent tries eligible provid
 8. OpenRouter models marked `:free`
 9. Vaaya (`vaaya/free`)
 10. Wireseal is optional and starts disabled.
-11. Local Ollama, then LM Studio, when a model is detected.
-12. Pollinations
+11. Pollinations
 
 OpenRouter models ending in `:free` on the official OpenRouter endpoint need no paid-use approval. Other custom remote models and endpoints require approval, including saved overrides.
 
@@ -30,6 +29,24 @@ Use **Get free key ↗** beside a provider to open its own site in a new tab. Si
 Keys are stored locally in OSminiAI's settings. A key is sent only to its configured provider for authentication and is never shared with other models. Protect your local settings files. Online providers receive the job and relevant context, which can include file contents. For private work, disable online providers before starting.
 
 **Paid models are off by default.** The router skips models marked as paid unless you explicitly enable **Allow paid models (off by default)** or use `--allow-paid` for a job. The saved setting applies to new CLI jobs too. Check the provider's own billing limits before opting in.
+
+## Local models and PC load
+
+Auto Agent discovers installed Ollama and LM Studio models at the start of a job or resume. The default addresses are `127.0.0.1:11434` and `127.0.0.1:1234`. The panel shows current load. Activity records routing decisions when they change.
+
+- **Only when idle** is the default. Before each step the agent checks GPU and CPU use, available memory and running applications. Above 25% GPU use or while a heavy app such as ComfyUI, Blender or a recognized game is running, it skips local models entirely. Above 60% CPU use or below 2048 MB available RAM, local models move behind online providers. The agent can switch back during the same job.
+- **Prefer local always** puts local models first even when the PC is busy.
+- **Never** excludes local models. Unchecking **Use local models when my PC is idle** selects this option.
+
+On NVIDIA systems the model size plus 512 MB must fit in free VRAM for an idle recommendation. Without GPU readings, the agent checks available RAM with 1024 MB reserved. Unknown sizes count as 4096 MB. Coding steps favor coding models and larger models, while short tasks and summaries favor smaller ones. Known context limits and saved model choices are respected. If no model fits, an idle PC can still use local inference as a last resort.
+
+To tune the defaults, edit the `local` object in `agent_providers.json` or POST a partial update to `/api/agent/providers/settings`.
+
+```json
+{"local":{"policy":"idle","max_gpu_util_pct":25,"max_cpu_util_pct":60,"min_free_ram_mb":2048,"vram_headroom_mb":512,"heavy_app_names":["MyRenderer.exe"]}}
+```
+
+Load checks run locally. Local preference still permits online handoffs with job context. Disable all online providers for private work and use loopback model endpoints. Routing never enables paid fallback automatically.
 
 ## What happens when a model switches?
 
@@ -60,8 +77,11 @@ osminiai agent run "Create index.html and check it" --out-dir ./site
 osminiai agent export ./workspace-copy
 osminiai agent status
 osminiai agent status RUN_ID
+osminiai agent cancel RUN_ID
 osminiai agent resume RUN_ID
 ```
+
+When Desktop or `osminiai ui` is running for the same home, the CLI forwards jobs, status queries, cancellation, resume, provider queries and exports to that app over loopback. Its Activity view includes the job. The CLI writes exports on your machine. With no matching live app or with `--memory-only`, the CLI starts its own kernel.
 
 Replace `RUN_ID` with the ID shown by `status`. Use `--max-steps 20` to set the step budget (20 by default). Resume gives the job another step budget.
 
@@ -69,6 +89,6 @@ For switch testing, `--max-calls-per-provider 5` limits only the first provider 
 
 Writes stay in the VFS during the run. After successful completion, `osminiai agent run --out-dir <dest>` exports the entire default workspace, including pre-existing files. Use `osminiai agent export <dest>` to copy the current workspace independently, including after a resume. Choose an empty directory. Matching files are replaced and unrelated files remain. Export rejects parent traversal and destination symlinks.
 
-Progress goes to standard error. The summary and answer go to standard output. Add `--json` to any command for machine-readable output.
+Progress goes to standard error. The summary and answer go to standard output. For machine-readable output, put `--json` before or after `agent`, or after its subcommand, as in `osminiai --json agent status`, `osminiai agent --json status` or `osminiai agent status --json`.
 
 Both `agent run` and `agent resume` print the job result and exit with code 0 for Completed or 1 for Failed or Cancelled. Successful status and list queries exit with code 0 regardless of job status.

@@ -1,5 +1,10 @@
 use osminiai::{
-    agent::{context::*, providers::*, *},
+    agent::{
+        context::*,
+        providers::*,
+        resources::{InstalledLocalModel, ResourceSnapshot},
+        *,
+    },
     Kernel, KernelConfig,
 };
 use serde_json::{json, Value};
@@ -322,6 +327,16 @@ fn cli_job_status_and_tip() {
     let id = state["run_id"].as_str().unwrap();
     assert_eq!(cli(&["status", id], 0).0["status"], "Failed");
     cli(&["status"], 0);
+    let running = AgentTaskState::new("pending".into());
+    running.save(home.path()).unwrap();
+    assert_eq!(
+        cli(&["cancel", &running.run_id], 0).0["status"],
+        "Cancelled"
+    );
+    assert!(home
+        .path()
+        .join(format!("agent_runs/{}.cancel", running.run_id))
+        .exists());
     std::fs::write(settings, r#"{"providers":{"groq":{"api_key":"dummy"},"ollama":{"enabled":false},"lmstudio":{"enabled":false}}}"#).unwrap();
     assert!(!cli(&["resume", id], 1).1.contains(tip));
     std::fs::write(home.path().join(format!("agent_runs/{id}.cancel")), "").unwrap();
@@ -636,4 +651,322 @@ async fn malformed_browser_calls_show_recovery_steps() {
             assert!(error.contains(expected), "{error}");
         }
     }
+}
+
+#[tokio::test]
+async fn local_order_adapts_and_busy_gpu_prevents_fallback() {
+    for scenario in [
+        "idle", "busy", "switch", "cpu", "excluded", "pinned", "never",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let k = Arc::new(
+            Kernel::boot(KernelConfig::new(home.path().into()))
+                .await
+                .unwrap(),
+        );
+        let mut local = defaults().into_iter().find(|p| p.id == "ollama").unwrap();
+        if scenario == "pinned" {
+            local.model = "tiny".into()
+        }
+        if scenario == "never" {
+            std::fs::write(
+                home.path().join("agent_providers.json"),
+                r#"{"local":{"policy":"never"}}"#,
+            )
+            .unwrap();
+        }
+        let online = mock(1);
+        let probes = AtomicUsize::new(0);
+        let calls = Arc::new(std::sync::Mutex::new(vec![]));
+        let log = calls.clone();
+        let providers = if scenario == "cpu" {
+            vec![local, online]
+        } else {
+            vec![online, local]
+        };
+        let state = run_agent_job(
+            k.clone(),
+            RunConfig {
+                goal: "Write code".into(),
+                providers: Some(providers),
+                installed_models: Some(
+                    ["tiny", "coder:9b"]
+                        .into_iter()
+                        .map(|name| InstalledLocalModel {
+                            provider_id: "ollama".into(),
+                            name: name.into(),
+                            size_mb: Some(6100),
+                            context_tokens: None,
+                        })
+                        .collect(),
+                ),
+                resource_probe: Some(Arc::new(move || {
+                    let busy = matches!(scenario, "busy" | "excluded")
+                        || scenario == "switch" && probes.fetch_add(1, Ordering::SeqCst) > 0;
+                    ResourceSnapshot {
+                        gpu_util_pct: Some(if busy { 85 } else { 18 }),
+                        vram_free_mb: Some(7000),
+                        cpu_util_pct: Some(if scenario == "cpu" { 90 } else { 20 }),
+                        ..Default::default()
+                    }
+                })),
+                transport: Some(Arc::new(move |p, body| {
+                    log.lock().unwrap().push(p.id.clone());
+                    if scenario == "excluded" || scenario == "cpu" && !p.is_local {
+                        return (429, None, Value::Null);
+                    }
+                    let reply = if body["messages"].as_array().unwrap().last().unwrap()["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Restate")
+                    {
+                        json!({"goal":"Write code","next":"Finish"})
+                    } else if p.is_local {
+                        assert_eq!(
+                            body["model"],
+                            if scenario == "pinned" {
+                                "tiny"
+                            } else {
+                                "coder:9b"
+                            }
+                        );
+                        if scenario == "switch" {
+                            json!({"action":"vfs_write","path":"test.txt","content":"ok"})
+                        } else {
+                            json!({"action":"finish","answer":"ok"})
+                        }
+                    } else {
+                        json!({"action":"finish","answer":"ok"})
+                    };
+                    (
+                        200,
+                        None,
+                        json!({"choices":[{"message":{"content":reply.to_string()}}]}),
+                    )
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let expected = match scenario {
+            "idle" | "pinned" => vec!["ollama"],
+            "switch" => vec!["ollama", "mock1", "mock1"],
+            "cpu" => vec!["mock1", "ollama", "ollama"],
+            _ => vec!["mock1"],
+        };
+        assert_eq!(*calls.lock().unwrap(), expected, "{scenario}");
+        assert_eq!(
+            state.status,
+            if scenario == "excluded" {
+                Status::Failed
+            } else {
+                Status::Completed
+            },
+            "{scenario} {:?}",
+            state.error
+        );
+        if scenario == "switch" {
+            assert!(state.events.iter().any(|e| e.message.contains("GPU 85%")))
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn cli_forwards_to_dashboard_and_exports() {
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use std::{
+        process::{Child, Command, Stdio},
+        time::Duration,
+    };
+    struct Dashboard(Child);
+    impl Drop for Dashboard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let user = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let blocked = gate.clone();
+    let app = Router::new()
+        .route(
+            "/api/tags",
+            get(|| async { Json(json!({"models":[{"name":"test","size":1048576}]})) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let blocked = blocked.clone();
+                async move {
+                    let input = body["messages"].to_string();
+                    if input.contains("wait for cancellation") {
+                        blocked.notified().await
+                    }
+                    let msg = if input.contains("write sample")
+                        && !input.contains("Completed vfs_write")
+                    {
+                        json!({"action":"vfs_write","path":"sample.txt","content":"exported"})
+                    } else {
+                        json!({"action":"finish","answer":"done"})
+                    };
+                    Json(json!({"choices":[{"message":{"content":msg.to_string()}}]}))
+                }
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut cfg = json!({"local":{"policy":"always"},"providers":{}});
+    for p in defaults() {
+        cfg["providers"][p.id] = json!({"enabled":false})
+    }
+    cfg["providers"]["ollama"] = json!({"enabled":true,"base_url":format!("http://{addr}/v1")});
+    std::fs::write(home.path().join("agent_providers.json"), cfg.to_string()).unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_osminiai"));
+        cmd.env("OSMINIAI_USER_DIR", user.path())
+            .arg("--home")
+            .arg(home.path())
+            .args(["--no-update-check", "--no-mini"]);
+        cmd
+    };
+    let _ui = Dashboard(
+        command()
+            .args(["ui", "--port", "0", "--no-open"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let url = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(url) = osminiai::companion::discovery::running_app_url_for_home(home.path())
+            {
+                break url;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await
+        }
+    })
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    let cli = |args: &[&str], code| {
+        let out = command().args(args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(code),
+            "{args:?} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let state = cli(
+        &[
+            "--json",
+            "agent",
+            "run",
+            "write sample",
+            "--out-dir",
+            dest.path().to_str().unwrap(),
+        ],
+        0,
+    );
+    assert_eq!(state["status"], "Completed");
+    assert_eq!(
+        std::fs::read(dest.path().join("sample.txt")).unwrap(),
+        b"exported"
+    );
+    let id = state["run_id"].as_str().unwrap();
+    assert_eq!(cli(&["agent", "--json", "status", id], 0), state);
+    assert_eq!(cli(&["agent", "status", "--json"], 0)[0], state);
+    let copy = tempfile::tempdir().unwrap();
+    assert!(cli(
+        &["agent", "export", copy.path().to_str().unwrap(), "--json"],
+        0
+    )
+    .as_array()
+    .unwrap()
+    .contains(&json!("sample.txt")));
+    let output = command().args(["agent", "run", "plain"]).output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Step 1"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("done"));
+    let activity = client
+        .get(format!("{url}/v1/activity"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(activity["events"].to_string().contains(id));
+    assert_eq!(
+        cli(&["agent", "run", "--json", "fail", "--max-steps", "0"], 1)["status"],
+        "Failed"
+    );
+    assert_eq!(
+        cli(&["agent", "--json", "run", "finish"], 0)["status"],
+        "Completed"
+    );
+    let start = client
+        .post(format!("{url}/api/agent/run"))
+        .json(&json!({"goal":"wait for cancellation"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = start["run_id"].as_str().unwrap();
+    assert_eq!(
+        cli(&["agent", "cancel", id, "--json"], 0)["status"],
+        "Cancelled"
+    );
+    gate.notify_one();
+    let lock = std::fs::File::open(home.path().join(format!("agent_runs/{id}.lock"))).unwrap();
+    for _ in 0..100 {
+        if lock.try_lock().is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await
+    }
+    drop(lock);
+    gate.notify_one();
+    assert_eq!(
+        cli(&["agent", "resume", id, "--json"], 0)["status"],
+        "Completed"
+    );
+    let settings = format!("{url}/api/agent/providers/settings");
+    for patch in [
+        json!({"local":{"max_gpu_util_pct":30},"min_free_ram_mb":3000}),
+        json!({"use_local_when_idle":false}),
+    ] {
+        client
+            .post(&settings)
+            .json(&patch)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let data = cli(&["agent", "--json", "providers"], 0);
+    assert_eq!(data["local"]["policy"], "never");
+    assert_eq!(data["local"]["max_gpu_util_pct"], 30);
+    assert_eq!(data["local"]["min_free_ram_mb"], 3000);
+    let resources = client
+        .get(format!("{url}/api/agent/resources"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(resources["models"][0]["size_mb"], 1);
+    assert!(resources["summary"].is_string());
 }

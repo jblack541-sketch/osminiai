@@ -1,3 +1,4 @@
+use super::resources::*;
 use super::{context::*, providers::*, *};
 use std::collections::BTreeMap;
 pub type ProviderTransport =
@@ -17,6 +18,10 @@ pub struct RunConfig {
     pub transport: Option<ProviderTransport>,
     #[serde(skip)]
     pub providers: Option<Vec<Provider>>,
+    #[serde(skip)]
+    pub resource_probe: Option<Arc<dyn Fn() -> ResourceSnapshot + Send + Sync>>,
+    #[serde(skip)]
+    pub installed_models: Option<Vec<InstalledLocalModel>>,
 }
 impl Default for RunConfig {
     fn default() -> Self {
@@ -29,6 +34,8 @@ impl Default for RunConfig {
             cap_provider: None,
             min_context_tokens: 0,
             providers: None,
+            resource_probe: None,
+            installed_models: None,
             transport: None,
         }
     }
@@ -66,28 +73,33 @@ pub(super) fn prepare(home: &Path, c: &RunConfig) -> Result<AgentTaskState> {
 pub async fn run_agent_job(k: Arc<Kernel>, c: RunConfig) -> Result<AgentTaskState> {
     let mut s = prepare(&k.config().home, &c)?;
     s.progress = true;
-    execute(k, s, c.providers, c.transport).await
+    let lock = begin(&k.config().home, &mut s)?;
+    execute(k, s, c, lock).await
 }
 pub async fn resume_agent_job(k: Arc<Kernel>, id: &str) -> Result<AgentTaskState> {
     let mut s = AgentTaskState::load(&k.config().home, id)?;
     s.progress = true;
-    execute(k, s, None, None).await
+    let lock = begin(&k.config().home, &mut s)?;
+    execute(k, s, RunConfig::default(), lock).await
 }
 pub(super) fn cancel_path(home: &Path, id: &str) -> std::path::PathBuf {
     home.join("agent_runs").join(format!("{id}.cancel"))
 }
-pub(super) async fn execute(
-    k: Arc<Kernel>,
-    mut s: AgentTaskState,
-    custom: Option<Vec<Provider>>,
-    transport: Option<ProviderTransport>,
-) -> Result<AgentTaskState> {
-    let home = &k.config().home;
+pub(super) fn cancel_job(home: &Path, id: &str) -> Result<AgentTaskState> {
+    let mut s = AgentTaskState::load(home, id)?;
+    if s.status == Status::Running {
+        fs::write(cancel_path(home, id), [])?;
+        s.status = Status::Cancelled;
+        s.save(home)?
+    }
+    Ok(s)
+}
+pub(super) fn begin(home: &Path, s: &mut AgentTaskState) -> Result<fs::File> {
     let lock = fs::File::create(home.join("agent_runs").join(format!("{}.lock", s.run_id)))?;
     lock.try_lock()
         .map_err(|_| OsMiniError::Conflict("Already running".into()))?;
     if s.status == Status::Completed {
-        return Ok(s);
+        return Ok(lock);
     }
     let cancel = cancel_path(home, &s.run_id);
     if s.status == Status::Cancelled && cancel.exists() {
@@ -96,7 +108,20 @@ pub(super) async fn execute(
     s.status = Status::Running;
     s.error = None;
     s.save(home)?;
-    let result = drive(&k, &mut s, custom, transport).await;
+    Ok(lock)
+}
+pub(super) async fn execute(
+    k: Arc<Kernel>,
+    mut s: AgentTaskState,
+    c: RunConfig,
+    _lock: fs::File,
+) -> Result<AgentTaskState> {
+    if s.status == Status::Completed {
+        return Ok(s);
+    }
+    let home = &k.config().home;
+    let cancel = cancel_path(home, &s.run_id);
+    let result = drive(&k, &mut s, c).await;
     if cancel.exists() {
         s.status = Status::Cancelled
     } else if let Err(e) = result {
@@ -166,7 +191,7 @@ pub fn export_workspace(k: &Kernel, session: &str, dest_dir: &Path) -> Result<Ve
     Ok(exported)
 }
 
-fn stage_output(
+pub(super) fn stage_output(
     root: &Path,
     path: &str,
     content: &[u8],
@@ -573,18 +598,127 @@ fn update(path: &Path, id: &str, f: impl FnOnce(&mut Health)) -> Result<()> {
     f(h);
     save(path, &stats)
 }
-async fn drive(
-    k: &Kernel,
-    s: &mut AgentTaskState,
-    custom: Option<Vec<Provider>>,
-    transport: Option<ProviderTransport>,
-) -> Result<()> {
+fn step_kind(s: &AgentTaskState, summarized: bool) -> StepKind {
+    if s.pending_check {
+        return StepKind::Short;
+    }
+    if !summarized && s.turns.len() > 12 {
+        return StepKind::Summarize;
+    }
+    let task = s
+        .plan
+        .iter()
+        .find(|p| !p.done)
+        .map_or(&s.goal, |p| &p.description)
+        .to_ascii_lowercase();
+    if task.contains("summar") {
+        StepKind::Summarize
+    } else if [
+        "code",
+        "implement",
+        "debug",
+        "script",
+        "program",
+        "html",
+        "rust",
+        "python",
+        "refactor",
+        "compile",
+        "function",
+    ]
+    .iter()
+    .any(|word| task.contains(word))
+    {
+        StepKind::Code
+    } else {
+        StepKind::Short
+    }
+}
+
+// Order references only. The original indices identify retries and blocked providers.
+fn route_local(
+    eligible: &mut Vec<(usize, &Provider)>,
+    snapshot: &ResourceSnapshot,
+    settings: &LocalSettings,
+    models: &[InstalledLocalModel],
+    kind: StepKind,
+    min: usize,
+) -> LocalDecision {
+    let available: Vec<_> = models
+        .iter()
+        .filter(|m| {
+            eligible
+                .iter()
+                .any(|(_, p)| p.is_local && p.id == m.provider_id)
+        })
+        .cloned()
+        .collect();
+    let mut decision = evaluate_local_routing(snapshot, settings, &available, kind, min);
+    let compatible = |m: &&InstalledLocalModel| m.context_tokens.is_none_or(|n| n >= min);
+    eligible.retain(|(_, p)| {
+        !p.is_local
+            || decision.allow_local_fallback
+                && available
+                    .iter()
+                    .filter(compatible)
+                    .any(|m| m.provider_id == p.id)
+    });
+    eligible.sort_by_key(|(_, p)| {
+        let preferred = decision
+            .selected_model
+            .as_ref()
+            .is_some_and(|m| m.provider_id == p.id);
+        (p.is_local != decision.prefer_local, !preferred)
+    });
+    if let Some((_, p)) = eligible.first().filter(|(_, p)| p.is_local) {
+        if decision.selected_model.is_none() {
+            decision.selected_model = available
+                .iter()
+                .filter(compatible)
+                .find(|m| m.provider_id == p.id)
+                .cloned();
+        }
+        if !decision.prefer_local {
+            decision.reason = format!(
+                "Online providers unavailable, trying {} as a fallback",
+                p.name
+            );
+        }
+    }
+    decision
+}
+
+async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
     let home = &k.config().home;
     let path = home.join("agent_provider_health.json");
-    let ps = match custom {
-        Some(ps) => ps,
-        None => Settings::read(home)?.resolve().await,
+    let settings = Settings::read(home)?;
+    let transport = c.transport;
+    let mut ps = c.providers.unwrap_or_else(|| settings.configured());
+    let mut models = if settings.local.policy == LocalPolicy::Never {
+        vec![]
+    } else {
+        match c.installed_models {
+            Some(models) => models,
+            None => discover(&ps).await,
+        }
     };
+    let has_local = ps.iter().any(|p| p.is_local && p.enabled);
+    // A configured alias may differ from the name returned by the local server.
+    for p in ps.iter().filter(|p| p.is_local && !p.model.is_empty()) {
+        if models.iter().any(|m| m.provider_id == p.id) {
+            models.retain(|m| m.provider_id != p.id || m.name == p.model);
+            if !models.iter().any(|m| m.provider_id == p.id) {
+                models.push(InstalledLocalModel {
+                    provider_id: p.id.clone(),
+                    name: p.model.clone(),
+                    size_mb: None,
+                    context_tokens: None,
+                });
+            }
+        }
+    }
+    apply_models(&mut ps, &models);
+    let mut last_decision = String::new();
     if s.progress {
         if let Some(tip) = key_tip(&ps) {
             eprintln!("{tip}");
@@ -614,10 +748,10 @@ async fn drive(
         let min = s
             .min_context_tokens
             .max(size(&build_handoff_packet(s, 0, 0, 0)) + 128);
-        let (i, p) = ps
+        let mut eligible: Vec<_> = ps
             .iter()
             .enumerate()
-            .find(|(i, p)| {
+            .filter(|(i, p)| {
                 !blocked[*i]
                     && !s.cap_reached(&p.id)
                     && p.select(
@@ -629,13 +763,63 @@ async fn drive(
                     )
                     .is_some()
             })
-            .ok_or_else(|| {
-                OsMiniError::Message(format!("No eligible providers remaining ({reason})"))
-            })?;
+            .collect();
+        let mut chosen = None;
+        if has_local {
+            let snapshot = if settings.local.policy == LocalPolicy::Never {
+                ResourceSnapshot::default()
+            } else if let Some(probe) = &c.resource_probe {
+                probe()
+            } else {
+                let names = settings.local.heavy_app_names.clone();
+                tokio::task::spawn_blocking(move || probe_with_names(&names))
+                    .await
+                    .map_err(|e| OsMiniError::Message(e.to_string()))?
+            };
+            let kind = step_kind(s, summarized);
+            let decision = route_local(
+                &mut eligible,
+                &snapshot,
+                &settings.local,
+                &models,
+                kind,
+                min,
+            );
+            chosen = decision.selected_model;
+            if last_decision != decision.reason {
+                k.record(
+                    "agent_routing",
+                    Some(k.default_session()),
+                    &decision.reason,
+                    json!({"run_id":s.run_id,"step":s.step_count+1}),
+                );
+                s.event(decision.reason.clone());
+                last_decision = decision.reason;
+            }
+        }
+        let (i, base) = eligible.first().copied().ok_or_else(|| {
+            OsMiniError::Message(format!("No eligible providers remaining ({reason})"))
+        })?;
+        let mut selected = base.clone();
+        if let Some(model) = chosen.filter(|m| m.provider_id == base.id) {
+            selected.model = model.name;
+            if let Some(n) = model.context_tokens {
+                selected.context_window = selected.context_window.min(n)
+            }
+        }
+        let p = &selected;
         if let Some(old) = s.current_provider.clone().filter(|x| *x != p.id) {
             let from = ps.iter().find(|q| q.id == old).map_or(&old, |q| &q.name);
+            let cause = if reason == "reached its limit"
+                && !s.cap_reached(&old)
+                && ps.iter().any(|q| q.id == old && (q.is_local || p.is_local))
+            {
+                "local routing changed".to_owned()
+            } else {
+                format!("{from} {reason}")
+            };
             let message = format!(
-                "Switched from {from} to {} ({from} {reason}), context carried over.",
+                "Switched from {from} to {} ({cause}), context carried over.",
                 p.name
             );
             k.record(
