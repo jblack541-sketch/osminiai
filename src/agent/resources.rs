@@ -348,7 +348,7 @@ pub(super) fn probe_with_names(extra: &[String]) -> ResourceSnapshot {
     {
         let before = system::cpu();
         system::scan(&mut s, extra);
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(300));
         if let (Some((idle, total)), Some((i, t))) = (before, system::cpu()) {
             let elapsed = t.saturating_sub(total);
             if elapsed > 0 {

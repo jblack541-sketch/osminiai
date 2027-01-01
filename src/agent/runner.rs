@@ -389,12 +389,68 @@ async fn tool(k: &Kernel, s: &mut AgentTaskState, name: &str, a: &Value) -> Resu
         }
         "memory_get" => json!(k.memory_get(id, ns, arg("key")?)?),
         "finish" => {
+            for path in requested_files(&s.goal) {
+                if !k.vfs_stat(id, path).is_ok_and(|stat| stat.is_file) {
+                    return Err(OsMiniError::Invalid(format!(
+                        "Finish rejected. Requested file {path} is missing or inaccessible. Create {path} with vfs_write before finishing."
+                    )));
+                }
+            }
             s.final_answer = Some(arg("answer")?.into());
             s.status = Status::Completed;
             json!("done")
         }
         _ => return Err(OsMiniError::Invalid("Unknown tool".into())),
     })
+}
+// Match imperative clauses and explicit destinations. Stop at the first output
+// list so source files and examples later in the sentence stay optional.
+fn requested_files(goal: &str) -> Vec<&str> {
+    use regex_automata::meta::Regex;
+    use std::sync::LazyLock;
+    const EXTENSIONS: &str =
+        "html htm css js jsx ts tsx json jsonl md txt csv tsv xml yaml yml toml
+        rs py sh ps1 sql svg png jpg jpeg gif pdf docx xlsx zip log rtf java cpp c h go rb php vue
+        webp wav mp3 mp4 ini cfg conf bat cmd cs kt swift lua tex ipynb pptx odt ods dat bin";
+    static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?imx)
+        (?:^|[.!;,]\s+|\b(?:and|then)\s+)\s*(?:\d+\.\s+)?(?:please\s+)?
+        (?:create|write|save)\s+(?:(?:[a-z0-9_-]+\s+){0,12}?(?:in|to|as|into|named|called)\s+|
+        (?:(?:a|the)\s+)?(?:new\s+)?file\s+)?",
+        )
+        .unwrap()
+    });
+    static FILE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^(?:["'`][\w ./\\-]+\.[\w]+["'`]|[\w./\\-]+\.\w+)(?:[.,;!]?\s|[.,;!]?$)"#)
+            .unwrap()
+    });
+    static MORE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^(?:,\s*(?:and\s+)?|\s+and\s+)").unwrap());
+    let mut files = Vec::new();
+    for request in REQUEST.find_iter(goal) {
+        let mut rest = &goal[request.end()..];
+        while let Some(m) = FILE.find(rest) {
+            let token = rest[m.range()]
+                .trim_end()
+                .trim_end_matches(['.', ',', ';', '!']);
+            let path = token.trim_matches(['"', '\'', '`']);
+            // Prefer recognizable file extensions over guessing at host names.
+            let ext = path.rsplit('.').next().unwrap().to_ascii_lowercase();
+            if !path.starts_with(['/', '\\'])
+                && !path.starts_with("www.")
+                && EXTENSIONS.split_whitespace().any(|suffix| suffix == ext)
+            {
+                files.push(path);
+            }
+            rest = &rest[token.len()..];
+            let Some(separator) = MORE.find(rest) else {
+                break;
+            };
+            rest = &rest[separator.end()..];
+        }
+    }
+    files
 }
 fn parse(text: &str) -> Value {
     let t = text.trim();
@@ -413,7 +469,8 @@ fn parse(text: &str) -> Value {
     };
     serde_json::from_str(raw.trim()).unwrap_or_default()
 }
-async fn act(k: &Kernel, s: &mut AgentTaskState, msg: &Value) -> Result<()> {
+async fn act(k: &Kernel, s: &mut AgentTaskState, msg: &Value) -> Result<bool> {
+    let mut rejected_finish = false;
     let text = msg["content"].as_str().unwrap_or_default();
     let obj = parse(text);
     if let Some(plan) = obj["plan"].as_array() {
@@ -520,10 +577,14 @@ async fn act(k: &Kernel, s: &mut AgentTaskState, msg: &Value) -> Result<()> {
         k.record(
             "agent_tool",
             Some(k.default_session()),
-            format!("Agent tool: {name}"),
+            match &output {
+                Err(err) if name == "finish" => format!("Agent finish failed: {err}"),
+                _ => format!("Agent tool: {name}"),
+            },
             detail,
         );
         if let Err(err) = &output {
+            rejected_finish |= name == "finish";
             s.event(format!("{name} failed: {err}"));
         }
         if output.is_ok() {
@@ -561,7 +622,7 @@ async fn act(k: &Kernel, s: &mut AgentTaskState, msg: &Value) -> Result<()> {
             break;
         }
     }
-    Ok(())
+    Ok(rejected_finish)
 }
 async fn request(
     client: &reqwest::Client,
@@ -737,6 +798,7 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
             .map(|e| e.from.clone())
             .or_else(|| s.current_provider.clone());
     }
+    let mut rejected_finishes = vec![0u32; ps.len()];
     let mut blocked = vec![false; ps.len()];
     let mut reason = "reached its limit".to_string();
     let limit = s.step_count.saturating_add(s.max_steps);
@@ -832,6 +894,18 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
                 last_decision = decision.reason;
             }
         }
+        // Keep the original route available if no other free provider can run.
+        if let Some(&(first, _)) = eligible.first() {
+            if rejected_finishes[first] >= 3 {
+                if let Some(alternative) = eligible
+                    .iter()
+                    .position(|(idx, provider)| provider.free && rejected_finishes[*idx] < 3)
+                {
+                    eligible.swap(0, alternative);
+                    reason = "repeatedly tried to finish without a valid result".into();
+                }
+            }
+        }
         let (i, base) = eligible.first().copied().ok_or_else(|| {
             OsMiniError::Message(format!("No eligible providers remaining ({reason})"))
         })?;
@@ -913,9 +987,15 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
             ))
         }
         let correction = match kind {
-            TaskKind::Fast => "Reply with only one JSON object containing nonempty goal and next strings. Identify the next unfinished action. Do not act.",
-            TaskKind::Summarize => "Return a nonempty text summary of completed work and the next unfinished action. Do not act.",
-            _ => "Use native tool_calls or one JSON object with action and arguments. No prose or tool markers. Continue with the next unfinished action. Do not repeat completed work. If done, return finish with an answer.",
+            TaskKind::Fast => {
+                "Reply with only one JSON object containing nonempty goal and next strings. Identify the next unfinished action. Do not act."
+            }
+            TaskKind::Summarize => {
+                "Return a nonempty text summary of completed work and the next unfinished action. Do not act."
+            }
+            _ => {
+                "Use native tool_calls or one JSON object with action and arguments. No prose or tool markers. Continue with the next unfinished action. Do not repeat completed work. If done, return finish with an answer."
+            }
         };
         if retrying {
             messages.push(ChatMessage::new(
@@ -1090,7 +1170,11 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
                 summarized = true
             }
             _ => {
-                act(k, s, &msg).await?;
+                if act(k, s, &msg).await? {
+                    rejected_finishes[i] += 1;
+                } else {
+                    rejected_finishes[i] = 0;
+                }
                 s.step_count += 1;
                 summarized = false
             }
@@ -1104,4 +1188,28 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[test]
+fn explicit_output_paths() {
+    assert_eq!(
+        requested_files("Create summary.md from notes.txt"),
+        ["summary.md"]
+    );
+    assert_eq!(
+        requested_files("Create 'site/index.html' and `site/style.css`."),
+        ["site/index.html", "site/style.css"]
+    );
+    assert_eq!(
+        requested_files("Save the result to report.md."),
+        ["report.md"]
+    );
+    for goal in [
+        "Delete old.txt",
+        "Create example.com",
+        "How do I write index.html?",
+        "Summarize input.md",
+    ] {
+        assert!(requested_files(goal).is_empty());
+    }
 }

@@ -2,6 +2,8 @@
 
 Open **Auto Agent** in the desktop sidebar. Describe the result you want, including file names and how to check the work. For example, try “Write a one-page garden planner in index.html, then read it back and check that it includes a planting calendar.”
 
+Before accepting **Finish**, the agent checks the virtual workspace for explicitly named outputs with common file extensions. Existing files count. If an output is missing, the agent logs the rejection in the Live Log and Activity and asks the model to create it with `vfs_write`. Retries count toward the step limit. This check verifies existence only.
+
 Choose **Run**. The **Live Log** shows the model, tool calls, checks, switches and final answer. Select a job under **Recent runs** to reopen its log. **Cancel** stops further steps, though a request already in progress may take time to return. **Resume** continues a cancelled or failed job from its saved state.
 
 ## Choose free models and add keys

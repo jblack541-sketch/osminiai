@@ -1011,3 +1011,123 @@ async fn cli_forwards_to_dashboard_and_exports() {
     assert_eq!(resources["models"][0]["size_mb"], 1);
     assert!(resources["summary"].is_string());
 }
+
+#[tokio::test]
+async fn finish_requires_requested_workspace_files() {
+    let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let k = Arc::new(
+        Kernel::boot(KernelConfig::new(home.path().into()))
+            .await
+            .unwrap(),
+    );
+    for (goal, steps, expected) in [
+        (
+            "Create retest2.html containing a tiny HTML page with the heading Idle test. Finish after creating it.",
+            3,
+            Status::Completed,
+        ),
+        ("Create summary.md from notes.txt", 2, Status::Failed),
+        ("Read and summarize notes.txt", 1, Status::Completed),
+        (
+            "Write a one-page garden planner in retest2.html",
+            1,
+            Status::Completed,
+        ),
+        ("Save the result to `out/my report.md`.", 2, Status::Failed),
+        (
+            "Create a link to https://example.com/index.html",
+            1,
+            Status::Completed,
+        ),
+        ("Explain how to create missing.txt", 1, Status::Completed),
+    ] {
+        let requests = AtomicUsize::new(0);
+        let transport: ProviderTransport = Arc::new(move |_, body| {
+            let attempt = requests.fetch_add(1, Ordering::SeqCst);
+            let action = if steps == 3 && attempt == 1 {
+                assert!(
+                    body.to_string()
+                        .contains("Create retest2.html with vfs_write")
+                );
+                json!({"action":"vfs_write","path":"retest2.html","content":"<h1>Idle test</h1>"})
+            } else {
+                json!({"action":"finish","answer":"done"})
+            };
+            (
+                200,
+                None,
+                json!({"choices":[{"message":{"content":action.to_string()}}]}),
+            )
+        });
+        let state = run_agent_job(
+            k.clone(),
+            RunConfig {
+                goal: goal.into(),
+                max_steps: steps,
+                providers: Some(vec![mock(1)]),
+                transport: Some(transport),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(state.status, expected, "{goal}: {:?}", state.events);
+        assert_eq!(state.step_count, steps);
+        if steps > 1 {
+            assert!(
+                state
+                    .events
+                    .iter()
+                    .any(|e| e.message.contains("Finish rejected"))
+            );
+        }
+        if steps == 3 {
+            assert!(
+                k.vfs_stat(k.default_session(), "retest2.html")
+                    .unwrap()
+                    .is_file
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn repeated_false_finishes_try_another_free_provider() {
+    let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let k = Arc::new(
+        Kernel::boot(KernelConfig::new(home.path().into()))
+            .await
+            .unwrap(),
+    );
+    let transport: ProviderTransport = Arc::new(move |provider, body| {
+        let action = if provider.id == "mock1" {
+            json!({"action":"finish","answer":"done"})
+        } else if body.to_string().contains("Restate the goal") {
+            json!({"goal":"Create index.html","next":"Create index.html"})
+        } else if body.to_string().contains("Completed vfs_write") {
+            json!({"action":"finish","answer":"done"})
+        } else {
+            json!({"action":"vfs_write","path":"index.html","content":"ok"})
+        };
+        (
+            200,
+            None,
+            json!({"choices":[{"message":{"content":action.to_string()}}]}),
+        )
+    });
+    let state = run_agent_job(
+        k,
+        RunConfig {
+            goal: "Create index.html".into(),
+            max_steps: 5,
+            providers: Some(vec![mock(1), mock(2)]),
+            transport: Some(transport),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.status, Status::Completed, "{:?}", state.events);
+    assert_eq!(state.step_count, 5);
+    assert_eq!(state.current_provider.as_deref(), Some("mock2"));
+}
