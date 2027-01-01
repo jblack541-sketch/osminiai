@@ -113,7 +113,27 @@ pub fn running_app_home() -> Option<PathBuf> {
 }
 
 pub(crate) fn running_app_home_in(user_dir: &Path) -> Option<PathBuf> {
-    let v = read(&user_dir.join("desktop.json"))?;
+    live_record(user_dir).map(|(home, _)| home)
+}
+
+/// Only forward work to a live dashboard for this workspace.
+pub fn running_app_url_for_home(home: &Path) -> Option<String> {
+    app_url_in(home, user_dir())
+}
+
+fn app_url_in(home: &Path, user: Option<PathBuf>) -> Option<String> {
+    let normalize = |p: &Path| p.canonicalize().or_else(|_| std::path::absolute(p)).ok();
+    let target = normalize(home)?;
+    std::iter::once(home.to_owned())
+        .chain(user)
+        .find_map(|dir| {
+            let (recorded, url) = live_record(&dir)?;
+            (normalize(&recorded)? == target).then_some(url)
+        })
+}
+
+fn live_record(dir: &Path) -> Option<(PathBuf, String)> {
+    let v = read(&dir.join("desktop.json"))?;
     let url = local_url(v["url"].as_str()?)?;
     let pid = u32::try_from(v["pid"].as_u64()?).ok()?;
     let home = PathBuf::from(v["home"].as_str().filter(|s| !s.is_empty())?);
@@ -128,7 +148,7 @@ pub(crate) fn running_app_home_in(user_dir: &Path) -> Option<PathBuf> {
     };
     std::net::TcpStream::connect_timeout(&SocketAddr::new(ip, port), Duration::from_millis(500))
         .ok()?;
-    Some(home)
+    Some((home, url.origin().ascii_serialization()))
 }
 
 pub fn resolve_token(explicit: Option<String>) -> Option<String> {
@@ -242,6 +262,16 @@ mod tests {
         let v = read(&user.join("desktop.json")).unwrap();
         assert_eq!(v["home"], json!(home));
         assert_eq!(running_app_home_in(&user), Some(home.clone()));
+        assert_eq!(
+            app_url_in(&home.join("."), None),
+            Some(format!("http://{addr}"))
+        );
+        assert_eq!(app_url_in(&user, None), None);
+        fs::write(home.join("desktop.json"), "stale").unwrap();
+        assert_eq!(
+            app_url_in(&home, Some(user.clone())),
+            Some(format!("http://{addr}"))
+        );
         drop(discovery);
         assert!(!user.join("desktop.json").exists());
         assert_eq!(running_app_home_in(&user), None);

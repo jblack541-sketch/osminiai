@@ -463,6 +463,31 @@ try {
   await shot("live-e-1280x720.png");
   pass("Captured live-e-1280x720.png");
 
+  // Exercise the real Auto Agent panel and check that both controls save the policy.
+  const localControls = await ev(`(async () => {
+    document.querySelector('[data-shell-nav="auto-agent"]').click();
+    const panel = document.querySelector("#shell-auto-agent");
+    const selector = panel.querySelector("select");
+    const checkbox = panel.querySelector('input[type="checkbox"]');
+    const load = panel.querySelector("small");
+    const saved = async policy => {
+      for (let i = 0; i < 100 && (selector.disabled || !load.textContent); i++)
+        await new Promise(resolve => setTimeout(resolve, 50));
+      const data = await (await fetch("/api/agent/providers")).json();
+      return !panel.hidden && !selector.disabled && !checkbox.disabled &&
+        selector.value === policy && checkbox.checked === (policy !== "never") &&
+        data.local.policy === policy && !!load.textContent;
+    };
+    if (!await saved("idle")) return false;
+    checkbox.click();
+    if (!await saved("never")) return false;
+    selector.value = "always";
+    selector.dispatchEvent(new Event("change"));
+    return saved("always");
+  })()`);
+  if (localControls) pass("Auto Agent shows load and synchronizes saved local model controls");
+  else bad("Auto Agent local model controls did not match the saved policy");
+
   // Files & undo + Settings + legacy hash
   await ev(`[...document.querySelectorAll(".shell-sidebar-footer button")].find(b => b.textContent.includes("Files")).click()`);
   await sleep(400);

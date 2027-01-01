@@ -183,6 +183,8 @@ pub fn defaults() -> Vec<Provider> {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(default)]
+    pub local: resources::LocalSettings,
     pub allow_paid: bool,
     pub providers: std::collections::BTreeMap<String, Value>,
 }
@@ -202,6 +204,12 @@ impl Settings {
         load(&home.join("agent_providers.json"))
     }
     pub async fn resolve(&self) -> Vec<Provider> {
+        let mut ps = self.configured();
+        let models = resources::discover(&ps).await;
+        apply_models(&mut ps, &models);
+        ps
+    }
+    pub(super) fn configured(&self) -> Vec<Provider> {
         let mut ps = defaults();
         for p in &mut ps {
             if let Some(v) = self.providers.get(&p.id) {
@@ -209,10 +217,12 @@ impl Settings {
                     let official = v["base_url"].as_str().is_none_or(|url| {
                         url.is_empty() || url.trim_end_matches('/') == p.base_url
                     });
-                    p.free &= official && v["model"].as_str().is_none_or(|model| {
-                        model.is_empty() || model == p.model
-                            || (p.id == "openrouter" && model.ends_with(":free"))
-                    });
+                    p.free &= official
+                        && v["model"].as_str().is_none_or(|model| {
+                            model.is_empty()
+                                || model == p.model
+                                || (p.id == "openrouter" && model.ends_with(":free"))
+                        });
                 }
                 for (field, out) in [
                     ("api_key", &mut p.key),
@@ -227,38 +237,6 @@ impl Settings {
                 p.enabled = v["enabled"].as_bool().unwrap_or(p.enabled);
                 if v["model"].as_str().is_some_and(|s| !s.is_empty()) {
                     p.fast_model = None;
-                }
-            }
-            if p.is_local && p.enabled {
-                let (url, ptr) = if p.id == "ollama" {
-                    (
-                        format!("{}/api/tags", p.base_url.trim_end_matches("/v1")),
-                        "/models/0/name",
-                    )
-                } else {
-                    (format!("{}/models", p.base_url), "/data/0/id")
-                };
-                let detected = async {
-                    reqwest::Client::new()
-                        .get(url)
-                        .timeout(Duration::from_millis(400))
-                        .send()
-                        .await
-                        .ok()?
-                        .json::<Value>()
-                        .await
-                        .ok()?
-                        .pointer(ptr)?
-                        .as_str()
-                        .map(String::from)
-                }
-                .await;
-                if let Some(m) = detected {
-                    if p.model.is_empty() {
-                        p.model = m
-                    }
-                } else {
-                    p.enabled = false
                 }
             }
         }
@@ -283,7 +261,7 @@ impl Settings {
                 .collect::<String>()));
             list.push(v)
         }
-        json!({"key_tip":tip,"allow_paid":self.allow_paid,"providers":list})
+        json!({"local":self.local,"key_tip":tip,"allow_paid":self.allow_paid,"providers":list})
     }
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -366,7 +344,9 @@ pub fn is_refusal_response(status: u16, v: &Value) -> bool {
         ]
         .iter()
         .any(|x| v.to_string().to_lowercase().contains(x))
-        || c["message"]["refusal"].as_str().is_some_and(|r| !r.is_empty())
+        || c["message"]["refusal"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty())
         || c["finish_reason"] == "content_filter"
         || s.len() < 600
             && [
@@ -382,4 +362,16 @@ pub fn is_refusal_response(status: u16, v: &Value) -> bool {
             ]
             .iter()
             .any(|x| s.contains(x))
+}
+
+pub(super) fn apply_models(ps: &mut [Provider], models: &[resources::InstalledLocalModel]) {
+    for p in ps.iter_mut().filter(|p| p.is_local && p.enabled) {
+        if let Some(m) = models.iter().find(|m| m.provider_id == p.id) {
+            if p.model.is_empty() {
+                p.model = m.name.clone()
+            }
+        } else {
+            p.enabled = false
+        }
+    }
 }

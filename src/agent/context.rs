@@ -100,13 +100,7 @@ impl AgentTaskState {
         }
     }
     fn path(home: &Path, id: &str) -> Result<std::path::PathBuf> {
-        if id.is_empty()
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return Err(OsMiniError::Invalid("run id".into()));
-        }
+        valid_id(id)?;
         Ok(home.join("agent_runs").join(format!("{id}.json")))
     }
     pub fn save(&self, home: &Path) -> Result<()> {
@@ -378,4 +372,15 @@ pub(super) fn model_result<'a>(tool: &str, raw: &'a str) -> std::borrow::Cow<'a,
         text.push_str("… [truncated]");
     }
     text.into()
+}
+
+pub(super) fn valid_id(id: &str) -> Result<&str> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(OsMiniError::Invalid("run id".into()));
+    }
+    Ok(id)
 }

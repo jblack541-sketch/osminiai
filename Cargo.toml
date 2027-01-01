@@ -1,6 +1,6 @@
 [package]
 name = "osminiai"
-version = "1.9.26"
+version = "1.9.27"
 edition = "2021"
 rust-version = "1.92"
 description = "OSminiAI: a lightweight headless micro-kernel OS for AI agents"
@@ -87,6 +87,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_UI_HiDpi",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Diagnostics_ToolHelp",
+    "Wdk_System_Threading",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_JobObjects",

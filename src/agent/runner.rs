@@ -1,3 +1,4 @@
+use super::resources::*;
 use super::{context::*, providers::*, *};
 use std::collections::BTreeMap;
 pub type ProviderTransport =
@@ -17,6 +18,10 @@ pub struct RunConfig {
     pub transport: Option<ProviderTransport>,
     #[serde(skip)]
     pub providers: Option<Vec<Provider>>,
+    #[serde(skip)]
+    pub resource_probe: Option<Arc<dyn Fn() -> ResourceSnapshot + Send + Sync>>,
+    #[serde(skip)]
+    pub installed_models: Option<Vec<InstalledLocalModel>>,
 }
 impl Default for RunConfig {
     fn default() -> Self {
@@ -29,6 +34,8 @@ impl Default for RunConfig {
             cap_provider: None,
             min_context_tokens: 0,
             providers: None,
+            resource_probe: None,
+            installed_models: None,
             transport: None,
         }
     }
@@ -66,28 +73,33 @@ pub(super) fn prepare(home: &Path, c: &RunConfig) -> Result<AgentTaskState> {
 pub async fn run_agent_job(k: Arc<Kernel>, c: RunConfig) -> Result<AgentTaskState> {
     let mut s = prepare(&k.config().home, &c)?;
     s.progress = true;
-    execute(k, s, c.providers, c.transport).await
+    let lock = begin(&k.config().home, &mut s)?;
+    execute(k, s, c, lock).await
 }
 pub async fn resume_agent_job(k: Arc<Kernel>, id: &str) -> Result<AgentTaskState> {
     let mut s = AgentTaskState::load(&k.config().home, id)?;
     s.progress = true;
-    execute(k, s, None, None).await
+    let lock = begin(&k.config().home, &mut s)?;
+    execute(k, s, RunConfig::default(), lock).await
 }
 pub(super) fn cancel_path(home: &Path, id: &str) -> std::path::PathBuf {
     home.join("agent_runs").join(format!("{id}.cancel"))
 }
-pub(super) async fn execute(
-    k: Arc<Kernel>,
-    mut s: AgentTaskState,
-    custom: Option<Vec<Provider>>,
-    transport: Option<ProviderTransport>,
-) -> Result<AgentTaskState> {
-    let home = &k.config().home;
+pub(super) fn cancel_job(home: &Path, id: &str) -> Result<AgentTaskState> {
+    let mut s = AgentTaskState::load(home, id)?;
+    if s.status == Status::Running {
+        fs::write(cancel_path(home, id), [])?;
+        s.status = Status::Cancelled;
+        s.save(home)?
+    }
+    Ok(s)
+}
+pub(super) fn begin(home: &Path, s: &mut AgentTaskState) -> Result<fs::File> {
     let lock = fs::File::create(home.join("agent_runs").join(format!("{}.lock", s.run_id)))?;
     lock.try_lock()
         .map_err(|_| OsMiniError::Conflict("Already running".into()))?;
     if s.status == Status::Completed {
-        return Ok(s);
+        return Ok(lock);
     }
     let cancel = cancel_path(home, &s.run_id);
     if s.status == Status::Cancelled && cancel.exists() {
@@ -96,7 +108,20 @@ pub(super) async fn execute(
     s.status = Status::Running;
     s.error = None;
     s.save(home)?;
-    let result = drive(&k, &mut s, custom, transport).await;
+    Ok(lock)
+}
+pub(super) async fn execute(
+    k: Arc<Kernel>,
+    mut s: AgentTaskState,
+    c: RunConfig,
+    _lock: fs::File,
+) -> Result<AgentTaskState> {
+    if s.status == Status::Completed {
+        return Ok(s);
+    }
+    let home = &k.config().home;
+    let cancel = cancel_path(home, &s.run_id);
+    let result = drive(&k, &mut s, c).await;
     if cancel.exists() {
         s.status = Status::Cancelled
     } else if let Err(e) = result {
@@ -166,7 +191,7 @@ pub fn export_workspace(k: &Kernel, session: &str, dest_dir: &Path) -> Result<Ve
     Ok(exported)
 }
 
-fn stage_output(
+pub(super) fn stage_output(
     root: &Path,
     path: &str,
     content: &[u8],
@@ -364,12 +389,68 @@ async fn tool(k: &Kernel, s: &mut AgentTaskState, name: &str, a: &Value) -> Resu
         }
         "memory_get" => json!(k.memory_get(id, ns, arg("key")?)?),
         "finish" => {
+            for path in requested_files(&s.goal) {
+                if !k.vfs_stat(id, path).is_ok_and(|stat| stat.is_file) {
+                    return Err(OsMiniError::Invalid(format!(
+                        "Finish rejected. Requested file {path} is missing or inaccessible. Create {path} with vfs_write before finishing."
+                    )));
+                }
+            }
             s.final_answer = Some(arg("answer")?.into());
             s.status = Status::Completed;
             json!("done")
         }
         _ => return Err(OsMiniError::Invalid("Unknown tool".into())),
     })
+}
+// Match imperative clauses and explicit destinations. Stop at the first output
+// list so source files and examples later in the sentence stay optional.
+fn requested_files(goal: &str) -> Vec<&str> {
+    use regex_automata::meta::Regex;
+    use std::sync::LazyLock;
+    const EXTENSIONS: &str =
+        "html htm css js jsx ts tsx json jsonl md txt csv tsv xml yaml yml toml
+        rs py sh ps1 sql svg png jpg jpeg gif pdf docx xlsx zip log rtf java cpp c h go rb php vue
+        webp wav mp3 mp4 ini cfg conf bat cmd cs kt swift lua tex ipynb pptx odt ods dat bin";
+    static REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?imx)
+        (?:^|[.!;,]\s+|\b(?:and|then)\s+)\s*(?:\d+\.\s+)?(?:please\s+)?
+        (?:create|write|save)\s+(?:(?:[a-z0-9_-]+\s+){0,12}?(?:in|to|as|into|named|called)\s+|
+        (?:(?:a|the)\s+)?(?:new\s+)?file\s+)?",
+        )
+        .unwrap()
+    });
+    static FILE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^(?:["'`][\w ./\\-]+\.[\w]+["'`]|[\w./\\-]+\.\w+)(?:[.,;!]?\s|[.,;!]?$)"#)
+            .unwrap()
+    });
+    static MORE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)^(?:,\s*(?:and\s+)?|\s+and\s+)").unwrap());
+    let mut files = Vec::new();
+    for request in REQUEST.find_iter(goal) {
+        let mut rest = &goal[request.end()..];
+        while let Some(m) = FILE.find(rest) {
+            let token = rest[m.range()]
+                .trim_end()
+                .trim_end_matches(['.', ',', ';', '!']);
+            let path = token.trim_matches(['"', '\'', '`']);
+            // Prefer recognizable file extensions over guessing at host names.
+            let ext = path.rsplit('.').next().unwrap().to_ascii_lowercase();
+            if !path.starts_with(['/', '\\'])
+                && !path.starts_with("www.")
+                && EXTENSIONS.split_whitespace().any(|suffix| suffix == ext)
+            {
+                files.push(path);
+            }
+            rest = &rest[token.len()..];
+            let Some(separator) = MORE.find(rest) else {
+                break;
+            };
+            rest = &rest[separator.end()..];
+        }
+    }
+    files
 }
 fn parse(text: &str) -> Value {
     let t = text.trim();
@@ -388,7 +469,8 @@ fn parse(text: &str) -> Value {
     };
     serde_json::from_str(raw.trim()).unwrap_or_default()
 }
-async fn act(k: &Kernel, s: &mut AgentTaskState, msg: &Value) -> Result<()> {
+async fn act(k: &Kernel, s: &mut AgentTaskState, msg: &Value) -> Result<bool> {
+    let mut rejected_finish = false;
     let text = msg["content"].as_str().unwrap_or_default();
     let obj = parse(text);
     if let Some(plan) = obj["plan"].as_array() {
@@ -495,10 +577,14 @@ async fn act(k: &Kernel, s: &mut AgentTaskState, msg: &Value) -> Result<()> {
         k.record(
             "agent_tool",
             Some(k.default_session()),
-            format!("Agent tool: {name}"),
+            match &output {
+                Err(err) if name == "finish" => format!("Agent finish failed: {err}"),
+                _ => format!("Agent tool: {name}"),
+            },
             detail,
         );
         if let Err(err) = &output {
+            rejected_finish |= name == "finish";
             s.event(format!("{name} failed: {err}"));
         }
         if output.is_ok() {
@@ -536,7 +622,7 @@ async fn act(k: &Kernel, s: &mut AgentTaskState, msg: &Value) -> Result<()> {
             break;
         }
     }
-    Ok(())
+    Ok(rejected_finish)
 }
 async fn request(
     client: &reqwest::Client,
@@ -544,9 +630,12 @@ async fn request(
     body: &Value,
 ) -> reqwest::Result<(u16, Option<u64>, Value)> {
     let base = p.base_url.replace("{account_id}", &p.account_id);
-    let mut req = client
-        .post(format!("{}/chat/completions", base.trim_end_matches('/')))
-        .json(body);
+    let url = if p.is_local && p.id == "ollama" {
+        format!("{}/api/chat", ollama::base(p))
+    } else {
+        format!("{}/chat/completions", base.trim_end_matches('/'))
+    };
+    let mut req = client.post(url).json(body);
     if !p.key.is_empty() {
         req = req.bearer_auth(&p.key)
     }
@@ -573,18 +662,185 @@ fn update(path: &Path, id: &str, f: impl FnOnce(&mut Health)) -> Result<()> {
     f(h);
     save(path, &stats)
 }
-async fn drive(
-    k: &Kernel,
-    s: &mut AgentTaskState,
-    custom: Option<Vec<Provider>>,
-    transport: Option<ProviderTransport>,
-) -> Result<()> {
+fn step_kind(s: &AgentTaskState, summarized: bool) -> StepKind {
+    if s.pending_check {
+        return StepKind::Short;
+    }
+    if !summarized && s.turns.len() > 12 {
+        return StepKind::Summarize;
+    }
+    let task = s
+        .plan
+        .iter()
+        .find(|p| !p.done)
+        .map_or(&s.goal, |p| &p.description)
+        .to_ascii_lowercase();
+    if task.contains("summar") {
+        StepKind::Summarize
+    } else if [
+        "code",
+        "implement",
+        "debug",
+        "script",
+        "program",
+        "html",
+        "rust",
+        "python",
+        "refactor",
+        "compile",
+        "function",
+    ]
+    .iter()
+    .any(|word| task.contains(word))
+    {
+        StepKind::Code
+    } else {
+        StepKind::Short
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct LocalEnd {
+    ended_ms: u64,
+    idle: Option<ResourceSnapshot>,
+    ollama_model: Option<String>,
+    model_mb: u64,
+}
+
+fn model_mb(loaded: &[LoadedModel], name: Option<&str>) -> u64 {
+    loaded
+        .iter()
+        .find(|m| Some(m.name.as_str()) == name)
+        .map_or(0, |m| m.size_vram / (1024 * 1024))
+}
+
+impl LocalEnd {
+    fn discount(
+        &self,
+        current: &mut ResourceSnapshot,
+        cfg: &LocalSettings,
+        loaded: &[LoadedModel],
+    ) {
+        let Some(idle) = &self.idle else { return };
+        if cfg.policy != LocalPolicy::Idle
+            || !current.heavy_apps.is_empty()
+            || !now()
+                .checked_sub(self.ended_ms)
+                .is_some_and(|age| age < cfg.settling_seconds.saturating_mul(1000))
+        {
+            return;
+        }
+        // Add back only our model on both sides of the comparison.
+        let extra = idle
+            .vram_free_mb
+            .zip(current.vram_free_mb)
+            .is_some_and(|(before, after)| {
+                before.saturating_add(self.model_mb)
+                    > after
+                        .saturating_add(model_mb(loaded, self.ollama_model.as_deref()))
+                        .saturating_add(512)
+            });
+        if !extra {
+            if let Some(n) = idle.gpu_util_pct.filter(|n| *n <= cfg.max_gpu_util_pct) {
+                current.gpu_util_pct = Some(n);
+            }
+        }
+        if let Some(n) = idle.cpu_util_pct.filter(|n| *n <= cfg.max_cpu_util_pct) {
+            current.cpu_util_pct = Some(n);
+        }
+    }
+}
+
+// Order references only. The original indices identify retries and blocked providers.
+fn route_local(
+    eligible: &mut Vec<(usize, &Provider)>,
+    snapshot: &ResourceSnapshot,
+    loaded: &[LoadedModel],
+    settings: &LocalSettings,
+    models: &[InstalledLocalModel],
+    kind: StepKind,
+    min: usize,
+) -> LocalDecision {
+    let available: Vec<_> = models
+        .iter()
+        .filter(|m| {
+            eligible
+                .iter()
+                .any(|(_, p)| p.is_local && p.id == m.provider_id)
+        })
+        .cloned()
+        .collect();
+    let mut decision = evaluate_loaded(snapshot, settings, &available, kind, min, loaded);
+    let compatible = |m: &&InstalledLocalModel| m.context_tokens.is_none_or(|n| n >= min);
+    eligible.retain(|(_, p)| {
+        !p.is_local
+            || decision.allow_local_fallback
+                && available
+                    .iter()
+                    .filter(compatible)
+                    .any(|m| m.provider_id == p.id)
+    });
+    eligible.sort_by_key(|(_, p)| {
+        let preferred = decision
+            .selected_model
+            .as_ref()
+            .is_some_and(|m| m.provider_id == p.id);
+        (p.is_local != decision.prefer_local, !preferred)
+    });
+    if let Some((_, p)) = eligible.first().filter(|(_, p)| p.is_local) {
+        if decision.selected_model.is_none() {
+            decision.selected_model = available
+                .iter()
+                .filter(compatible)
+                .find(|m| m.provider_id == p.id)
+                .cloned();
+        }
+        if !decision.prefer_local {
+            decision.reason = format!(
+                "Online providers unavailable, trying {} as a fallback",
+                p.name
+            );
+        }
+    }
+    decision
+}
+
+async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
     let home = &k.config().home;
     let path = home.join("agent_provider_health.json");
-    let ps = match custom {
-        Some(ps) => ps,
-        None => Settings::read(home)?.resolve().await,
+    let settings = Settings::read(home)?;
+    let transport = c.transport;
+    let mut ps = c.providers.unwrap_or_else(|| settings.configured());
+    let mut models = if settings.local.policy == LocalPolicy::Never {
+        vec![]
+    } else {
+        match c.installed_models {
+            Some(models) => models,
+            None => discover(&ps).await,
+        }
     };
+    let has_local = ps.iter().any(|p| p.is_local && p.enabled);
+    // A configured alias may differ from the name returned by the local server.
+    for p in ps.iter().filter(|p| p.is_local && !p.model.is_empty()) {
+        if models.iter().any(|m| m.provider_id == p.id) {
+            models.retain(|m| m.provider_id != p.id || m.name == p.model);
+            if !models.iter().any(|m| m.provider_id == p.id) {
+                models.push(InstalledLocalModel {
+                    provider_id: p.id.clone(),
+                    name: p.model.clone(),
+                    size_mb: None,
+                    context_tokens: None,
+                });
+            }
+        }
+    }
+    apply_models(&mut ps, &models);
+    let stamp = home.join("agent_local_end.json");
+    let mut metadata = BTreeMap::new();
+    let mut last_context = None;
+    // A context rejection applies through the next action, including its switch check.
+    let mut overflow = false;
+    let mut last_decision = String::new();
     if s.progress {
         if let Some(tip) = key_tip(&ps) {
             eprintln!("{tip}");
@@ -601,6 +857,7 @@ async fn drive(
             .map(|e| e.from.clone())
             .or_else(|| s.current_provider.clone());
     }
+    let mut rejected_finishes = vec![0u32; ps.len()];
     let mut blocked = vec![false; ps.len()];
     let mut reason = "reached its limit".to_string();
     let limit = s.step_count.saturating_add(s.max_steps);
@@ -614,11 +871,12 @@ async fn drive(
         let min = s
             .min_context_tokens
             .max(size(&build_handoff_packet(s, 0, 0, 0)) + 128);
-        let (i, p) = ps
+        let mut eligible: Vec<_> = ps
             .iter()
             .enumerate()
-            .find(|(i, p)| {
+            .filter(|(i, p)| {
                 !blocked[*i]
+                    && (!overflow || (!p.is_local && p.free))
                     && !s.cap_reached(&p.id)
                     && p.select(
                         stats.entry(p.id.clone()).or_default(),
@@ -629,53 +887,160 @@ async fn drive(
                     )
                     .is_some()
             })
-            .ok_or_else(|| {
-                OsMiniError::Message(format!("No eligible providers remaining ({reason})"))
-            })?;
-        if let Some(old) = s.current_provider.clone().filter(|x| *x != p.id) {
-            let from = ps.iter().find(|q| q.id == old).map_or(&old, |q| &q.name);
-            let message = format!(
-                "Switched from {from} to {} ({from} {reason}), context carried over.",
-                p.name
+            .collect();
+        let mut chosen = None;
+        let mut routing_note = None;
+        let mut free = None;
+        let mut loaded = vec![];
+        let mut idle = None;
+        if has_local && !overflow {
+            let sample = || async {
+                Ok::<_, OsMiniError>(if settings.local.policy == LocalPolicy::Never {
+                    ResourceSnapshot::default()
+                } else if let Some(probe) = &c.resource_probe {
+                    probe()
+                } else {
+                    let names = settings.local.heavy_app_names.clone();
+                    tokio::task::spawn_blocking(move || probe_with_names(&names))
+                        .await
+                        .map_err(|e| OsMiniError::Message(e.to_string()))?
+                })
+            };
+            let mut snapshot = sample().await?;
+            let cfg = &settings.local;
+            free = snapshot.vram_free_mb;
+            if cfg.policy != LocalPolicy::Never && snapshot.heavy_apps.is_empty() {
+                if let Some((_, p)) = eligible
+                    .iter()
+                    .find(|(_, p)| p.is_local && p.id == "ollama")
+                {
+                    loaded = loaded_models(p).await.unwrap_or_default();
+                }
+            }
+            // Legacy timestamp-only files have no measured baseline.
+            if let Ok(last) = load::<LocalEnd>(&stamp) {
+                last.discount(&mut snapshot, cfg, &loaded);
+            }
+            let kind = step_kind(s, summarized);
+            let decision = route_local(
+                &mut eligible,
+                &snapshot,
+                &loaded,
+                &settings.local,
+                &models,
+                kind,
+                min,
             );
-            k.record(
-                "agent_switch",
-                Some(k.default_session()),
-                &message,
-                json!({"run_id":s.run_id}),
-            );
-            s.switches.push(SwitchEvent {
-                from: old,
-                to: p.id.clone(),
-                at_ms: now(),
-                message: message.clone(),
-            });
-            s.event(message);
-            s.pending_check = true;
+            if cfg.policy == LocalPolicy::Idle && decision.prefer_local {
+                idle = Some(snapshot);
+            }
+            chosen = decision.selected_model;
+            routing_note = Some((
+                eligible.first().is_some_and(|(_, p)| p.is_local),
+                decision.reason,
+            ));
         }
-        s.current_provider = Some(p.id.clone());
+        // Keep the original route available if no other free provider can run.
+        if let Some(&(first, _)) = eligible.first() {
+            if rejected_finishes[first] >= 3 {
+                if let Some(alternative) = eligible
+                    .iter()
+                    .position(|(idx, provider)| provider.free && rejected_finishes[*idx] < 3)
+                {
+                    eligible.swap(0, alternative);
+                    reason = "repeatedly tried to finish without a valid result".into();
+                }
+            }
+        }
+        let (i, base) = eligible.first().copied().ok_or_else(|| {
+            OsMiniError::Message(format!("No eligible providers remaining ({reason})"))
+        })?;
+        let mut selected = base.clone();
+        if let Some(model) = chosen.filter(|m| m.provider_id == base.id) {
+            selected.model = model.name;
+            if let Some(n) = model.context_tokens {
+                selected.context_window = selected.context_window.min(n)
+            }
+        }
+        let native = selected.is_local && selected.id == "ollama";
+        let switching = s
+            .current_provider
+            .as_ref()
+            .is_some_and(|old| old != &selected.id);
+        let pending = s.pending_check || switching;
+        let retrying = empty_retry == Some(i);
+        let output = if retrying { 8192 } else { 4096 };
+        if native {
+            selected.fast_model = None;
+            if !metadata.contains_key(&selected.model) {
+                metadata.insert(selected.model.clone(), ollama::show(&selected).await);
+            }
+            let weights = models
+                .iter()
+                .find(|m| m.provider_id == selected.id && m.name == selected.model)
+                .and_then(|m| m.size_mb);
+            let packet = build_handoff_packet(s, usize::MAX, 12, 0);
+            let mut draft = json!({"messages":packet});
+            if !pending {
+                draft["tools"] = json!(schemas())
+            }
+            let input = ollama::tokens(&draft) + 128;
+            let need = min.max(input + output);
+            let choose = |required| {
+                ollama::context(
+                    &selected,
+                    &metadata[&selected.model],
+                    weights,
+                    free,
+                    settings.local.vram_headroom_mb,
+                    &loaded,
+                    required,
+                )
+            };
+            // A small model may only have room for the standard 2048-token short reply.
+            let Some(ctx) = choose(need)
+                .or_else(|| choose(min.max(input + 2048)).filter(|n| *n <= 4096 && *n >= 2048))
+            else {
+                reason =
+                    format!("Ollama cannot fit {need} tokens within the model and memory limits");
+                k.record(
+                    "agent_routing",
+                    Some(k.default_session()),
+                    &reason,
+                    json!({"run_id":s.run_id}),
+                );
+                s.event(reason.clone());
+                overflow = true;
+                continue;
+            };
+            selected.context_window = ctx;
+        }
+        let p = &selected;
         let expected = s
             .plan
             .iter()
             .find(|x| !x.done)
             .map(|x| x.description.clone());
         let compact_window = p.context_window.min(2_000);
-        let window = if s.pending_check {
+        let window = if pending && !native {
             compact_window
         } else {
             p.context_window
         };
-        let retrying = empty_retry == Some(i);
+
         let reserve = if p.context_window <= 4_000 {
             2048
         } else {
-            let limit = if retrying { 8192 } else { 4096 };
-            limit.min(p.context_window / 2)
+            output.min(p.context_window / 2)
         };
         // Compact checks limit input independently of the reasoning budget.
-        let input_reserve = if s.pending_check { window / 8 } else { reserve };
+        let input_reserve = if pending && !native {
+            window / 8
+        } else {
+            reserve
+        };
         let mut messages = build_handoff_packet(s, window, 12, input_reserve);
-        let kind = if s.pending_check {
+        let kind = if pending {
             TaskKind::Fast
         } else if !summarized && (needs_resummarize(&messages, window) || s.turns.len() > 12) {
             TaskKind::Summarize
@@ -694,9 +1059,15 @@ async fn drive(
             ))
         }
         let correction = match kind {
-            TaskKind::Fast => "Reply with only one JSON object containing nonempty goal and next strings. Identify the next unfinished action. Do not act.",
-            TaskKind::Summarize => "Return a nonempty text summary of completed work and the next unfinished action. Do not act.",
-            _ => "Use native tool_calls or one JSON object with action and arguments. No prose or tool markers. Continue with the next unfinished action. Do not repeat completed work. If done, return finish with an answer.",
+            TaskKind::Fast => {
+                "Reply with only one JSON object containing nonempty goal and next strings. Identify the next unfinished action. Do not act."
+            }
+            TaskKind::Summarize => {
+                "Return a nonempty text summary of completed work and the next unfinished action. Do not act."
+            }
+            _ => {
+                "Use native tool_calls or one JSON object with action and arguments. No prose or tool markers. Continue with the next unfinished action. Do not repeat completed work. If done, return finish with an answer."
+            }
         };
         if retrying {
             messages.push(ChatMessage::new(
@@ -713,6 +1084,83 @@ async fn drive(
                 s.explicit_content_needed,
             )
             .unwrap();
+        let mut body = json!({"model":model,"messages":messages,"max_tokens":reserve});
+        if matches!(kind, TaskKind::Plan | TaskKind::Code) && p.context_window > 4_000 {
+            body["tools"] = json!(schemas())
+        }
+        if native {
+            if ollama::tokens(&body) + reserve > p.context_window {
+                reason = "Ollama cannot fit the complete request in local context".into();
+                k.record(
+                    "agent_routing",
+                    Some(k.default_session()),
+                    &reason,
+                    json!({"run_id":s.run_id}),
+                );
+                s.event(reason.clone());
+                overflow = true;
+                continue;
+            }
+            let choice = (model.clone(), p.context_window);
+            if last_context.as_ref() != Some(&choice) {
+                let note = format!(
+                    "Using {} tokens of context for Ollama ({model})",
+                    p.context_window
+                );
+                k.record(
+                    "agent_routing",
+                    Some(k.default_session()),
+                    &note,
+                    json!({"run_id":s.run_id}),
+                );
+                s.event(note);
+                last_context = Some(choice);
+            }
+        }
+        if let Some((_, note)) = routing_note.filter(|(local, _)| *local == p.is_local) {
+            if last_decision != note {
+                k.record(
+                    "agent_routing",
+                    Some(k.default_session()),
+                    &note,
+                    json!({"run_id":s.run_id,"step":s.step_count+1}),
+                );
+                s.event(note.clone());
+                last_decision = note;
+            }
+        }
+        if let Some(old) = s.current_provider.clone().filter(|x| *x != p.id) {
+            let from = ps.iter().find(|q| q.id == old).map_or(&old, |q| &q.name);
+            let cause = if reason == "reached its limit"
+                && !s.cap_reached(&old)
+                && ps.iter().any(|q| q.id == old && (q.is_local || p.is_local))
+            {
+                "local routing changed".to_owned()
+            } else if reason.starts_with("Ollama ") {
+                reason.clone()
+            } else {
+                format!("{from} {reason}")
+            };
+            let message = format!(
+                "Switched from {from} to {} ({cause}), context carried over.",
+                p.name
+            );
+            k.record(
+                "agent_switch",
+                Some(k.default_session()),
+                &message,
+                json!({"run_id":s.run_id}),
+            );
+            s.switches.push(SwitchEvent {
+                from: old,
+                to: p.id.clone(),
+                at_ms: now(),
+                message: message.clone(),
+            });
+            s.event(message);
+            s.pending_check = true;
+        }
+        s.current_provider = Some(p.id.clone());
         let stage = match kind {
             TaskKind::Fast => "Checking the goal after switching models".into(),
             TaskKind::Summarize => "Summarizing progress".into(),
@@ -722,11 +1170,10 @@ async fn drive(
         s.current_model = Some(model.clone());
         s.updated_at_ms = now();
         s.save(home)?;
-        let mut body = json!({"model":model,"messages":messages,"max_tokens":reserve});
-        if matches!(kind, TaskKind::Plan | TaskKind::Code) && p.context_window > 4_000 {
-            body["tools"] = json!(schemas())
-        }
         let (code, retry, v) = loop {
+            if native {
+                body = ollama::native(&body, p.context_window);
+            }
             if s.max_calls_per_provider.is_some()
                 && s.cap_provider.get_or_insert_with(|| p.id.clone()) == &p.id
             {
@@ -738,9 +1185,46 @@ async fn drive(
                 Some(send) => Ok(send(p, &body)),
                 None => request(&client, p, &body).await,
             };
-            let result = response.unwrap_or((0, None, Value::Null));
+            let mut result = response.unwrap_or((0, None, Value::Null));
+            if p.is_local && (200..300).contains(&result.0) && result.2.get("error").is_none() {
+                let ollama_model = native.then(|| model.clone());
+                let mut baseline = idle.take();
+                let mut baseline_model_mb = model_mb(&loaded, ollama_model.as_deref());
+                // Ollama uses additional GPU memory that /api/ps does not report.
+                // Measure after the call so that overhead is not mistaken for another app.
+                if native && transport.is_none() {
+                    if let Some(base) = baseline.as_mut() {
+                        let names = settings.local.heavy_app_names.clone();
+                        let after = tokio::task::spawn_blocking(move || {
+                            crate::agent::resources::probe_with_names(&names)
+                        })
+                        .await
+                        .ok();
+                        let after_loaded = loaded_models(p).await.unwrap_or_default();
+                        let after_mb = model_mb(&after_loaded, ollama_model.as_deref());
+                        if let Some(after) = after {
+                            if after.vram_free_mb.is_some() && after_mb > 0 {
+                                base.vram_free_mb = after.vram_free_mb;
+                                base.vram_used_mb = after.vram_used_mb;
+                                baseline_model_mb = after_mb;
+                            }
+                        }
+                    }
+                }
+                let _ = save(
+                    &stamp,
+                    &LocalEnd {
+                        ended_ms: now(),
+                        idle: baseline,
+                        model_mb: baseline_model_mb,
+                        ollama_model,
+                    },
+                );
+                result.2 = ollama::normalize(result.2);
+            }
             // Only normal steps carry schemas. The compact retry cannot retry again.
-            if result.0 != 413
+            if native
+                || result.0 != 413
                 || body.get("tools").is_none()
                 || p.daily_request_limit
                     .is_some_and(|limit| stats[&p.id].requests + 1 >= limit)
@@ -760,6 +1244,11 @@ async fn drive(
                 messages.push(ChatMessage::new("user", correction));
             }
             body = json!({"model":model,"messages":messages,"max_tokens":reserve});
+        };
+        let code = if native && v.get("error").is_some() && (200..300).contains(&code) {
+            500
+        } else {
+            code
         };
         let refused = is_refusal_response(code, &v);
         let msg = &v["choices"][0]["message"];
@@ -817,6 +1306,12 @@ async fn drive(
         }
         empty_retry = None;
         if failed {
+            if native && code == 413 {
+                overflow = true;
+                reason = "Ollama rejected the complete request as too large".into();
+                s.event(reason.clone());
+                continue;
+            }
             blocked[i] = true;
             reason = if refused {
                 s.explicit_content_needed = true;
@@ -870,7 +1365,12 @@ async fn drive(
                 summarized = true
             }
             _ => {
-                act(k, s, &msg).await?;
+                if act(k, s, &msg).await? {
+                    rejected_finishes[i] += 1;
+                } else {
+                    rejected_finishes[i] = 0;
+                }
+                overflow = false;
                 s.step_count += 1;
                 summarized = false
             }
@@ -884,4 +1384,28 @@ async fn drive(
         ));
     }
     Ok(())
+}
+
+#[test]
+fn explicit_output_paths() {
+    assert_eq!(
+        requested_files("Create summary.md from notes.txt"),
+        ["summary.md"]
+    );
+    assert_eq!(
+        requested_files("Create 'site/index.html' and `site/style.css`."),
+        ["site/index.html", "site/style.css"]
+    );
+    assert_eq!(
+        requested_files("Save the result to report.md."),
+        ["report.md"]
+    );
+    for goal in [
+        "Delete old.txt",
+        "Create example.com",
+        "How do I write index.html?",
+        "Summarize input.md",
+    ] {
+        assert!(requested_files(goal).is_empty());
+    }
 }

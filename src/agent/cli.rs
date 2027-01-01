@@ -1,3 +1,4 @@
+use super::context::valid_id;
 use super::*;
 #[derive(clap::Subcommand, Debug)]
 pub enum AgentCmd {
@@ -22,6 +23,9 @@ pub enum AgentCmd {
     Providers,
     Status {
         run_id: Option<String>,
+    },
+    Cancel {
+        run_id: String,
     },
     Resume {
         run_id: String,
@@ -76,8 +80,13 @@ pub async fn handle(k: Kernel, action: AgentCmd, json: bool) -> Result<()> {
             }
             json!(state)
         }
+        AgentCmd::Cancel { run_id } => json!(cancel_job(home, &run_id)?),
         AgentCmd::Resume { run_id } => json!(resume_agent_job(Arc::new(k), &run_id).await?),
     };
+    print_result(value, json, job)
+}
+
+fn print_result(value: Value, json: bool, job: bool) -> Result<()> {
     if json {
         println!("{}", value)
     } else if let Some(ps) = value["providers"].as_array() {
@@ -118,4 +127,115 @@ pub async fn handle(k: Kernel, action: AgentCmd, json: bool) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+async fn response(req: reqwest::RequestBuilder) -> Result<Value> {
+    Ok(req.send().await?.error_for_status()?.json().await?)
+}
+
+async fn export_remote(client: &reqwest::Client, url: &str, dir: &Path) -> Result<Value> {
+    let tree = response(client.get(format!("{url}/v1/vfs/tree"))).await?;
+    let invalid =
+        || OsMiniError::Invalid("Invalid workspace entry or unsupported file type".into());
+    let mut files = vec![];
+    for entry in tree["entries"].as_array().ok_or_else(invalid)? {
+        if entry["is_dir"] == true {
+            continue;
+        }
+        if entry["is_file"] != true {
+            return Err(invalid());
+        }
+        let path = entry["path"].as_str().ok_or_else(invalid)?;
+        let file = response(
+            client
+                .get(format!("{url}/v1/vfs/file"))
+                .query(&[("path", path)]),
+        )
+        .await?;
+        let content = file["content"].as_str().ok_or_else(invalid)?;
+        let bytes = match file["encoding"].as_str() {
+            Some("hex") => hex::decode(content).map_err(|_| invalid())?,
+            Some("utf8") => content.as_bytes().to_vec(),
+            _ => return Err(invalid()),
+        };
+        let (tmp, dest) = stage_output(dir, path, &bytes)?;
+        tmp.persist(dest).map_err(|e| e.error)?;
+        files.push(path);
+    }
+    Ok(json!(files))
+}
+
+pub async fn forward(url: &str, action: AgentCmd, json: bool) -> Result<()> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let api = format!("{url}/api/agent");
+    let runs = format!("{api}/runs");
+    let job = matches!(action, AgentCmd::Run { .. } | AgentCmd::Resume { .. });
+    let mut output = None;
+    let mut value = match action {
+        AgentCmd::Export { dest_dir } => export_remote(&client, url, &dest_dir).await?,
+        AgentCmd::Providers => response(client.get(format!("{api}/providers"))).await?,
+        AgentCmd::Status { run_id: None } => response(client.get(&runs)).await?,
+        AgentCmd::Run {
+            goal,
+            out_dir,
+            allow_paid,
+            max_steps,
+            max_calls_per_provider,
+            cap_provider,
+        } => {
+            output = out_dir;
+            let config = json!({
+                "goal":goal,
+                "allow_paid":allow_paid,
+                "max_steps":max_steps,
+                "max_calls_per_provider":max_calls_per_provider,
+                "cap_provider":cap_provider,
+            });
+            response(client.post(format!("{api}/run")).json(&config)).await?
+        }
+        AgentCmd::Status { run_id: Some(id) } => {
+            response(client.get(format!("{runs}/{}", valid_id(&id)?))).await?
+        }
+        AgentCmd::Cancel { run_id } => {
+            response(client.post(format!("{runs}/{}/cancel", valid_id(&run_id)?))).await?
+        }
+        AgentCmd::Resume { run_id } => {
+            response(client.post(format!("{runs}/{}/resume", valid_id(&run_id)?))).await?
+        }
+    };
+    if job {
+        let id = valid_id(value["run_id"].as_str().unwrap_or_default())?;
+        let endpoint = format!("{runs}/{id}");
+        let mut seen = value["state"]["events"].as_array().map_or(0, Vec::len);
+        if !json {
+            eprintln!("Run {id}")
+        }
+        loop {
+            value = response(client.get(&endpoint)).await?;
+            if !json {
+                if let Some(events) = value["events"].as_array() {
+                    for event in events.iter().skip(seen) {
+                        if let Some(msg) = event["message"].as_str() {
+                            eprintln!("{msg}")
+                        }
+                    }
+                    seen = events.len();
+                }
+            }
+            if value["status"] != "Running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        if value["status"] == "Completed" {
+            if let Some(dir) = output {
+                export_remote(&client, url, &dir).await?;
+            }
+        }
+    }
+    print_result(value, json, job)
 }

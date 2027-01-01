@@ -826,6 +826,13 @@
         keyTip.replaceChildren(data.key_tip, row(...links));
       }
       const paid = el("input", { type: "checkbox", disabled: true });
+      const localEnabled = el("input", { type: "checkbox", checked: true, disabled: true });
+      const localPolicy = el("select", { "aria-label": "Local model preference", disabled: true }, [
+        el("option", { value: "always", text: "Prefer local always" }),
+        el("option", { value: "idle", text: "Only when idle", selected: true }),
+        el("option", { value: "never", text: "Never" })
+      ]);
+      const loadStatus = el("small", { role: "status" });
       const runBtn = el("button", { text: "Run", class: "auto-primary" });
       const cancelBtn = el("button", { text: "Cancel", disabled: true });
       const resumeBtn = el("button", { text: "Resume", disabled: true });
@@ -833,6 +840,8 @@
       autoPanel.append(
         el("div", { class: "auto-card" }, [
           el("h2", { text: "Run a job" }), job, row(runBtn, cancelBtn, resumeBtn), keyTip,
+          row(el("label", {}, [localEnabled, " Use local models when my PC is idle"]), localPolicy),
+          loadStatus,
           el("h3", { text: "Live Log" }), runStatus, log
         ]),
         el("details", { class: "auto-card", open: true }, [el("summary", { text: "Recent runs" }), recent]),
@@ -965,6 +974,29 @@
         catch (err) { paid.checked = !paid.checked; report(err); }
         finally { paid.disabled = false; }
       };
+      let savedPolicy = "idle", loadTimer;
+      function showPolicy(policy) {
+        localPolicy.value = policy;
+        localEnabled.checked = policy !== "never";
+      }
+      async function savePolicy(policy) {
+        showPolicy(policy);
+        localPolicy.disabled = localEnabled.disabled = true;
+        try {
+          await agentRequest("providers/settings", { local_policy: policy });
+          savedPolicy = policy;
+        } catch (err) { showPolicy(savedPolicy); report(err); }
+        finally { localPolicy.disabled = localEnabled.disabled = false; }
+      }
+      localEnabled.onchange = () => savePolicy(localEnabled.checked ? "idle" : "never");
+      localPolicy.onchange = () => savePolicy(localPolicy.value);
+      async function refreshLoad() {
+        if (autoPanel.hidden) return;
+        try { loadStatus.textContent = (await agentRequest("resources")).summary; }
+        catch { loadStatus.textContent = "PC load unavailable"; }
+        clearTimeout(loadTimer);
+        if (!autoPanel.hidden) loadTimer = setTimeout(refreshLoad, 10000);
+      }
       autoBtn.onclick = () => {
         shellState.panel = "auto-agent";
         syncChrome();
@@ -973,7 +1005,11 @@
         listRuns().then(runs => {
           if (runs.length && token === generation) watchRun(selectedRun || runs[0].run_id);
         }).catch(report);
+        refreshLoad();
         agentRequest("providers").then(data => {
+          savedPolicy = data.local?.policy || "idle";
+          showPolicy(savedPolicy);
+          localPolicy.disabled = localEnabled.disabled = false;
           updateKeyTip(data);
           paid.checked = data.allow_paid;
           paid.disabled = false;
