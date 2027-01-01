@@ -1389,7 +1389,7 @@ def main():
               const b64 = img.src.startsWith(prefix) ? img.src.slice(prefix.length) : '';
               return {
                 title: document.getElementById('signinTitle').textContent,
-                url_bar_visible: vis(go) && vis(cur) && cur.readOnly === true,
+                url_bar_visible: vis(go) && vis(cur) && cur.readOnly === false && !cur.disabled,
                 current_url_has_login: cur.value.includes('/login'),
                 buttons_visible: vis(back) && vis(reload) && vis(openBtn) && vis(done),
                 controls_enabled: !back.disabled && !reload.disabled && !done.disabled,
@@ -1516,8 +1516,14 @@ def main():
             timeout=15.0,
             label="modal navigation to /dashboard",
         )
-        with site.state_lock:
-            dashboard_cookie_seen = site.state["dashboard_cookie_seen"]
+        # The editable address bar changes before the browser request reaches the site.
+        deadline = time.monotonic() + 10.0
+        while True:
+            with site.state_lock:
+                dashboard_cookie_seen = site.state["dashboard_cookie_seen"]
+            if dashboard_cookie_seen or time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
 
         before_reload = int(cdp.eval("window.__testInputCount"))
         cdp.click_element("document.getElementById('signinReload')", label="Reload button in modal")
