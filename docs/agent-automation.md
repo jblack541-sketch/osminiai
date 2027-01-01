@@ -262,3 +262,10 @@ The dashboard's Agents tab runs chat agents on the Free AI Stack, local Ollama o
 - Agents are told to use `agent_propose` when asked to make agents, not to write scripts instead, and not to claim something is done unless a tool result shows it.
 - Each turn allows eight tool calls. After that the agent gets one final reply without tools to say what is done and what is left. If that reply is empty, the chat says the limit was reached, lists the tool calls that ran, and suggests sending "continue".
 - Each agent has an optional description (up to 200 characters), shown in the Agents tab.
+
+
+## Bot model routing
+
+A recipe can use `{"id":"choose","action":"ai","args":{"task":"Review the Rust code","pick_only":true}}`. The aliases model and agent work too. Omit pick_only for a single model reply. Check answer and error before using the result. Optional arguments include prompt, job_type, model, bot and explicit. Online providers receive the resolved prompt.
+
+Settings → Overview contains Model routing. Activity shows picks and recent jobs. Team & Remote shows named bot runs. POST /api/bots/pick previews a task and POST /api/bots/run starts it. See [Bot jobs](agent.md) for CLI options and API fields.

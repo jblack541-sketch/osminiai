@@ -57,6 +57,7 @@ pub struct InstalledLocalModel {
 }
 #[derive(Clone, Copy, Debug)]
 pub enum StepKind {
+    Vision,
     Short,
     Summarize,
     Code,
@@ -70,7 +71,7 @@ pub struct LocalDecision {
 }
 
 impl ResourceSnapshot {
-    fn busy(&self, c: &LocalSettings) -> Option<(String, bool)> {
+    pub(super) fn busy(&self, c: &LocalSettings) -> Option<(String, bool)> {
         if !self.heavy_apps.is_empty() {
             return Some((
                 format!("Your GPU is busy ({})", self.heavy_apps.join(", ")),
@@ -210,6 +211,15 @@ pub(super) fn evaluate_loaded(
             (
                 reusable(m),
                 match kind {
+                    StepKind::Vision => {
+                        let name = m.name.to_ascii_lowercase();
+                        (
+                            ["vision", "llava", "-vl", "gemma3"]
+                                .iter()
+                                .any(|tag| name.contains(tag)),
+                            size(m),
+                        )
+                    }
                     StepKind::Code => {
                         let name = m.name.to_ascii_lowercase();
                         (name.contains("code") || name.contains("coding"), size(m))
@@ -311,7 +321,13 @@ pub(super) async fn discover(ps: &[providers::Provider]) -> Vec<InstalledLocalMo
             continue;
         };
         for entry in entries {
-            let Some(name) = entry[key].as_str().filter(|s| !s.is_empty()) else {
+            if !entry["remote_host"].is_null() || !entry["remote_model"].is_null() {
+                continue;
+            }
+            let Some(name) = entry[key]
+                .as_str()
+                .filter(|s| !s.is_empty() && !s.to_lowercase().contains(":cloud"))
+            else {
                 continue;
             };
             models.push(InstalledLocalModel {

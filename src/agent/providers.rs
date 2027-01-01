@@ -1,5 +1,5 @@
 use super::*;
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Provider {
     pub id: String,
     pub name: String,
@@ -209,7 +209,7 @@ impl Settings {
         apply_models(&mut ps, &models);
         ps
     }
-    pub(super) fn configured(&self) -> Vec<Provider> {
+    pub(crate) fn configured(&self) -> Vec<Provider> {
         let mut ps = defaults();
         for p in &mut ps {
             if let Some(v) = self.providers.get(&p.id) {

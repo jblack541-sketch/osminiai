@@ -2,6 +2,30 @@ use super::context::valid_id;
 use super::*;
 #[derive(clap::Subcommand, Debug)]
 pub enum AgentCmd {
+    /// Preview the model for a task without running it.
+    Pick {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        job_type: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    #[command(skip)]
+    Bot {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        job_type: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        post: bool,
+        team: bool,
+    },
     Run {
         goal: String,
         #[arg(long)]
@@ -33,8 +57,53 @@ pub enum AgentCmd {
 }
 pub async fn handle(k: Kernel, action: AgentCmd, json: bool) -> Result<()> {
     let home = &k.config().home;
-    let job = matches!(action, AgentCmd::Run { .. } | AgentCmd::Resume { .. });
+    let job = matches!(
+        action,
+        AgentCmd::Bot { .. } | AgentCmd::Run { .. } | AgentCmd::Resume { .. }
+    );
     let value = match action {
+        AgentCmd::Pick {
+            task,
+            bot,
+            job_type,
+            model,
+        } => {
+            let p = router::pick(
+                &k,
+                &RunConfig {
+                    goal: task,
+                    job_type,
+                    model,
+                    ..Default::default()
+                },
+            )
+            .await?;
+            if bot.is_some() {
+                router::record_pick_activity(&k, bot.as_deref(), &p)
+            }
+            json!(p)
+        }
+        AgentCmd::Bot {
+            task,
+            bot,
+            job_type,
+            model,
+            post,
+            ..
+        } => json!(
+            run_agent_job(
+                Arc::new(k),
+                RunConfig {
+                    goal: task,
+                    bot,
+                    job_type,
+                    model,
+                    post_to_team: post,
+                    ..Default::default()
+                }
+            )
+            .await?
+        ),
         AgentCmd::Export { dest_dir } => {
             json!(export_workspace(&k, k.default_session(), &dest_dir)?)
         }
@@ -89,6 +158,8 @@ pub async fn handle(k: Kernel, action: AgentCmd, json: bool) -> Result<()> {
 fn print_result(value: Value, json: bool, job: bool) -> Result<()> {
     if json {
         println!("{}", value)
+    } else if let Some(line) = value["activity_line"].as_str() {
+        println!("{line} ({})", value["model"].as_str().unwrap_or_default())
     } else if let Some(ps) = value["providers"].as_array() {
         for p in ps {
             println!(
@@ -113,6 +184,9 @@ fn print_result(value: Value, json: bool, job: bool) -> Result<()> {
             if let Some(path) = s.as_str() {
                 println!("{path}");
                 continue;
+            }
+            if let Some(line) = s["last_pick"]["activity_line"].as_str() {
+                println!("{line}")
             }
             println!("{}  {}  {}", s["run_id"], s["status"], s["goal"]);
             for field in ["final_answer", "error"] {
@@ -173,9 +247,36 @@ pub async fn forward(url: &str, action: AgentCmd, json: bool) -> Result<()> {
         .build()?;
     let api = format!("{url}/api/agent");
     let runs = format!("{api}/runs");
-    let job = matches!(action, AgentCmd::Run { .. } | AgentCmd::Resume { .. });
+    let job = matches!(
+        action,
+        AgentCmd::Bot { .. } | AgentCmd::Run { .. } | AgentCmd::Resume { .. }
+    );
     let mut output = None;
     let mut value = match action {
+        AgentCmd::Pick {
+            task,
+            bot,
+            job_type,
+            model,
+        } => {
+            response(
+                client
+                    .post(format!("{url}/api/bots/pick"))
+                    .json(&json!({"task":task,"bot":bot,"job_type":job_type,"model":model})),
+            )
+            .await?
+        }
+        AgentCmd::Bot {
+            task,
+            bot,
+            job_type,
+            model,
+            post,
+            team,
+        } => {
+            let group = if team { "team" } else { "bots" };
+            response(client.post(format!("{url}/api/{group}/run")).json(&json!({"task":task,"bot":bot,"job_type":job_type,"model":model,"post_to_team":post}))).await?
+        }
         AgentCmd::Export { dest_dir } => export_remote(&client, url, &dest_dir).await?,
         AgentCmd::Providers => response(client.get(format!("{api}/providers"))).await?,
         AgentCmd::Status { run_id: None } => response(client.get(&runs)).await?,

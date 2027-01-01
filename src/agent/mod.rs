@@ -3,6 +3,7 @@ pub mod context;
 mod ollama;
 pub mod providers;
 pub mod resources;
+pub mod router;
 pub mod runner;
 use crate::kernel::Kernel;
 use crate::{OsMiniError, Result};

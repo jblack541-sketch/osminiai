@@ -8,6 +8,10 @@ use axum::{
 };
 pub fn routes() -> Router<DashboardState> {
     Router::new()
+        .route("/api/bots/pick", post(pick))
+        .route("/api/agent/pick", post(pick))
+        .route("/api/bots/run", post(bot_run))
+        .route("/api/team/run", post(bot_run))
         .route("/api/agent/resources", get(resource_status))
         .route("/api/agent/providers", get(providers))
         .route("/api/agent/providers/settings", post(settings))
@@ -123,7 +127,7 @@ async fn edit(State(d): State<DashboardState>, Id(id): Id<String>, Json(v): Json
 }
 fn start(k: Kernel, mut s: AgentTaskState) -> Reply {
     let lock = begin(&k.config().home, &mut s)?;
-    let result = json!({"run_id":s.run_id,"state":s});
+    let result = json!({"run_id":s.run_id,"pick":s.last_pick,"state":s});
     tokio::spawn(async move {
         let _ = execute(Arc::new(k), s, RunConfig::default(), lock).await;
     });
@@ -150,5 +154,22 @@ async fn cancel(State(d): State<DashboardState>, Id(id): Id<String>) -> Reply {
 }
 async fn resume(State(d): State<DashboardState>, Id(id): Id<String>) -> Reply {
     let s = AgentTaskState::load(&d.kernel.config().home, &id)?;
+    start(d.kernel, s)
+}
+
+async fn pick(State(d): State<DashboardState>, Json(c): Json<RunConfig>) -> Reply {
+    let p = router::pick(&d.kernel, &c).await?;
+    if c.record.unwrap_or(c.bot.is_some()) {
+        router::record_pick_activity(&d.kernel, c.bot.as_deref(), &p)
+    }
+    Ok(Json(json!(p)))
+}
+async fn bot_run(State(d): State<DashboardState>, Json(mut c): Json<RunConfig>) -> Reply {
+    c.allow_paid = false;
+    c.out_dir = None;
+    let p = router::pick(&d.kernel, &c).await?;
+    c.last_pick = Some(p.clone());
+    let s = prepare(&d.kernel.config().home, &c)?;
+    router::record_pick_activity(&d.kernel, c.bot.as_deref(), &p);
     start(d.kernel, s)
 }

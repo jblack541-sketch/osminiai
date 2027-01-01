@@ -172,7 +172,7 @@ struct Agent {
     description: String,
     #[serde(default)]
     pub(crate) private: bool,
-    #[serde(default)]
+    #[serde(default, alias = "use_router")]
     pub(crate) use_local_router: bool,
 }
 fn default_tool_mode() -> String {
@@ -207,7 +207,6 @@ impl Agent {
             self.tool_mode.as_str(),
             "off" | "read-only" | "ask" | "auto"
         ) || self.name.trim().is_empty()
-            || (self.model.trim().is_empty() && !self.use_local_router)
             || self.system_prompt.len() > 16000
             || self.description.chars().count() > 200
             || !u.username().is_empty()
@@ -215,7 +214,7 @@ impl Agent {
             || u.query().is_some()
             || u.fragment().is_some()
             || !(u.scheme() == "https" || local && u.scheme() == "http")
-            || (self.private && !self.use_local_router && !local)
+            || (self.private && !uses_local_router(self) && !local)
             || (self.model.trim().eq_ignore_ascii_case("local-private")
                 && !matches!(self.base_url.as_str(), STACK | OLLAMA))
             || (u.port() == Some(11434)
@@ -768,7 +767,7 @@ fn is_effective_private(a: &Agent) -> bool {
 }
 
 fn uses_local_router(a: &Agent) -> bool {
-    a.use_local_router
+    a.use_local_router || a.model.trim().is_empty() || a.model.trim().eq_ignore_ascii_case("auto")
 }
 
 // ---------------------------------------------------------------------------
@@ -992,6 +991,7 @@ struct RuntimeTarget {
     is_local_run: bool,
     effective_private: bool,
     num_ctx: u32,
+    provider_id: Option<String>,
     can_escalate_to_free_cloud: bool,
 }
 
@@ -1003,6 +1003,7 @@ impl Default for RuntimeTarget {
             is_local_run: false,
             effective_private: false,
             num_ctx: 16384,
+            provider_id: None,
             can_escalate_to_free_cloud: false,
         }
     }
@@ -1060,7 +1061,41 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
     let effective_private = is_effective_private(a);
     let use_router = uses_local_router(a);
 
-    let target = if use_router {
+    let mut routing = crate::agent::RunConfig {
+        goal: q.message.clone(),
+        min_context_tokens: q.message.len().div_ceil(4),
+        ..Default::default()
+    };
+    let shared = if use_router
+        && injected_env.is_none()
+        && crate::local_models::load_prefs(&home).override_mode
+            == crate::local_models::RouteOverride::Auto
+    {
+        if effective_private {
+            let mut providers = crate::agent::providers::Settings::read(&home).map_err(io)?.configured();
+            providers.retain(|p| p.id == "ollama" && is_ollama_url(&p.base_url)
+                && !p.model.to_lowercase().contains("cloud"));
+            routing.providers = Some(providers);
+        }
+        Some(
+            crate::agent::router::resolve(&s.kernel, &routing)
+                .await
+                .map_err(io)?,
+        )
+    } else {
+        None
+    };
+    let target = if let Some((_, p)) = &shared {
+        RuntimeTarget {
+            base_url: p.base_url.replace("{account_id}", &p.account_id),
+            model: p.model.clone(),
+            is_local_run: p.is_local,
+            effective_private,
+            num_ctx: 16384,
+            provider_id: Some(p.id.clone()),
+            can_escalate_to_free_cloud: false,
+        }
+    } else if use_router {
         let env = match injected_env {
             Some(e) => e,
             None => probe_routing_env(&home, a).await,
@@ -1158,6 +1193,7 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
                             is_local_run: false,
                             effective_private: false,
                             num_ctx: 16384,
+                            provider_id: None,
                             can_escalate_to_free_cloud: false,
                         }
                     }
@@ -1206,6 +1242,7 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
                     is_local_run: false,
                     effective_private: false,
                     num_ctx: 16384,
+                    provider_id: None,
                     can_escalate_to_free_cloud: false,
                 }
             }
@@ -1250,6 +1287,7 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
                         is_local_run: true,
                         effective_private,
                         num_ctx,
+                        provider_id: None,
                         can_escalate_to_free_cloud: can_escalate,
                     }
                 } else if effective_private {
@@ -1263,6 +1301,7 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
                         is_local_run: false,
                         effective_private: false,
                         num_ctx: 16384,
+                        provider_id: None,
                         can_escalate_to_free_cloud: false,
                     }
                 } else if !env.ollama_running {
@@ -1310,11 +1349,36 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
             is_local_run,
             effective_private,
             num_ctx,
+            provider_id: None,
             can_escalate_to_free_cloud: false,
         }
     };
 
-    let key = if is_ollama_url(&target.base_url) {
+    let model_pick = if let Some((pick, _)) = &shared {
+        pick.clone()
+    } else {
+        let mut provider = crate::agent::providers::Provider::default();
+        let ollama = is_ollama_url(&target.base_url);
+        provider.id = if ollama { "ollama".into() } else { a.id.clone() };
+        provider.name = if ollama { "Local Ollama".into() } else { a.name.clone() };
+        provider.base_url = target.base_url.clone();
+        provider.is_local = target.is_local_run;
+        provider.free = target.is_local_run || target.base_url == STACK;
+        crate::agent::router::describe(
+            &provider,
+            &target.model,
+            crate::agent::router::classify_job(&q.message, routing.min_context_tokens),
+            !use_router,
+            if target.is_local_run {
+                "idle"
+            } else {
+                "local_disabled"
+            },
+        )
+    };
+    let key = if let Some((_, p)) = &shared {
+        Some(p.key.clone()).filter(|v| !v.is_empty())
+    } else if is_ollama_url(&target.base_url) {
         None
     } else if target.base_url == STACK {
         stack_auth_key(&home)
@@ -1424,7 +1488,8 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
             });
         }
     }
-    drive(
+    crate::agent::router::record_pick_activity(&s.kernel, Some(&a.name), &model_pick);
+    let Json(mut result) = drive(
         &s,
         &r,
         Turn {
@@ -1440,7 +1505,9 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
         None,
         send,
     )
-    .await
+    .await?;
+    result["model_pick"] = json!(model_pick);
+    Ok(Json(result))
 }
 fn local_capabilities(a: &Agent) -> &'static str {
     if a.tool_mode == "off" {
@@ -1711,7 +1778,17 @@ async fn run_turn<F: std::future::Future<Output = Response>>(
 ) -> Result<(Json<Value>, TurnOutcome)> {
     let home = &s.kernel.config().home;
     let a = &r.agent;
-    let key = a.key(home);
+    let key = if let Some(id) = &t.target.provider_id {
+        crate::agent::providers::Settings::read(home)
+            .map_err(io)?
+            .configured()
+            .into_iter()
+            .find(|p| &p.id == id && p.base_url.replace("{account_id}", &p.account_id) == t.target.base_url)
+            .map(|p| p.key)
+            .filter(|v| !v.is_empty())
+    } else {
+        a.key(home)
+    };
     let stack_key = stack_auth_key(home);
     let secrets = s
         .companion
@@ -1849,6 +1926,9 @@ async fn run_turn<F: std::future::Future<Output = Response>>(
             )}));
         }
         // Hard privacy invariant: private runs MUST NEVER send to cloud endpoints.
+        if effective_private && active_model.to_lowercase().contains(":cloud") {
+            return Err(error(StatusCode::CONFLICT, PRIVATE_CLOUD_BLOCK_MSG));
+        }
         if effective_private
             && !(is_ollama_url(&active_base_url)
                 || (active_base_url == STACK && active_model.eq_ignore_ascii_case("local-private")))
@@ -1885,7 +1965,9 @@ async fn run_turn<F: std::future::Future<Output = Response>>(
         secrets.clean(&mut payload);
         let timeout_secs = if active_local_run { 600. } else { 120. };
         let mut req = client(timeout_secs)?.post(endpoint).json(&payload);
-        let active_key = if is_ollama_url(&active_base_url) {
+        let active_key = if t.target.provider_id.is_some() {
+            key.as_ref()
+        } else if is_ollama_url(&active_base_url) {
             None
         } else if active_base_url == STACK {
             stack_key.as_ref()
@@ -3902,7 +3984,7 @@ mod local_models_run_tests {
     }
 
     #[tokio::test]
-    async fn model_auto_without_local_router_flag_is_not_hijacked() {
+    async fn auto_model_respects_force_local_without_router_flag() {
         let tmp = tempfile::tempdir().unwrap();
         let s = crate::companion::team::tests::state(tmp.path()).await;
         save_prefs(
@@ -3927,7 +4009,7 @@ mod local_models_run_tests {
         .await
         .unwrap()
         .0;
-        assert!(!uses_local_router(&agent));
+        assert!(uses_local_router(&agent));
 
         let mut seen_url = String::new();
         let mut seen_model = String::new();
@@ -3950,8 +4032,10 @@ mod local_models_run_tests {
         .unwrap()
         .0;
         assert_eq!(res["reply"], "remote auto");
-        assert_eq!(seen_url, "https://openrouter.ai/api/v1/chat/completions");
-        assert_eq!(seen_model, "auto");
+        assert_eq!(seen_url, "http://127.0.0.1:11434/api/chat");
+        assert_eq!(seen_model, "local-coder:9b");
+        assert_eq!(res["model_pick"]["model"], seen_model);
+        assert_eq!(res["model_pick"]["pinned"], false);
     }
 
     #[tokio::test]

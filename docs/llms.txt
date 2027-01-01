@@ -31,3 +31,10 @@ Start with the core guide and read only the detail pages needed for the task. Th
 Run `osminiai COMMAND --help` for one command, or `osminiai guide --format json` for the full reference of the installed version.
 
 Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: "queued"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why.
+
+
+## Bot model routing
+
+Preview with osminiai agent pick --task TEXT. Run with osminiai run --task TEXT or osminiai team run --bot NAME --task TEXT [--post].
+
+Settings → Overview contains Model routing. Activity shows picks and recent jobs. Team & Remote shows named bot runs. POST /api/bots/pick previews a task and POST /api/bots/run starts it. See [Bot jobs](agent.md) for CLI options and API fields.

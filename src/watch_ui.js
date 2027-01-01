@@ -113,6 +113,7 @@
     state.details = !!details;
     document.body.classList.add("watch-open");
     view.hidden = false;
+    document.dispatchEvent(new Event("osminiai-watch-open"));
     setOthersInert(true);
     if (navBtn) navBtn.classList.add("active");
     var dock = $("shell-chat-dock");
@@ -134,6 +135,7 @@
     state.confirmStop = null;
     document.body.classList.remove("watch-open");
     if (view) view.hidden = true;
+    document.dispatchEvent(new Event("osminiai-watch-close"));
     setOthersInert(false);
     var dock = $("shell-chat-dock");
     if (dock && dock.hasAttribute("data-watch-hid")) { dock.hidden = false; dock.removeAttribute("data-watch-hid"); }
@@ -400,7 +402,7 @@
     try {
       var sel = $("session");
       var s = sel && sel.value ? "session=" + encodeURIComponent(sel.value) + "&" : "";
-      var data = await getJson("/v1/activity?" + s + "limit=80");
+      var data = await getJson("/api/activity?" + s + "limit=80");
       if (!state.open || !state.details) return;
       var signature = JSON.stringify([data.events, data.tasks, data.memory]);
       if (signature === detailsSignature) return;

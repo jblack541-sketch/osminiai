@@ -279,6 +279,7 @@
   }
 
   function clickLegacyPanel(panelId) {
+    if (panelId === "auto-agent") panelId = "overview";
     var btn = document.querySelector('nav button[data-panel="' + panelId + '"]');
     if (btn) btn.click();
   }
@@ -297,7 +298,7 @@
   var SETTINGS_PANELS = ["overview", "tools", "adapters", "team", "skills", "activity"];
   var PANEL_TITLES = {
     "bot-chat": "Chat",
-    "auto-agent": "Auto Agent",
+
     "free-stack": "AI setup",
     files: "Files & undo",
     snapshots: "Files & undo",
@@ -388,9 +389,6 @@
 
       var searchEmpty = el("div", { class: "shell-empty-hint", hidden: true, text: "No matching agents or runs." });
 
-      const autoBtn = el("button", { type: "button", class: "shell-footer-btn", "data-shell-nav": "auto-agent" }, [
-        el("span", { class: "shell-nav-ic", "aria-hidden": "true", text: "✧" }), "Auto Agent"
-      ]);
       var footerAiBtn = el("button", {
         type: "button",
         class: "shell-footer-btn",
@@ -427,7 +425,7 @@
         ]),
         el("div", { class: "shell-sidebar-top" }, [newAgentBtn, searchInput]),
         el("div", { class: "shell-sidebar-scroll" }, [yourAgentsSec, connectedSec, runsSec, searchEmpty]),
-        el("div", { class: "shell-sidebar-footer" }, [autoBtn, footerAiBtn, footerFilesBtn, footerSettingsBtn])
+        el("div", { class: "shell-sidebar-footer" }, [footerAiBtn, footerFilesBtn, footerSettingsBtn])
       ]);
 
       // ==================== 2. Build Main Column & Topbar ====================
@@ -805,14 +803,9 @@
       layout.appendChild(shellMain);
       workspace.appendChild(mainEl);
       workspace.appendChild(agentPanel);
-      // Auto Agent owns its controls and keeps direct references across navigation.
-      const autoPanel = el("section", { id: "shell-auto-agent", hidden: true });
-      workspace.appendChild(autoPanel);
-      const job = el("textarea", { placeholder: "Tell the agent what to do...", rows: 4, "aria-label": "Job description" });
+      const routingCard = el("div", { id: "model-routing", class: "bot-routing", hidden: true });
+      $("overview").prepend(routingCard);
       const notice = el("div", { role: "alert" });
-      const runStatus = el("div", { role: "status" });
-      const log = el("div", { class: "auto-log" });
-      const recent = el("div", { class: "auto-recent" });
       const chain = el("div");
       const keyTip = el("div", { hidden: true });
       function updateKeyTip(data) {
@@ -833,96 +826,67 @@
         el("option", { value: "never", text: "Never" })
       ]);
       const loadStatus = el("small", { role: "status" });
-      const runBtn = el("button", { text: "Run", class: "auto-primary" });
-      const cancelBtn = el("button", { text: "Cancel", disabled: true });
-      const resumeBtn = el("button", { text: "Resume", disabled: true });
       const row = (...items) => el("div", { class: "auto-row" }, items);
-      autoPanel.append(
+      routingCard.append(
         el("div", { class: "auto-card" }, [
-          el("h2", { text: "Run a job" }), job, row(runBtn, cancelBtn, resumeBtn), keyTip,
-          row(el("label", {}, [localEnabled, " Use local models when my PC is idle"]), localPolicy),
+          el("h2", { text: "Model routing" }),
+          row(el("label", {}, [localEnabled, " Use local models"]), localPolicy),
           loadStatus,
-          el("h3", { text: "Live Log" }), runStatus, log
-        ]),
-        el("details", { class: "auto-card", open: true }, [el("summary", { text: "Recent runs" }), recent]),
-        el("details", { class: "auto-card" }, [
-          el("summary", { text: "Free Model Chain & Keys" }),
-          el("label", {}, [paid, " Allow paid models (off by default)"]), chain
-        ]), notice
+          row(el("label", {}, [paid, " Allow paid models (free only by default)"])),
+          keyTip, el("details", {}, [el("summary", { text: "Provider keys and availability" }), chain]), notice
+        ])
       );
-
-      let selectedRun, pollTimer, generation = 0;
+      const runCards = {};
+      for (const id of ["activity", "team"]) {
+        const card = el("div", { class: "bot-routing bot-runs" });
+        $(id).prepend(card);
+        runCards[id] = card;
+      }
+      // Settings → Activity opens Watch with the event feed expanded.
+      let runTimer;
+      function runsVisible(id) {
+        return document.body.classList.contains("watch-open") ? id === "activity" : shellState.panel === id;
+      }
+      document.addEventListener("osminiai-watch-open", () => {
+        $("watch-grid").after(runCards.activity);
+        refreshRuns("activity");
+      });
+      document.addEventListener("osminiai-watch-close", () => {
+        clearTimeout(runTimer);
+        $("activity").prepend(runCards.activity);
+      });
+      async function refreshRuns(id) {
+        clearTimeout(runTimer);
+        const card = runCards[id];
+        try {
+          const runs = await agentRequest("runs");
+          if (!runsVisible(id)) return;
+          const box = el("div", {class: "auto-card"}, [el("h3", {text: "Recent bot runs"})]);
+          const visible = runs.filter(r => id !== "team" || r.bot).slice(0, 6);
+          if (!visible.length) box.append("No bot runs yet.");
+          for (const r of visible) {
+            const line = row(el("span", {text: [r.bot, r.goal, r.last_pick?.model, r.status].filter(Boolean).join(" · ")}));
+            if (r.last_pick) line.title = r.last_pick.activity_line;
+            const action = r.status === "Running" ? "Cancel" : ["Cancelled", "Failed"].includes(r.status) ? "Resume" : "";
+            if (action) line.append(el("button", {text: action, onclick: async () => {
+              try {
+                await agentRequest("runs/" + encodeURIComponent(r.run_id) + "/" + action.toLowerCase(), {});
+                if (runsVisible(id)) refreshRuns(id);
+              } catch (err) { line.append(err.message); }
+            }}));
+            box.append(line);
+          }
+          card.replaceChildren(box);
+        } catch (err) { card.textContent = err.message; }
+        clearTimeout(runTimer);
+        if (runsVisible(id)) runTimer = setTimeout(() => refreshRuns(id), 5000);
+      }
       function agentRequest(path, body) {
         return fetchJson("/api/agent/" + path, body === undefined ? undefined : {
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
         });
       }
       function report(err) { notice.textContent = err.message; }
-      function showRun(state) {
-        selectedRun = state.run_id;
-        const running = state.status === "Running";
-        runStatus.textContent = [state.status, state.current_model, "Steps completed " + state.step_count, state.goal].filter(Boolean).join(" · ");
-        cancelBtn.disabled = !running;
-        resumeBtn.disabled = !["Cancelled", "Failed"].includes(state.status);
-        const follow = log.scrollHeight - log.scrollTop <= log.clientHeight + 12;
-        log.replaceChildren(...state.events.map(event => el("div", {
-          class: event.message.startsWith("Anti-drift check") ? "auto-check" : "",
-          text: event.message
-        })));
-        if (state.final_answer || state.error) log.append(el("strong", { text: state.final_answer || state.error }));
-        if (follow) log.scrollTop = log.scrollHeight;
-      }
-      async function listRuns() {
-        const runs = await agentRequest("runs");
-        recent.replaceChildren(...runs.slice(0, 12).map(r => el("button", {
-          text: r.status + " · " + r.goal, onclick: () => watchRun(r.run_id)
-        })));
-        if (!runs.length) recent.textContent = "No jobs yet.";
-        return runs;
-      }
-      function watchRun(id, resuming = false) {
-        clearTimeout(pollTimer);
-        const token = ++generation;
-        selectedRun = id;
-        let retries = resuming ? 4 : 0;
-        async function poll() {
-          if (token !== generation || autoPanel.hidden) return;
-          try {
-            const state = await agentRequest("runs/" + encodeURIComponent(id));
-            if (token !== generation || autoPanel.hidden) return;
-            if (state.status === "Running") retries = 0;
-            if (state.status === "Running" || retries-- <= 0) showRun(state);
-            if (state.status !== "Running" && retries < 0) {
-              listRuns().catch(report);
-              return;
-            }
-          } catch (err) { report(err); }
-          if (token === generation) pollTimer = setTimeout(poll, 1200);
-        }
-        poll();
-      }
-      async function changeRun(action) {
-        if (action === "run" && !job.value.trim()) return job.focus();
-        notice.textContent = "";
-        const token = ++generation;
-        runBtn.disabled = cancelBtn.disabled = resumeBtn.disabled = true;
-        try {
-          const data = action === "run"
-            ? await agentRequest("run", { goal: job.value.trim() })
-            : await agentRequest("runs/" + encodeURIComponent(selectedRun) + "/" + action, {});
-          if (token !== generation) return;
-          if (action !== "resume") showRun(data.state || data);
-          watchRun(data.run_id, action === "resume");
-          listRuns().catch(report);
-        } catch (err) {
-          report(err);
-          if (selectedRun && token === generation) watchRun(selectedRun);
-        } finally { runBtn.disabled = false; }
-      }
-      runBtn.onclick = () => changeRun("run");
-      resumeBtn.onclick = () => changeRun("resume");
-      cancelBtn.onclick = () => changeRun("cancel");
-
       function providerStatus(p) {
         const h = p.health || {};
         if (!p.configured_enabled) return "Disabled";
@@ -991,20 +955,14 @@
       localEnabled.onchange = () => savePolicy(localEnabled.checked ? "idle" : "never");
       localPolicy.onchange = () => savePolicy(localPolicy.value);
       async function refreshLoad() {
-        if (autoPanel.hidden) return;
+        if (routingCard.hidden) return;
         try { loadStatus.textContent = (await agentRequest("resources")).summary; }
         catch { loadStatus.textContent = "PC load unavailable"; }
         clearTimeout(loadTimer);
-        if (!autoPanel.hidden) loadTimer = setTimeout(refreshLoad, 10000);
+        if (!routingCard.hidden) loadTimer = setTimeout(refreshLoad, 10000);
       }
-      autoBtn.onclick = () => {
-        shellState.panel = "auto-agent";
-        syncChrome();
+      function loadRouting() {
         notice.textContent = "";
-        const token = ++generation;
-        listRuns().then(runs => {
-          if (runs.length && token === generation) watchRun(selectedRun || runs[0].run_id);
-        }).catch(report);
         refreshLoad();
         agentRequest("providers").then(data => {
           savedPolicy = data.local?.policy || "idle";
@@ -4535,14 +4493,13 @@
           b.classList.toggle("active", b.getAttribute("data-sub-panel") === p);
         });
 
-        const isAuto = p === "auto-agent";
-        autoBtn.classList.toggle("active", isAuto);
-        mainEl.hidden = isAuto;
-        if (!isAuto && !autoPanel.hidden) {
-          clearTimeout(pollTimer);
-          generation++;
-        }
-        autoPanel.hidden = !isAuto;
+        if (routingCard.hidden && p === "overview") {
+          routingCard.hidden = false;
+          loadRouting();
+        } else if (p !== "overview") routingCard.hidden = true;
+        clearTimeout(runTimer);
+        if (document.body.classList.contains("watch-open")) refreshRuns("activity");
+        else if (p === "activity" || p === "team") refreshRuns(p);
         footerAiBtn.classList.toggle("active", isAi);
         footerFilesBtn.classList.toggle("active", isFiles);
         footerSettingsBtn.classList.toggle("active", isSettings);
@@ -5899,7 +5856,7 @@
           clickLegacyPanel("tools");
         } else if (clean === "adapters") {
           clickLegacyPanel("adapters");
-        } else if (clean === "overview" || clean === "settings") {
+        } else if (clean === "auto-agent" || clean === "overview" || clean === "settings") {
           clickLegacyPanel("overview");
         } else if (clean === "activity") {
           clickLegacyPanel("activity");

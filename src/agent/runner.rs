@@ -8,11 +8,22 @@ pub type ProviderTransport =
 pub struct RunConfig {
     #[serde(default)]
     pub out_dir: Option<String>,
+    pub bot: Option<String>,
+    pub job_type: Option<String>,
+    pub model: Option<String>,
+    pub explicit: Option<bool>,
+    pub post_to_team: bool,
+    pub session: Option<String>,
+    #[serde(skip)]
+    pub last_pick: Option<router::ModelPick>,
+    pub record: Option<bool>,
+    #[serde(alias = "task", alias = "prompt")]
     pub goal: String,
     pub allow_paid: bool,
     pub max_steps: u32,
     pub cap_provider: Option<String>,
     pub max_calls_per_provider: Option<u32>,
+    #[serde(alias = "context_tokens")]
     pub min_context_tokens: usize,
     #[serde(skip)]
     pub transport: Option<ProviderTransport>,
@@ -26,6 +37,14 @@ pub struct RunConfig {
 impl Default for RunConfig {
     fn default() -> Self {
         Self {
+            bot: None,
+            job_type: None,
+            model: None,
+            explicit: None,
+            post_to_team: false,
+            last_pick: None,
+            record: None,
+            session: None,
             out_dir: None,
             goal: String::new(),
             allow_paid: false,
@@ -45,6 +64,15 @@ pub(super) fn prepare(home: &Path, c: &RunConfig) -> Result<AgentTaskState> {
         return Err(OsMiniError::Invalid("Missing goal".into()));
     }
     let mut s = AgentTaskState::new(c.goal.clone());
+    router::job(&c.goal, c.min_context_tokens, c.job_type.as_deref())?;
+    s.bot = c.bot.clone();
+    s.job_type = c.job_type.clone();
+    s.model = c.model.clone();
+    s.explicit = c.explicit;
+    s.post_to_team = c.post_to_team;
+    s.last_pick = c.last_pick.clone();
+    s.session = c.session.clone();
+    s.explicit_content_needed = c.explicit.unwrap_or_else(|| router::explicit(&c.goal));
     s.out_dir = c.out_dir.clone();
     s.allow_paid = c.allow_paid || Settings::read(home)?.allow_paid;
     s.max_steps = c.max_steps;
@@ -66,7 +94,7 @@ pub(super) fn prepare(home: &Path, c: &RunConfig) -> Result<AgentTaskState> {
         }
         s.cap_provider = Some(id.clone());
     }
-    s.min_context_tokens = c.min_context_tokens;
+    s.min_context_tokens = c.min_context_tokens.max(estimate_tokens(&c.goal));
     s.save(home)?;
     Ok(s)
 }
@@ -127,6 +155,23 @@ pub(super) async fn execute(
     } else if let Err(e) = result {
         s.status = Status::Failed;
         s.error = Some(e.to_string())
+    }
+    if s.status == Status::Completed && s.post_to_team {
+        if let Some(bot) = &s.bot {
+            let msg = s
+                .final_answer
+                .as_deref()
+                .unwrap_or("Completed")
+                .chars()
+                .take(600)
+                .collect::<String>();
+            if !matches!(
+                crate::companion::team::bot_post(home, bot, &msg, true).await,
+                Ok(Some(_))
+            ) {
+                s.event("Team post unavailable".into());
+            }
+        }
     }
     s.updated_at_ms = now();
     s.save(home)?;
@@ -246,7 +291,8 @@ pub(super) fn stage_output(
     Ok((tmp, dest))
 }
 async fn tool(k: &Kernel, s: &mut AgentTaskState, name: &str, a: &Value) -> Result<Value> {
-    let id = k.default_session();
+    let session = s.session.clone();
+    let id = session.as_deref().unwrap_or_else(|| k.default_session());
     let arg = |key: &str| {
         a[key]
             .as_str()
@@ -371,7 +417,14 @@ async fn tool(k: &Kernel, s: &mut AgentTaskState, name: &str, a: &Value) -> Resu
             json!({"run_id":s.run_id})
         )),
         "team_post" => {
-            match crate::companion::team::agent_post(&k.config().home, arg("message")?).await? {
+            match crate::companion::team::bot_post(
+                &k.config().home,
+                s.bot.as_deref().unwrap_or("agent"),
+                arg("message")?,
+                false,
+            )
+            .await?
+            {
                 Some(v) => v,
                 None => json!(k.record(
                     "agent_note",
@@ -617,14 +670,15 @@ async fn act(k: &Kernel, s: &mut AgentTaskState, msg: &Value) -> Result<bool> {
         if s.last_tool_results.len() > 5 {
             s.last_tool_results.remove(0);
         }
-        s.save(&k.config().home)?;
         if s.status == Status::Completed {
+            // execute publishes completion after the optional Team summary.
             break;
         }
+        s.save(&k.config().home)?;
     }
     Ok(rejected_finish)
 }
-async fn request(
+pub(super) async fn request(
     client: &reqwest::Client,
     p: &Provider,
     body: &Value,
@@ -654,7 +708,7 @@ async fn request(
 }
 type Stats = BTreeMap<String, Health>;
 static HEALTH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-fn update(path: &Path, id: &str, f: impl FnOnce(&mut Health)) -> Result<()> {
+pub(super) fn update(path: &Path, id: &str, f: impl FnOnce(&mut Health)) -> Result<()> {
     let _guard = HEALTH_LOCK.lock().unwrap();
     let mut stats: Stats = load(path)?;
     let h = stats.entry(id.into()).or_default();
@@ -751,60 +805,6 @@ impl LocalEnd {
     }
 }
 
-// Order references only. The original indices identify retries and blocked providers.
-fn route_local(
-    eligible: &mut Vec<(usize, &Provider)>,
-    snapshot: &ResourceSnapshot,
-    loaded: &[LoadedModel],
-    settings: &LocalSettings,
-    models: &[InstalledLocalModel],
-    kind: StepKind,
-    min: usize,
-) -> LocalDecision {
-    let available: Vec<_> = models
-        .iter()
-        .filter(|m| {
-            eligible
-                .iter()
-                .any(|(_, p)| p.is_local && p.id == m.provider_id)
-        })
-        .cloned()
-        .collect();
-    let mut decision = evaluate_loaded(snapshot, settings, &available, kind, min, loaded);
-    let compatible = |m: &&InstalledLocalModel| m.context_tokens.is_none_or(|n| n >= min);
-    eligible.retain(|(_, p)| {
-        !p.is_local
-            || decision.allow_local_fallback
-                && available
-                    .iter()
-                    .filter(compatible)
-                    .any(|m| m.provider_id == p.id)
-    });
-    eligible.sort_by_key(|(_, p)| {
-        let preferred = decision
-            .selected_model
-            .as_ref()
-            .is_some_and(|m| m.provider_id == p.id);
-        (p.is_local != decision.prefer_local, !preferred)
-    });
-    if let Some((_, p)) = eligible.first().filter(|(_, p)| p.is_local) {
-        if decision.selected_model.is_none() {
-            decision.selected_model = available
-                .iter()
-                .filter(compatible)
-                .find(|m| m.provider_id == p.id)
-                .cloned();
-        }
-        if !decision.prefer_local {
-            decision.reason = format!(
-                "Online providers unavailable, trying {} as a fallback",
-                p.name
-            );
-        }
-    }
-    decision
-}
-
 async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
     let home = &k.config().home;
     let path = home.join("agent_provider_health.json");
@@ -820,21 +820,10 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
         }
     };
     let has_local = ps.iter().any(|p| p.is_local && p.enabled);
-    // A configured alias may differ from the name returned by the local server.
-    for p in ps.iter().filter(|p| p.is_local && !p.model.is_empty()) {
-        if models.iter().any(|m| m.provider_id == p.id) {
-            models.retain(|m| m.provider_id != p.id || m.name == p.model);
-            if !models.iter().any(|m| m.provider_id == p.id) {
-                models.push(InstalledLocalModel {
-                    provider_id: p.id.clone(),
-                    name: p.model.clone(),
-                    size_mb: None,
-                    context_tokens: None,
-                });
-            }
-        }
-    }
-    apply_models(&mut ps, &models);
+    let job = router::job(&s.goal, s.min_context_tokens, s.job_type.as_deref())?;
+    let pin = router::pin(s.model.as_deref()).map(str::to_owned);
+    router::rank(&mut ps, &mut models, job, pin.as_deref());
+
     let stamp = home.join("agent_local_end.json");
     let mut metadata = BTreeMap::new();
     let mut last_context = None;
@@ -888,6 +877,7 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
                     .is_some()
             })
             .collect();
+        let mut state = "local_disabled";
         let mut chosen = None;
         let mut routing_note = None;
         let mut free = None;
@@ -921,8 +911,13 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
             if let Ok(last) = load::<LocalEnd>(&stamp) {
                 last.discount(&mut snapshot, cfg, &loaded);
             }
-            let kind = step_kind(s, summarized);
-            let decision = route_local(
+            let kind = if s.step_count == 0 && !s.pending_check {
+                router::step(job)
+            } else {
+                step_kind(s, summarized)
+            };
+            state = router::pc(&snapshot, cfg);
+            let decision = router::route_local(
                 &mut eligible,
                 &snapshot,
                 &loaded,
@@ -1116,6 +1111,14 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
                 s.event(note);
                 last_context = Some(choice);
             }
+        }
+        if s.last_pick
+            .as_ref()
+            .is_none_or(|x| x.provider_id != p.id || x.model != model)
+        {
+            let pick = router::describe(p, &model, job, pin.is_some(), state);
+            router::record_pick_activity(k, s.bot.as_deref(), &pick);
+            s.last_pick = Some(pick);
         }
         if let Some((_, note)) = routing_note.filter(|(local, _)| *local == p.is_local) {
             if last_decision != note {
@@ -1376,7 +1379,9 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
             }
         }
         s.updated_at_ms = now();
-        s.save(home)?
+        if s.status != Status::Completed {
+            s.save(home)?;
+        }
     }
     if s.status == Status::Running && !cancel_path(home, &s.run_id).exists() {
         return Err(OsMiniError::Message(

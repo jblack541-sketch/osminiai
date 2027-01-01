@@ -348,9 +348,9 @@ fn check_skill_privacy(
         check_skill_privacy(k, dep, visited)?;
     }
     for step in &rec.skill.steps {
-        if step.action == "http_fetch" {
+        if matches!(step.action.as_str(),"http_fetch" | "ai" | "model" | "agent") {
             return Err(format!(
-                "Blocked skill '{skill_name}': private agents cannot run skills that use http_fetch."
+                "Blocked skill '{skill_name}': private agents cannot run skills that use {}.", step.action
             ));
         }
         if step.action == "run_skill" {

@@ -159,3 +159,10 @@ Exit 3 means routing is off (the default); answer in your usual chat. Exit 1 mea
 | Other installation problems | Run `osminiai doctor --json`; it returns the failed check and a fix. |
 
 Most commands exit 0 on success, 1 on an operational failure and 2 on invalid CLI arguments. Where a command supports `--json`, read JSON from stdout; diagnostics go to stderr.
+
+
+## Bot model routing
+
+Preview with `osminiai agent pick --task "Review this function"`, then use `osminiai run --task "Review this function"`. Built-in chats return model_pick. Private agents stay local.
+
+Settings → Overview contains Model routing. Activity shows picks and recent jobs. Team & Remote shows named bot runs. POST /api/bots/pick previews a task and POST /api/bots/run starts it. See [Bot jobs](agent.md) for CLI options and API fields.

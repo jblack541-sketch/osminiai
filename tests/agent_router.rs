@@ -908,6 +908,73 @@ async fn cli_forwards_to_dashboard_and_exports() {
         );
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
+    for endpoint in ["bots/pick", "agent/pick", "bots/run", "team/run"] {
+        let v = client
+            .post(format!("{url}/api/{endpoint}"))
+            .json(&json!({"task":"write code","bot":"Helper","model":"ollama:test","max_steps":0}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        let pick = if endpoint.ends_with("run") {
+            assert_eq!(v["state"]["bot"], "Helper");
+            &v["pick"]
+        } else {
+            &v
+        };
+        assert_eq!(pick["model"], "test");
+        assert_eq!(pick["job_type"], "coding");
+        assert!(pick["activity_line"]
+            .as_str()
+            .unwrap()
+            .starts_with("Using pinned model test"));
+    }
+    for args in [
+        vec!["agent", "pick", "--task", "status", "--json"],
+        vec![
+            "team",
+            "run",
+            "--bot",
+            "Helper",
+            "--task",
+            "status",
+            "--pick-only",
+            "--json",
+        ],
+    ] {
+        assert_eq!(cli(&args, 0)["job_type"], "quick_reply");
+    }
+    assert_eq!(
+        cli(&["run", "--task", "write a greeting", "--json"], 0)["final_answer"],
+        "done"
+    );
+    assert_eq!(
+        cli(
+            &[
+                "team",
+                "run",
+                "--bot",
+                "Helper",
+                "--task",
+                "write a greeting",
+                "--post",
+                "--json"
+            ],
+            0
+        )["final_answer"],
+        "done"
+    );
+    let history = std::fs::read_to_string(home.path().join("team/history.json")).unwrap();
+    let history: Value = serde_json::from_str(&history).unwrap();
+    assert!(history["posts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["bot"] == "Helper" && p["doing"] == "done"));
     let state = cli(
         &[
             "--json",

@@ -200,3 +200,10 @@ Back to [the agent guide](agents.md).
 ## Mini 1.9.18 on your phone
 
 > **Already have Mini on your phone? Uninstall the old app once, install 1.9.18, then scan the pairing code again. This is a one-time step.**
+
+
+## Bot model routing
+
+Use `osminiai team run --bot "Review Bot" --task "Check the build logs" --pick-only --json` to preview. Replace `--pick-only` with `--post` to run and request a short Team summary. With no paired hub, completion summaries go to local Team history. Check the run events for delivery problems.
+
+Settings → Overview contains Model routing. Activity shows picks and recent jobs. Team & Remote shows named bot runs. POST /api/bots/pick previews a task and POST /api/bots/run starts it. See [Bot jobs](agent.md) for CLI options and API fields.

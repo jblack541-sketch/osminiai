@@ -46,6 +46,20 @@ pub enum ContextAction {
 
 #[derive(Debug, Subcommand)]
 pub enum Action {
+    Run {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        bot: String,
+        #[arg(long)]
+        job_type: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        post: bool,
+        #[arg(long)]
+        pick_only: bool,
+    },
     /// Diagnose the hub connection and retry queued posts
     Doctor {
         /// Ask the local dashboard to re-enable an already enabled, unhealthy tailnet helper
@@ -1532,12 +1546,17 @@ fn connection(home: &Path, path: &Path) -> Connection {
         proxy: var("PROXY").or(saved.proxy),
     }
 }
-pub(crate) async fn agent_post(home: &Path, message: &str) -> Result<Option<Value>> {
+pub(crate) async fn bot_post(
+    home: &Path,
+    name: &str,
+    message: &str,
+    local_fallback: bool,
+) -> Result<Option<Value>> {
     let c = connection(home, &credentials_dir(home).join("connection.json"));
-    if c.validate().is_err() {
+    if !local_fallback && c.validate().is_err() {
         return Ok(None);
     }
-    let bot = bot_name(Some("agent".into()), c.bot.clone())?;
+    let bot = bot_name(Some(name.into()), c.bot.clone())?;
     let mut post = Post {
         usage: usage_log::today(home, &bot),
         bot,
@@ -1546,6 +1565,15 @@ pub(crate) async fn agent_post(home: &Path, message: &str) -> Result<Option<Valu
         ..prompt(Some(message.into()), false, None, vec![], false)?
     };
     redact(&mut post, &crate::secrets::Store::load(home)?)?;
+    if local_fallback && (c.host || c.validate().is_err()) {
+        // The dashboard also reads this locked history when no remote hub is paired.
+        let home = home.to_owned();
+        return tokio::task::spawn_blocking(move || super::Team::new(home).add(post))
+            .await
+            .map_err(|_| E::msg("Team writer stopped"))?
+            .map(Some)
+            .map_err(|_| E::msg("Could not save the Team summary"));
+    }
     c.submit(post, false).await.map(Some)
 }
 

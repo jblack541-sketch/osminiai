@@ -1,14 +1,26 @@
-# Auto Agent
+# Bot jobs and automatic model selection
 
-Open **Auto Agent** in the desktop sidebar. Describe the result you want, including file names and how to check the work. For example, try “Write a one-page garden planner in index.html, then read it back and check that it includes a planting calendar.”
+Start with `osminiai run --task "Write a garden planner in index.html"`. Describe the result you want, including file names and how to check the work. For example, try “Write a one-page garden planner in index.html, then read it back and check that it includes a planting calendar.”
 
-Before accepting **Finish**, the agent checks the virtual workspace for explicitly named outputs with common file extensions. Existing files count. If an output is missing, the agent logs the rejection in the Live Log and Activity and asks the model to create it with `vfs_write`. Retries count toward the step limit. This check verifies existence only.
+Before accepting **Finish**, the agent checks the virtual workspace for explicitly named outputs with common file extensions. Existing files count. If an output is missing, the agent logs the rejection in the run history and Activity and asks the model to create it with `vfs_write`. Retries count toward the step limit. This check verifies existence only.
 
-Choose **Run**. The **Live Log** shows the model, tool calls, checks, switches and final answer. Select a job under **Recent runs** to reopen its log. **Cancel** stops further steps, though a request already in progress may take time to return. **Resume** continues a cancelled or failed job from its saved state.
+The standalone Auto Agent tab has moved into Settings. Open **Overview → Model routing** for preferences, **Activity → Recent bot runs** for progress or **Team & Remote** for named bot runs. Use `osminiai agent status RUN_ID --json` for the full state. **Cancel** stops further steps, though a request already in progress may take time to return. **Resume** continues a cancelled or failed job from its saved state.
+
+## Preview or start a job
+
+```sh
+osminiai agent pick --task "Review this SQL query" --json
+osminiai team run --bot "Review Bot" --task "Review this SQL query" --pick-only
+osminiai run --task "Review this SQL query" --bot "Review Bot" --post-to-team
+```
+
+Use `--job-type` with coding, writing, vision, long_context or quick_reply to override automatic classification. Use `--model` with a provider ID, available model name or provider:model. An unavailable pin fails. Omit it for automatic failover.
+
+POST `{"task":"Review this SQL query","bot":"Review Bot"}` to `/api/bots/pick` (alias `/api/agent/pick`) for the model, provider, PC state and Activity line. Optional fields include job_type, model, explicit, context_tokens and record. Named previews record by default. POST to `/api/bots/run` (alias `/api/team/run`) to start, optionally including session, max_steps and post_to_team. The response includes run_id, pick and state. Poll `GET /api/agent/runs/{run_id}` for last_pick and final_answer. The runner rechecks capacity and availability at each step.
 
 ## Choose free models and add keys
 
-Open **Free Model Chain & Keys**. For each step, the agent tries eligible providers in this order, skipping disabled providers, missing keys, limits and models without enough room for the task.
+Open **Provider keys and availability**. The router ranks free providers by PC load and job type, using the following order to resolve ties and skipping disabled providers, missing keys, limits and models without enough room for the task.
 
 1. Kilo Gateway needs no key.
 2. Munito
@@ -30,11 +42,11 @@ Use **Get free key ↗** beside a provider to open its own site in a new tab. Si
 
 Keys are stored locally in OSminiAI's settings. A key is sent only to its configured provider for authentication and is never shared with other models. Protect your local settings files. Online providers receive the job and relevant context, which can include file contents. For private work, disable online providers before starting.
 
-**Paid models are off by default.** The router skips models marked as paid unless you explicitly enable **Allow paid models (off by default)** or use `--allow-paid` for a job. The saved setting applies to new CLI jobs too. Check the provider's own billing limits before opting in.
+**Paid models are off by default.** The router skips models marked as paid unless you explicitly enable **Allow paid models** or use `--allow-paid` for a job. The saved setting applies to new CLI jobs too. Check the provider's own billing limits before opting in.
 
 ## Local models and PC load
 
-Auto Agent discovers installed Ollama and LM Studio models at the start of a job or resume. The default addresses are `127.0.0.1:11434` and `127.0.0.1:1234`. The panel shows current load. Activity records routing decisions when they change.
+OSminiAI discovers installed Ollama and LM Studio models at the start of a job or resume. The default addresses are `127.0.0.1:11434` and `127.0.0.1:1234`. The panel shows current load. Activity records routing decisions when they change.
 
 - **Only when idle** is the default. Before each step the agent checks GPU and CPU use, available memory and running applications. Above 25% GPU use or while a heavy app such as ComfyUI, Blender or a recognized game is running, it skips local models entirely. Above 60% CPU use or below 2048 MB available RAM, local models move behind online providers. The agent can switch back during the same job.
 - **Prefer local always** puts local models first even when the PC is busy.

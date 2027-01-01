@@ -44,7 +44,15 @@ pub struct RunLogEvent {
     pub at_ms: u64,
 }
 #[derive(Default, Serialize, Deserialize, Debug, Clone)]
+#[serde(default)]
 pub struct AgentTaskState {
+    pub bot: Option<String>,
+    pub job_type: Option<String>,
+    pub model: Option<String>,
+    pub explicit: Option<bool>,
+    pub post_to_team: bool,
+    pub session: Option<String>,
+    pub last_pick: Option<router::ModelPick>,
     #[serde(default)]
     pub out_dir: Option<String>,
     #[serde(skip)]

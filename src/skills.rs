@@ -487,7 +487,8 @@ fn validate_step_id(id: &str) -> Result<()> {
 
 fn validate_step_action(step: &SkillStep) -> Result<()> {
     match step.action.as_str() {
-        "vfs_read" | "vfs_write" | "snapshot" | "http_fetch" | "wasm_run" => Ok(()),
+        "ai" | "model" | "agent" | "vfs_read" | "vfs_write" | "snapshot" | "http_fetch"
+        | "wasm_run" => Ok(()),
         "run_skill" => {
             let target = run_skill_target(step)?;
             validate_skill_name(&target)
@@ -1748,6 +1749,7 @@ impl Kernel {
 
     async fn run_skill_step(&self, session_id: &str, step: &SkillStep) -> Result<Value> {
         match step.action.as_str() {
+            "ai" | "model" | "agent" => crate::agent::router::skill(self, &step.args).await,
             "vfs_write" => {
                 let path = required_arg(&step.args, "path")?;
                 let content = arg_string(&step.args, "content").unwrap_or_default();
@@ -1949,6 +1951,33 @@ pub fn parse_var_flag(raw: &str) -> Result<(String, Value)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn skill_picks_and_records_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = Kernel::boot(crate::KernelConfig::new(dir.path().into()))
+            .await
+            .unwrap();
+        fs::write(
+            dir.path().join("agent_providers.json"),
+            r#"{"local":{"policy":"never"}}"#,
+        )
+        .unwrap();
+        let recipe=parse_skill_value(json!({"name":"choose","description":"Choose a model","steps":[{"id":"choose","action":"ai","args":{"task":"debug rust code","bot":"Helper","pick_only":true}}]})).unwrap();
+        save_skill(dir.path(), recipe).unwrap();
+        let run = k
+            .skills_run(k.default_session(), "choose", BTreeMap::new(), false)
+            .await
+            .unwrap();
+        assert!(run.ok, "{:?}", run.error);
+        assert_eq!(run.steps[0].output.as_ref().unwrap()["job_type"], "coding");
+        assert!(k
+            .activity_recent(20)
+            .iter()
+            .any(|e| e.detail["bot"] == "Helper"
+                && e.message
+                    .starts_with("Picked Kilo AI Gateway (free) for coding")));
+    }
 
     fn sample_skill() -> Skill {
         parse_skill_json(

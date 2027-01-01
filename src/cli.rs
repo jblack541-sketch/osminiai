@@ -20,7 +20,7 @@ use std::path::PathBuf;
     after_help = "Run osminiai with no command to open the local visual dashboard (same as `osminiai ui`)."
 )]
 pub(crate) struct Cli {
-    /// Print Auto Agent results as JSON (also accepted after agent).
+    /// Print agent results as JSON (also accepted after agent).
     #[arg(long = "json")]
     agent_json: bool,
     /// Data directory (default: $OSMINIAI_HOME or ./.osminiai; `host` prefers the running app's home)
@@ -168,8 +168,20 @@ enum Commands {
         #[command(subcommand)]
         action: SnapCmd,
     },
-    /// Run a Wasm module or policy-gated native command
+    /// Run an AI task, Wasm module or policy-gated native command
     Run {
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        bot: Option<String>,
+        #[arg(long)]
+        job_type: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        post_to_team: bool,
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         wasm: Option<PathBuf>,
         #[arg(long)]
@@ -870,7 +882,65 @@ pub async fn run() -> osminiai::Result<()> {
             None => name.to_owned(),
         }),
     });
-    let cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
+    let mut cli = Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
+    use crate::agent::cli::AgentCmd;
+    cli.command = match cli.command {
+        Some(Commands::Team {
+            action:
+                crate::companion::team::Action::Run {
+                    task,
+                    bot,
+                    job_type,
+                    model,
+                    post,
+                    pick_only,
+                },
+            json,
+            ..
+        }) => {
+            let bot = Some(bot);
+            Some(Commands::Agent {
+                json,
+                action: if pick_only {
+                    AgentCmd::Pick {
+                        task,
+                        bot,
+                        job_type,
+                        model,
+                    }
+                } else {
+                    AgentCmd::Bot {
+                        task,
+                        bot,
+                        job_type,
+                        model,
+                        post,
+                        team: true,
+                    }
+                },
+            })
+        }
+        Some(Commands::Run {
+            task: Some(task),
+            bot,
+            job_type,
+            model,
+            post_to_team,
+            json,
+            ..
+        }) => Some(Commands::Agent {
+            json,
+            action: AgentCmd::Bot {
+                task,
+                bot,
+                job_type,
+                model,
+                post: post_to_team,
+                team: false,
+            },
+        }),
+        other => other,
+    };
     match cli.command {
         Some(Commands::Connect(o)) => return crate::connect::run(o, false),
         Some(Commands::Disconnect(o)) => return crate::connect::run(o, true),
@@ -1069,6 +1139,7 @@ async fn dispatch(cli: Cli, home: PathBuf, code: &mut i32) -> osminiai::Result<(
             fuel,
             timeout_ms,
             cmd,
+            ..
         } => {
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             if let Some(path) = wasm.or(wat) {

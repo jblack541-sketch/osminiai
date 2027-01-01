@@ -3809,7 +3809,7 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
     }
 
     async function loadActivity() {
-      const data = await api("/v1/activity?" + sessionParam() + "&limit=80");
+      const data = await api("/api/activity?" + sessionParam() + "&limit=80");
       const feed = $("event-feed");
       feed.replaceChildren();
       (data.events || []).slice().reverse().forEach((event) => {

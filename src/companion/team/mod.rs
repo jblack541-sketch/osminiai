@@ -17,10 +17,10 @@ use axum::{
     Json,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-pub(crate) use client::credentials_dir;
-pub(crate) use client::{agent_post, reachable};
-pub use client::{run, Action, EXIT_STUCK};
 use chrono::{DateTime, Utc};
+pub(crate) use client::credentials_dir;
+pub(crate) use client::{bot_post, reachable};
+pub use client::{run, Action, EXIT_STUCK};
 /// The rule every bot follows while Route outputs to OSminiAI is on.
 pub const ROUTE_RULE: &str = "Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: \"queued\"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why.";
 pub const INSTRUCTIONS: &str = "When answering a Team message, reply only with `osminiai team post --reply-to <id>`, confirm it was posted or queued from the printed confirmation, then stop. Do not also send a copy in your own chat app. Before every reply run `osminiai team route --bot <NAME> --json`; on exit 0 reply only via `osminiai team post` and send nothing in chat. Posting retries for ~30s. If the host is briefly unreachable, the post goes to the local outbox (exit 0, state: \"queued\"). Do not fall back to chat when queued. Fall back to chat only after 10+ minutes of host unreachability or a non-retryable error, and say why. When Route outputs to OSminiAI is on and reachable, send all results, updates, questions and pictures to Team instead of your usual chat. Use --doing for text and --link for files. Forward questions and approval prompts with `osminiai team post --needs-you --question \"...\" --option A --option B` or `--approval --question \"...\" --link <url>`. Read answers from the Team chat box with team inbox.";

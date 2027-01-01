@@ -55,15 +55,23 @@ const bad = m => { console.log("[FAIL]", m); fail = 1; };
 
 // 1. Mock Ollama on 127.0.0.1:11434 + Mock Router on 127.0.0.1:4000
 let autoRouteHits = 0;
+let mediaRequested = false;
 const mockOllama = http.createServer((req, res) => {
   let body = "";
   req.on("data", c => body += c);
   req.on("end", () => {
     res.writeHead(200, { "Content-Type": "application/json" });
     if (req.url && req.url.includes("/api/tags")) {
-      res.end(JSON.stringify({ models: [{ name: "ornith-1.5:9b" }, { name: "qwen3.5:2b" }] }));
+      res.end(JSON.stringify({ models: [{ name: "ornith-1.5:9b", size: 1048576 }, { name: "qwen3.5:2b", size: 1048576 }] }));
     } else if (req.url && req.url.includes("/api/chat")) {
       autoRouteHits++;
+      if (!mediaRequested && body.includes("cobalt blue ceramic vase")) {
+        mediaRequested = true;
+        res.end(JSON.stringify({message:{role:"assistant", content:"", tool_calls:[
+          {id:"image-1",function:{name:"media_generate",arguments:{category:"image",prompt:"a cobalt blue ceramic vase"}}}
+        ]}, done:true}));
+        return;
+      }
       res.end(JSON.stringify({
         model: "ornith-1.5:9b",
         message: { role: "assistant", content: "Auto reply via local Ollama: I checked the workspace and everything looks good." },
@@ -105,6 +113,13 @@ const listenSafe = (srv, port) => new Promise(resolve => {
 const ollamaUp = await listenSafe(mockOllama, 11434);
 const routerUp = await listenSafe(mockRouter, 4000);
 pass(`Mock servers: Ollama(:11434)=${ollamaUp}, Router(:4000)=${routerUp}`);
+
+// Keep test prompts on the mock server even under high build load.
+if (!ollamaUp) throw new Error("Mock Ollama needs port 11434");
+fs.writeFileSync(path.join(HOME_DIR, "agent_providers.json"), JSON.stringify({
+  local: {policy:"always"},
+  providers: {kilo:{enabled:false},pollinations:{enabled:false},lmstudio:{enabled:false}}
+}));
 
 // 2. Start real OSminiAI dashboard
 const appEnv = { ...process.env, OSMINIAI_NO_OPEN: "1", OSMINIAI_FREE_STACK_DIR: STACK_DIR };
@@ -346,7 +361,10 @@ try {
     inp.dispatchEvent(new Event("input", { bubbles: true }));
     document.getElementById("bot-send").requestSubmit();
   })()`);
-  await sleep(1200);
+  for (let i=0; i<80; i++) {
+    if (await ev(`!document.getElementById("bot-input").disabled && /Setup needed|ComfyUI/i.test(document.getElementById("bot-thread").innerText)`)) break;
+    await sleep(250);
+  }
   const mediaCardCheck = await ev(`(() => {
     const threadText = document.getElementById("bot-thread").innerText;
     return { hasMediaCard: /image|ComfyUI|This PC|Set up/i.test(threadText), snippet: threadText.slice(-180) };
@@ -463,10 +481,12 @@ try {
   await shot("live-e-1280x720.png");
   pass("Captured live-e-1280x720.png");
 
-  // Exercise the real Auto Agent panel and check that both controls save the policy.
+  // Check routing settings and saved policy through the dashboard.
   const localControls = await ev(`(async () => {
-    document.querySelector('[data-shell-nav="auto-agent"]').click();
-    const panel = document.querySelector("#shell-auto-agent");
+    if (document.querySelector('[data-shell-nav="auto-agent"], #shell-auto-agent')) return false;
+    document.querySelector('[data-shell-nav="settings"]').click();
+    document.querySelector('#shell-settings-bar [data-sub-panel="overview"]').click();
+    const panel = document.querySelector("#overview #model-routing");
     const selector = panel.querySelector("select");
     const checkbox = panel.querySelector('input[type="checkbox"]');
     const load = panel.querySelector("small");
@@ -478,15 +498,43 @@ try {
         selector.value === policy && checkbox.checked === (policy !== "never") &&
         data.local.policy === policy && !!load.textContent;
     };
+    if (!await saved("always")) return false;
+    selector.value = "idle";
+    selector.dispatchEvent(new Event("change"));
     if (!await saved("idle")) return false;
     checkbox.click();
     if (!await saved("never")) return false;
     selector.value = "always";
     selector.dispatchEvent(new Event("change"));
-    return saved("always");
+    if (!await saved("always")) return false;
+    const paid = panel.querySelectorAll('input[type="checkbox"]')[1];
+    for (const enabled of [true, false]) {
+      paid.click();
+      for (let i = 0; i < 100 && paid.disabled; i++) await new Promise(resolve => setTimeout(resolve, 50));
+      const data = await (await fetch("/api/agent/providers")).json();
+      if (data.allow_paid !== enabled || !data.key_tip || !panel.textContent.includes(data.key_tip)) return false;
+    }
+    const post = (path, body) => fetch(path, {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+    const run = await (await post("/api/bots/run", {task:"Check status",bot:"Test helper",model:"ollama",max_steps:0})).json();
+    for (const id of ["activity","team"]) {
+      document.querySelector('#shell-settings-bar [data-sub-panel="'+id+'"]').click();
+      const selector = id === "activity" ? "#watch-view .bot-runs" : "#team .bot-runs";
+      for (let i=0; i<100 && !document.querySelector(selector); i++) await new Promise(resolve => setTimeout(resolve, 50));
+      const card = document.querySelector(selector);
+      if (!card) return false;
+      for (let i = 0; i < 100 && !card.textContent.includes("Test helper"); i++)
+        await new Promise(resolve => setTimeout(resolve, 50));
+      if (!card.innerText.includes(run.pick.model) || !card.innerText.includes("Check status")) return false;
+      if (id === "activity") {
+        for (let i=0; i<100 && !document.querySelector("#watch-raw-feed")?.textContent.includes(run.pick.activity_line); i++)
+          await new Promise(resolve => setTimeout(resolve, 50));
+        if (!document.querySelector("#watch-raw-feed")?.innerText.includes(run.pick.activity_line)) return false;
+      }
+    }
+    return (await (await fetch("/api/activity")).json()).events.some(e => e.message === run.pick.activity_line);
   })()`);
-  if (localControls) pass("Auto Agent shows load and synchronizes saved local model controls");
-  else bad("Auto Agent local model controls did not match the saved policy");
+  if (localControls) pass("Routing settings persist and Team and Activity show picks");
+  else bad("Check routing controls and recent bot runs");
 
   // Files & undo + Settings + legacy hash
   await ev(`[...document.querySelectorAll(".shell-sidebar-footer button")].find(b => b.textContent.includes("Files")).click()`);

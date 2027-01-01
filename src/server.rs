@@ -161,6 +161,7 @@ pub fn router_with_signin(
             post(dashboard::snapshots_rollback),
         )
         .route("/v1/activity", get(dashboard::activity))
+        .route("/api/activity", get(dashboard::activity))
         .route("/v1/events", get(dashboard::events_sse))
         .route("/v1/demo", post(dashboard::demo))
         .route("/v1/connect", get(dashboard::connect))
