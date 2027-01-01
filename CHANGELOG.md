@@ -5,6 +5,13 @@
 - Mini phone: **general files** (#24). The phone can pick any document with the system file picker, send it to a bot, list every file in Team and download or share it (PDF, text, zip, Office files and pictures). The PC refuses programs and scripts, files whose content does not match their extension, empty files and uploads over 8 MB.
 - Mini phone: **approvals and agents** (#25). New owner-only `/api/phone/*` endpoints list waiting approvals (including paid cloud GPU jobs with cost and the monthly limit), approve or deny them, list launchable agents and runs, and start or stop an agent. They accept only the paired phone's token; agents, the bot token, the Remote Agent Feed token and unpaired callers get 403. Every decision needs an explicit `confirm` string (`approve:<id>`, `deny:<id>`, `start:<agent>`, `stop:<run>`) sent after the owner taps Confirm on the phone, otherwise 428. Paid approvals keep the monthly spend guard: an over-limit job is refused and billing is checked again before it starts. Raw `command` launches are never accepted from the phone.
 
+## v1.9.28
+
+- Bots pick the best model for each job by themselves: built-in agents, Team bot jobs, skills and the command line share one picker that chooses by job type, size, content rules and cost, using free models unless you turn paid ones on, and local models when your PC is idle. Each pick shows a plain line in Activity.
+- Model routing now lives in Settings, under Overview. The separate Auto Agent tab is gone.
+- New commands `osminiai team run`, `osminiai run --task` and `osminiai agent pick`, and new endpoints `POST /api/bots/pick`, `/api/bots/run` and `/api/team/run`.
+- Builds are faster: lighter development and test builds, and release builds on GitHub run tests alongside packaging with cached dependencies.
+
 ## v1.9.27
 
 - Command-line Auto Agent jobs (`osminiai agent run`, `status`, `cancel`, `resume`, `providers`, `export`) now go through the running desktop app, share its data and show up in its Activity.
