@@ -1374,6 +1374,7 @@ async fn converse_with_env<F: std::future::Future<Output = Response>>(
             } else {
                 "local_disabled"
             },
+            None,
         )
     };
     let key = if let Some((_, p)) = &shared {

@@ -1263,6 +1263,32 @@ async fn ollama_native_across_jobs_and_context_fallback() {
             std::fs::write(stamp, last.to_string()).unwrap();
         }
         warm.store(scenario != "first", Ordering::SeqCst);
+        if scenario == "settling" {
+            // A preview immediately after a job sees both residual GPU use and low free VRAM.
+            let preview = router::pick(
+                &k,
+                &RunConfig {
+                    goal: "write code".into(),
+                    providers: Some(vec![local.clone(), online.clone()]),
+                    installed_models: Some(vec![InstalledLocalModel {
+                        provider_id: "ollama".into(),
+                        name: "coder".into(),
+                        size_mb: Some(6248),
+                        context_tokens: None,
+                    }]),
+                    resource_probe: Some(Arc::new(|| ResourceSnapshot {
+                        gpu_util_pct: Some(39),
+                        vram_free_mb: Some(1600),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(preview.is_local && preview.activity_line.contains("your PC is idle"));
+            assert_eq!(preview.model, "coder");
+        }
         let samples = Arc::new(AtomicUsize::new(0));
         let count = samples.clone();
         let state = run_agent_job(
@@ -1317,6 +1343,12 @@ async fn ollama_native_across_jobs_and_context_fallback() {
         .await
         .unwrap();
         if scenario == "overflow" {
+            assert!(state
+                .last_pick
+                .as_ref()
+                .unwrap()
+                .activity_line
+                .contains("more context"));
             assert!(state
                 .events
                 .iter()

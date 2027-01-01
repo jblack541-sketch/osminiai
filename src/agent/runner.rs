@@ -761,6 +761,28 @@ struct LocalEnd {
     model_mb: u64,
 }
 
+pub(super) async fn routing_load(
+    eligible: &[(usize, &Provider)],
+    snapshot: &mut ResourceSnapshot,
+    cfg: &LocalSettings,
+    stamp: &std::path::Path,
+) -> Vec<LoadedModel> {
+    if cfg.policy == LocalPolicy::Never || !snapshot.heavy_apps.is_empty() {
+        return vec![];
+    }
+    let loaded = match eligible
+        .iter()
+        .find(|(_, p)| p.is_local && p.id == "ollama")
+    {
+        Some((_, p)) => loaded_models(p).await.unwrap_or_default(),
+        None => vec![],
+    };
+    if let Ok(last) = load::<LocalEnd>(stamp) {
+        last.discount(snapshot, cfg, &loaded);
+    }
+    loaded
+}
+
 fn model_mb(loaded: &[LoadedModel], name: Option<&str>) -> u64 {
     loaded
         .iter()
@@ -883,7 +905,9 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
         let mut free = None;
         let mut loaded = vec![];
         let mut idle = None;
-        if has_local && !overflow {
+        if overflow {
+            routing_note = Some((false, "Local models need more context".to_owned()));
+        } else if has_local {
             let sample = || async {
                 Ok::<_, OsMiniError>(if settings.local.policy == LocalPolicy::Never {
                     ResourceSnapshot::default()
@@ -899,18 +923,7 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
             let mut snapshot = sample().await?;
             let cfg = &settings.local;
             free = snapshot.vram_free_mb;
-            if cfg.policy != LocalPolicy::Never && snapshot.heavy_apps.is_empty() {
-                if let Some((_, p)) = eligible
-                    .iter()
-                    .find(|(_, p)| p.is_local && p.id == "ollama")
-                {
-                    loaded = loaded_models(p).await.unwrap_or_default();
-                }
-            }
-            // Legacy timestamp-only files have no measured baseline.
-            if let Ok(last) = load::<LocalEnd>(&stamp) {
-                last.discount(&mut snapshot, cfg, &loaded);
-            }
+            loaded = routing_load(&eligible, &mut snapshot, cfg, &stamp).await;
             let kind = if s.step_count == 0 && !s.pending_check {
                 router::step(job)
             } else {
@@ -1116,7 +1129,17 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
             .as_ref()
             .is_none_or(|x| x.provider_id != p.id || x.model != model)
         {
-            let pick = router::describe(p, &model, job, pin.is_some(), state);
+            let pick = router::describe(
+                p,
+                &model,
+                job,
+                pin.is_some(),
+                state,
+                routing_note
+                    .as_ref()
+                    .filter(|(local, _)| !local)
+                    .map(|(_, note)| note.as_str()),
+            );
             router::record_pick_activity(k, s.bot.as_deref(), &pick);
             s.last_pick = Some(pick);
         }

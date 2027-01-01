@@ -96,6 +96,7 @@ pub(crate) fn describe(
     job: JobType,
     pinned: bool,
     state: &str,
+    local_reason: Option<&str>,
 ) -> ModelPick {
     let label = match job {
         JobType::Coding => "coding",
@@ -118,6 +119,23 @@ pub(crate) fn describe(
             "local_disabled" => "local models are disabled",
             "busy" => "your PC is busy",
             _ => "your PC is idle",
+        };
+        // Only show known explanations. Busy details may include private app names.
+        let load = match local_reason
+            .filter(|_| !p.is_local)
+            .map(|r| r.split(',').next().unwrap_or_default())
+        {
+            Some("Not enough free VRAM for local models") => {
+                "there isn't enough free VRAM for a local model"
+            }
+            Some("Not enough free RAM for local models" | "Free RAM is low") => {
+                "there isn't enough free RAM for a local model"
+            }
+            Some("Local models need more context") => {
+                "the task needs more context than local models can handle"
+            }
+            Some("No local models available") => "no local models are available",
+            _ => load,
         };
         format!("Picked {} ({cost}) for {label}; {load}", p.name)
     };
@@ -295,7 +313,7 @@ pub(crate) async fn resolve(k: &Kernel, c: &RunConfig) -> Result<(ModelPick, Pro
     let mut stats: std::collections::BTreeMap<String, Health> =
         load(&home.join("agent_provider_health.json"))?;
     let explicit = c.explicit.unwrap_or_else(|| explicit(&c.goal));
-    let mut eligible = ps
+    let mut eligible: Vec<_> = ps
         .iter()
         .enumerate()
         .filter(|(_, p)| {
@@ -310,7 +328,7 @@ pub(crate) async fn resolve(k: &Kernel, c: &RunConfig) -> Result<(ModelPick, Pro
         })
         .collect();
     let names = cfg.local.heavy_app_names.clone();
-    let snap = if cfg.local.policy == LocalPolicy::Never {
+    let mut snap = if cfg.local.policy == LocalPolicy::Never {
         ResourceSnapshot::default()
     } else if let Some(f) = &c.resource_probe {
         f()
@@ -319,8 +337,15 @@ pub(crate) async fn resolve(k: &Kernel, c: &RunConfig) -> Result<(ModelPick, Pro
             .await
             .unwrap_or_default()
     };
+    let loaded = runner::routing_load(
+        &eligible,
+        &mut snap,
+        &cfg.local,
+        &home.join("agent_local_end.json"),
+    )
+    .await;
     let kind = step(job);
-    let d = route_local(&mut eligible, &snap, &[], &cfg.local, &models, kind, n);
+    let d = route_local(&mut eligible, &snap, &loaded, &cfg.local, &models, kind, n);
     let mut p = eligible
         .first()
         .ok_or_else(|| {
@@ -331,10 +356,27 @@ pub(crate) async fn resolve(k: &Kernel, c: &RunConfig) -> Result<(ModelPick, Pro
         .1
         .clone();
     if let Some(m) = d.selected_model.filter(|m| m.provider_id == p.id) {
+        if p.is_local && p.id == "ollama" {
+            let limit = p.context_window.min(m.context_tokens.unwrap_or(usize::MAX));
+            let need = n.saturating_add(2048 + 128);
+            p.context_window = loaded
+                .iter()
+                .find(|l| l.name == m.name && l.size > 0)
+                .and_then(|l| l.context_length)
+                .filter(|ctx| *ctx >= need && *ctx <= limit)
+                .unwrap_or_else(|| need.max(8192).min(limit));
+        }
         p.model = m.name
     }
     Ok((
-        describe(&p, &p.model, job, pin.is_some(), pc(&snap, &cfg.local)),
+        describe(
+            &p,
+            &p.model,
+            job,
+            pin.is_some(),
+            pc(&snap, &cfg.local),
+            Some(&d.reason),
+        ),
         p,
     ))
 }
@@ -374,8 +416,11 @@ pub(crate) async fn skill(k: &Kernel, args: &Value) -> Result<Value> {
         if args["pick_only"] == true {
             return Ok(json!(pick));
         }
-        let body =
+        let mut body =
             json!({"model":p.model,"messages":[{"role":"user","content":c.goal}],"stream":false});
+        if p.is_local && p.id == "ollama" {
+            body["options"] = json!({"num_ctx":p.context_window});
+        }
         let (code, retry, mut reply) = runner::request(&client, &p, &body)
             .await
             .unwrap_or_default();
@@ -425,6 +470,40 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn skill_reuses_ollama_context() {
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let k = Kernel::boot(crate::KernelConfig::new(tmp.path().into()))
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::fs::write(
+            tmp.path().join("agent_providers.json"),
+            json!({
+                "local":{"policy":"always"}, "providers":{"ollama":{"base_url":url}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let app = Router::new()
+            .route("/api/tags", get(|| async { Json(json!({"models":[{"name":"coder"}]})) }))
+            .route("/api/ps", get(|| async { Json(json!({"models":[{"name":"coder","size":1000,"size_vram":1000,"context_length":16384}]})) }))
+            .route("/api/chat", post(|Json(body): Json<Value>| async move {
+                Json(json!({"message":{"content":body["options"]["num_ctx"].to_string()}}))
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = skill(&k, &json!({"task":"write code","model":"ollama"}))
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(result["answer"], "16384");
+    }
+
+    #[tokio::test]
     async fn routing_policy() {
         let tmp = tempfile::tempdir().unwrap();
         let k = Kernel::boot(crate::KernelConfig::new(tmp.path().into()))
@@ -446,6 +525,12 @@ mod tests {
         };
         let local = pick(&k, &c).await.unwrap();
         assert!(local.is_local && local.activity_line.contains("your PC is idle"));
+        c.resource_probe = Some(Arc::new(|| ResourceSnapshot {
+            vram_free_mb: Some(800),
+            ..Default::default()
+        }));
+        let online = pick(&k, &c).await.unwrap();
+        assert!(!online.is_local && online.activity_line.contains("free VRAM"));
         c.resource_probe = Some(Arc::new(|| ResourceSnapshot {
             heavy_apps: vec!["Blender".into()],
             ..Default::default()
