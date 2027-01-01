@@ -10,6 +10,7 @@ pub struct RunConfig {
     pub goal: String,
     pub allow_paid: bool,
     pub max_steps: u32,
+    pub cap_provider: Option<String>,
     pub max_calls_per_provider: Option<u32>,
     pub min_context_tokens: usize,
     #[serde(skip)]
@@ -25,6 +26,7 @@ impl Default for RunConfig {
             allow_paid: false,
             max_steps: 20,
             max_calls_per_provider: None,
+            cap_provider: None,
             min_context_tokens: 0,
             providers: None,
             transport: None,
@@ -40,6 +42,23 @@ pub(super) fn prepare(home: &Path, c: &RunConfig) -> Result<AgentTaskState> {
     s.allow_paid = c.allow_paid || Settings::read(home)?.allow_paid;
     s.max_steps = c.max_steps;
     s.max_calls_per_provider = c.max_calls_per_provider;
+    if c.max_calls_per_provider == Some(0) {
+        return Err(OsMiniError::Invalid("Call cap must be positive".into()));
+    }
+    if let Some(id) = &c.cap_provider {
+        let known = |providers: &[Provider]| providers.iter().any(|p| &p.id == id);
+        if c.max_calls_per_provider.is_none()
+            || !c
+                .providers
+                .as_deref()
+                .map_or_else(|| known(&defaults()), known)
+        {
+            return Err(OsMiniError::Invalid(
+                "cap-provider requires a known provider ID and max-calls-per-provider".into(),
+            ));
+        }
+        s.cap_provider = Some(id.clone());
+    }
     s.min_context_tokens = c.min_context_tokens;
     s.save(home)?;
     Ok(s)
@@ -110,12 +129,15 @@ const TOOLS: [(&str, &str); 20] = [
     ("team_post", "message"),
     ("finish", "answer"),
 ];
+const BROWSER_HELP: &str = r#"Example: {"action":"adapter_run","arguments":{"adapter":"browser","action":"headless_browser_interact","args":{"html_path":"index.html","steps":[{"action":"press","key":"ArrowDown"},{"action":"wait","ms":250},{"action":"screenshot","output":"page.png"}]}}}. Step actions: navigate, press (press_key, key_press, key), wait (wait_ms), screenshot, dump_dom, click, click_ref, type, type_ref, hover, scroll, upload, download, wait_stable, wait_for_selector, wait_enabled, wait_for, page_map, observe, eval_js, init_script, evaluate_on_new_document, set_viewport, sample, save_storage, restore_storage, close_tab, list_tabs."#;
+
 fn schemas() -> Vec<Value> {
     TOOLS.iter().map(|(name,args)|{
         let mut props=json!({});
         for key in args.split_whitespace(){
             props[key]=match key {
                 "args" if *name=="osminiai_exec"=>json!({"type":"array","items":{"type":"string"}}),
+                "args" if *name=="adapter_run"=>json!({"type":"object","description":BROWSER_HELP}),
                 "args"|"vars"=>json!({"type":"object"}),
                 "timeout_ms"=>json!({"type":"integer"}),
                 _=>json!({"type":"string"})
@@ -237,24 +259,67 @@ async fn tool(k: &Kernel, s: &mut AgentTaskState, name: &str, a: &Value) -> Resu
         "snapshot_rollback" => json!(k.snapshot_rollback(id, arg("id")?)?),
         "adapters_list" => json!(k.adapters_list()),
         "adapter_run" => {
-            let adapter = arg("adapter")?;
-            let action = arg("action")?;
+            let adapters = k.adapters_list();
+            let invalid = || {
+                let mut help = format!(
+                    "Missing or unknown adapter/action. {BROWSER_HELP} Valid adapters and actions:"
+                );
+                for info in &adapters {
+                    help.push_str(&format!(" {}: {}.", info.id, info.tools.join(", ")));
+                }
+                OsMiniError::Invalid(help.chars().take(2400).collect())
+            };
+            let adapter = arg("adapter").map_err(|_| invalid())?;
+            let mut args = a.get("args").cloned().unwrap_or(json!({}));
+            if let Some(raw) = args.as_str() {
+                args = serde_json::from_str(raw).map_err(|e| {
+                    OsMiniError::Invalid(format!(
+                        "args must be a JSON object ({e}). {BROWSER_HELP}"
+                    ))
+                })?;
+            }
+            if !args.is_object() {
+                return Err(OsMiniError::Invalid(format!(
+                    "args must be an object. {BROWSER_HELP}"
+                )));
+            }
+            let action = match a["action"].as_str() {
+                Some("adapter_run") => a["adapter_action"]
+                    .as_str()
+                    .or_else(|| {
+                        (adapter == "browser"
+                            && a.get("adapter_action").is_none()
+                            && args.get("steps").is_some())
+                        .then_some("interact")
+                    })
+                    .ok_or_else(invalid)?,
+                Some(action) => action,
+                None => return Err(invalid()),
+            };
             let prefix = if adapter == "browser" {
                 "headless_browser"
             } else {
                 adapter
             };
-            let tool = k
-                .adapters_list()
-                .into_iter()
+            let tool = adapters
+                .iter()
                 .filter(|info| info.id == adapter)
-                .flat_map(|info| info.tools)
+                .flat_map(|info| info.tools.iter().cloned())
                 .find(|t| t == action || t == &format!("{prefix}_{action}"))
-                .ok_or_else(|| OsMiniError::Invalid("Unknown adapter action".into()))?;
-            json!(
-                k.adapter_run(id, &tool, a.get("args").cloned().unwrap_or(json!({})))
-                    .await?
-            )
+                .ok_or_else(invalid)?;
+            let result = k
+                .adapter_run(id, &tool, args)
+                .await
+                .map_err(|err| match err {
+                    OsMiniError::Invalid(reason) if adapter == "browser" => {
+                        OsMiniError::Invalid(format!("{reason}. {BROWSER_HELP}"))
+                    }
+                    OsMiniError::Json(reason) if adapter == "browser" => {
+                        OsMiniError::Invalid(format!("{reason}. {BROWSER_HELP}"))
+                    }
+                    other => other,
+                })?;
+            json!(result)
         }
         "osminiai_exec" => {
             let args: Vec<String> =
@@ -351,18 +416,38 @@ async fn act(k: &Kernel, s: &mut AgentTaskState, msg: &Value) -> Result<()> {
                     .unwrap_or_else(|| f["arguments"].clone()),
             ))
         }
-    } else if let Some(name) = obj["action"].as_str().or(obj["tool"].as_str()) {
-        calls.push((
-            name,
-            obj.get("arguments")
-                .or_else(|| {
-                    (!matches!(name, "osminiai_exec" | "adapter_run"))
-                        .then(|| obj.get("args"))
-                        .flatten()
-                })
+    } else if let Some(name) = obj["tool"]
+        .as_str()
+        .filter(|t| *t == "adapter_run")
+        .or(obj["action"].as_str())
+        .or(obj["tool"].as_str())
+    {
+        let args = match name {
+            "adapter_run" if obj.get("adapter").is_some() => {
+                let mut flat = obj.clone();
+                if let Some(inner) = obj.get("arguments") {
+                    if inner.get("action").is_some() && obj["action"] == "adapter_run" {
+                        flat["action"] = inner["action"].clone();
+                    }
+                    if obj.get("args").is_none() {
+                        flat["args"] = inner.get("args").unwrap_or(inner).clone();
+                    }
+                }
+                flat
+            }
+            "adapter_run" => obj
+                .get("arguments")
+                .or_else(|| obj.get("args").filter(|a| a.get("adapter").is_some()))
                 .unwrap_or(&obj)
                 .clone(),
-        ))
+            "osminiai_exec" => obj.get("arguments").unwrap_or(&obj).clone(),
+            _ => obj
+                .get("arguments")
+                .or_else(|| obj.get("args"))
+                .unwrap_or(&obj)
+                .clone(),
+        };
+        calls.push((name, args))
     }
     if calls.is_empty() {
         s.turns.push(ChatMessage::new(
@@ -389,8 +474,30 @@ async fn act(k: &Kernel, s: &mut AgentTaskState, msg: &Value) -> Result<()> {
         };
         let target = args["path"].as_str().unwrap_or_default();
         s.event(format!("{action} {target} ({name})"));
-        let output = tool(k, s, name, &args).await;
-        k.record("agent_tool",Some(k.default_session()),format!("Agent tool: {name}"),json!({"run_id":s.run_id,"tool":name,"ok":output.is_ok(),"provider":s.current_provider}));
+        let output = tool(k, s, name, &args).await.map_err(|err| {
+            match err {
+                OsMiniError::Invalid(reason) if name == "vfs_write" => {
+                    let hint = r#"Use string path and content. Example: {"action":"vfs_write","arguments":{"path":"index.html","content":"<p>Hello</p>"}}"#;
+                    OsMiniError::Invalid(format!("{reason}. {hint}"))
+                }
+                other => other,
+            }
+        });
+        let mut detail = json!({"run_id":s.run_id,"tool":name,"ok":output.is_ok(),"provider":s.current_provider});
+        if name == "adapter_run" {
+            let raw = match &output {
+                Ok(value) => value.clone(),
+                Err(e) => json!(format!("Error: {e}")),
+            };
+            s.adapter_results.push(raw.clone());
+            detail["result"] = raw;
+        }
+        k.record(
+            "agent_tool",
+            Some(k.default_session()),
+            format!("Agent tool: {name}"),
+            detail,
+        );
         if let Err(err) = &output {
             s.event(format!("{name} failed: {err}"));
         }
@@ -412,9 +519,10 @@ async fn act(k: &Kernel, s: &mut AgentTaskState, msg: &Value) -> Result<()> {
         let result = output
             .map(|v| v.to_string())
             .unwrap_or_else(|e| format!("Error: {e}"));
+        let view = model_result(name, &result);
         s.turns.push(ChatMessage::new(
             "user",
-            format!("{status} {name} {target}.{verify} Result: {result}"),
+            format!("{status} {name} {target}.{verify} Result: {view}"),
         ));
         s.last_tool_results.push(ToolResultRecord {
             tool: name.into(),
@@ -486,7 +594,13 @@ async fn drive(
         .timeout(Duration::from_secs(90))
         .build()
         .map_err(|_| OsMiniError::Message("HTTP client unavailable".into()))?;
-    let mut calls = vec![0u32; ps.len()];
+    if s.max_calls_per_provider.is_some() && s.cap_provider.is_none() {
+        s.cap_provider = s
+            .switches
+            .first()
+            .map(|e| e.from.clone())
+            .or_else(|| s.current_provider.clone());
+    }
     let mut blocked = vec![false; ps.len()];
     let mut reason = "reached its limit".to_string();
     let limit = s.step_count.saturating_add(s.max_steps);
@@ -505,7 +619,7 @@ async fn drive(
             .enumerate()
             .find(|(i, p)| {
                 !blocked[*i]
-                    && !s.max_calls_per_provider.is_some_and(|cap| calls[*i] >= cap)
+                    && !s.cap_reached(&p.id)
                     && p.select(
                         stats.entry(p.id.clone()).or_default(),
                         TaskKind::Plan,
@@ -613,7 +727,12 @@ async fn drive(
             body["tools"] = json!(schemas())
         }
         let (code, retry, v) = loop {
-            calls[i] += 1;
+            if s.max_calls_per_provider.is_some()
+                && s.cap_provider.get_or_insert_with(|| p.id.clone()) == &p.id
+            {
+                s.capped_calls += 1;
+                s.save(home)?;
+            }
             update(&path, &p.id, |h| h.requests += 1)?;
             let response = match &transport {
                 Some(send) => Ok(send(p, &body)),
@@ -625,7 +744,7 @@ async fn drive(
                 || body.get("tools").is_none()
                 || p.daily_request_limit
                     .is_some_and(|limit| stats[&p.id].requests + 1 >= limit)
-                || s.max_calls_per_provider.is_some_and(|cap| calls[i] >= cap)
+                || s.cap_reached(&p.id)
             {
                 break result;
             }

@@ -34,6 +34,9 @@ pub fn steps(args: &Value) -> Result<Vec<cdp::BrowserStep>> {
         list.push(json!({"action":"screenshot","screenshot_path":path}));
     }
     for step in list {
+        if step["action"] == "press_key" {
+            step["action"] = json!("press");
+        }
         if step["action"] == "screenshot" {
             if let Some(path) = screenshot_path(step).map(String::from) {
                 if let Some(rel) = path.strip_prefix("vfs://") {

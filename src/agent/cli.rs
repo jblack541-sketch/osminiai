@@ -9,8 +9,12 @@ pub enum AgentCmd {
         allow_paid: bool,
         #[arg(long, default_value_t = 20)]
         max_steps: u32,
+        /// Testing only: force a switch after this many calls to the first provider or --cap-provider.
         #[arg(long)]
         max_calls_per_provider: Option<u32>,
+        /// Testing only: limit calls to this provider ID.
+        #[arg(long, requires = "max_calls_per_provider")]
+        cap_provider: Option<String>,
     },
     Export {
         dest_dir: std::path::PathBuf,
@@ -39,6 +43,7 @@ pub async fn handle(k: Kernel, action: AgentCmd, json: bool) -> Result<()> {
             allow_paid,
             max_steps,
             max_calls_per_provider,
+            cap_provider,
         } => {
             let k = Arc::new(k);
             let state = run_agent_job(
@@ -59,6 +64,7 @@ pub async fn handle(k: Kernel, action: AgentCmd, json: bool) -> Result<()> {
                     allow_paid,
                     max_steps,
                     max_calls_per_provider,
+                    cap_provider,
                     ..Default::default()
                 },
             )

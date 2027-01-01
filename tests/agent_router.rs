@@ -388,8 +388,12 @@ async fn empty_retry_limits_and_cooldown() {
         assert_eq!(health["mock1"]["requests"], expected);
         assert_eq!(health["mock1"]["cooldown_until_ms"] != 0, empty == 2);
         assert_eq!(state.switches.len(), usize::from(expected <= empty));
-        if cap.is_none() {
-            assert_eq!(state.status, Status::Completed, "{:?}", state.error);
+        assert_eq!(state.status, Status::Completed, "{:?}", state.error);
+        if cap.is_some() {
+            let saved = AgentTaskState::load(home.path(), &state.run_id).unwrap();
+            assert_eq!(saved.cap_provider.as_deref(), Some("mock1"));
+            assert_eq!(saved.capped_calls, 1);
+            assert_eq!(health["mock2"]["requests"], 2);
         }
     }
 }
@@ -487,4 +491,149 @@ async fn large_read_reaches_next_request_intact() {
     .await
     .unwrap();
     assert_eq!(state.status, Status::Completed);
+}
+
+#[test]
+fn legacy_browser_handoff() {
+    let mut state = AgentTaskState::new("Check page".into());
+    let mut console = vec![json!({"level":"log","text":"noise"}); 30];
+    console.push(json!({"level":"error","text":"bad script"}));
+    let stdout = json!({"console":console,"page_errors":["page failed"],"screenshots":["page.png"],"page_state":{"title":"Dashboard","args":["page-args"]},"steps":[{"action":"click","ok":true}],"dom":"x".repeat(20000)});
+    let raw = json!({"adapter":"browser","args":["--launch-noise"],"stdout":stdout.to_string()})
+        .to_string();
+    state.turns.push(ChatMessage::new(
+        "user",
+        format!("Completed adapter_run . Result: {raw}"),
+    ));
+    state.last_tool_results.push(ToolResultRecord {
+        tool: "adapter_run".into(),
+        result: raw,
+    });
+    let packet = build_handoff_packet(&state, 32000, 12, 0);
+    assert_eq!(packet.len(), 4);
+    for msg in &packet[2..] {
+        assert!(!msg.content.contains("--launch-noise"));
+        assert!(msg.content.len() < 1500);
+        for expected in [
+            "bad script",
+            "page failed",
+            "page.png",
+            "Dashboard",
+            "page-args",
+            "click",
+        ] {
+            assert!(msg.content.contains(expected));
+        }
+    }
+}
+
+#[tokio::test]
+async fn adapter_feedback_and_raw_activity() {
+    let home = tempfile::tempdir().unwrap();
+    let k = Arc::new(
+        Kernel::boot(KernelConfig::new(home.path().into()))
+            .await
+            .unwrap(),
+    );
+    let state = run_agent_job(
+        k.clone(),
+        RunConfig {
+            goal: "Check tabs".into(),
+            providers: Some(vec![mock(1), mock(2)]),
+            max_calls_per_provider: Some(1),
+            cap_provider: Some("mock2".into()),
+            transport: Some(Arc::new(|p, body| {
+                assert_eq!(p.id, "mock1");
+                let msg = if body["messages"]
+                    .to_string()
+                    .contains("Completed adapter_run")
+                {
+                    json!({"content":r#"{"action":"finish","answer":"done"}"#})
+                } else {
+                    let calls = [
+                        json!({}),
+                        json!({"adapter":"browser"}),
+                        json!({"adapter":"missing","action":"bad"}),
+                        json!({"adapter":"browser","action":"bad"}),
+                        json!({"adapter":"browser","action":"list_tabs"}),
+                    ]
+                    .map(|args| json!({"function":{"name":"adapter_run","arguments":args}}));
+                    json!({"tool_calls":calls})
+                };
+                (200, None, json!({"choices":[{"message":msg}]}))
+            })),
+            max_steps: 2,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(state.status, Status::Completed);
+    let saved = AgentTaskState::load(home.path(), &state.run_id).unwrap();
+    assert_eq!(saved.cap_provider.as_deref(), Some("mock2"));
+    for error in &saved.adapter_results[..4] {
+        let text = error.as_str().unwrap();
+        assert!(
+            text.contains("headless_browser_interact")
+                && text.contains("blender")
+                && text.contains("Example")
+                && text.len() < 2600
+        );
+    }
+    let raw = &saved.adapter_results[4];
+    assert!(raw["stdout"].is_string());
+    assert!(k
+        .activity_recent(50)
+        .iter()
+        .any(|e| e.kind == "agent_tool" && e.detail["result"] == *raw));
+    assert!(saved
+        .turns
+        .iter()
+        .any(|m| m.content.contains(r#""stdout":{"tabs":"#) && !m.content.contains("duration_ms")));
+}
+
+#[tokio::test]
+async fn malformed_browser_calls_show_recovery_steps() {
+    let home = tempfile::tempdir().unwrap();
+    let k = Arc::new(
+        Kernel::boot(KernelConfig::new(home.path().into()))
+            .await
+            .unwrap(),
+    );
+    let state = run_agent_job(k, RunConfig {
+        goal: "Check malformed steps".into(),
+        providers: Some(vec![mock(1)]),
+        transport: Some(Arc::new(|_, body| {
+            let history = body["messages"].to_string();
+            let msg = if history.contains("missing field") {
+                json!({"content":r#"{"action":"finish","answer":"done"}"#})
+            } else if history.contains("unsupported browser step") {
+                json!({"tool_calls":[{"function":{"name":"adapter_run","arguments":{"adapter":"browser","action":"interact","args":{"steps":[{"key":"ArrowDown"}]}}}}]})
+            } else {
+                let args = json!({"html_path":"index.html","steps":[{"action":"press_key","key":"ArrowDown"},{"action":"bogus"}]});
+                json!({"content":json!({"action":"adapter_run","adapter":"browser","arguments":{"args":args.to_string()}}).to_string()})
+            };
+            (200,None,json!({"choices":[{"message":msg}]}))
+        })),
+        max_steps: 3,
+        ..Default::default()
+    }).await.unwrap();
+    assert_eq!(state.status, Status::Completed);
+    for (index, cause) in ["unsupported browser step 'bogus'", "missing field `action`"]
+        .iter()
+        .enumerate()
+    {
+        let error = state.adapter_results[index].as_str().unwrap();
+        for expected in [
+            *cause,
+            "headless_browser_interact",
+            "html_path",
+            "ArrowDown",
+            "wait",
+            "screenshot",
+            "eval_js",
+        ] {
+            assert!(error.contains(expected), "{error}");
+        }
+    }
 }

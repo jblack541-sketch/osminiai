@@ -73,10 +73,22 @@ pub struct AgentTaskState {
     pub snapshot_taken: bool,
     pub max_steps: u32,
     pub max_calls_per_provider: Option<u32>,
+    #[serde(default)]
+    pub cap_provider: Option<String>,
+    #[serde(default)]
+    pub capped_calls: u32,
+    #[serde(default)]
+    pub adapter_results: Vec<Value>,
     pub min_context_tokens: usize,
     pub pending_check: bool,
 }
 impl AgentTaskState {
+    pub(super) fn cap_reached(&self, id: &str) -> bool {
+        self.cap_provider.as_deref() == Some(id)
+            && self
+                .max_calls_per_provider
+                .is_some_and(|cap| self.capped_calls >= cap)
+    }
     pub fn new(goal: String) -> Self {
         Self {
             goal,
@@ -159,11 +171,12 @@ pub fn build_handoff_packet(
     let mut recent_results = String::from("Last tool results:");
     for record in results {
         recent_results.push_str(&format!("\n{}: ", record.tool));
-        if let Some((end, _)) = record.result.char_indices().nth(800) {
-            recent_results.push_str(&record.result[..end]);
+        let view = model_result(&record.tool, &record.result);
+        if let Some((end, _)) = view.char_indices().nth(800) {
+            recent_results.push_str(&view[..end]);
             recent_results.push_str("... [truncated]");
         } else {
-            recent_results.push_str(&record.result);
+            recent_results.push_str(&view);
         }
     }
     let mut fields = [
@@ -178,6 +191,15 @@ pub fn build_handoff_packet(
     for turn in &s.turns[s.turns.len().saturating_sub(recent)..] {
         // Older runs stored synthetic assistant markers alongside tool results.
         if turn.role != "assistant" || !turn.content.contains("[tools:") {
+            if turn.content.starts_with("Completed adapter_run ") {
+                if let Some((prefix, raw)) = turn.content.split_once(" Result: ") {
+                    m.push(ChatMessage::new(
+                        &turn.role,
+                        format!("{prefix} Result: {}", model_result("adapter_run", raw)),
+                    ));
+                    continue;
+                }
+            }
             m.push(turn.clone());
         }
     }
@@ -282,4 +304,78 @@ pub fn check_drift(
         }
         .into(),
     }
+}
+
+// Keep the adapter envelope in storage. Browser stdout often contains a second JSON document.
+pub(super) fn model_result<'a>(tool: &str, raw: &'a str) -> std::borrow::Cow<'a, str> {
+    if tool != "adapter_run" {
+        return raw.into();
+    }
+    let Ok(mut result) = serde_json::from_str::<Value>(raw) else {
+        return raw.into();
+    };
+    if result["adapter"] != "browser" {
+        return raw.into();
+    }
+    if let Some(payload) = result["stdout"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+    {
+        result["stdout"] = payload;
+    }
+    fn trim(v: &mut Value, envelope: bool) {
+        match v {
+            Value::Object(obj) => obj.retain(|key, value| {
+                if envelope
+                    && (matches!(
+                        key.as_str(),
+                        "args"
+                            | "launch_args"
+                            | "browser_args"
+                            | "binary"
+                            | "snapshot_id"
+                            | "duration_ms"
+                            | "timings"
+                            | "launch_arguments"
+                            | "timestamp"
+                    ) || value == ""
+                        || value.is_null())
+                {
+                    return false;
+                }
+                if key == "console" {
+                    if let Some(rows) = value.as_array_mut() {
+                        rows.retain(|row| {
+                            matches!(
+                                row["level"].as_str(),
+                                None | Some("error" | "assert" | "warning" | "warn")
+                            )
+                        });
+                        rows.sort_by_key(|row| row["level"] != "error");
+                        rows.truncate(3);
+                    }
+                }
+                trim(value, false);
+                true
+            }),
+            Value::Array(items) => {
+                items.truncate(16);
+                items.iter_mut().for_each(|item| trim(item, false));
+            }
+            Value::String(text) => {
+                if let Some((end, _)) = text.char_indices().nth(384) {
+                    text.truncate(end);
+                    text.push('…');
+                }
+            }
+            _ => {}
+        }
+    }
+    trim(&mut result, true);
+    let mut text = result.to_string();
+    if let Some((end, _)) = text.char_indices().nth(4000) {
+        text.truncate(end);
+        text.push_str("… [truncated]");
+    }
+    text.into()
 }

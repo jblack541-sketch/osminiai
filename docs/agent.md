@@ -46,7 +46,7 @@ Every provider uses the same OSminiAI tools. Models have no direct access to the
 - Work in the virtual workspace with `vfs_list`, `vfs_read`, `vfs_write`, `vfs_delete`, `vfs_glob` and `vfs_search`.
 - Save and restore workspace versions with `snapshot_create`, `snapshot_list` and `snapshot_rollback`. Rollback takes a snapshot ID.
 - Discover recipes with `skill_list` and supply input variables to `skill_run`.
-- Use `adapters_list` to discover installed tools for headless OSminiBrowser, Blender and other adapters. Pass the adapter ID, registered action and JSON arguments to `adapter_run`.
+- Use `adapters_list` to discover installed tools for headless OSminiBrowser, Blender and other adapters. Pass the adapter ID, registered action and JSON arguments to `adapter_run`. If the adapter or action is missing or unknown, the error includes available actions and an example. Browser results are shortened for model history and handoffs. The run file (`adapter_results`) and Activity (`agent_tool` events) retain full adapter results.
 - Run a program through `osminiai_exec` with an argument array. OSminiAI enforces session permissions and `NativePolicy`.
 - Save and retrieve information with `memory_put`, `memory_get` and `memory_search`.
 - Write an Activity note with `activity_post`. Use `team_post` for a Team update. If Team is unpaired, Activity explains why the message wasn't sent.
@@ -63,7 +63,9 @@ osminiai agent status RUN_ID
 osminiai agent resume RUN_ID
 ```
 
-Replace `RUN_ID` with the ID shown by `status`. Use `--max-steps 20` to set the step budget (20 by default) and `--max-calls-per-provider 5` to cap calls per provider. Resume gives the job another step budget.
+Replace `RUN_ID` with the ID shown by `status`. Use `--max-steps 20` to set the step budget (20 by default). Resume gives the job another step budget.
+
+For switch testing, `--max-calls-per-provider 5` limits only the first provider the run uses. Add `--cap-provider groq` to limit Groq instead. Use an ID from `agent providers`. Retries and goal checks count toward the limit. Resume keeps the selected provider and its used call count. Other providers keep their normal quotas.
 
 Writes stay in the VFS during the run. After successful completion, `osminiai agent run --out-dir <dest>` exports the entire default workspace, including pre-existing files. Use `osminiai agent export <dest>` to copy the current workspace independently, including after a resume. Choose an empty directory. Matching files are replaced and unrelated files remain. Export rejects parent traversal and destination symlinks.
 
