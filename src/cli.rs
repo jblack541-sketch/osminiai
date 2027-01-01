@@ -1214,6 +1214,19 @@ async fn dispatch(cli: Cli, home: PathBuf, code: &mut i32) -> osminiai::Result<(
             Ok(())
         }
         Commands::Skills { action } => {
+            if !cli.memory_only && cli.mount_ro.is_empty() {
+                if let SkillCmd::Run {
+                    name,
+                    vars,
+                    dry_run,
+                } = &action
+                {
+                    if let Some(url) = crate::companion::discovery::running_app_url_for_home(&home)
+                    {
+                        return forward_skill(&url, &cli.session, name, vars, *dry_run).await;
+                    }
+                }
+            }
             let kernel = boot(&home, cli.memory_only, &cli.session, &cli.mount_ro).await?;
             handle_skills(&kernel, &cli.session, action).await
         }
@@ -1838,6 +1851,66 @@ async fn handle_tools(kernel: &Kernel, action: ToolCmd) -> osminiai::Result<()> 
     Ok(())
 }
 
+fn skill_vars(
+    vars: &[String],
+) -> osminiai::Result<std::collections::BTreeMap<String, serde_json::Value>> {
+    vars.iter()
+        .map(|raw| osminiai::skills::parse_var_flag(raw))
+        .collect()
+}
+
+async fn forward_skill(
+    url: &str,
+    session: &str,
+    name: &str,
+    vars: &[String],
+    dry_run: bool,
+) -> osminiai::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        result: Option<osminiai::skills::SkillRunResult>,
+        error: Option<String>,
+    }
+
+    let vars = skill_vars(vars)?;
+    osminiai::skills::validate_skill_name(name)?;
+    // AI steps can take minutes. Never replay a POST, even if its reply is lost.
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()?
+        .post(format!("{url}/v1/skills/{name}/run"))
+        .json(&serde_json::json!({"session":session,"ensure_session":true,"vars":vars,"dry_run":dry_run}))
+        .send().await?;
+    let status = response.status();
+    let reply: Reply = response.json().await?;
+    if let Some(error) = reply.error {
+        return Err(osminiai::OsMiniError::Other(error));
+    }
+    match reply.result {
+        Some(result) if status.is_success() => print_skill_result(name, result),
+        _ => Err(osminiai::OsMiniError::Other(format!(
+            "Unexpected skill response ({status})"
+        ))),
+    }
+}
+
+fn print_skill_result(
+    name: &str,
+    result: osminiai::skills::SkillRunResult,
+) -> osminiai::Result<()> {
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    if !result.ok {
+        return Err(osminiai::OsMiniError::Other(
+            result
+                .error
+                .unwrap_or_else(|| format!("skill {name} failed")),
+        ));
+    }
+    Ok(())
+}
+
 async fn handle_skills(kernel: &Kernel, session: &str, action: SkillCmd) -> osminiai::Result<()> {
     match action {
         SkillCmd::List => {
@@ -1867,20 +1940,10 @@ async fn handle_skills(kernel: &Kernel, session: &str, action: SkillCmd) -> osmi
             vars,
             dry_run,
         } => {
-            let mut parsed = std::collections::BTreeMap::new();
-            for raw in vars {
-                let (key, value) = osminiai::skills::parse_var_flag(&raw)?;
-                parsed.insert(key, value);
-            }
-            let result = kernel.skills_run(session, &name, parsed, dry_run).await?;
-            println!("{}", serde_json::to_string_pretty(&result)?);
-            if !result.ok {
-                return Err(osminiai::OsMiniError::Other(
-                    result
-                        .error
-                        .unwrap_or_else(|| format!("skill {name} failed")),
-                ));
-            }
+            let result = kernel
+                .skills_run(session, &name, skill_vars(&vars)?, dry_run)
+                .await?;
+            print_skill_result(&name, result)?;
         }
         SkillCmd::Import {
             path,

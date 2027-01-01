@@ -77,6 +77,8 @@ pub struct DemoBody {
 
 #[derive(Debug, Deserialize)]
 pub struct SkillRunBody {
+    #[serde(default)]
+    pub ensure_session: bool,
     pub session: Option<String>,
     #[serde(default)]
     pub vars: Value,
@@ -487,6 +489,14 @@ pub async fn skills_run(
         Ok(vars) => vars,
         Err(err) => return api_error(err),
     };
+    if body.ensure_session {
+        if let Err(err) = state
+            .kernel
+            .ensure_session(&session, crate::config::Capabilities::all())
+        {
+            return api_error(err);
+        }
+    }
     match state
         .kernel
         .skills_run(&session, &name, vars, body.dry_run)

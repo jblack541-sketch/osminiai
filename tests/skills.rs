@@ -849,3 +849,88 @@ async fn http_and_mcp_skills_import_export() {
         .unwrap();
     assert_eq!(exported["result"]["isError"], false);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_skills_run_locally_then_forward_to_live_activity() {
+    let (home, kernel) = boot().await;
+    let user = tempdir().unwrap();
+    fs::write(
+        home.path().join("agent_providers.json"),
+        r#"{"local":{"policy":"never"}}"#,
+    )
+    .unwrap();
+    kernel.skills_save_json(write_note_skill()).unwrap();
+    kernel.skills_save_json(r#"{
+        "name":"choose","description":"Choose a model",
+        "steps":[{"id":"choose","action":"ai","args":{"task":"debug rust code","bot":"Helper","pick_only":true}}]
+    }"#).unwrap();
+    let run = |session: &str, args: &[&str]| {
+        Command::new(bin())
+            .env("OSMINIAI_USER_DIR", user.path())
+            .arg("--home")
+            .arg(home.path())
+            .args(["--session", session, "skills", "run"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let picks = || {
+        kernel
+            .activity_recent(50)
+            .iter()
+            .filter(|e| {
+                e.detail["bot"] == "Helper"
+                    && e.message.starts_with("Picked Kilo AI Gateway (free)")
+            })
+            .count()
+    };
+    let local = run("custom", &["choose"]);
+    assert!(local.status.success(), "{local:?}");
+    assert_eq!(picks(), 0);
+    let url = spawn_server(kernel.clone()).await;
+    fs::write(
+        home.path().join("desktop.json"),
+        json!({"url":url,"pid":std::process::id(),"home":home.path()}).to_string(),
+    )
+    .unwrap();
+    let live = run("custom", &["choose"]);
+    assert!(live.status.success(), "{live:?}");
+    assert_eq!(picks(), 1);
+    for output in [local, live] {
+        let result: osminiai::skills::SkillRunResult =
+            serde_json::from_slice(&output.stdout).unwrap();
+        assert!(result.ok);
+        assert_eq!(result.session, "custom");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim_end(),
+            serde_json::to_string_pretty(&result).unwrap()
+        );
+    }
+    let dry = run(
+        "custom",
+        &[
+            "write-note",
+            "--var",
+            "title=test",
+            "--var",
+            "body=01=x",
+            "--dry-run",
+        ],
+    );
+    assert!(dry.status.success(), "{dry:?}");
+    let result: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(result["dry_run"], true);
+    assert_eq!(result["inputs"], json!({"title":"test","body":"01=x"}));
+    // A local retry would have full permissions and incorrectly succeed.
+    kernel
+        .create_session(Some("ro"), "reader", Capabilities::read_only())
+        .unwrap();
+    let failed = run("ro", &["write-note", "--var", "title=denied"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let result: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(result["ok"], false);
+    assert_eq!(
+        String::from_utf8(failed.stderr).unwrap().trim_end(),
+        format!("osminiai: {}", result["error"].as_str().unwrap())
+    );
+}

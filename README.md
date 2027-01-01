@@ -1195,6 +1195,8 @@ Steps call OSminiAI's own tools: `vfs_read`, `vfs_write`, `snapshot`, `http_fetc
 
 You can import one skill JSON file, a bundle (`{ "version": 1, "skills": [ ... ] }` or a top-level array), or a folder of JSON files. Existing skills are skipped unless you pass `--overwrite`. `--dry-run` previews the import without writing files.
 
+When the app is running for the same home, `osminiai skills run` uses its session and host settings so model picks appear in the live Activity feed. Without a running app, or with `--memory-only` or `--mount-ro`, the CLI runs locally. If a forwarded request fails, the CLI reports the error without retrying the skill locally.
+
 Four example recipes ship in `skills/`:
 
 - `page-snapshot` captures a web page screenshot and writes a short metadata file
