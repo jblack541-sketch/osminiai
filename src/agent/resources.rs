@@ -114,6 +114,60 @@ pub fn evaluate_local_routing(
     kind: StepKind,
     min: usize,
 ) -> LocalDecision {
+    evaluate_loaded(s, c, models, kind, min, &[])
+}
+
+#[derive(Deserialize)]
+pub(super) struct LoadedModel {
+    name: String,
+    size: u64,
+    size_vram: u64,
+    context_length: Option<usize>,
+}
+
+impl LoadedModel {
+    fn reusable(&self, model: &InstalledLocalModel, min: usize) -> bool {
+        // Ollama's runtime size includes both GPU and host allocations.
+        let ram = self.size.saturating_sub(self.size_vram);
+        model.provider_id == "ollama"
+            && model.name == self.name
+            && self.size_vram <= self.size
+            && (ram > 0 || self.size_vram > 0)
+            && self.context_length.is_none_or(|n| n >= min)
+    }
+}
+
+pub(super) async fn loaded_models(base: &str) -> Option<Vec<LoadedModel>> {
+    let base = base.trim_end_matches('/').trim_end_matches("/v1");
+    let data = local_client()?
+        .get(format!("{base}/api/ps"))
+        .timeout(Duration::from_millis(750))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json::<Value>()
+        .await
+        .ok()?;
+    Some(
+        data["models"]
+            .as_array()?
+            .iter()
+            .filter_map(|m| serde_json::from_value(m.clone()).ok())
+            .collect(),
+    )
+}
+
+pub(super) fn evaluate_loaded(
+    s: &ResourceSnapshot,
+    c: &LocalSettings,
+    models: &[InstalledLocalModel],
+    kind: StepKind,
+    min: usize,
+    loaded: &[LoadedModel],
+) -> LocalDecision {
+    let reusable = |m: &InstalledLocalModel| loaded.iter().any(|l| l.reusable(m, min));
     let online = |why: &str, fallback| LocalDecision {
         prefer_local: false,
         allow_local_fallback: fallback,
@@ -136,14 +190,19 @@ pub fn evaluate_local_routing(
             m.context_tokens.is_none_or(|n| n >= min)
                 && free
                     .and_then(|n| n.checked_sub(reserve))
-                    .is_some_and(|n| size(m) <= n)
+                    .is_some_and(|n| reusable(m) || size(m) <= n)
         })
-        .max_by_key(|m| match kind {
-            StepKind::Code => {
-                let name = m.name.to_ascii_lowercase();
-                (name.contains("code") || name.contains("coding"), size(m))
-            }
-            _ => (false, u64::MAX - size(m)),
+        .max_by_key(|m| {
+            (
+                reusable(m),
+                match kind {
+                    StepKind::Code => {
+                        let name = m.name.to_ascii_lowercase();
+                        (name.contains("code") || name.contains("coding"), size(m))
+                    }
+                    _ => (false, u64::MAX - size(m)),
+                },
+            )
         });
     if c.policy == LocalPolicy::Idle {
         if let Some((why, fallback)) = s.busy(c) {
@@ -199,13 +258,17 @@ pub async fn discover_installed_local_models() -> Vec<InstalledLocalModel> {
     discover(&providers::defaults()).await
 }
 
-pub(super) async fn discover(ps: &[providers::Provider]) -> Vec<InstalledLocalModel> {
-    let Ok(client) = reqwest::Client::builder()
+fn local_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(1500))
         .build()
-    else {
+        .ok()
+}
+
+pub(super) async fn discover(ps: &[providers::Provider]) -> Vec<InstalledLocalModel> {
+    let Some(client) = local_client() else {
         return vec![];
     };
     let mut models = vec![];
@@ -415,9 +478,49 @@ mod system {
         System::{
             Diagnostics::ToolHelp::*,
             SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-            Threading::GetSystemTimes,
+            Threading::{GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
         },
     };
+    fn python_runs_comfyui(pid: u32) -> bool {
+        use windows_sys::{
+            Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation},
+            Win32::Foundation::UNICODE_STRING,
+        };
+        // Room for the maximum Windows command line plus an aligned UNICODE_STRING.
+        let mut buf = vec![0usize; 65536 / std::mem::size_of::<usize>() + 2];
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let status = NtQueryInformationProcess(
+                handle,
+                ProcessCommandLineInformation,
+                buf.as_mut_ptr().cast(),
+                std::mem::size_of_val(buf.as_slice()) as u32,
+                std::ptr::null_mut(),
+            );
+            CloseHandle(handle);
+            if status < 0 {
+                return false;
+            }
+            let cmd = &*buf.as_ptr().cast::<UNICODE_STRING>();
+            let range = buf.as_ptr_range();
+            let start = cmd.Buffer as usize;
+            if start < range.start as usize
+                || start.saturating_add(cmd.Length as usize) > range.end as usize
+                || !cmd.Buffer.is_aligned()
+            {
+                return false;
+            }
+            String::from_utf16_lossy(std::slice::from_raw_parts(
+                cmd.Buffer,
+                cmd.Length as usize / 2,
+            ))
+            .to_ascii_lowercase()
+            .contains("comfyui")
+        }
+    }
     pub fn cpu() -> Option<(u64, u64)> {
         let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
         unsafe {
@@ -451,7 +554,13 @@ mod system {
                     .iter()
                     .position(|&x| x == 0)
                     .unwrap_or(entry.szExeFile.len());
-                process(s, extra, &String::from_utf16_lossy(&entry.szExeFile[..len]));
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                process(s, extra, &exe);
+                if exe.to_ascii_lowercase().starts_with("python")
+                    && python_runs_comfyui(entry.th32ProcessID)
+                {
+                    process(s, extra, "ComfyUI");
+                }
                 ok = Process32NextW(snapshot, &mut entry);
             }
             CloseHandle(snapshot);
@@ -486,6 +595,35 @@ mod tests {
         })
         .collect()
     }
+    #[test]
+    fn reuse_split_model_without_crediting_other_models() {
+        let loaded = [LoadedModel {
+            name: "local-coder:9b".into(),
+            size: 6_926_672_849,
+            size_vram: 5_794_556_801,
+            context_length: Some(8192),
+        }];
+        let choose = |s: &ResourceSnapshot, models: &[InstalledLocalModel], min| {
+            evaluate_loaded(
+                s,
+                &LocalSettings::default(),
+                models,
+                StepKind::Short,
+                min,
+                &loaded,
+            )
+            .selected_model
+        };
+        let mut s = idle();
+        let mut models = models();
+        assert_eq!(choose(&s, &models, 1000).unwrap().name, loaded[0].name);
+        s.vram_free_mb = Some(770);
+        assert!(choose(&s, &models, 1000).is_some());
+        assert!(choose(&s, &models, 9000).is_none());
+        models[0].provider_id = "lmstudio".into();
+        assert!(choose(&s, &models, 1000).is_none());
+    }
+
     #[test]
     fn gpu_fit_and_step_preferences() {
         let mut s = idle();

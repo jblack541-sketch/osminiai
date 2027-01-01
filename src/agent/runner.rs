@@ -639,6 +639,7 @@ fn step_kind(s: &AgentTaskState, summarized: bool) -> StepKind {
 fn route_local(
     eligible: &mut Vec<(usize, &Provider)>,
     snapshot: &ResourceSnapshot,
+    loaded: &[LoadedModel],
     settings: &LocalSettings,
     models: &[InstalledLocalModel],
     kind: StepKind,
@@ -653,7 +654,7 @@ fn route_local(
         })
         .cloned()
         .collect();
-    let mut decision = evaluate_local_routing(snapshot, settings, &available, kind, min);
+    let mut decision = evaluate_loaded(snapshot, settings, &available, kind, min, loaded);
     let compatible = |m: &&InstalledLocalModel| m.context_tokens.is_none_or(|n| n >= min);
     eligible.retain(|(_, p)| {
         !p.is_local
@@ -718,6 +719,7 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
         }
     }
     apply_models(&mut ps, &models);
+    let mut last_local: Option<std::time::Instant> = None;
     let mut last_decision = String::new();
     if s.progress {
         if let Some(tip) = key_tip(&ps) {
@@ -766,20 +768,53 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
             .collect();
         let mut chosen = None;
         if has_local {
-            let snapshot = if settings.local.policy == LocalPolicy::Never {
-                ResourceSnapshot::default()
-            } else if let Some(probe) = &c.resource_probe {
-                probe()
-            } else {
-                let names = settings.local.heavy_app_names.clone();
-                tokio::task::spawn_blocking(move || probe_with_names(&names))
-                    .await
-                    .map_err(|e| OsMiniError::Message(e.to_string()))?
+            let sample = || async {
+                Ok::<_, OsMiniError>(if settings.local.policy == LocalPolicy::Never {
+                    ResourceSnapshot::default()
+                } else if let Some(probe) = &c.resource_probe {
+                    probe()
+                } else {
+                    let names = settings.local.heavy_app_names.clone();
+                    tokio::task::spawn_blocking(move || probe_with_names(&names))
+                        .await
+                        .map_err(|e| OsMiniError::Message(e.to_string()))?
+                })
             };
+            let mut snapshot = sample().await?;
+            let cfg = &settings.local;
+            if cfg.policy == LocalPolicy::Idle
+                && snapshot.heavy_apps.is_empty()
+                && last_local.is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+                && (snapshot
+                    .gpu_util_pct
+                    .is_some_and(|n| n > cfg.max_gpu_util_pct)
+                    || snapshot
+                        .cpu_util_pct
+                        .is_some_and(|n| n > cfg.max_cpu_util_pct))
+            {
+                // Let the utilization sampling window clear once after inference.
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                let next = sample().await?;
+                snapshot = ResourceSnapshot {
+                    gpu_util_pct: next.gpu_util_pct.or(snapshot.gpu_util_pct),
+                    cpu_util_pct: next.cpu_util_pct.or(snapshot.cpu_util_pct),
+                    ..next
+                };
+            }
+            let mut loaded = vec![];
+            if cfg.policy != LocalPolicy::Never && snapshot.heavy_apps.is_empty() {
+                if let Some((_, p)) = eligible
+                    .iter()
+                    .find(|(_, p)| p.is_local && p.id == "ollama")
+                {
+                    loaded = loaded_models(&p.base_url).await.unwrap_or_default();
+                }
+            }
             let kind = step_kind(s, summarized);
             let decision = route_local(
                 &mut eligible,
                 &snapshot,
+                &loaded,
                 &settings.local,
                 &models,
                 kind,
@@ -922,6 +957,7 @@ async fn drive(k: &Kernel, s: &mut AgentTaskState, c: RunConfig) -> Result<()> {
                 Some(send) => Ok(send(p, &body)),
                 None => request(&client, p, &body).await,
             };
+            last_local = p.is_local.then(std::time::Instant::now);
             let result = response.unwrap_or((0, None, Value::Null));
             // Only normal steps carry schemas. The compact retry cannot retry again.
             if result.0 != 413

@@ -38,7 +38,9 @@ Auto Agent discovers installed Ollama and LM Studio models at the start of a job
 - **Prefer local always** puts local models first even when the PC is busy.
 - **Never** excludes local models. Unchecking **Use local models when my PC is idle** selects this option.
 
-On NVIDIA systems the model size plus 512 MB must fit in free VRAM for an idle recommendation. Without GPU readings, the agent checks available RAM with 1024 MB reserved. Unknown sizes count as 4096 MB. Coding steps favor coding models and larger models, while short tasks and summaries favor smaller ones. Known context limits and saved model choices are respected. If no model fits, an idle PC can still use local inference as a last resort.
+After a local call, if CPU or GPU use exceeds the idle threshold within three seconds, the agent waits one second and samples again once. A detected heavy app skips the wait. On Windows the agent also checks accessible Python command lines for ComfyUI using native APIs. The dashboard shows raw readings.
+
+For a cold start on NVIDIA systems the model size plus 512 MB must fit in free VRAM for an idle recommendation. Without GPU readings, the agent checks available RAM with 1024 MB reserved. Unknown sizes count as 4096 MB. Coding steps favor coding models and larger models, while short tasks and summaries favor smaller ones. Before routing, the agent checks the configured Ollama server’s `/api/ps` endpoint directly with a 750 ms timeout. It prefers a matching loaded model with enough context and counts its existing GPU and host allocations as already reserved. Free memory must still cover the headroom. If the check fails, normal cold-start estimates apply. Known context limits and saved model choices are respected. If no model fits, an idle PC can still use local inference as a last resort.
 
 To tune the defaults, edit the `local` object in `agent_providers.json` or POST a partial update to `/api/agent/providers/settings`.
 

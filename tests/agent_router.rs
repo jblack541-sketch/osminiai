@@ -656,7 +656,7 @@ async fn malformed_browser_calls_show_recovery_steps() {
 #[tokio::test]
 async fn local_order_adapts_and_busy_gpu_prevents_fallback() {
     for scenario in [
-        "idle", "busy", "switch", "cpu", "excluded", "pinned", "never",
+        "idle", "busy", "switch", "reuse", "heavy", "cpu", "excluded", "pinned", "never",
     ] {
         let home = tempfile::tempdir().unwrap();
         let k = Arc::new(
@@ -665,6 +665,24 @@ async fn local_order_adapts_and_busy_gpu_prevents_fallback() {
                 .unwrap(),
         );
         let mut local = defaults().into_iter().find(|p| p.id == "ollama").unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        local.base_url = format!("http://{}/custom/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let ps = move || async move {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return axum::Json(json!({"models": []}));
+                }
+                axum::Json(json!({"models": [{
+                    "name": "coder:9b",
+                    "size": 6_926_672_849u64,
+                    "size_vram": 5_794_556_801u64
+                }]}))
+            };
+            let app = axum::Router::new().route("/custom/api/ps", axum::routing::get(ps));
+            axum::serve(listener, app).await.unwrap();
+        });
         if scenario == "pinned" {
             local.model = "tiny".into()
         }
@@ -701,11 +719,27 @@ async fn local_order_adapts_and_busy_gpu_prevents_fallback() {
                         .collect(),
                 ),
                 resource_probe: Some(Arc::new(move || {
+                    let sample = probes.fetch_add(1, Ordering::SeqCst);
                     let busy = matches!(scenario, "busy" | "excluded")
-                        || scenario == "switch" && probes.fetch_add(1, Ordering::SeqCst) > 0;
+                        || scenario == "switch" && sample > 0;
                     ResourceSnapshot {
-                        gpu_util_pct: Some(if busy { 85 } else { 18 }),
-                        vram_free_mb: Some(7000),
+                        gpu_util_pct: Some(if busy {
+                            85
+                        } else if scenario == "reuse" && sample == 1 {
+                            64
+                        } else {
+                            18
+                        }),
+                        vram_free_mb: Some(if scenario == "reuse" && sample > 0 {
+                            770
+                        } else {
+                            7000
+                        }),
+                        heavy_apps: if scenario == "heavy" && sample > 0 {
+                            vec!["ComfyUI".into()]
+                        } else {
+                            vec![]
+                        },
                         cpu_util_pct: Some(if scenario == "cpu" { 90 } else { 20 }),
                         ..Default::default()
                     }
@@ -730,7 +764,9 @@ async fn local_order_adapts_and_busy_gpu_prevents_fallback() {
                                 "coder:9b"
                             }
                         );
-                        if scenario == "switch" {
+                        if matches!(scenario, "switch" | "heavy")
+                            || scenario == "reuse" && log.lock().unwrap().len() == 1
+                        {
                             json!({"action":"vfs_write","path":"test.txt","content":"ok"})
                         } else {
                             json!({"action":"finish","answer":"ok"})
@@ -749,9 +785,14 @@ async fn local_order_adapts_and_busy_gpu_prevents_fallback() {
         )
         .await
         .unwrap();
+        server.abort();
+        if scenario == "never" {
+            assert_eq!(requests.load(Ordering::SeqCst), 0);
+        }
         let expected = match scenario {
+            "reuse" => vec!["ollama", "ollama"],
             "idle" | "pinned" => vec!["ollama"],
-            "switch" => vec!["ollama", "mock1", "mock1"],
+            "switch" | "heavy" => vec!["ollama", "mock1", "mock1"],
             "cpu" => vec!["mock1", "ollama", "ollama"],
             _ => vec!["mock1"],
         };
