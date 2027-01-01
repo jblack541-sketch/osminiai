@@ -1,0 +1,83 @@
+name: release-cache
+
+# Release tags can read caches from main, but not caches saved by another tag.
+# Populate dependency caches on main so the next release can reuse them.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/config.toml
+      - .github/workflows/release.yml
+      - .github/workflows/release-cache.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-cache-main
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  warm:
+    if: github.repository == 'jblack541-sketch/osminiai' && github.ref == 'refs/heads/main'
+    name: warm-${{ matrix.id }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: release-linux-x86_64-test
+            os: ubuntu-24.04
+            linux-gui: false
+            command: |
+              rustup target add x86_64-unknown-linux-gnu
+              RUSTFLAGS="-D warnings" cargo test --locked --all-targets --no-run
+          - id: release-linux-x86_64-package
+            os: ubuntu-24.04
+            linux-gui: true
+            command: |
+              cargo build --release --locked --bin osminiai --target x86_64-unknown-linux-gnu
+              cargo build --release --locked --bin osminiai-desktop --features desktop-gui --target x86_64-unknown-linux-gnu
+          - id: release-windows-x86_64-check
+            os: windows-latest
+            linux-gui: false
+            command: cargo check --locked --all-targets --features desktop-gui
+          - id: release-windows-x86_64-test
+            os: windows-latest
+            linux-gui: false
+            command: cargo test --locked --all-targets --no-run
+          - id: release-windows-x86_64-package
+            os: windows-latest
+            linux-gui: false
+            command: cargo build --release --locked --bins --features desktop-gui --target x86_64-pc-windows-msvc
+          - id: release-linux-arm64-package
+            os: ubuntu-24.04-arm
+            linux-gui: true
+            command: |
+              cargo build --release --locked --bin osminiai --target aarch64-unknown-linux-gnu
+              cargo build --release --locked --bin osminiai-desktop --features desktop-gui --target aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Restore Rust dependency cache
+        id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.id }}
+          cache-bin: false
+      - name: Install Linux desktop build dependencies
+        if: steps.cache.outputs.cache-hit != 'true' && matrix.linux-gui
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config
+      - name: Build dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: ${{ matrix.command }}

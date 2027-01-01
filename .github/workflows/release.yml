@@ -76,6 +76,38 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+  linux-test:
+    name: linux-x86_64-test
+    needs: [validate]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+      - name: Verify Cargo.toml version matches release tag
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [ "$CARGO_VER" != "$RELEASE_VERSION" ]; then
+            echo "Cargo.toml version ('$CARGO_VER') does not match release tag version ('$RELEASE_VERSION')." >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Restore Rust dependency cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux-x86_64-test
+          cache-bin: false
+          # Tags cannot share caches with later tags; main is the common source.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test
+        run: |
+          rustup target add x86_64-unknown-linux-gnu
+          RUSTFLAGS="-D warnings" cargo test --locked --all-targets
+
   linux:
     name: linux-x86_64
     needs: [validate]
@@ -96,10 +128,13 @@ jobs:
             exit 1
           fi
       - uses: dtolnay/rust-toolchain@stable
-      - name: Test
-        run: |
-          rustup target add x86_64-unknown-linux-gnu
-          RUSTFLAGS="-D warnings" cargo test --locked --all-targets
+      - name: Restore Rust dependency cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux-x86_64-package
+          cache-bin: false
+          # Tags cannot share caches with later tags; main is the common source.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch pinned OSminiBrowser and VROOOM
         shell: bash
         run: |
@@ -148,6 +183,66 @@ jobs:
             dist/releases/SHA256SUMS.txt
           if-no-files-found: error
 
+  windows-check:
+    name: windows-x86_64-check
+    needs: [validate]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+      - name: Verify Cargo.toml version matches release tag
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [ "$CARGO_VER" != "$RELEASE_VERSION" ]; then
+            echo "Cargo.toml version ('$CARGO_VER') does not match release tag version ('$RELEASE_VERSION')." >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Restore Rust dependency cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows-x86_64-check
+          cache-bin: false
+          # Tags cannot share caches with later tags; main is the common source.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Cross-platform check
+        run: cargo check --locked --all-targets --features desktop-gui
+
+  windows-test:
+    name: windows-x86_64-test
+    needs: [validate]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.validate.outputs.tag }}
+      - name: Verify Cargo.toml version matches release tag
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [ "$CARGO_VER" != "$RELEASE_VERSION" ]; then
+            echo "Cargo.toml version ('$CARGO_VER') does not match release tag version ('$RELEASE_VERSION')." >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Restore Rust dependency cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows-x86_64-test
+          cache-bin: false
+          # Tags cannot share caches with later tags; main is the common source.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run Windows tests
+        run: cargo test --locked --all-targets
+
   windows:
     name: windows-x86_64
     needs: [validate]
@@ -168,10 +263,13 @@ jobs:
             exit 1
           fi
       - uses: dtolnay/rust-toolchain@stable
-      - name: Cross-platform check
-        run: cargo check --locked --all-targets --features desktop-gui
-      - name: Run Windows tests
-        run: cargo test --locked --all-targets
+      - name: Restore Rust dependency cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows-x86_64-package
+          cache-bin: false
+          # Tags cannot share caches with later tags; main is the common source.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch pinned browser
         shell: bash
         run: |
@@ -221,6 +319,13 @@ jobs:
             exit 1
           fi
       - uses: dtolnay/rust-toolchain@stable
+      - name: Restore Rust dependency cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux-arm64-package
+          cache-bin: false
+          # Tags cannot share caches with later tags; main is the common source.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch pinned ARM64 OSminiBrowser and VROOOM
         shell: bash
         run: |
@@ -551,7 +656,7 @@ jobs:
 
   publish:
     name: publish
-    needs: [validate, linux, windows, linux-arm64, android-mini]
+    needs: [validate, linux, linux-test, windows, windows-test, windows-check, linux-arm64, android-mini]
     permissions:
       contents: write
     runs-on: ubuntu-24.04
@@ -559,7 +664,10 @@ jobs:
       github.repository == 'jblack541-sketch/osminiai' &&
       needs.validate.result == 'success' &&
       needs.linux.result == 'success' &&
+      needs.linux-test.result == 'success' &&
       needs.windows.result == 'success' &&
+      needs.windows-test.result == 'success' &&
+      needs.windows-check.result == 'success' &&
       needs.linux-arm64.result == 'success' &&
       needs.android-mini.result == 'success'
     steps:

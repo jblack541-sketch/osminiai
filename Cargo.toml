@@ -120,5 +120,10 @@ codegen-units = 1
 opt-level = 3
 strip = true
 
+# Development and test builds prioritize compile time. Release builds are unchanged.
 [profile.dev]
-opt-level = 1
+opt-level = 0
+debug = 0
+
+[profile.test]
+debug = 0
