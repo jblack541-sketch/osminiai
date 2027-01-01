@@ -731,9 +731,9 @@ async fn local_order_adapts_and_busy_gpu_prevents_fallback() {
                             18
                         }),
                         vram_free_mb: Some(if scenario == "reuse" && sample > 0 {
-                            770
+                            1700
                         } else {
-                            7000
+                            7300
                         }),
                         heavy_apps: if scenario == "heavy" && sample > 0 {
                             vec!["ComfyUI".into()]
@@ -843,7 +843,7 @@ async fn cli_forwards_to_dashboard_and_exports() {
             get(|| async { Json(json!({"models":[{"name":"test","size":1048576}]})) }),
         )
         .route(
-            "/v1/chat/completions",
+            "/api/chat",
             post(move |Json(body): Json<Value>| {
                 let blocked = blocked.clone();
                 async move {
@@ -858,7 +858,7 @@ async fn cli_forwards_to_dashboard_and_exports() {
                     } else {
                         json!({"action":"finish","answer":"done"})
                     };
-                    Json(json!({"choices":[{"message":{"content":msg.to_string()}}]}))
+                    Json(json!({"message":{"content":msg.to_string()}}))
                 }
             }),
         );
@@ -1130,4 +1130,154 @@ async fn repeated_false_finishes_try_another_free_provider() {
     assert_eq!(state.status, Status::Completed, "{:?}", state.events);
     assert_eq!(state.step_count, 5);
     assert_eq!(state.current_provider.as_deref(), Some("mock2"));
+}
+
+#[tokio::test]
+async fn ollama_native_across_jobs_and_context_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = Arc::new(
+        Kernel::boot(KernelConfig::new(dir.path().into()))
+            .await
+            .unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut local = defaults().into_iter().find(|p| p.id == "ollama").unwrap();
+    local.base_url = format!("http://{}/prefix/v1/", listener.local_addr().unwrap());
+    local.key = "secret".into();
+    let mut online = mock(1);
+    online.base_url = local.base_url.clone();
+    use axum::{http::HeaderMap, routing::post, Json, Router};
+    async fn chat(h: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+        assert_eq!(h["authorization"], "Bearer secret");
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["options"], json!({"num_ctx":8192,"num_predict":4096}));
+        assert!(body["tools"].is_array());
+        Json(json!({
+            "message":{"role":"assistant","content":"","tool_calls":[
+                {"function":{"name":"finish","arguments":{"answer":"done"}}}
+            ]},
+            "prompt_eval_count":123,"eval_count":12
+        }))
+    }
+    let warm = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let resident = warm.clone();
+    let app = Router::new().route("/prefix/api/ps",axum::routing::get(move || {
+        let loaded = resident.load(Ordering::SeqCst);
+        async move {
+            if loaded {
+                Json(json!({"models":[{"name":"coder","size":5647431104u64,"size_vram":5647431104u64,"context_length":8192}]}))
+            } else { Json(json!({"models":[]})) }
+        }
+    })).route("/prefix/api/chat", post(chat)).route(
+        "/prefix/v1/chat/completions",
+        post(|| async {
+            let reply = json!({"action":"finish","answer":"online"});
+            Json(json!({"choices":[{"message":{"content":reply.to_string()}}]}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for scenario in [
+        "first", "settling", "heavy", "disabled", "expired", "overflow", "alone",
+    ] {
+        if scenario == "disabled" || scenario == "expired" {
+            let seconds = if scenario == "disabled" { 0 } else { 18 };
+            std::fs::write(
+                dir.path().join("agent_providers.json"),
+                json!({"local":{"settling_seconds":seconds}}).to_string(),
+            )
+            .unwrap();
+        }
+        if scenario == "expired" {
+            std::fs::write(dir.path().join("agent_local_end.json"), "1").unwrap();
+        }
+        warm.store(scenario != "first", Ordering::SeqCst);
+        let samples = Arc::new(AtomicUsize::new(0));
+        let count = samples.clone();
+        let state = run_agent_job(
+            k.clone(),
+            RunConfig {
+                goal: if matches!(scenario, "overflow" | "alone") {
+                    "x".repeat(20000)
+                } else {
+                    "Finish".into()
+                },
+                providers: Some(if scenario == "alone" {
+                    vec![local.clone()]
+                } else {
+                    vec![local.clone(), online.clone()]
+                }),
+                installed_models: Some(vec![InstalledLocalModel {
+                    provider_id: "ollama".into(),
+                    name: "coder".into(),
+                    size_mb: Some(6248),
+                    context_tokens: None,
+                }]),
+                resource_probe: Some(Arc::new(move || {
+                    let i = count.fetch_add(1, Ordering::SeqCst);
+                    ResourceSnapshot {
+                        gpu_util_pct: Some(
+                            if matches!(scenario, "settling" | "heavy" | "disabled" | "expired")
+                                && i == 0
+                            {
+                                39
+                            } else if scenario == "settling" {
+                                30
+                            } else {
+                                0
+                            },
+                        ),
+                        heavy_apps: if scenario == "heavy" {
+                            vec!["Blender".into()]
+                        } else {
+                            vec![]
+                        },
+                        vram_free_mb: Some(match scenario {
+                            "first" => 7290,
+                            "settling" => 256,
+                            "overflow" | "alone" => 544,
+                            _ => 965,
+                        }),
+                        ..Default::default()
+                    }
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        if scenario == "overflow" {
+            assert!(state
+                .events
+                .iter()
+                .any(|e| e.message.contains("Ollama cannot fit")));
+            assert!(!state
+                .events
+                .iter()
+                .any(|e| e.message.contains("using local Ollama")));
+        }
+        if scenario == "alone" {
+            assert_eq!(state.status, Status::Failed);
+            assert!(state.error.unwrap().contains("cannot fit"));
+            continue;
+        }
+        assert_eq!(
+            state.status,
+            Status::Completed,
+            "{scenario} {:?}",
+            state.error
+        );
+        assert_eq!(
+            state.current_provider.unwrap(),
+            if matches!(scenario, "first" | "settling") {
+                "ollama"
+            } else {
+                "mock1"
+            },
+            "{scenario}"
+        );
+        if matches!(scenario, "heavy" | "disabled" | "expired") {
+            assert_eq!(samples.load(Ordering::SeqCst), 1)
+        }
+    }
+    server.abort();
 }

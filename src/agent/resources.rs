@@ -27,6 +27,7 @@ pub enum LocalPolicy {
 #[serde(default)]
 pub struct LocalSettings {
     pub policy: LocalPolicy,
+    pub settling_seconds: u64,
     pub max_gpu_util_pct: u32,
     pub max_cpu_util_pct: u32,
     pub min_free_ram_mb: u64,
@@ -37,6 +38,7 @@ impl Default for LocalSettings {
     fn default() -> Self {
         Self {
             policy: LocalPolicy::Idle,
+            settling_seconds: 18,
             max_gpu_util_pct: 25,
             max_cpu_util_pct: 60,
             min_free_ram_mb: 2048,
@@ -119,28 +121,33 @@ pub fn evaluate_local_routing(
 
 #[derive(Deserialize)]
 pub(super) struct LoadedModel {
-    name: String,
-    size: u64,
-    size_vram: u64,
-    context_length: Option<usize>,
+    pub(super) name: String,
+    pub(super) size: u64,
+    pub(super) size_vram: u64,
+    pub(super) context_length: Option<usize>,
 }
 
+pub(super) const REUSE_MIN_MB: u64 = 128;
+
 impl LoadedModel {
+    pub(super) fn resident(&self) -> bool {
+        self.size > 0
+            && self.size_vram > 0
+            && self.size.saturating_sub(self.size_vram) <= 1024 * 1024
+    }
+
     fn reusable(&self, model: &InstalledLocalModel, min: usize) -> bool {
-        // Ollama's runtime size includes both GPU and host allocations.
-        let ram = self.size.saturating_sub(self.size_vram);
         model.provider_id == "ollama"
             && model.name == self.name
-            && self.size_vram <= self.size
-            && (ram > 0 || self.size_vram > 0)
-            && self.context_length.is_none_or(|n| n >= min)
+            && self.size > 0
+            && (self.resident() || self.context_length.is_none_or(|n| n >= min))
     }
 }
 
-pub(super) async fn loaded_models(base: &str) -> Option<Vec<LoadedModel>> {
-    let base = base.trim_end_matches('/').trim_end_matches("/v1");
-    let data = local_client()?
-        .get(format!("{base}/api/ps"))
+pub(super) async fn loaded_models(p: &providers::Provider) -> Option<Vec<LoadedModel>> {
+    let base = p.base_url.trim_end_matches('/').trim_end_matches("/v1");
+    let req = local_client()?.get(format!("{base}/api/ps"));
+    let data = ollama::auth(req, p)
         .timeout(Duration::from_millis(750))
         .send()
         .await
@@ -188,9 +195,16 @@ pub(super) fn evaluate_loaded(
         .iter()
         .filter(|m| {
             m.context_tokens.is_none_or(|n| n >= min)
-                && free
+                && (free.is_some_and(|n| {
+                    n >= REUSE_MIN_MB
+                        && loaded.iter().any(|l| {
+                            l.resident()
+                                && l.reusable(m, min)
+                                && l.context_length.is_some_and(|ctx| ctx >= min)
+                        })
+                }) || free
                     .and_then(|n| n.checked_sub(reserve))
-                    .is_some_and(|n| reusable(m) || size(m) <= n)
+                    .is_some_and(|n| reusable(m) || size(m) <= n))
         })
         .max_by_key(|m| {
             (
@@ -283,8 +297,7 @@ pub(super) async fn discover(ps: &[providers::Provider]) -> Vec<InstalledLocalMo
         } else {
             (format!("{base}/models"), "data", "id")
         };
-        let Ok(resp) = client
-            .get(url)
+        let Ok(resp) = ollama::auth(client.get(url), p)
             .send()
             .await
             .and_then(|r| r.error_for_status())

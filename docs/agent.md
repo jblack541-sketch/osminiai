@@ -40,14 +40,20 @@ Auto Agent discovers installed Ollama and LM Studio models at the start of a job
 - **Prefer local always** puts local models first even when the PC is busy.
 - **Never** excludes local models. Unchecking **Use local models when my PC is idle** selects this option.
 
-After a local call, if CPU or GPU use exceeds the idle threshold within three seconds, the agent waits one second and samples again once. A detected heavy app skips the wait. On Windows the agent also checks accessible Python command lines for ComfyUI using native APIs. The dashboard shows raw readings.
+After a successful local call, the agent saves the end time in `agent_local_end.json` in the OSminiAI home. Jobs and CLI processes sharing that home check for settling load for 18 seconds. Set `settling_seconds` to 0 to disable this check. When utilization exceeds a threshold, the agent takes up to four additional samples 750 ms apart. It accepts a falling reading within 10 percentage points of the threshold if it has dropped at least 8 points. Sustained high readings stay busy. Recognized heavy apps skip the wait. Windows checks accessible Python command lines for ComfyUI using native APIs. The dashboard shows raw readings.
 
-For a cold start on NVIDIA systems the model size plus 512 MB must fit in free VRAM for an idle recommendation. Without GPU readings, the agent checks available RAM with 1024 MB reserved. Unknown sizes count as 4096 MB. Coding steps favor coding models and larger models, while short tasks and summaries favor smaller ones. Before routing, the agent checks the configured Ollama server’s `/api/ps` endpoint directly with a 750 ms timeout. It prefers a matching loaded model with enough context and counts its existing GPU and host allocations as already reserved. Free memory must still cover the headroom. If the check fails, normal cold-start estimates apply. Known context limits and saved model choices are respected. If no model fits, an idle PC can still use local inference as a last resort.
+Coding steps favor coding models and larger models. Short tasks and summaries favor smaller ones. Without GPU readings, idle routing checks available RAM with 1024 MB reserved.
+
+Ollama requests use native `/api/chat` with streaming off, `num_ctx` for context and `num_predict` for output. The agent caches `/api/show` per model for the job and estimates the f16 KV cache from attention dimensions and full-attention layers. Missing cache metadata defaults to 64 KiB per token. For cold starts and partially loaded models with VRAM readings, the budget includes free VRAM and the same model’s GPU allocation from `/api/ps`, minus model weights and 512 MiB of headroom by default. Unknown weights use the loaded size or 4096 MiB. These estimates cannot guarantee GPU residency.
+
+A fully GPU-resident model (within 1 MiB) can reuse its existing context with at least 128 MiB free if the request fits and the context respects the model limit. Runtime size can be smaller than the installed file. Growth charges only the extra KV cache against free VRAM after reserving configured headroom (at least 128 MiB).
+
+The agent normally starts at 8192 tokens and reuses a loaded context when it fits the memory budget, model limits and request. Activity and the run log show context changes. The agent estimates the complete handoff, tool schemas and output before sending. If Ollama cannot fit the request, even as a fallback, the step goes to an eligible free online provider or fails with a context error.
 
 To tune the defaults, edit the `local` object in `agent_providers.json` or POST a partial update to `/api/agent/providers/settings`.
 
 ```json
-{"local":{"policy":"idle","max_gpu_util_pct":25,"max_cpu_util_pct":60,"min_free_ram_mb":2048,"vram_headroom_mb":512,"heavy_app_names":["MyRenderer.exe"]}}
+{"local":{"policy":"idle","settling_seconds":18,"max_gpu_util_pct":25,"max_cpu_util_pct":60,"min_free_ram_mb":2048,"vram_headroom_mb":512,"heavy_app_names":["MyRenderer.exe"]}}
 ```
 
 Load checks run locally. Local preference still permits online handoffs with job context. Disable all online providers for private work and use loopback model endpoints. Routing never enables paid fallback automatically.

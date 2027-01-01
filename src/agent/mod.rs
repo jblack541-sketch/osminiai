@@ -1,5 +1,6 @@
 pub mod api;
 pub mod context;
+mod ollama;
 pub mod providers;
 pub mod resources;
 pub mod runner;
