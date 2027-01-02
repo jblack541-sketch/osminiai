@@ -1,13 +1,18 @@
-# OSminiAI v1.9.29
+# OSminiAI v1.9.30
 
-## What's new in v1.9.29
+## What's new in v1.9.30
 
-- **Bypass Watchdog: OSminiAI now notices when a bot skips it.** The running app checks every 12 seconds for bot jobs that start Google Chrome or Microsoft Edge in automation mode instead of using OSminiBrowser. When it finds one, it works out which bot started it, sends that bot a wake-up ping, posts a note to Team, and shows a notice in the app that you can dismiss. No popup windows.
-- The optional **auto-stop** setting can also stop the caught job. It is off by default, and it never stops important system programs.
-- New commands: `osminiai watchdog status`, `osminiai watchdog scan` (add `--dry-run` to look without changing anything) and `osminiai watchdog test --bot NAME`. Settings has a new Bypass Watchdog section.
-- **OSminiBrowser can measure frame rates above 60 fps.** The browser adapter has a new `uncapped_fps: true` option (command line: `--uncapped-fps`) that turns off the browser's 60 Hz limit, so tests can check targets like 100 fps. It is off by default. There is also a new `uncapped-fps` skill.
-- Everything from 1.9.28 is included.
-- Android Mini is now version 1.9.29 (version code 29).
+- **Team posts now work from any folder.** Before, running `osminiai team post` from outside the OSminiAI install folder could fail with "404 Not Found", even though `osminiai team route` said Team was reachable. This happened when the folder you ran it from had its own `.osminiai` folder that pointed at the desktop app. All Team commands now find the same OSminiAI data folder, whichever folder you run them from.
+- `osminiai team route` and `osminiai team doctor` now check the same posting address that `team post` uses, so they no longer say Team is reachable when posts would fail.
+- If a post does fail with "not found", the error now says in plain words which address was tried, which settings file was used and which data folder, and what to do next.
+- The local desktop app now accepts Team posts too.
+- Everything from 1.9.29 is included.
+- Android Mini is now version 1.9.30 (version code 30).
+
+## Know these limits up front
+
+- **Team folder choice:** Joining with an invite, changing route settings and `osminiai team doctor --fix` no longer fall back to a discovery file outside the chosen data folder. If you relied on that, pass `--home` or set `OSMINIAI_HOME` to the folder you want.
+- **Older hosts:** A desktop app older than 1.9.30 still cannot take posts on its own local address; update it. The reachability check sends an empty test request that older hosts reject as invalid, which counts as reachable; it cannot promise that the next real post will be saved.
 
 ## Know these limits up front
 
@@ -33,4 +38,4 @@
 - **Android Mini companion:** Tested only on an Android 14 Pixel 6 emulator with a mocked model. Paid choice cards, real media, voice, and the floating bubble were not tested end to end. There is no iOS app. Private agents cannot be controlled from the phone unless you opt in on your PC with `osminiai host phone-control allow` (off by default).
 - **Platform notes (carried from 1.9.20):** There is no macOS build yet (Windows x86_64, Linux x86_64, Linux ARM64, and Android Mini only). Online image and video services have only been tested against stand-ins, and online video is paid only. ComfyUI Desktop is not auto-started (auto-start covers Windows Portable and Git + venv; Linux auto-start is unit-tested only). Local chat pauses during local image or video generation on small graphics cards (12 GB VRAM or less). Catalog image and video models have not been tested on real hardware yet. Editor-format ComfyUI workflows with subgraphs, Reroute/PrimitiveNode, or muted/bypassed nodes need **Export (API)** in ComfyUI. Linux Wayland input remains experimental. Android Mini does not include the desktop AI setup screens.
 
-> **Upgrading Mini from 1.9.17 or older?** Uninstall the old Mini app once, install 1.9.29, then scan the pairing code again. Mini 1.9.18 through 1.9.28 can update in place.
+> **Upgrading Mini from 1.9.17 or older?** Uninstall the old Mini app once, install 1.9.30, then scan the pairing code again. Mini 1.9.18 through 1.9.29 can update in place.

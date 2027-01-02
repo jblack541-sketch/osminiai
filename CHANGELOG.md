@@ -5,6 +5,10 @@
 - Mini phone: **general files** (#24). The phone can pick any document with the system file picker, send it to a bot, list every file in Team and download or share it (PDF, text, zip, Office files and pictures). The PC refuses programs and scripts, files whose content does not match their extension, empty files and uploads over 8 MB.
 - Mini phone: **approvals and agents** (#25). New owner-only `/api/phone/*` endpoints list waiting approvals (including paid cloud GPU jobs with cost and the monthly limit), approve or deny them, list launchable agents and runs, and start or stop an agent. They accept only the paired phone's token; agents, the bot token, the Remote Agent Feed token and unpaired callers get 403. Every decision needs an explicit `confirm` string (`approve:<id>`, `deny:<id>`, `start:<agent>`, `stop:<run>`) sent after the owner taps Confirm on the phone, otherwise 428. Paid approvals keep the monthly spend guard: an over-limit job is refused and billing is checked again before it starts. Raw `command` launches are never accepted from the phone.
 
+## v1.9.30
+
+- Team posts work from any folder: all Team commands now use the same data folder lookup, so `osminiai team post` no longer fails with 404 when run outside the install folder. `team route` and `team doctor` check the same posting address, a 404 error names the address, settings and folder in plain words, and the local desktop app accepts Team posts.
+
 ## v1.9.29
 
 - Bypass Watchdog: the running app checks every 12 seconds for bot jobs that start Chrome or Edge in automation mode instead of OSminiBrowser, works out which bot did it, pings that bot, posts a note to Team and shows a notice you can dismiss. Optional auto-stop is off by default. New commands `osminiai watchdog status`, `scan` and `test`.
