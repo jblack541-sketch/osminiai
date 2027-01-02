@@ -48,9 +48,8 @@ mod platform {
         p.exe = link("exe");
         p.cwd = link("cwd");
         if let Ok(data) = fs::read(path.join("cmdline")) {
-            p.cmdline = String::from_utf8_lossy(&data)
-                .trim_end_matches('\0')
-                .replace('\0', " ");
+            // Preserve argv boundaries for redaction, even for unquoted spaces.
+            p.cmdline = String::from_utf8_lossy(&data).into_owned();
         }
         if let Ok(data) = fs::read(path.join("environ")) {
             for entry in data.split(|x| *x == 0) {
@@ -301,6 +300,15 @@ mod platform {
                 Some(h)
             }
         }
+        pub fn created(&self) -> Option<u64> {
+            unsafe {
+                let (mut start, mut exit, mut kernel, mut user) =
+                    (zeroed(), zeroed(), zeroed(), zeroed());
+                (GetProcessTimes(self.0, &mut start, &mut exit, &mut kernel, &mut user) != 0).then(
+                    || (u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime),
+                )
+            }
+        }
         pub fn stop(self) -> bool {
             unsafe { TerminateProcess(self.0, 1) != 0 }
         }
@@ -375,6 +383,15 @@ pub fn tree(all: &[ProcessInfo], pid: u32) -> Option<Vec<platform::Target>> {
             return None;
         }
         targets.push(platform::Target::open(&p)?);
+        // Windows retains the creator PID after exit. A newer process with
+        // that PID cannot be the parent of this child.
+        #[cfg(windows)]
+        if i != 0 {
+            let parent = queue[..i].iter().position(|&pid| pid == p.ppid)?;
+            if targets[parent].created()? > targets[i].created()? {
+                return None;
+            }
+        }
         for child in all.iter().filter(|c| c.ppid == p.pid) {
             if queue.contains(&child.pid) {
                 return None;

@@ -149,11 +149,14 @@ impl ProcessInfo {
                     | "osminiai-desktop.exe"
             )
     }
+    fn command_text(&self) -> String {
+        self.cmdline.trim_end_matches('\0').replace('\0', " ")
+    }
     fn token(&self, key: &str) -> bool {
         let k = key.to_lowercase();
         !k.is_empty()
             && [
-                self.cmdline.as_str(),
+                self.command_text().as_str(),
                 self.cwd.as_deref().unwrap_or_default(),
             ]
             .iter()
@@ -195,28 +198,228 @@ fn attribute(chain: &[&ProcessInfo], cfg: &WatchdogConfig, bots: &[String]) -> S
     }
     UNKNOWN.into()
 }
-// Only expose recognized automation switches. Arbitrary positional arguments,
-// URLs, profile paths and even unknown switch names can carry credentials.
-fn preview(p: &ProcessInfo) -> String {
-    let mut out = p.name.clone();
-    let mut hidden = false;
-    for arg in p.cmdline.split_whitespace() {
-        match arg.to_ascii_lowercase().as_str() {
-            "--headless" | "--headless=new" | "--headless=old" | "--remote-debugging-pipe" => {
-                out.push_str(&format!(" {arg}"))
+const MASK: &str = "[REDACTED]";
+
+fn decoded(s: &str) -> String {
+    let mut value = s.to_ascii_lowercase();
+    for _ in 0..3 {
+        if !value.contains('%') {
+            break;
+        }
+        value = percent_encoding::percent_decode_str(&value)
+            .decode_utf8_lossy()
+            .to_ascii_lowercase();
+    }
+    value
+}
+
+fn sensitive(name: &str) -> bool {
+    let key: String = decoded(name)
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    [
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "credential",
+        "cookie",
+        "auth",
+        "session",
+        "apikey",
+        "signature",
+        "bearer",
+        "privatekey",
+        "accesskey",
+        "csrf",
+        "jwt",
+    ]
+    .iter()
+    .any(|k| key.contains(k))
+        || key.ends_with("key")
+        || matches!(
+            key.as_str(),
+            "pwd" | "pass" | "sig" | "code" | "sid" | "basic" | "user" | "u"
+        )
+}
+
+fn opaque(s: &str) -> bool {
+    let lower = decoded(s);
+    [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "akia",
+        "aiza",
+    ]
+    .iter()
+    .any(|prefix| lower.contains(prefix))
+        || lower
+            .split("eyj")
+            .skip(1)
+            .any(|tail| tail.matches('.').count() >= 2)
+        || s.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+            .any(|word| {
+                word.len() >= 20
+                    && word.bytes().any(|b| b.is_ascii_alphabetic())
+                    && (word.bytes().any(|b| b.is_ascii_digit())
+                        || word.bytes().any(|b| b.is_ascii_uppercase())
+                            && word.bytes().any(|b| b.is_ascii_lowercase()))
+            })
+}
+
+fn safe_url(url: &str) -> String {
+    let (base, tail) = url.split_at(url.find(['?', '#']).unwrap_or(url.len()));
+    let mut out = String::new();
+    let mut path = base;
+    if let Some((scheme, rest)) = base.split_once("://") {
+        out.push_str(scheme);
+        out.push_str("://");
+        let (authority, suffix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            out.push_str(MASK);
+            out.push('@');
+            out.push_str(host);
+        } else {
+            out.push_str(authority);
+        }
+        path = suffix;
+    }
+    out.push_str(if opaque(path) { MASK } else { path });
+    for part in tail.split_inclusive(['?', '#', '&', ';']) {
+        let field = part.trim_end_matches(['?', '#', '&', ';']);
+        if let Some((key, value)) = field.split_once('=') {
+            out.push_str(key);
+            out.push('=');
+            let hide = sensitive(key)
+                || opaque(value)
+                || decoded(value).contains('@')
+                || decoded(value)
+                    .split_once('=')
+                    .is_some_and(|(k, _)| sensitive(k));
+            out.push_str(if hide { MASK } else { value });
+        } else {
+            out.push_str(if opaque(field) || sensitive(field) {
+                MASK
+            } else {
+                field
+            });
+        }
+        out.push_str(&part[field.len()..]);
+    }
+    out
+}
+
+// Keep quoted values together, including quotes after an equals sign.
+fn arguments(line: &str) -> Vec<String> {
+    if line.contains('\0') {
+        return line.split_terminator('\0').map(str::to_owned).collect();
+    }
+    let mut args = Vec::new();
+    let mut arg = String::new();
+    let mut quote = None;
+    for c in line.chars() {
+        if quote == Some(c) && arg.chars().rev().take_while(|&ch| ch == '\\').count() % 2 == 0 {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '"' | '\'') {
+            quote = Some(c);
+        } else if quote.is_none() && c.is_whitespace() {
+            if !arg.is_empty() {
+                args.push(std::mem::take(&mut arg));
             }
-            a if a
-                .strip_prefix("--remote-debugging-port=")
-                .is_some_and(|v| v.parse::<u16>().is_ok()) =>
-            {
-                out.push_str(&format!(" {arg}"))
-            }
-            _ if arg.trim_matches('"').eq_ignore_ascii_case(&p.name) => (),
-            _ => hidden = true,
+        } else {
+            arg.push(c);
         }
     }
-    if hidden {
-        out.push_str(" [REDACTED]")
+    if !arg.is_empty() {
+        args.push(arg);
+    }
+    args
+}
+
+fn preview(p: &ProcessInfo) -> String {
+    let mut out = p.name.clone();
+    let mut pending = false;
+    let mut header = false;
+    for (i, arg) in arguments(&p.cmdline).iter().enumerate() {
+        if i == 0
+            && arg
+                .rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&p.name))
+        {
+            continue;
+        }
+        if header
+            && !pending
+            && !arg.starts_with('-')
+            && !arg.starts_with("http://")
+            && !arg.starts_with("https://")
+            && arg != "about:blank"
+        {
+            continue;
+        }
+        if pending {
+            if matches!(arg.as_str(), "=" | ":") {
+                continue;
+            }
+            pending = matches!(arg.to_ascii_lowercase().as_str(), "bearer" | "basic");
+            out.push(' ');
+            out.push_str(MASK);
+            continue;
+        }
+        out.push(' ');
+        header = false;
+        let (name, value) = arg
+            .split_once('=')
+            .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        let candidate = if arg.starts_with('-') {
+            value.unwrap_or(arg)
+        } else {
+            arg
+        };
+        if candidate.split_once("://").is_some_and(|(scheme, _)| {
+            !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphabetic())
+        }) && (!arg.starts_with('-') || !sensitive(name))
+        {
+            out.push_str(&arg[..arg.len() - candidate.len()]);
+            out.push_str(&safe_url(candidate));
+        } else if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "--header" | "-h" | "--extra-headers"
+        ) && value.is_some()
+        {
+            out.push_str(name);
+            out.push('=');
+            out.push_str(MASK);
+            header = true;
+        } else if sensitive(name.split([':', ' ']).next().unwrap_or(name)) {
+            let key = name.split([':', ' ']).next().unwrap_or(name);
+            header = ["auth", "cookie"]
+                .iter()
+                .any(|s| key.to_ascii_lowercase().contains(s));
+            if !opaque(key) {
+                out.push_str(key);
+            }
+            pending = value.is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("bearer"))
+                && (name == key || name.ends_with(':'));
+            if !pending {
+                out.push(if value.is_some() { '=' } else { ' ' });
+                out.push_str(MASK);
+            }
+        } else if opaque(arg)
+            || decoded(arg).contains("bearer ")
+            || (arg.contains(' ') && sensitive(arg))
+        {
+            out.push_str(MASK);
+        } else {
+            out.push_str(arg);
+        }
     }
     out.chars().take(220).collect()
 }
@@ -250,7 +453,7 @@ pub fn evaluate_snapshot(
             if !named(&r.process_names, p) {
                 continue;
             }
-            let cmd = p.cmdline.to_lowercase();
+            let cmd = p.command_text().to_lowercase();
             if (!r.required_cmdline_any.is_empty() && !contains(&cmd, &r.required_cmdline_any))
                 || contains(&cmd, &r.exclude_cmdline_any)
                 || contains(&p.name.to_lowercase(), &r.exclude_exe_any)
@@ -520,7 +723,7 @@ fn execute(team: &Team, op: Operation) -> Result<Value> {
         };
         let label = if simulated { "Watchdog test" } else { "Bypass" };
         let text = format!(
-            "{label} · {} · {} (PID {}) · {} · {} · {}",
+            "{label} | {} | {} (PID {}) | {} | {} | {}",
             d.bot,
             d.process,
             d.pid,
@@ -589,7 +792,7 @@ pub async fn run(home: PathBuf, action: Action, json: bool) -> Result<()> {
     } else {
         if let Some(c) = v.get("config") {
             println!(
-                "Enabled {} · auto_stop {} · interval {}s · cooldown {}s · {} rules",
+                "Enabled {} | auto_stop {} | interval {}s | cooldown {}s | {} rules",
                 c["enabled"],
                 c["auto_stop"],
                 c["interval_secs"],
@@ -597,7 +800,7 @@ pub async fn run(home: PathBuf, action: Action, json: bool) -> Result<()> {
                 c["rules"].as_array().unwrap().len()
             );
             println!(
-                "Team bots {} · last scan {}",
+                "Team bots {} | last scan {}",
                 v["known_bots"], v["last_scan_at"]
             );
         }
@@ -605,14 +808,14 @@ pub async fn run(home: PathBuf, action: Action, json: bool) -> Result<()> {
             println!("{} detections", ds.len());
             for d in ds {
                 println!(
-                    "{} PID {} · {} · {}",
+                    "{} PID {} | {} | {}",
                     d["process"], d["pid"], d["bot"], d["cmdline"]
                 )
             }
         }
         for a in v["alerts"].as_array().unwrap() {
             println!(
-                "{} · {} PID {} · {} · Team post {} · wake {} {} · stopped {}",
+                "{} | {} PID {} | {} | Team post {} | wake {} {} | stopped {}",
                 a["at"],
                 a["process"],
                 a["pid"],
@@ -667,6 +870,51 @@ mod tests {
     use super::*;
     fn matches(p: &[ProcessInfo]) -> Vec<Detection> {
         evaluate_snapshot(&WatchdogConfig::default(), p, 99, &[])
+    }
+    #[test]
+    fn preview_urls_and_flags() {
+        let show = |cmd: &str| {
+            preview(&ProcessInfo {
+                name: "chrome.exe".into(),
+                cmdline: cmd.into(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(show(r#""C:\Program Files\chrome.exe" --headless about:blank http://localhost:8080/a https://example.org/?q=rust file:///C:/test"#),
+            "chrome.exe --headless about:blank http://localhost:8080/a https://example.org/?q=rust file:///C:/test");
+        assert_eq!(show("https://me:bad@test/a?q=yes&%61pi_key=bad#access_token=bad"),
+            "chrome.exe https://[REDACTED]@test/a?q=yes&%61pi_key=[REDACTED]#access_token=[REDACTED]");
+        assert_eq!(
+            show("chrome.exe\0--password\0bad bad\0about:blank\0"),
+            "chrome.exe --password [REDACTED] about:blank"
+        );
+        for arg in [
+            r#"--token "bad bad""#,
+            "--password 'bad bad'",
+            "--token=bad",
+            "--password=bad",
+            "Bearer bad",
+            "Authorization: Bearer bad",
+            "Cookie: sid=bad; foo=bad",
+            "--api-key=bad",
+            "sk-bad",
+            "ghp_bad",
+            "eyJbad.test.sig",
+            "--token=https://bad",
+            "--token Bearer bad",
+            "--header=Authorization: Bearer bad",
+            r#"--password "bad\" bad""#,
+            r#"--header="Cookie: foo=bad""#,
+        ] {
+            let snippet = show(&format!("--headless {arg} about:blank"));
+            assert!(
+                !snippet.contains("bad")
+                    && snippet.contains(MASK)
+                    && snippet.ends_with("about:blank"),
+                "{snippet}"
+            );
+        }
+        assert_eq!(show(&"界".repeat(300)).chars().count(), 220);
     }
     #[test]
     fn automation_and_exclusions() {
