@@ -24,7 +24,7 @@ async fn enable_helper(home: &Path) -> &'static str {
     if require_owner().is_err() {
         return "Run doctor --fix outside the agent session.";
     }
-    let Ok((url, _)) = discovery::discover(home.to_owned()) else {
+    let Ok(url) = dashboard_url(home) else {
         return "Start the OSminiAI dashboard and retry --fix.";
     };
     let Ok(http) = client(&url, None, 3) else {
@@ -115,7 +115,8 @@ async fn probe(
     }
     let body = bot.map_or_else(|| json!({}), |name| json!({"bot":name}));
     let res = req.json(&body).send().await.map_err(Failure::network)?;
-    check_response(res, date).await
+    check_response(res, date).await?;
+    c.probe_post(&http).await
 }
 
 async fn check_response(

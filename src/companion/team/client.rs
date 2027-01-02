@@ -469,6 +469,7 @@ fn client(url: &str, proxy: Option<&str>, seconds: u64) -> Result<reqwest::Clien
 
 #[derive(Debug)]
 struct Failure {
+    missing_post: bool,
     message: String,
     transient: bool,
     status: u16,
@@ -477,6 +478,7 @@ struct Failure {
 impl Failure {
     fn permanent(message: impl Into<String>) -> Self {
         Self {
+            missing_post: false,
             message: message.into(),
             transient: false,
             status: 0,
@@ -586,7 +588,9 @@ impl Connection {
             failure.message.truncate(i);
             failure.message.push_str("[redacted]")
         }
-        failure.message = failure.message.chars().take(200).collect();
+        if !failure.missing_post {
+            failure.message = failure.message.chars().take(200).collect();
+        }
     }
     fn validate(&self) -> Result<()> {
         if (!self.dashboard && self.token.trim().is_empty())
@@ -615,6 +619,69 @@ impl Connection {
     ) -> std::result::Result<Value, Failure> {
         self.call_with_query(route, body, wait, limit, &[]).await
     }
+    fn missing_post(&self) -> Failure {
+        let config = if self.dashboard {
+            "desktop.json (desktop UI)"
+        } else if self.host {
+            "companion.json / team/history.json"
+        } else if var("URL").is_some() {
+            "OSMINIAI_TEAM_URL"
+        } else {
+            "team-client/connection.json"
+        };
+        let fix = if self.host {
+            "Open or update OSminiAI on the host."
+        } else {
+            "Check the Team address or re-join the Team."
+        };
+        // Only this locally generated diagnostic can exceed the response text limit.
+        Failure {
+            missing_post: true,
+            status: 404,
+            ..Failure::permanent(format!(
+                "404: Team posting is unavailable at {}/api/team/post. Config: {config}. Home: {}. {fix} To select another home, use osminiai --home \"<data folder>\" team ...",
+                self.origin(), self.home.display()
+            ))
+        }
+    }
+
+    // Even on older hosts Axum rejects {} before entering the handler:
+    // Post requires bot and doing. Never send a valid message as a probe.
+    async fn probe_post(&self, http: &reqwest::Client) -> std::result::Result<(), Failure> {
+        let mut req = http.post(format!("{}/api/team/post", self.origin()));
+        if !self.dashboard {
+            req = req.bearer_auth(&self.token);
+        }
+        let res = req
+            .json(&json!({}))
+            .send()
+            .await
+            .map_err(Failure::network)?;
+        match res.status().as_u16() {
+            422 => Ok(()),
+            404 => Err(self.missing_post()),
+            status => Err(Failure {
+                status,
+                ..Failure::permanent(format!("Cannot verify Team posting at {} (HTTP {status}). Check the Team URL and access.", self.origin()))
+            }),
+        }
+    }
+
+    async fn check_posting(&self, body: Value) -> std::result::Result<Value, Failure> {
+        let v = self.call("check", Some(body), 0, budget()).await?;
+        if v["ok"] != true {
+            return Err(Failure::permanent("Team check failed"));
+        }
+        let http = client(&self.url, self.proxy.as_deref(), 10)
+            .map_err(|e| Failure::permanent(e.to_string()))?;
+        self.probe_post(&http).await.map_err(|mut f| {
+            self.sanitize(&mut f);
+            let _ = self.log("post", &f);
+            f
+        })?;
+        Ok(v)
+    }
+
     async fn call_with_query(
         &self,
         route: &str,
@@ -649,6 +716,9 @@ impl Connection {
                 Ok(v) => return Ok(v),
                 Err(f) => f,
             };
+            if route == "post" && failure.status == 404 {
+                failure = self.missing_post();
+            }
             failure.attempts = attempt;
             self.sanitize(&mut failure);
             let _ = self.log(route, &failure);
@@ -700,9 +770,34 @@ fn require_owner() -> Result<()> {
     Ok(())
 }
 
+// A user-level discovery copy may describe another workspace. Older records
+// written directly in the workspace have no home field.
+fn desktop_record(home: &Path) -> Value {
+    let record: Value = fs::read(home.join("desktop.json"))
+        .ok()
+        .and_then(|v| serde_json::from_slice(&v).ok())
+        .unwrap_or_default();
+    if let Some(path) = record["home"].as_str() {
+        if Path::new(path) != home
+            && !home.canonicalize().is_ok_and(|p| Path::new(path).canonicalize().ok() == Some(p))
+        {
+            return Value::Null;
+        }
+    }
+    record
+}
+
+fn dashboard_url(home: &Path) -> Result<String> {
+    desktop_record(home)["url"]
+        .as_str()
+        .and_then(discovery::local_url)
+        .map(|url| url.origin().ascii_serialization())
+        .ok_or_else(|| E::msg("Open OSminiAI for the selected home first"))
+}
+
 async fn local(home: PathBuf, body: Value) -> Result<Value> {
     require_owner()?;
-    let (url, _) = discovery::discover(home.clone())?;
+    let url = dashboard_url(&home)?;
     let route = match body["op"].as_str() {
         Some("route") => "route",
         Some("invite") => "invite",
@@ -1491,7 +1586,7 @@ fn host_connection(home: &Path) -> Connection {
             .unwrap_or_default()
     };
     let prefs = read("companion.json");
-    let desktop = read("desktop.json");
+    let desktop = desktop_record(home);
     let history = read("team/history.json");
     let dashboard = desktop["port"].is_u64()
         && desktop["url"].is_string()
@@ -1579,7 +1674,7 @@ pub(crate) async fn bot_post(
 
 pub(crate) async fn reachable(home: &Path) -> bool {
     connection(home, &credentials_dir(home).join("connection.json"))
-        .request("check", &json!({}), 0)
+        .check_posting(json!({}))
         .await
         .is_ok_and(|v| v["ok"] == true)
 }
@@ -2391,9 +2486,7 @@ pub async fn run(
                         }
                     } else {
                         let name = bot_name(bot, c.bot.clone())?;
-                        let result = c
-                            .call("check", Some(json!({"bot":name})), 0, budget())
-                            .await;
+                        let result = c.check_posting(json!({"bot":name})).await;
                         let r = c.complete(result, machine, Some(&name)).await;
                         let on = r.as_ref().is_ok_and(|v| v["route_outputs"] == true);
                         if machine {

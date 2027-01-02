@@ -98,7 +98,7 @@ impl Drop for Discovery {
     }
 }
 
-fn local_url(url: &str) -> Option<reqwest::Url> {
+pub(super) fn local_url(url: &str) -> Option<reqwest::Url> {
     reqwest::Url::parse(url).ok().filter(|u| {
         u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
     })

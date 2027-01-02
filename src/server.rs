@@ -99,6 +99,7 @@ pub fn router_with_signin(
         .route("/api/watchdog/dismiss",post(crate::watchdog::dismiss))
         .route("/api/team",get(team::view).post(team::settings))
         .route("/api/team/heartbeat",post(team::heartbeat))
+        .route("/api/team/post",post(team::post).layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024)))
         .route("/api/team/check",post(team::check))
         .route("/api/team/context",get(team::context::owner))
         .route("/api/team/context-settings",post(team::context::configure))

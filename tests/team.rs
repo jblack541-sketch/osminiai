@@ -163,6 +163,9 @@ async fn join_checks_without_reading_and_remembers_the_bot() {
         .route(
             "/api/team/post",
             post(|Json(body): Json<Value>| async move {
+                if body == json!({}) {
+                    return Err(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+                }
                 assert_eq!(body["bot"], "Test bot");
                 assert!(body["dedupe_key"].is_string());
                 if body["doing"] == "Pick one" {
@@ -178,7 +181,7 @@ async fn join_checks_without_reading_and_remembers_the_bot() {
                         assert!(body.get(key).is_none(), "{key}");
                     }
                 }
- Json(json!({"ok":true,"message_id":"abc","duplicate":false,"time":"2026-01-01T00:00:00Z","route_outputs":false}))
+                Ok(Json(json!({"ok":true,"message_id":"abc","duplicate":false,"time":"2026-01-01T00:00:00Z","route_outputs":false})))
             }),
         );
     let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
@@ -393,6 +396,24 @@ async fn host_inbox_lifecycle() {
         .status()
         .is_success());
     assert_eq!(cli(&["route", "--bot", "SomeBot"])["route_outputs"], true);
+    for (header, value) in [
+        ("origin", "https://example.org"),
+        ("authorization", "Bearer fixture"),
+        ("x-osminiai-agent", "1"),
+    ] {
+        let response = reqwest::Client::new()
+            .post(format!("{url}/api/team/post"))
+            .header(header, value)
+            .json(&json!({"bot":"SomeBot","doing":"blocked"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+    }
+    assert_eq!(cli(&["sent"]), json!([]));
+    let posted = cli(&["post", "--bot", "SomeBot", "--doing", "local update"]);
+    assert_eq!(posted["ok"], true);
+    assert!(posted["message_id"].is_string());
     // Turning routing on delivered the Route rule once.
     let rule = cli(&["inbox", "--bot", "SomeBot"]);
     assert_eq!(rule.as_array().unwrap().len(), 1);
@@ -401,7 +422,7 @@ async fn host_inbox_lifecycle() {
     ));
     assert_eq!(cli(&["remove", "--bot", "SomeBot"])["removed"], "SomeBot");
     assert_eq!(cli(&["status", "absent"])["exists"], false);
-    assert_eq!(cli(&["sent"]), json!([]));
+    assert_eq!(cli(&["sent"])[0]["message_id"], posted["message_id"]);
     for bot in ["SomeBot", "Other", "SomeBot"] {
         post("message", json!({"bot":bot,"text":"hello"}))
             .await
@@ -1430,6 +1451,9 @@ async fn team_health_outage_doctor_and_recovery() {
                             Json(json!({"error":"offline"})),
                         );
                     }
+                    if q == json!({}) {
+                        return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({})));
+                    }
                     assert_eq!(q["bot"], "HealthBot");
                     posts.fetch_add(1, Ordering::SeqCst);
                     (StatusCode::OK, Json(json!({"ok":true})))
@@ -1577,4 +1601,149 @@ fn team_stuck_cli_without_listener() {
             }
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn team_cli_follows_live_desktop_home_and_checks_posting() {
+    use axum::{http::StatusCode, routing::post, Json, Router};
+    use serde_json::{json, Value};
+    use std::{
+        fs,
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+            Arc,
+        },
+    };
+
+    let profile = tempfile::tempdir().unwrap();
+    let user = profile.path().join(".osminiai");
+    let install = profile
+        .path()
+        .join("Documents and Settings/Development Workspaces/OSminiAI Desktop Installation");
+    let home = install.join(".osminiai");
+    fs::create_dir_all(home.join("team")).unwrap();
+    fs::create_dir_all(&user).unwrap();
+    let listen = || tokio::net::TcpListener::bind("127.0.0.1:0");
+    let desktop = listen().await.unwrap();
+    let team = listen().await.unwrap();
+    let ui = desktop.local_addr().unwrap();
+    let hub = team.local_addr().unwrap();
+    let record =
+        json!({"url":format!("http://{ui}"),"port":ui.port(),"home":home,"pid":std::process::id()});
+    for dir in [&home, &user] {
+        fs::write(dir.join("desktop.json"), record.to_string()).unwrap();
+    }
+    fs::write(
+        home.join("companion.json"),
+        json!({"remote_enabled":true,"remote_port":hub.port()}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        home.join("team/history.json"),
+        r#"{"token":"fixture-only"}"#,
+    )
+    .unwrap();
+    let check = Router::new().route(
+        "/api/team/check",
+        post(|| async { Json(json!({"ok":true,"route_outputs":true})) }),
+    );
+    let missing = Arc::new(AtomicBool::new(false));
+    let count = Arc::new(AtomicUsize::new(0));
+    let app = check.clone().route(
+        "/api/team/post",
+        post({
+            let missing = missing.clone();
+            let count = count.clone();
+            move |headers: axum::http::HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bearer fixture-only");
+                if missing.load(SeqCst) {
+                    return Err((StatusCode::NOT_FOUND, "fixture-only unrelated-credential"));
+                }
+                if body == json!({}) {
+                    return Err((StatusCode::UNPROCESSABLE_ENTITY, "missing field `bot`"));
+                }
+                assert_eq!(body["doing"], "test");
+                count.fetch_add(1, SeqCst);
+                Ok(Json(json!({"ok":true})))
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(desktop, check).await.unwrap() });
+    tokio::spawn(async move { axum::serve(team, app).await.unwrap() });
+    let run = |cwd: &std::path::Path, args: &[&str]| {
+        team_command()
+            .current_dir(cwd)
+            .env_remove("OSMINIAI_HOME")
+            .env("OSMINIAI_USER_DIR", &user)
+            .arg("team")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap()
+    };
+    let route = ["route", "--bot", "QA Tester"];
+    let send = ["post", "--bot", "QA Tester", "--doing", "test"];
+    for (i, cwd) in [install.as_path(), profile.path()].into_iter().enumerate() {
+        let out = run(cwd, &route);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(count.load(SeqCst), i);
+        let out = run(cwd, &send);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(count.load(SeqCst), i + 1);
+    }
+    // A separate host workspace must not send anything to the running app.
+    let other = profile.path().join("other");
+    let workspace = other.join(".osminiai");
+    fs::create_dir_all(workspace.join("team")).unwrap();
+    fs::write(workspace.join("team/history.json"), "{}").unwrap();
+    fs::write(
+        workspace.join("desktop.json"),
+        json!({"url":format!("http://{ui}"),"port":ui.port(),"home":workspace}).to_string(),
+    )
+    .unwrap();
+    for args in [&route[..], &send[..], &["doctor"][..]] {
+        let out = run(&other, args);
+        assert!(!out.status.success());
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            report.contains(&format!("http://{ui}/api/team/post")),
+            "{report}"
+        );
+        assert!(report.contains("desktop.json") && report.contains("update OSminiAI"));
+    }
+    assert_eq!(count.load(SeqCst), 2);
+    missing.store(true, SeqCst);
+    for args in [&route[..], &send[..], &["doctor"][..]] {
+        let out = run(profile.path(), args);
+        assert!(!out.status.success());
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            report.contains(&format!("http://{hub}/api/team/post")),
+            "{report}"
+        );
+        assert!(report.contains("companion.json") && report.contains("team/history.json"));
+        let path = home.display().to_string();
+        assert!(
+            report.contains(&path) || report.contains(&path.replace('\\', "\\\\")),
+            "{report}"
+        );
+        assert!(report.contains("404") && report.contains("--home"));
+        assert!(!report.contains("fixture-only") && !report.contains("unrelated-credential"));
+        if args == route {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()["reachable"],
+                false
+            );
+        }
+    }
+    assert!(home.join("team-health.json").exists());
+    assert!(!user.join("team-client.log").exists());
 }

@@ -23,7 +23,8 @@ pub(crate) struct Cli {
     /// Print agent results as JSON (also accepted after agent).
     #[arg(long = "json")]
     agent_json: bool,
-    /// Data directory (default: $OSMINIAI_HOME or ./.osminiai; `host` prefers the running app's home)
+    /// Data directory (defaults to $OSMINIAI_HOME or ./.osminiai). Host prefers the running
+    /// app. Team prefers a local Team history, then the app. --home isolates Team credentials.
     #[arg(long, global = true)]
     home: Option<PathBuf>,
 
@@ -979,7 +980,13 @@ pub async fn run() -> osminiai::Result<()> {
             .unwrap_or_else(|_| Err(osminiai::OsMiniError::msg("servers command failed")));
     }
     if let Some(Commands::Team { action, json, yes }) = cli.command {
-        return osminiai::companion::team::run(log_home, cli.home.is_some(), action, json, yes)
+        // desktop.json may just be a discovery copy pointing to another home.
+        let home = if log_home.join("team/history.json").is_file() {
+            log_home
+        } else {
+            osminiai::config::host_home(cli.home.clone()).0
+        };
+        return osminiai::companion::team::run(home, cli.home.is_some(), action, json, yes)
             .await;
     }
     if let Some(Commands::Usage { action, .. }) = cli.command {
