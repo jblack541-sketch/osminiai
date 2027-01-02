@@ -269,3 +269,32 @@ The dashboard's Agents tab runs chat agents on the Free AI Stack, local Ollama o
 A recipe can use `{"id":"choose","action":"ai","args":{"task":"Review the Rust code","pick_only":true}}`. The aliases model and agent work too. Omit pick_only for a single model reply. Check answer and error before using the result. Optional arguments include prompt, job_type, model, bot and explicit. Online providers receive the resolved prompt.
 
 Settings → Overview contains Model routing. Activity shows picks and recent jobs. Team & Remote shows named bot runs. POST /api/bots/pick previews a task and POST /api/bots/run starts it. See [Bot jobs](agent.md) for CLI options and API fields.
+
+## Measure animation frame rate
+
+Run `osminiai skills run uncapped-fps --var url=file:///C:/qa/game.html` to sample browser callbacks for one second. The equivalent `headless_browser_interact` input is
+
+```json
+{
+  "url": "file:///C:/qa/game.html",
+  "uncapped_fps": true,
+  "steps": [
+    {
+      "action": "eval_js",
+      "expression": "new Promise(done => requestAnimationFrame(start => { let n = 0; requestAnimationFrame(function tick(t) { n++; if (t - start < 1000) requestAnimationFrame(tick); else done({frames:n, ms:t-start, fps:1000*n/(t-start)}); }); }))"
+    }
+  ]
+}
+```
+
+In PowerShell 7.3+ with standard native argument passing, use
+
+```powershell
+$steps = '[{"action":"eval_js","expression":"new Promise(done => requestAnimationFrame(start => { let n = 0; requestAnimationFrame(function tick(t) { n++; if (t - start < 1000) requestAnimationFrame(tick); else done({frames:n, ms:t-start, fps:1000*n/(t-start)}); }); }))"}]'
+$result = osminiai.exe --no-mini adapters run headless_browser_interact --uncapped-fps --url file:///C:/qa/game.html --steps $steps | ConvertFrom-Json
+($result.stdout | ConvertFrom-Json).steps[-1].value
+```
+
+Run this on an actively drawing scene. An idle page can still report around 60 Hz with both switches enabled. The URL adds a navigation step. The final `eval_js` waits for the promise and returns frames, elapsed milliseconds and callbacks per second. A game can update less often. To check its own counter, replace the expression with the page's counter, for example `window.gameFrames`.
+
+By default the browser keeps its normal timing. The option adds `--disable-gpu-vsync` and `--disable-frame-rate-limit`, also accepted individually in `chrome_args` or via repeated `--chrome-args=--disable-gpu-vsync --chrome-args=--disable-frame-rate-limit`. Higher rates can increase CPU/GPU use and depend on the renderer and workload. Repeat the same flags on live tabs. Close live tabs before switching modes so the pool can restart the browser.

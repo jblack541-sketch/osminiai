@@ -1861,6 +1861,36 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *osminiai-v1.4.
     }
 
     #[test]
+    fn release_includes_new_docs_and_skill_and_preserves_local_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let release = temp.path().join("release");
+        let install = temp.path().join("install");
+        let binary = release.join("osminiai");
+        let target = install.join("osminiai");
+        fs::create_dir_all(&release).unwrap();
+        fs::write(&binary, b"new").unwrap();
+        for rel in ["README.md", "docs/agent-automation.md", "skills/uncapped-fps.json"] {
+            let &(_, bytes, _) = shipped_files::SHIPPED_FILES.iter()
+                .find(|&&(path, _, _)| path == rel).unwrap();
+            assert!(matches_shipped_text_hash(rel, bytes), "{rel}");
+            let source = release.join(rel);
+            let dest = install.join(rel);
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            fs::write(&source, bytes).unwrap();
+            let selected = || release_updates(&binary, &target).unwrap()
+                .iter().any(|(_, path)| path == &dest);
+            assert!(selected(), "{rel}");
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::write(&dest, b"user edit").unwrap();
+            assert!(!selected(), "{rel}");
+            repair_stale_shipped_files(&install);
+            assert_eq!(fs::read(dest).unwrap(), b"user edit");
+        }
+        let skill = crate::skills::get_skill(&release, "uncapped-fps").unwrap();
+        assert_eq!(skill.source, "home");
+    }
+
+    #[test]
     fn release_update_replaces_old_docs_and_keeps_edited_skills() {
         let temp = tempfile::tempdir().unwrap();
         let release = temp.path().join("release");

@@ -1379,6 +1379,14 @@ mod tests {
         )
         .await;
 
+        // A matching tab must never bypass a change in frame pacing.
+        let uncapped = BrowserLaunchOpts::from_args(&serde_json::json!({"uncapped_fps": true}))
+            .unwrap();
+        let mismatch = pool
+            .acquire_tab_for(&chrome, uncapped, viewport, 15_000, checkout.clone())
+            .await;
+        assert!(matches!(mismatch, Err(OsMiniError::Invalid(msg)) if msg.contains("Chrome flags")));
+
         // Simulate --auto switching prefer_gpu=true after shot 1.
         assert!(pool.live_tab_launch_state(&checkout).await.is_some());
         let auto_gpu_launch = BrowserLaunchOpts {

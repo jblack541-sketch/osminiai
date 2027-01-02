@@ -229,6 +229,7 @@ impl BrowserLaunchOpts {
         {
             opts.wait_stable_timeout_ms = timeout.max(1);
         }
+        const FPS_FLAGS: [&str; 2] = ["--disable-gpu-vsync", "--disable-frame-rate-limit"];
         if let Some(raw) = args.get("chrome_args") {
             opts.chrome_args = if let Some(flag) = raw.as_str() {
                 vec![flag.to_owned()]
@@ -240,6 +241,9 @@ impl BrowserLaunchOpts {
                 })?
             };
             for flag in &opts.chrome_args {
+                if FPS_FLAGS.contains(&flag.as_str()) {
+                    continue;
+                }
                 let name = flag.split('=').next().unwrap_or_default();
                 if flag.contains(['\r', '\n', '\0'])
                     || !matches!(
@@ -265,6 +269,14 @@ impl BrowserLaunchOpts {
                     return Err(crate::error::OsMiniError::Invalid(format!(
                         "disallowed chrome_args flag {flag:?}"
                     )));
+                }
+            }
+        }
+        // Expand before pooling so process keys and live-tab checks see the effective flags.
+        if bool_arg(args, "uncapped_fps") {
+            for flag in FPS_FLAGS {
+                if !opts.chrome_args.iter().any(|arg| arg == flag) {
+                    opts.chrome_args.push(flag.into());
                 }
             }
         }
@@ -1199,5 +1211,33 @@ fn qa_launch_flags() {
         "--lang=x\ny",
     ] {
         assert!(BrowserLaunchOpts::from_args(&json!({"chrome_args":[bad]})).is_err());
+    }
+}
+
+#[test]
+fn uncapped_fps_launch_and_pool_keys() {
+    use serde_json::json;
+    let parse = |args| BrowserLaunchOpts::from_args(&args).unwrap();
+    let default = parse(json!({}));
+    assert_eq!(default, parse(json!({"uncapped_fps": false})));
+    let opts = parse(json!({"uncapped_fps": true}));
+    let flags = ["--disable-gpu-vsync", "--disable-frame-rate-limit"];
+    assert_eq!(opts.chrome_args, flags);
+    assert_eq!(opts, parse(json!({"chrome_args": flags})));
+    assert_eq!(opts, parse(json!({"uncapped_fps": true, "chrome_args": flags[0]})));
+    assert_ne!(default.process_key(), opts.process_key());
+    for flag in flags {
+        assert!(!default.chrome_args.iter().any(|arg| arg == flag));
+        for args in [
+            browser_base_args_for(Path::new("."), &opts, true),
+            interactive_args_for(Path::new("."), &opts, Viewport::default(), true),
+        ] {
+            assert_eq!(args.iter().filter(|arg| *arg == flag).count(), 1);
+        }
+        for suffix in ["=1", "-extra", "\n--no-sandbox"] {
+            assert!(BrowserLaunchOpts::from_args(&json!({
+                "uncapped_fps": true, "chrome_args": format!("{flag}{suffix}")
+            })).is_err());
+        }
     }
 }

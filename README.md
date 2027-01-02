@@ -736,6 +736,7 @@ Use these options with `adapters run headless_browser_interact`. The JSON names 
 | `--console-log` | `console_log: true` | Return `console` and uncaught `page_errors`, including load events. |
 | `--network-log` | `network_log: true` | Return `network.failed` for transport errors and HTTP status 400 or higher. Use `--network-log all` or JSON `"all"` for `network.requests` too. Explicit `true` and `false` are accepted. |
 | `--chrome-args=--mute-audio` | `chrome_args` | Repeat the flag or supply a string or string array of allowed Chrome switches. |
+| `--uncapped-fps` | `uncapped_fps: true` | Disable GPU vsync and frame rate limiting for [animation timing tests](docs/agent-automation.md#measure-animation-frame-rate). Off by default. |
 | `--autoplay` | `autoplay: true` | Add `--autoplay-policy=no-user-gesture-required`. |
 | `--max-ms 15000` | `max_ms: 15000` | Include launch time in the budget. Return status 0, completed steps, partial samples and `timed_out: true` at the cap, or `timed_out: false` on completion. Cancellation can close a live tab. An earlier `timeout_ms` remains an error. |
 | `--timeout-ms 90000` | `timeout_ms: 90000` | Hard limit for the whole call, honored end to end: navigation, waits, screenshots and CDP commands all use it, with no hidden 30 s navigation cap. Without it the default stays 30,000 ms (navigation 30 s); if `max_ms` is given without `timeout_ms`, the default is raised to `max_ms` + 5 s so the clean cap always fires first. The browser daemon forward path (`--daemon`) keeps its HTTP request open for the larger of the two plus 30 s. |
@@ -805,7 +806,7 @@ Interception uses CDP Fetch (`Fetch.enable`, `Fetch.requestPaused`, `Fetch.fulfi
 
 Logging defaults to off. Live tabs retain each log since its last requested return, including activity between calls. Each queue holds up to 2,000 entries. Watch for `console_truncated` or `network_truncated`. One-shot logs cover only the current call.
 
-Chrome switches apply at launch. Repeat the same switches for a live tab or close the tabs or browser before changing them. Use a leading `--` and optional `=value` without line breaks. Allowed names are `autoplay-policy`, `mute-audio`, `lang`, `accept-lang`, `window-size`, `force-device-scale-factor`, `disable-features`, `enable-features`, `disable-background-timer-throttling`, `disable-renderer-backgrounding`, `disable-backgrounding-occluded-windows`, `use-fake-ui-for-media-stream`, `use-fake-device-for-media-stream`, `disable-notifications`, `hide-scrollbars` and `force-prefers-reduced-motion`.
+Chrome switches apply at launch. Repeat the same switches for a live tab or close the tabs or browser before changing them. Use a leading `--` and optional `=value` without line breaks. Use `--disable-gpu-vsync` and `--disable-frame-rate-limit` as bare switches. Other allowed names are `autoplay-policy`, `mute-audio`, `lang`, `accept-lang`, `window-size`, `force-device-scale-factor`, `disable-features`, `enable-features`, `disable-background-timer-throttling`, `disable-renderer-backgrounding`, `disable-backgrounding-occluded-windows`, `use-fake-ui-for-media-stream`, `use-fake-device-for-media-stream`, `disable-notifications`, `hide-scrollbars` and `force-prefers-reduced-motion`.
 
 After navigating to the application, use steps such as these.
 

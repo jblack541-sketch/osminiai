@@ -1,0 +1,29 @@
+{
+  "name": "uncapped-fps",
+  "description": "Measure requestAnimationFrame callbacks per second with headless_browser_interact and uncapped_fps enabled. This measures browser callbacks, not game updates.",
+  "inputs": {
+    "url": {
+      "type": "string",
+      "description": "Game URL such as file:///C:/qa/game.html",
+      "required": true
+    }
+  },
+  "snapshot_before": false,
+  "steps": [
+    {
+      "id": "measure",
+      "action": "adapter",
+      "tool": "headless_browser_interact",
+      "args": {
+        "url": "{{url}}",
+        "uncapped_fps": true,
+        "steps": [
+          {
+            "action": "eval_js",
+            "expression": "new Promise(done => requestAnimationFrame(start => { let n = 0; requestAnimationFrame(function tick(t) { n++; if (t - start < 1000) requestAnimationFrame(tick); else done({frames:n, ms:t-start, fps:1000*n/(t-start)}); }); }))"
+          }
+        ]
+      }
+    }
+  ]
+}

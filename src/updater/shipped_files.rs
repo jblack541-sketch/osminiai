@@ -80,4 +80,14 @@ pub(crate) const SHIPPED_FILES: &[(&str, &[u8], bool)] = &[
         include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")),
         false,
     ),
+    (
+        "docs/agent-automation.md",
+        include_bytes!("../../docs/agent-automation.md"),
+        false,
+    ),
+    (
+        "skills/uncapped-fps.json",
+        include_bytes!("../../skills/uncapped-fps.json"),
+        false,
+    ),
 ];

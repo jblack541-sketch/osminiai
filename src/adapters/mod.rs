@@ -2699,6 +2699,11 @@ fn add_browser_qa_schema_fields(schemas: &mut [Value]) {
             continue;
         };
         props.insert("timeout_ms".into(), timeout.clone());
+        props.insert(
+            "uncapped_fps".into(),
+            json!({"type":"boolean","default":false,
+                "description":"Disable GPU vsync and frame rate limiting for requestAnimationFrame measurements. Repeat for live tabs."}),
+        );
         for key in ["routes", "intercept", "overrides"] {
             props.insert(key.into(), override_schema.clone());
         }
@@ -2888,6 +2893,7 @@ mod tests {
         }
         assert!(props("headless_browser_screenshot")["output_host"].is_object());
         assert!(props("headless_browser_dump_dom")["output_host"].is_object());
+        assert_eq!(props("headless_browser_interact")["uncapped_fps"]["default"], false);
         assert!(props("headless_browser_interact")["output_host"].is_null());
         assert!(props("headless_browser_interact")["steps"]["description"]
             .as_str()

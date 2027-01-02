@@ -34,6 +34,7 @@ OSminiAI {v} runs here. It is a lightweight workspace for AI agents: its own hea
 
 | Job | Use |
 | --- | --- |
+| Measure requestAnimationFrame above 60 Hz | `osminiai skills run uncapped-fps --var url=<URL>` or `headless_browser_interact` with `uncapped_fps: true` |
 | Picture of a web page | `osminiai skills run page-snapshot --var url=<URL>` |
 | A page's buttons, links and fields | `osminiai browser page-map <URL>` |
 | Read a page without a window | `osminiai adapters run headless_browser_dump_dom --url <URL>` |

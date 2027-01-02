@@ -30,6 +30,8 @@ need_file LICENSE
 need_file COMMERCIAL-LICENSE.md
 need_file THIRD_PARTY_NOTICES
 need_file adapters.json
+need_file docs/agent-automation.md
+need_file skills/uncapped-fps.json
 need_file skills/page-snapshot.json
 need_file skills/blender-preview.json
 need_file skills/free-stack.json
@@ -57,7 +59,8 @@ build_tailnet_helper() {
 copy_common() {
   local dest="$1"
   cp README.md BENCHMARKS.md LICENSE COMMERCIAL-LICENSE.md THIRD_PARTY_NOTICES adapters.json "$dest/"
-  mkdir -p "$dest/skills"
+  mkdir -p "$dest/skills" "$dest/docs"
+  cp docs/agent-automation.md "$dest/docs/"
   cp skills/*.json "$dest/skills/"
   mkdir -p "$dest/free-ai-stack"
   tar -C "$ROOT/free-ai-stack" \

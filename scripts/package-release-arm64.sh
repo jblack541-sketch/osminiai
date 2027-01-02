@@ -21,7 +21,7 @@ STAGE="$ROOT/dist/stage"
 mkdir -p "$DIST" "$STAGE"
 
 for f in README.md BENCHMARKS.md LICENSE COMMERCIAL-LICENSE.md THIRD_PARTY_NOTICES adapters.json \
-  skills/page-snapshot.json skills/blender-preview.json skills/free-stack.json skills/setup-free-stack.json \
+  docs/agent-automation.md skills/uncapped-fps.json skills/page-snapshot.json skills/blender-preview.json skills/free-stack.json skills/setup-free-stack.json \
   free-ai-stack/AGENT-SETUP.md free-ai-stack/install.sh free-ai-stack/router/litellm_config.yaml; do
   if [[ ! -f "$f" ]]; then
     echo "missing required release file: $f" >&2
@@ -69,7 +69,8 @@ fi
 chmod 755 "$DIR/osminiai-tailnet"
 
 cp README.md BENCHMARKS.md LICENSE COMMERCIAL-LICENSE.md THIRD_PARTY_NOTICES adapters.json "$DIR/"
-mkdir -p "$DIR/skills"
+mkdir -p "$DIR/skills" "$DIR/docs"
+cp docs/agent-automation.md "$DIR/docs/"
 cp skills/*.json "$DIR/skills/"
 mkdir -p "$DIR/free-ai-stack"
 tar -C "$ROOT/free-ai-stack" \

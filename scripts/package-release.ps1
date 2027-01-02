@@ -15,7 +15,7 @@ $Stage = Join-Path $Root "dist\stage"
 $Releases = Join-Path $Root "releases"
 New-Item -ItemType Directory -Force -Path $Dist, $Stage, $Releases | Out-Null
 
-foreach ($Required in @("README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LICENSE.md", "THIRD_PARTY_NOTICES", "adapters.json", "skills\page-snapshot.json", "skills\blender-preview.json", "skills\free-stack.json", "skills\setup-free-stack.json", "free-ai-stack\AGENT-SETUP.md", "free-ai-stack\install.ps1", "free-ai-stack\router\litellm_config.yaml")) {
+foreach ($Required in @("README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LICENSE.md", "THIRD_PARTY_NOTICES", "adapters.json", "docs\agent-automation.md", "skills\uncapped-fps.json", "skills\page-snapshot.json", "skills\blender-preview.json", "skills\free-stack.json", "skills\setup-free-stack.json", "free-ai-stack\AGENT-SETUP.md", "free-ai-stack\install.ps1", "free-ai-stack\router\litellm_config.yaml")) {
     if (-not (Test-Path (Join-Path $Root $Required))) {
         throw "missing required release file: $Required"
     }
@@ -101,6 +101,8 @@ if (-not (Test-Path -LiteralPath $HelperDest -PathType Leaf)) { throw "osminiai-
 Write-Host "bundled osminiai-tailnet.exe beside the OSminiAI program"
 Copy-Item "README.md", "BENCHMARKS.md", "LICENSE", "COMMERCIAL-LICENSE.md", "THIRD_PARTY_NOTICES", "adapters.json" $Payload
 New-Item -ItemType Directory -Force -Path (Join-Path $Payload "skills") | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $Payload "docs") | Out-Null
+Copy-Item "docs\agent-automation.md" (Join-Path $Payload "docs")
 Copy-Item "skills\*.json" (Join-Path $Payload "skills")
 $FreeStackDest = Join-Path $Payload "free-ai-stack"
 New-Item -ItemType Directory -Force -Path $FreeStackDest | Out-Null

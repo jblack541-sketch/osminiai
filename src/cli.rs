@@ -631,6 +631,9 @@ enum AdapterCmd {
         /// Extra allowlisted Chrome switch, repeat for each switch
         #[arg(long, allow_hyphen_values = true)]
         chrome_args: Vec<String>,
+        /// Disable browser vsync and frame rate limits for FPS measurements
+        #[arg(long)]
+        uncapped_fps: bool,
         /// Allow media autoplay without a user gesture
         #[arg(long)]
         autoplay: bool,
@@ -1500,6 +1503,7 @@ async fn handle_adapters(
             network_log,
             max_ms,
             chrome_args,
+            uncapped_fps,
             autoplay,
             block_urls,
             wait_stable,
@@ -1635,6 +1639,9 @@ async fn handle_adapters(
                 }
                 if console_log {
                     obj.insert("console_log".into(), true.into());
+                }
+                if uncapped_fps {
+                    obj.insert("uncapped_fps".into(), true.into());
                 }
                 if autoplay {
                     obj.insert("autoplay".into(), true.into());
@@ -2525,6 +2532,7 @@ mod tests {
             "--chrome-args",
             "--mute-audio",
             "--chrome-args=--lang=en",
+            "--uncapped-fps",
             "--autoplay",
             "--tab",
             "scene",
@@ -2543,6 +2551,7 @@ mod tests {
                     network_log,
                     max_ms,
                     chrome_args,
+                    uncapped_fps,
                     autoplay,
                     tab,
                     reuse_tab,
@@ -2551,7 +2560,7 @@ mod tests {
                     daemon,
                     ..
                 } => {
-                    assert!(console_log && autoplay);
+                    assert!(console_log && uncapped_fps && autoplay);
                     assert_eq!(network_log.as_deref(), Some("true"));
                     assert_eq!(max_ms, Some(800));
                     assert_eq!(chrome_args, ["--mute-audio", "--lang=en"]);
