@@ -93,6 +93,7 @@ fn summary(command: &Commands) -> Option<[String; 3]> {
         | Disconnect(_)
         | Guide { .. }
         | Team { .. }
+        | Watchdog { .. }
         | Servers { .. }
         | Setup { .. }
         | Usage { .. }

@@ -94,6 +94,9 @@ pub fn router_with_signin(
         .merge(crate::watch::routes())
         .merge(crate::modal_jobs::routes())
         .merge(crate::servers::routes())
+        .route("/api/watchdog",get(crate::watchdog::get).post(crate::watchdog::update))
+        .route("/api/watchdog/test",post(crate::watchdog::test))
+        .route("/api/watchdog/dismiss",post(crate::watchdog::dismiss))
         .route("/api/team",get(team::view).post(team::settings))
         .route("/api/team/heartbeat",post(team::heartbeat))
         .route("/api/team/check",post(team::check))
@@ -395,6 +398,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
             return Err(error);
         }
     };
+    let watchdog = crate::watchdog::start(hub.team().clone());
     let speech=crate::companion::team::voice::watch(hub.clone());
     crate::companion::sessions::start(hub.clone(), kernel.clone());
     let shutdown_hub = hub.clone();
@@ -449,6 +453,7 @@ pub async fn serve_with(kernel: Kernel, opts: ServeOptions) -> crate::error::Res
         }
     }
     .map_err(|e| crate::error::OsMiniError::Other(e.to_string()));
+    watchdog.abort();
     hub.request_shutdown();
     crate::companion::launch::shutdown(&hub);
     hub.remote().stop().await;

@@ -221,6 +221,7 @@
       <button data-panel="adapters">Adapters &amp; AI apps</button>
     </nav>
     <main>
+        <div class="banner" id="watchdog-banner" role="status" style="max-height:30vh;overflow:auto"></div>
         <div class="banner" id="approval-banner">
           <div>
             <strong>Approval needed</strong>
@@ -592,6 +593,20 @@
         <div class="card" style="margin-top:14px">
           <p><a href="/host" style="color:var(--emerald)">Host settings · Phone control, projects, commands, approvals and undo</a></p>
           <h2>Settings</h2><button class="ghost" id="setup-ai">Let your AI set this up</button></div>
+        <div class="card" style="margin-top:14px">
+          <h2>Bypass Watchdog</h2>
+          <p class="muted">Watches for AI bots launching Chrome or Edge directly or bypassing OSminiAI. It posts a Team note, pings the bot when identified, and shows a notice here.</p>
+          <div class="row">
+            <label class="check"><input type="checkbox" id="wd-enabled" checked> Enable Bypass Watchdog</label>
+            <label class="check"><input type="checkbox" id="wd-stop"> Auto-stop offending process tree after warning (optional)</label>
+          </div>
+          <p class="muted">Stopping a process can lose unsaved work. Tests send a real Team alert and never stop processes.</p>
+          <div class="row">
+            <button class="primary" id="wd-save" disabled>Save Watchdog settings</button>
+            <button class="ghost" id="wd-test">Run test alert</button>
+            <span class="muted" id="wd-status" role="status"></span>
+          </div>
+        </div>
         <div class="card" style="margin-top:14px">
           <h2>Ask before risky actions</h2>
           <p class="muted">This stays off for scripts and command-line work. Turn it on if you want Mini and this dashboard to ask before deletes, tool installs, or writes outside the workspace.</p>
@@ -4419,7 +4434,67 @@ curl -X POST ${endpoint} -H "Content-Type: application/json" -d '{"agent":"Codex
     if (location.hash === "#team") document.querySelector('[data-panel="team"]').click();
     setInterval(()=>{if (!loadingTeam) loadTeam()},2500);
     refreshAll();
+    const watchdog = (() => {
+      const enabled = $("wd-enabled"), stop = $("wd-stop"), status = $("wd-status");
+      const banner = $("watchdog-banner"), save = $("wd-save");
+      let dirty = false, previous, version = 0;
+      enabled.onchange = stop.onchange = () => { dirty = true; };
+      function render(data) {
+        if (!dirty) {
+          enabled.checked = data.config.enabled;
+          stop.checked = data.config.auto_stop;
+        }
+        save.disabled = false;
+        const active = data.alerts.filter(a => !a.dismissed);
+        const ids = active.map(a => a.id).join(",");
+        if (previous === ids) return;
+        previous = ids;
+        banner.replaceChildren();
+        banner.classList.toggle("show", active.length > 0);
+        for (const a of active) {
+          const row = document.createElement("div"), text = document.createElement("span");
+          row.className = "row";
+          text.textContent = [a.simulated ? "Watchdog test" : "Bypass Watchdog", a.process, a.bot,
+            new Date(a.at).toLocaleString(), a.fix_hint, a.auto_stopped ? "Process stopped" : ""].filter(Boolean).join(" · ");
+          const button = document.createElement("button");
+          button.className = "ghost";
+          button.textContent = "Dismiss";
+          button.onclick = () => send("/dismiss", {id:a.id}, button);
+          row.append(text, button);
+          banner.append(row);
+        }
+      }
+      async function refresh() {
+        const request = ++version;
+        try {
+          const data = await api("/api/watchdog");
+          if (request === version) render(data);
+        } catch { status.textContent = "Could not load Watchdog settings."; }
+      }
+      async function send(path, body, button) {
+        button.disabled = true;
+        try {
+          const data = await api("/api/watchdog" + path, {
+            method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)
+          });
+          ++version;
+          if (path === "/test") {
+            status.textContent = data.alerts.length ? "Test posted to Team for " + data.alerts[0].bot : "No rule matched the test.";
+            await refresh();
+          } else {
+            if (!path) { dirty = false; status.textContent = "Watchdog settings saved."; }
+            render(data);
+          }
+        } catch (e) { status.textContent = e.message; }
+        finally { button.disabled = false; }
+      }
+      save.onclick = () => send("", {enabled:enabled.checked, auto_stop:stop.checked}, save);
+      $("wd-test").onclick = () => send("/test", {}, $("wd-test"));
+      return refresh;
+    })();
+    watchdog();
     setInterval(() => {
+      watchdog();
       loadCompanion().catch(() => {});
       loadStatus().catch(() => {});
       loadActivity().catch(() => {});

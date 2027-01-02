@@ -59,3 +59,4 @@ mod schedule;
 mod remote_mcp;
 mod locks;
 mod mcp_catalog;
+pub mod watchdog;

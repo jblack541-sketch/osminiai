@@ -207,3 +207,27 @@ Back to [the agent guide](agents.md).
 Use `osminiai team run --bot "Review Bot" --task "Check the build logs" --pick-only --json` to preview. Replace `--pick-only` with `--post` to run and request a short Team summary. With no paired hub, completion summaries go to local Team history. Check the run events for delivery problems.
 
 Settings → Overview contains Model routing. Activity shows picks and recent jobs. Team & Remote shows named bot runs. POST /api/bots/pick previews a task and POST /api/bots/run starts it. See [Bot jobs](agent.md) for CLI options and API fields.
+
+## Bypass Watchdog (`osminiai watchdog`)
+
+The dashboard checks for Chrome and Edge automation under script runners every 12 seconds on Windows and Linux. It ignores managed jobs and OSminiBrowser. A match posts a Team update, queues an inbox message for an identified bot and shows a dismissible banner. A queued wake uses the bot’s existing Team configuration. Delivery can be checked in Team.
+
+- `osminiai watchdog status --json` shows the local configuration, Team bot names, last scan and up to 25 recent alerts.
+- `osminiai watchdog scan --dry-run` inspects processes without changing anything. Omit `--dry-run` to run a live check, even when scheduled checks are off. The server and CLI share a five-minute cooldown per rule, bot and job by default.
+- `osminiai watchdog test --bot QA` simulates a browser launch and sends a real alert every time. Override `--process`, `--cmdline` or `--cwd` to exercise other rules. Tests never stop processes. All three commands accept `--json`.
+
+Settings → Bypass Watchdog controls background checks and optional auto-stop. Auto-stop is off by default. It can cause unsaved work to be lost. It only attempts to stop eligible processes owned by the current user after posting the warning.
+
+The server creates `watchdog.json` in the app home. Edit `interval_secs` (5–300), `cooldown_secs`, `rules` or `bot_mappings` there. Add entries to the existing arrays to keep the defaults. For example, a mapping of `{"pattern":"lighting-","bot":"Lighting"}` matches a folder such as `lighting-scene`. An additional rule could be
+
+```json
+{
+  "id": "external-render",
+  "process_names": ["render", "render.exe"],
+  "required_cmdline_any": ["--batch"],
+  "require_bot_parent": true,
+  "fix_hint": "Run batch renders through OSminiAI."
+}
+```
+
+Set `require_bot_parent` to false to include independent processes. Check custom rules with a dry run before enabling auto-stop.

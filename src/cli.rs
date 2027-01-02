@@ -74,6 +74,13 @@ enum Commands {
         #[arg(long)]
         voice: bool,
     },
+    /// Monitor bots bypassing OSminiAI
+    Watchdog {
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: osminiai::watchdog::Action,
+    },
     /// Pair, post updates, read an inbox or configure local wake actions
     Team {
         /// Use JSON output where supported
@@ -959,6 +966,9 @@ pub async fn run() -> osminiai::Result<()> {
         _ => {}
     }
     let log_home = cli.home.clone().unwrap_or_else(default_home);
+    if let Some(Commands::Watchdog { action, json }) = cli.command {
+        return osminiai::watchdog::run(log_home, action, json).await;
+    }
     if let Some(Commands::Servers { action, json }) = cli.command {
         // The server-link client is blocking; run it off the async runtime.
         return std::thread::spawn(move || osminiai::servers::run(log_home, action, json))
@@ -1017,6 +1027,7 @@ async fn run_command(cli: Cli, code: &mut i32) -> osminiai::Result<()> {
 async fn dispatch(cli: Cli, home: PathBuf, code: &mut i32) -> osminiai::Result<()> {
     match resolved_command(cli.command) {
         Commands::Team { .. }
+        | Commands::Watchdog { .. }
         | Commands::Connect(_)
         | Commands::Disconnect(_)
         | Commands::Guide { .. }

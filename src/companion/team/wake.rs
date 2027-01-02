@@ -807,9 +807,9 @@ impl Team {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                if !team.refresh() {
-                    continue;
-                }
+                // A dashboard read may already have refreshed the history after
+                // another process queued a wake. Dispatch guards against duplicates.
+                team.refresh();
                 let ids: Vec<_> = team
                     .log
                     .lock()

@@ -442,7 +442,80 @@ impl Team {
         Ok(id)
     }
 
-    pub(super) fn new(home: PathBuf) -> Self {
+    pub(crate) fn watchdog_bots(&self) -> Vec<String> {
+        self.refresh();
+        self.log.lock().as_ref()
+            .map(|log| log.bots.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn record_watchdog_alert(
+        &self,
+        bot: &str,
+        text: String,
+    ) -> Result<crate::watchdog::PingOutcome> {
+        let post = Post {
+            bot: "OSminiAI Watchdog".into(),
+            doing: text,
+            ..Default::default()
+        };
+        let mut outcome = crate::watchdog::PingOutcome {
+            team_post_id: String::new(),
+            message_id: None,
+            wake_triggered: false,
+            wake_kind: "not_configured".into(),
+            wake_preview: "not_configured".into(),
+        };
+        // Commit the post and inbox entry under the same history lock. Never
+        // trigger a wake until both have been persisted.
+        let receipt = self.add_post_with(post, false, |log, doing| {
+            if bot == "unknown bot" {
+                return Ok(());
+            }
+            let action = log.register(bot)?.action.as_ref();
+            match action {
+                Some(wake::Action::Command { .. }) => {
+                    outcome.wake_kind = "command".into();
+                    outcome.wake_preview = "Configured command [redacted]".into();
+                }
+                Some(wake::Action::Webhook { method, .. }) => {
+                    outcome.wake_kind = "webhook".into();
+                    outcome.wake_preview = format!("{method} [redacted webhook URL]");
+                }
+                None => {}
+            }
+            outcome.wake_triggered = action.is_some();
+            let mid = id();
+            outcome.message_id = Some(mid.clone());
+            log.append(Message {
+                id: mid,
+                bot: bot.into(),
+                text: doing.into(),
+                at: now(),
+                files: vec![],
+                status: "pending".into(),
+                run: None,
+                replies: vec![],
+                wake: outcome.wake_triggered.then(wake::Pending::default),
+                lease: None,
+                reply_to: None,
+            })
+        })?;
+        outcome.team_post_id = receipt["message_id"].as_str().ok_or(IO)?.into();
+        if outcome.wake_triggered {
+            self.wake_up(outcome.message_id.clone().ok_or(IO)?);
+        }
+        Ok(outcome)
+    }
+
+    // Standalone CLI invocations must keep their runtime alive for local dispatch.
+    pub(crate) async fn wait_watchdog_wakes(&self) {
+        while !self.active.lock().is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    pub(crate) fn new(home: PathBuf) -> Self {
         let path = home.join("team/history.json");
         let seen = stamp(&path);
         let log = match fs::read(&path) {
@@ -560,7 +633,7 @@ impl Team {
             Ok(())
         });
     }
-    pub(super) fn token(&self) -> Option<String> {
+    pub(crate) fn token(&self) -> Option<String> {
         self.refresh();
         self.log.lock().as_ref()?.token.clone()
     }
@@ -703,6 +776,14 @@ impl Team {
         }, true)
     }
     fn add_post(&self, p: Post, owner_share: bool) -> Result<Value> {
+        self.add_post_with(p, owner_share, |_, _| Ok(()))
+    }
+    fn add_post_with(
+        &self,
+        p: Post,
+        owner_share: bool,
+        on_post: impl FnOnce(&mut Log, &str) -> Result<()>,
+    ) -> Result<Value> {
         if !valid_bot(&p.bot)
             || p.doing.trim().is_empty()
             || p.doing.len() > 8192
@@ -804,6 +885,7 @@ impl Team {
                     log.overflow.push(json!(old));
                 }
             }
+            on_post(log, &doing)?;
             Ok(receipt(&mid, at, false))
         });
         self.clean_files();
