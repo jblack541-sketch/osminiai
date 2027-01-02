@@ -8,6 +8,15 @@ import org.junit.Test
 
 class TeamParserTest {
 
+    @Test
+    fun watchdogIsOnlyAPostAuthor() {
+        val chat = TeamParser.parseChat(
+            """{"bots":["OSminiAI Watchdog","QA"],"posts":[{"bot":"OSminiAI Watchdog","doing":"alert"}]}"""
+        )
+        assertEquals(listOf("QA"), chat.bots)
+        assertEquals("OSminiAI Watchdog", chat.posts.single().bot)
+    }
+
     private val sample = """
     {
       "bots": ["coder", "researcher"],

@@ -166,7 +166,8 @@
     pre { white-space: pre-wrap; word-break: break-word; overflow-x: auto; background: #080b10; border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
     .toast { position: fixed; right: 18px; bottom: 18px; background: var(--surface); border: 1px solid var(--emerald); padding: 10px 14px; border-radius: 10px; display: none; }
     .banner { display: none; margin: 0 0 16px; padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12); }
-    .banner.show { position:sticky;top:0;z-index:20;background:#392e1c; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+    #approval-banner.show { position: sticky; top: 0; z-index: 20; }
+    .banner.show { background:#392e1c; display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
     @media (max-width: 860px) {
       .layout, .split { grid-template-columns: minmax(0, 1fr); }
       nav { display: flex; gap: 6px; overflow: auto; border-right: 0; border-bottom: 1px solid var(--line); }
@@ -221,7 +222,7 @@
       <button data-panel="adapters">Adapters &amp; AI apps</button>
     </nav>
     <main>
-        <div class="banner" id="watchdog-banner" role="status" style="max-height:30vh;overflow:auto"></div>
+        <div class="banner" id="watchdog-banner" role="status" style="max-height:30vh;overflow:auto;flex-shrink:0;overflow-wrap:anywhere"></div>
         <div class="banner" id="approval-banner">
           <div>
             <strong>Approval needed</strong>
@@ -741,6 +742,10 @@
         <p id="context-warning" role="status" hidden></p>
         <div class="row">Owner preview <button class="ghost" id="context-refresh">Refresh</button></div>
         <pre id="context-preview"></pre>
+        <details id="watchdog-notes" hidden>
+          <summary>OSminiAI Watchdog</summary>
+          <div style="max-height:30vh;overflow:auto;overflow-wrap:anywhere"></div>
+        </details>
         <div class="row">
           <h2 id="team-heading">Agents</h2>
           <button class="primary" id="agents-add">Add agent</button>
@@ -3286,6 +3291,16 @@ For instant wake, create an HTTPS POST receiver (for a Grok Bot, a webhook routi
         if (!remoteFeed || remoteFeed.port!== (data.port || null)) await loadRemote();
         if (reloadTeam) return;
         teamData=data; routing(data);
+        const notes = $("watchdog-notes");
+        const alerts = data.posts.filter(p => p.bot === "OSminiAI Watchdog").reverse();
+        notes.hidden = !alerts.length;
+        const list = notes.querySelector("div");
+        const snapshot = JSON.stringify(alerts);
+        if (list.dataset.snapshot !== snapshot) {
+          list.dataset.snapshot = snapshot;
+          list.replaceChildren();
+          for (const post of alerts) part(list, "p", post.doing);
+        }
         pairing();
         const current=new Set();
         for (const [bot,settings] of Object.entries(data.bots)) {

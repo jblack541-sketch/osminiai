@@ -16,6 +16,8 @@ object TeamParser {
         }
         posts.forEach { if (it.bot.isNotBlank()) bots += it.bot }
         messages.forEach { if (it.bot.isNotBlank()) bots += it.bot }
+        // Older hubs also included this system byline in the explicit bot list.
+        bots.remove("OSminiAI Watchdog")
         return TeamChat(bots.toList(), posts, messages)
     }
 

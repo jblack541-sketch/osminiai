@@ -295,7 +295,25 @@ struct Log {
     posts: Vec<Update>,
     messages: Vec<Message>,
 }
+const WATCHDOG_AUTHOR: &str = "OSminiAI Watchdog";
+
 impl Log {
+    fn decode(bytes: &[u8]) -> serde_json::Result<Self> {
+        let mut log: Self = serde_json::from_slice(bytes)?;
+        // Older versions registered the alert byline. Preserve configured namesakes.
+        if !log.routes.contains_key(WATCHDOG_AUTHOR)
+            && log
+                .bots
+                .get(WATCHDOG_AUTHOR)
+                .is_none_or(|b| b.action.is_none() && b.pending.is_none())
+        {
+            log.bots.remove(WATCHDOG_AUTHOR);
+            log.last_seen.remove(WATCHDOG_AUTHOR);
+            log.route_notified.remove(WATCHDOG_AUTHOR);
+        }
+        Ok(log)
+    }
+
     fn route(&self, bot: &str) -> bool {
         self.routes.get(bot).copied().unwrap_or(self.all)
     }
@@ -455,7 +473,7 @@ impl Team {
         text: String,
     ) -> Result<crate::watchdog::PingOutcome> {
         let post = Post {
-            bot: "OSminiAI Watchdog".into(),
+            bot: WATCHDOG_AUTHOR.into(),
             doing: text,
             ..Default::default()
         };
@@ -469,7 +487,7 @@ impl Team {
         // Commit the post and inbox entry under the same history lock. Never
         // trigger a wake until both have been persisted.
         let receipt = self.add_post_with(post, false, |log, doing| {
-            if bot == "unknown bot" {
+            if bot == "unknown bot" || bot == WATCHDOG_AUTHOR {
                 return Ok(());
             }
             let action = log.register(bot)?.action.as_ref();
@@ -519,7 +537,7 @@ impl Team {
         let path = home.join("team/history.json");
         let seen = stamp(&path);
         let log = match fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).ok(),
+            Ok(b) => Log::decode(&b).ok(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Log::default()),
             _ => None,
         };
@@ -581,7 +599,7 @@ impl Team {
         }
         let Some(log) = fs::read(self.history())
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+            .and_then(|b| Log::decode(&b).ok())
         else {
             return false;
         };
@@ -650,7 +668,7 @@ impl Team {
     // Read the latest saved history, falling back to the cached copy before the first save.
     fn latest(&self, cached: &Option<Log>) -> Result<Log> {
         match fs::read(self.history()) {
-            Ok(b) => serde_json::from_slice(&b).map_err(|_| IO),
+            Ok(b) => Log::decode(&b).map_err(|_| IO),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => cached.clone().ok_or(IO),
             Err(_) => Err(IO),
         }
@@ -816,7 +834,9 @@ impl Team {
                 .and_then(|x| x.parse().ok())
                 .unwrap_or(600);
             log.receipts.retain(|_, r| at.saturating_sub(r.2) < window);
-            log.last_seen.insert(p.bot.clone(), Utc::now());
+            if p.bot != WATCHDOG_AUTHOR {
+                log.last_seen.insert(p.bot.clone(), Utc::now());
+            }
             let route = log.route(&p.bot);
             let receipt = |mid: &str, time: u64, duplicate: bool| {
                 let time = chrono::DateTime::from_timestamp(time as i64, 0).unwrap_or_default();
@@ -841,7 +861,9 @@ impl Team {
                     log.receipts.insert(hash, (p.bot.clone(), mid.clone(), at));
                 }
             }
-            log.register(&p.bot)?;
+            if p.bot != WATCHDOG_AUTHOR {
+                log.register(&p.bot)?;
+            }
             if let Some(id) = &p.reply_to {
                 let message = log
                     .messages
@@ -1150,7 +1172,7 @@ pub(crate) async fn view(State(s): State<DashboardState>) -> Reply {
                 .map(|m| &m.bot),
         )
     {
-        if bots.get(name).is_none() {
+        if name != WATCHDOG_AUTHOR && bots.get(name).is_none() {
             bots[name] = json!({});
         }
     }
@@ -1613,6 +1635,38 @@ pub(crate) mod tests {
         assert_eq!(team.add(post), Err(StatusCode::PAYLOAD_TOO_LARGE));
         assert!(!team.dir().exists());
     }
+    #[tokio::test]
+    async fn watchdog_posts_are_not_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path()).await;
+        let team = s.companion.team();
+        team.record_watchdog_alert("QA", "alert".into()).unwrap();
+        assert_eq!(team.watchdog_bots(), ["QA"]);
+        for legacy in [false, true] {
+            if legacy {
+                team.change(|log| {
+                    log.register(WATCHDOG_AUTHOR)?;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let loaded = Team::new(dir.path().into());
+            assert_eq!(loaded.watchdog_bots(), ["QA"]);
+            assert_eq!(loaded.watch_bots().len(), 1);
+            let guard = loaded.log.lock();
+            let log = guard.as_ref().unwrap();
+            assert_eq!(log.posts[0].bot, WATCHDOG_AUTHOR);
+            assert_eq!(routes_json(log)["bots"].as_array().unwrap().len(), 1);
+        }
+        let fresh = state(dir.path()).await;
+        let Json(data) = view(State(fresh)).await.unwrap();
+        assert_eq!(data["posts"][0]["bot"], WATCHDOG_AUTHOR);
+        for key in ["bots", "bot_health", "wake_status"] {
+            assert!(data[key].get(WATCHDOG_AUTHOR).is_none());
+            assert!(data[key].get("QA").is_some());
+        }
+    }
+
     #[tokio::test]
     async fn team_activity_and_live_wake() {
         let dir = tempfile::tempdir().unwrap();
@@ -2342,7 +2396,7 @@ impl Team {
         let Some(log) = guard.as_ref() else { return vec![] };
         let mut names: Vec<String> = log.bots.keys().cloned().collect();
         for p in &log.posts {
-            if !names.contains(&p.bot) {
+            if p.bot != WATCHDOG_AUTHOR && !names.contains(&p.bot) {
                 names.push(p.bot.clone());
             }
         }
